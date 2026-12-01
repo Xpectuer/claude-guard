@@ -109,8 +109,8 @@ Var AdminStageRoot
     Abort
   ${EndIf}
 
-  ; Step A2: Validate ancestor DACLs forbid any non-trusted non-InheritOnly modify/delete rights (0x500D0040).
-  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$par=Split-Path -Parent $$env:CG_STAGE_PATH; $$rt=[System.IO.Path]::GetPathRoot($$par).TrimEnd('\'); $$cur=$$rt; $$ow=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); foreach($$s in $$par.Substring($$rt.Length).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$s); foreach($$r in @((Get-Acl -LiteralPath $$cur).GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier]))){ if(($$r.PropagationFlags -band 1) -ne 0 -or $$ow -contains $$r.IdentityReference.Value){ continue }; if($$r.AccessControlType -eq 'Allow' -and (([Int64]$$r.FileSystemRights -band 0x500D0040) -ne 0)){ throw ('Unsafe DACL at '+$$cur) } } }$\""
+  ; Step A2: Validate ancestor DACLs forbid any non-trusted non-InheritOnly modify/delete rights (0x500D0040; InheritOnly=2).
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$par=Split-Path -Parent $$env:CG_STAGE_PATH; $$rt=[System.IO.Path]::GetPathRoot($$par).TrimEnd('\'); $$cur=$$rt; $$ow=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); foreach($$s in $$par.Substring($$rt.Length).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$s); foreach($$r in @((Get-Acl -LiteralPath $$cur).GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier]))){ if(($$r.PropagationFlags -band 2) -ne 0 -or $$ow -contains $$r.IdentityReference.Value){ continue }; if($$r.AccessControlType -eq 'Allow' -and (([Int64]$$r.FileSystemRights -band 0x500D0040) -ne 0)){ throw ('Unsafe DACL at '+$$cur) } } }$\""
   Pop $0
   ${If} $0 != 0
     System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
@@ -275,19 +275,26 @@ Section "Uninstall"
     MessageBox MB_OK|MB_ICONSTOP "Failed removing claude-guard-ui.exe; keeping Uninstall entry for retry."
     Abort
   ${EndIf}
+  ${If} ${FileExists} "$APPDATA\ClaudeGuard\bin\claude-guard-service.exe"
+  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\bin\mihomo.exe"
+  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\*.*"
+    MessageBox MB_OK|MB_ICONSTOP "Residual product or service files detected under $APPDATA\ClaudeGuard; keeping Uninstall entry for retry."
+    Abort
+  ${EndIf}
+
+  ; All product/service/state files are verified gone; remove Uninstall.exe BEFORE deleting ARP keys.
   Delete "$INSTDIR\Uninstall.exe"
   ${If} ${FileExists} "$INSTDIR\Uninstall.exe"
     MessageBox MB_OK|MB_ICONSTOP "Failed removing Uninstall.exe; keeping Uninstall entry for retry."
     Abort
   ${EndIf}
+
+  ; Uninstall.exe is gone -> never Abort before removing ARP registration; remove InstallDir if empty.
+  ClearErrors
   RMDir "$INSTDIR"
   ${If} ${Errors}
-  ${OrIf} ${FileExists} "$INSTDIR\*.*"
-  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\bin\claude-guard-service.exe"
-  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\bin\mihomo.exe"
-  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\*.*"
-    MessageBox MB_OK|MB_ICONSTOP "Residual product or service files detected after cleanup; keeping ARP entry for retry."
-    Abort
+    DetailPrint "Leaving non-empty InstallDir '$INSTDIR' (unrelated files preserved); removing ARP entry."
+    ClearErrors
   ${EndIf}
 
   Delete "$DESKTOP\Claude Guard.lnk"

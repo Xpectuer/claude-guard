@@ -541,6 +541,42 @@ parse_proxy_state_tuple() {
     fi
 }
 
+extract_optional_bool_flag() {
+    local keypath="$1"
+    local actual_type raw_val
+    if ! actual_type="$(/usr/bin/plutil -type "${keypath}" "${OWNERSHIP_MARKER}" 2>/dev/null)"; then
+        printf 'false\n'
+        return 0
+    fi
+    if [ "${actual_type}" != "bool" ]; then
+        echo "ERROR: expected bool for '${keypath}' in ${OWNERSHIP_MARKER}, got '${actual_type}'" >&2
+        return 1
+    fi
+    raw_val="$(/usr/bin/plutil -extract "${keypath}" raw -o - "${OWNERSHIP_MARKER}" 2>/dev/null)" || return 1
+    normalize_strict_bool "${raw_val}"
+}
+
+persist_entry_progress() {
+    local entry_prefix="$1"
+    local in_prog_val="$2" # YES | NO
+    local restored_val="$3" # YES | NO
+    local marker_dir tmp_marker
+    if [ -L "${OWNERSHIP_MARKER}" ]; then
+        echo "ERROR: refusing to update symlinked ownership marker ${OWNERSHIP_MARKER}" >&2
+        return 1
+    fi
+    marker_dir="$(dirname "${OWNERSHIP_MARKER}")"
+    tmp_marker="$(mktemp "${marker_dir}/.managed-network-state.tmp.XXXXXX")" || return 1
+    cp -f "${OWNERSHIP_MARKER}" "${tmp_marker}" || { rm -f "${tmp_marker}"; return 1; }
+    chmod 0600 "${tmp_marker}" || { rm -f "${tmp_marker}"; return 1; }
+    /usr/bin/plutil -replace "${entry_prefix}.in_progress" -bool "${in_prog_val}" "${tmp_marker}" >/dev/null || { rm -f "${tmp_marker}"; return 1; }
+    /usr/bin/plutil -replace "${entry_prefix}.restored" -bool "${restored_val}" "${tmp_marker}" >/dev/null || { rm -f "${tmp_marker}"; return 1; }
+    /usr/bin/plutil -convert json -o "${tmp_marker}.json" "${tmp_marker}" >/dev/null || { rm -f "${tmp_marker}" "${tmp_marker}.json"; return 1; }
+    chmod 0600 "${tmp_marker}.json" || { rm -f "${tmp_marker}" "${tmp_marker}.json"; return 1; }
+    rm -f "${tmp_marker}"
+    mv -f "${tmp_marker}.json" "${OWNERSHIP_MARKER}" || { rm -f "${tmp_marker}.json"; return 1; }
+}
+
 restore_owned_system_proxies() {
     if [ ! -e "${OWNERSHIP_MARKER}" ]; then
         echo "INFO: no Claude Guard managed-network-state.json ownership record found; preserving existing system proxy and third-party network configuration."
@@ -634,6 +670,15 @@ restore_owned_system_proxies() {
                 ;;
         esac
 
+        local entry_in_progress entry_restored
+        entry_in_progress="$(extract_optional_bool_flag "${prefix}.in_progress")" || return 1
+        entry_restored="$(extract_optional_bool_flag "${prefix}.restored")" || return 1
+        if [ "${entry_restored}" = "true" ]; then
+            echo "INFO: proxy ownership entry #${idx} ('${svc_name}' ${ptype}) already marked restored; verifying remaining entries."
+            idx=$((idx + 1))
+            continue
+        fi
+
         local w_tuple p_tuple cur_out cur_en_raw cur_en
         w_tuple="$(parse_proxy_state_tuple "${prefix}.written_state" "${state_mode}")" || {
             echo "ERROR: invalid written_state schema in entry #${idx} of ${OWNERSHIP_MARKER}; retaining marker" >&2
@@ -665,15 +710,20 @@ restore_owned_system_proxies() {
             cur_port="$(parse_networksetup_required_kv "${cur_out}" "Port")" || return 1
             printf '%s' "${cur_port}" | grep -Eq '^[0-9]+$' || return 1
             [ "${cur_srv}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_srv=""
-            if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port}" = "${w_port}" ]; then
+            if [ "${entry_in_progress}" = "true" ] || { [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port}" = "${w_port}" ]; }; then
+                if [ "${entry_in_progress}" != "true" ]; then
+                    persist_entry_progress "${prefix}" "YES" "NO" || return 1
+                fi
                 if [ "${p_en}" = "true" ]; then
                     networksetup "${set_cmd}" "${svc_name}" "${p_srv}" "${p_port}" || return 1
                     networksetup "${set_state_cmd}" "${svc_name}" on || return 1
                 else
                     networksetup "${set_state_cmd}" "${svc_name}" off || return 1
                 fi
+                persist_entry_progress "${prefix}" "NO" "YES" || return 1
             else
                 echo "INFO: preserving third-party modified ${ptype} proxy on '${svc_name}' (current does not match Claude Guard written_state)."
+                persist_entry_progress "${prefix}" "NO" "YES" || return 1
             fi
         else
             local w_en w_url p_en p_url cur_url
@@ -681,19 +731,37 @@ restore_owned_system_proxies() {
             IFS='|' read -r p_en p_url <<< "${p_tuple}"
             cur_url="$(parse_networksetup_required_kv "${cur_out}" "URL")" || return 1
             [ "${cur_url}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_url=""
-            if [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; then
+            if [ "${entry_in_progress}" = "true" ] || { [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; }; then
+                if [ "${entry_in_progress}" != "true" ]; then
+                    persist_entry_progress "${prefix}" "YES" "NO" || return 1
+                fi
                 if [ "${p_en}" = "true" ]; then
                     networksetup "${set_cmd}" "${svc_name}" "${p_url}" || return 1
                     networksetup "${set_state_cmd}" "${svc_name}" on || return 1
                 else
                     networksetup "${set_state_cmd}" "${svc_name}" off || return 1
                 fi
+                persist_entry_progress "${prefix}" "NO" "YES" || return 1
             else
                 echo "INFO: preserving third-party modified auto proxy on '${svc_name}' (current does not match Claude Guard written_state)."
+                persist_entry_progress "${prefix}" "NO" "YES" || return 1
             fi
         fi
 
         idx=$((idx + 1))
+    done
+
+    # R4-P1-03: Final gate verifying EVERY entry is strictly marked restored=true & in_progress=false before marker removal.
+    local verify_idx=0
+    while [ "${verify_idx}" -lt "${entry_count}" ]; do
+        local v_in_prog v_restored
+        v_in_prog="$(extract_optional_bool_flag "owned_system_proxies.${verify_idx}.in_progress")" || return 1
+        v_restored="$(extract_optional_bool_flag "owned_system_proxies.${verify_idx}.restored")" || return 1
+        if [ "${v_in_prog}" != "false" ] || [ "${v_restored}" != "true" ]; then
+            echo "ERROR: entry #${verify_idx} not cleanly settled (in_progress=${v_in_prog}, restored=${v_restored}); retaining ${OWNERSHIP_MARKER}" >&2
+            return 1
+        fi
+        verify_idx=$((verify_idx + 1))
     done
     return 0
 }

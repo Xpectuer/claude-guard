@@ -335,10 +335,10 @@ function Publish-VerifiedFileAtomic {
         Set-ExactProtectedFileAcl -Path $tmpPath -AllowUsersReadExecute:$AllowUsersReadExecute
         if (Test-Path -LiteralPath $DestinationPath) {
             [System.IO.File]::Replace($tmpPath, $DestinationPath, $bakPath, $true)
-            [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $bakPath; Rx = [bool]$AllowUsersReadExecute })
+            [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $bakPath; HadExisting = $true; Rx = [bool]$AllowUsersReadExecute; Restored = $false })
         } else {
             [System.IO.File]::Move($tmpPath, $DestinationPath)
-            [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $null; Rx = [bool]$AllowUsersReadExecute })
+            [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $null; HadExisting = $false; Rx = [bool]$AllowUsersReadExecute; Restored = $false })
         }
         Set-ExactProtectedFileAcl -Path $DestinationPath -AllowUsersReadExecute:$AllowUsersReadExecute
     } finally {
@@ -352,26 +352,47 @@ function Invoke-PublishRollback {
     $rollbackFailures = [System.Collections.ArrayList]::new()
     for ($i = $script:PublishedRollbackLog.Count - 1; $i -ge 0; $i--) {
         $item = $script:PublishedRollbackLog[$i]
+        $restoreTmp = $null
         try {
-            if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
+            if ($item.HadExisting) {
+                if ($null -eq $item.Backup -or -not (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
+                    throw "Pre-existing file '$($item.Dest)' cannot be rolled back because backup '$($item.Backup)' is missing; refusing to delete live file"
+                }
+                if (Test-IsReparsePoint -Path $item.Backup) {
+                    throw "Backup file '$($item.Backup)' became a reparse point"
+                }
+                $dstDir = Split-Path -Parent $item.Dest
+                if ((Test-Path -LiteralPath $item.Dest) -and (Test-IsReparsePoint -Path $item.Dest)) {
+                    throw "Destination '$($item.Dest)' became a reparse point"
+                }
+                $restoreTmp = Join-Path $dstDir (".rbk-" + [Guid]::NewGuid().ToString("N"))
+                [System.IO.File]::Copy($item.Backup, $restoreTmp, $true)
+                Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:($item.Rx)
                 if (Test-Path -LiteralPath $item.Dest) {
-                    [System.IO.File]::Replace($item.Backup, $item.Dest, $null, $true)
+                    [System.IO.File]::Replace($restoreTmp, $item.Dest, $null, $true)
                 } else {
-                    [System.IO.File]::Move($item.Backup, $item.Dest)
+                    [System.IO.File]::Move($restoreTmp, $item.Dest)
                 }
                 Set-ExactProtectedFileAcl -Path $item.Dest -AllowUsersReadExecute:($item.Rx)
                 $item.Restored = $true
-            } elseif (Test-Path -LiteralPath $item.Dest -PathType Leaf) {
-                [System.IO.File]::Delete($item.Dest)
-                $item.Restored = $true
             } else {
+                if (Test-Path -LiteralPath $item.Dest) {
+                    if (Test-IsReparsePoint -Path $item.Dest) {
+                        throw "Newly created file '$($item.Dest)' became a reparse point"
+                    }
+                    [System.IO.File]::Delete($item.Dest)
+                }
                 $item.Restored = $true
             }
         } catch {
             $item.Restored = $false
-            $diag = "Rollback failure restoring '$($item.Dest)' from backup '$($item.Backup)': $_"
+            $diag = "Rollback failure restoring '$($item.Dest)' (HadExisting=$($item.HadExisting), Backup='$($item.Backup)'): $_"
             [void]$rollbackFailures.Add($diag)
             Write-Warning $diag
+        } finally {
+            if ($null -ne $restoreTmp -and (Test-Path -LiteralPath $restoreTmp)) {
+                try { Remove-Item -LiteralPath $restoreTmp -Force -ErrorAction Stop } catch { Write-Warning "Failed removing temp rollback file '$restoreTmp': $_" }
+            }
         }
     }
     return $rollbackFailures
@@ -521,6 +542,10 @@ function Assert-ScmServiceNotMarkedForDeletion {
 
 function Snapshot-ExistingScmServiceState {
     param([Parameter(Mandatory = $true)][string]$Name)
+    $exists = Assert-ScmServiceNotMarkedForDeletion -Name $Name
+    if (-not $exists) {
+        return @{ Exists = $false; WasRunning = $false }
+    }
     $cim = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
     if ($null -eq $cim) {
         throw "SCM reported '$Name' present but Win32_Service query returned null"
@@ -530,15 +555,19 @@ function Snapshot-ExistingScmServiceState {
     $imgPath = if ($regProps.PSObject.Properties['ImagePath']) { [string]$regProps.ImagePath } else { [string]$cim.PathName }
     $startVal = if ($regProps.PSObject.Properties['Start']) { [int]$regProps.Start } else { 2 }
     $objName = if ($regProps.PSObject.Properties['ObjectName']) { [string]$regProps.ObjectName } else { [string]$cim.StartName }
+    $hasDescProp = ($null -ne $regProps.PSObject.Properties['Description'])
     $failureActions = if ($regProps.PSObject.Properties['FailureActions']) { $regProps.FailureActions } else { $null }
     $failureFlag = if ($regProps.PSObject.Properties['FailureActionsOnNonCrashFailures']) { [int]$regProps.FailureActionsOnNonCrashFailures } else { $null }
+    $wasRunning = ($cim.State -eq "Running" -or $cim.State -eq "Start Pending")
     return @{
         Exists = $true
+        WasRunning = $wasRunning
         ImagePath = $imgPath
         StartValue = $startVal
         ObjectName = $objName
         DisplayName = [string]$cim.DisplayName
-        Description = [string]$cim.Description
+        HasDescription = $hasDescProp
+        Description = if ($null -ne $cim.Description) { [string]$cim.Description } else { "" }
         FailureActions = $failureActions
         FailureFlag = $failureFlag
     }
@@ -547,13 +576,12 @@ function Snapshot-ExistingScmServiceState {
 function Restore-PreviousScmServiceState {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)][hashtable]$Snapshot
+        [Parameter(Mandatory = $true)][hashtable]$Snapshot,
+        [switch]$AllowRestartPrevious
     )
     if (-not $Snapshot.Exists) {
         & sc.exe qc $Name | Out-Null
         if ($LASTEXITCODE -eq 0) {
-            & sc.exe stop $Name | Out-Null
-            $null = $LASTEXITCODE
             & sc.exe delete $Name | Out-Null
             if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1060) {
                 throw "SCM rollback failed deleting newly created '$Name' (exit $LASTEXITCODE)"
@@ -574,8 +602,6 @@ function Restore-PreviousScmServiceState {
         return
     }
 
-    & sc.exe stop $Name | Out-Null
-    $null = $LASTEXITCODE
     $startMode = switch ($Snapshot.StartValue) {
         2 { "auto" }
         3 { "demand" }
@@ -589,17 +615,59 @@ function Restore-PreviousScmServiceState {
     }
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
     Set-ItemProperty -LiteralPath $regPath -Name "ImagePath" -Value $Snapshot.ImagePath -ErrorAction Stop
-    if (-not [string]::IsNullOrWhiteSpace($Snapshot.Description)) {
+    if ($Snapshot.HasDescription -and -not [string]::IsNullOrWhiteSpace($Snapshot.Description)) {
         & sc.exe description $Name $Snapshot.Description | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SCM rollback failed restoring description for '$Name' (exit $LASTEXITCODE)"
         }
+    } else {
+        $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+        if ($null -ne $curReg.PSObject.Properties['Description']) {
+            Remove-ItemProperty -LiteralPath $regPath -Name "Description" -ErrorAction Stop
+        }
     }
+
     if ($null -ne $Snapshot.FailureActions) {
         Set-ItemProperty -LiteralPath $regPath -Name "FailureActions" -Value ([byte[]]$Snapshot.FailureActions) -ErrorAction Stop
+    } else {
+        & sc.exe failure $Name reset= 0 actions= "" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SCM rollback failed clearing FailureActions for '$Name' (exit $LASTEXITCODE)"
+        }
+        $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+        if ($null -ne $curReg.PSObject.Properties['FailureActions']) {
+            Remove-ItemProperty -LiteralPath $regPath -Name "FailureActions" -ErrorAction Stop
+        }
     }
+
     if ($null -ne $Snapshot.FailureFlag) {
-        Set-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -Value $Snapshot.FailureFlag -ErrorAction Stop
+        Set-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -Value ([int]$Snapshot.FailureFlag) -ErrorAction Stop
+    } else {
+        & sc.exe failureflag $Name 0 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SCM rollback failed clearing FailureActionsOnNonCrashFailures for '$Name' (exit $LASTEXITCODE)"
+        }
+        $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+        if ($null -ne $curReg.PSObject.Properties['FailureActionsOnNonCrashFailures']) {
+            Remove-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -ErrorAction Stop
+        }
+    }
+
+    if ($AllowRestartPrevious -and $Snapshot.WasRunning) {
+        & sc.exe start $Name | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SCM rollback failed restarting pre-upgrade '$Name' (exit $LASTEXITCODE)"
+        }
+        $restartDeadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $restartDeadline) {
+            $svcNow = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+            if ($null -ne $svcNow -and $svcNow.State -eq "Running") { return }
+            if ($null -ne $svcNow -and $svcNow.State -eq "Stopped") {
+                throw "Pre-upgrade '$Name' stopped unexpectedly during rollback restart"
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        throw "Pre-upgrade '$Name' failed reaching Running state during rollback restart"
     }
 }
 
@@ -810,12 +878,9 @@ $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir (%ProgramData%\ClaudeGuard)"
 Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir (%ProgramFiles%\ClaudeGuard)"
 
+# R4-P1-02: Capture complete pre-upgrade SCM snapshot (including WasRunning & absence of Description/FailureActions) BEFORE stopping!
+$previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
 $serviceAlreadyExists = Stop-ExistingServiceAndConfirmExit -Name $ServiceName
-$previousScmSnapshot = if ($serviceAlreadyExists) {
-    Snapshot-ExistingScmServiceState -Name $ServiceName
-} else {
-    @{ Exists = $false }
-}
 Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
 
 # 4. Harden destination directories BEFORE publishing files.
@@ -903,27 +968,60 @@ try {
             throw "ClaudeGuardService failed reaching Running state within timeout"
         }
     }
-    Clear-PublishBackups
 } catch {
     $installError = $_
+    $stopNewError = $null
     $scmRollbackError = $null
+
+    # R4-P1-02 rollback sequence: 1) stop any newly started service/processes FIRST before touching files;
+    # 2) rollback files safely via backup copy + ACL + File.Replace; 3) restore SCM config & restart prior Running service.
     try {
-        Restore-PreviousScmServiceState -Name $ServiceName -Snapshot $previousScmSnapshot
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+        Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
     } catch {
-        $scmRollbackError = $_
+        $stopNewError = $_
     }
-    $fileRollbackFailures = @(Invoke-PublishRollback)
-    if ($null -eq $scmRollbackError -and $fileRollbackFailures.Count -eq 0) {
-        Clear-PublishBackups
+
+    $fileRollbackFailures = @()
+    if ($null -eq $stopNewError) {
+        $fileRollbackFailures = @(Invoke-PublishRollback)
     } else {
-        # R3-P1-01: NEVER invoke Clear-PublishBackups when any file or SCM rollback step fails!
+        $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
+    }
+
+    if ($null -eq $stopNewError) {
+        try {
+            $canRestartPrev = ($fileRollbackFailures.Count -eq 0)
+            Restore-PreviousScmServiceState -Name $ServiceName -Snapshot $previousScmSnapshot -AllowRestartPrevious:$canRestartPrev
+        } catch {
+            $scmRollbackError = $_
+        }
+    }
+
+    if ($null -eq $stopNewError -and $null -eq $scmRollbackError -and $fileRollbackFailures.Count -eq 0) {
+        try {
+            Clear-PublishBackups
+        } catch {
+            Write-Warning "Post-rollback backup cleanup warning: $_"
+        }
+    } else {
+        # R3-P1-01 & R4-P1-02: NEVER invoke Clear-PublishBackups when any stop, file, or SCM rollback step fails!
         Write-Warning "Preserving publish backups under '$BinDir', '$DataDir', '$StateDir', '$InstallDir' because rollback was incomplete."
     }
-    if ($null -ne $scmRollbackError -or $fileRollbackFailures.Count -gt 0) {
+
+    if ($null -ne $stopNewError -or $null -ne $scmRollbackError -or $fileRollbackFailures.Count -gt 0) {
         $details = @("Install failed: $installError")
+        if ($null -ne $stopNewError) { $details += "Stopping new service failed: $stopNewError" }
         if ($null -ne $scmRollbackError) { $details += "SCM rollback failed: $scmRollbackError" }
         if ($fileRollbackFailures.Count -gt 0) { $details += ("File rollback failures (backups preserved): " + ($fileRollbackFailures -join " | ")) }
         throw ($details -join "; ")
     }
     throw
+}
+
+# 6. Post-commit best-effort backup cleanup OUTSIDE transaction try/catch (warnings never trigger rollback!).
+try {
+    Clear-PublishBackups
+} catch {
+    Write-Warning "Post-install backup cleanup warning (service already installed cleanly): $_"
 }
