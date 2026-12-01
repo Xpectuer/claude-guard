@@ -69,12 +69,13 @@ struct Cli {
     #[arg(long)]
     geosite_sha256: Option<String>,
 
-    /// Expected lowercase SHA-256 hex digest of `wintun.dll` (mandatory on Windows in production
-    /// unless `--allow-dev-unpinned-assets` is explicitly passed).
+    /// Optional lowercase SHA-256 hex digest of an external `wintun.dll` for custom non-embedded
+    /// builds. Not required for pinned `mihomo v1.19.34` (which embeds Wintun via `sing-tun`
+    /// `go:embed` + `memmod.LoadLibrary` and is locked by `--mihomo-sha256`).
     #[arg(long)]
     wintun_sha256: Option<String>,
 
-    /// Development-only escape hatch permitting omitted `--geosite-sha256` / `--wintun-sha256`.
+    /// Development-only escape hatch permitting omitted `--geosite-sha256`.
     /// Production deployments MUST NOT set this flag (P1-E).
     #[arg(long, default_value_t = false)]
     allow_dev_unpinned_assets: bool,
@@ -297,7 +298,9 @@ async fn main() {
             geosite_dat_sha256: cli.geosite_sha256,
             require_geosite_dat: !cli.allow_dev_unpinned_assets,
             wintun_dll_sha256: cli.wintun_sha256,
-            require_wintun_dll: cfg!(windows) && !cli.allow_dev_unpinned_assets,
+            // P1-E: Pinned `mihomo v1.19.34` loads `go:embed` Wintun from memory (`sing-tun`),
+            // already covered by `mihomo_sha256`; external `wintun.dll` is only verified if pinned.
+            require_wintun_dll: false,
             enforce_unix_permissions: true,
         },
         fetcher_policy: FetcherPolicy::strict(),

@@ -326,6 +326,10 @@ if is_test:
     print("configuration test is successful")
     sys.exit(0)
 
+if os.path.exists(cfg_path + ".fail_killswitch_spawn") and "proxies: []" in content:
+    sys.stderr.write("level=error msg=\"injected killswitch spawn failure\"\n")
+    sys.exit(1)
+
 m_ctrl = re.search(r"external-controller:\s*['\"]?127\.0\.0\.1:(\d+)['\"]?", content)
 m_sec = re.search(r"secret:\s*['\"]?([^'\"\n]+)['\"]?", content)
 if not m_ctrl or not m_sec:
@@ -2935,8 +2939,10 @@ rules:
     assert_eq!(started.state, ServiceState::Ready);
     let good_before = fs::read_to_string(&runtime_yaml_path).unwrap();
 
-    // 1. Indeterminate commit: mock mihomo receives `TriggerDropAfterApply` and closes TCP before reply.
-    //    `subscription.apply` MUST write back `good_before` AND issue a second `PUT /configs` with HK-01!
+    // 1. Indeterminate commit (P0-B): mock mihomo receives `TriggerDropAfterApply` and closes TCP
+    //    before replying (simulating client timeout / indeterminate ApplyConfig on server).
+    //    `subscription.apply` MUST restore `good_before` on disk, MUST NOT leave the old kernel
+    //    in `Ready`, and MUST lock `config_desync_locked` + stop the old kernel!
     let drop_yaml = r#"
 proxies:
   - name: "TriggerDropAfterApply"
@@ -2966,10 +2972,31 @@ rules:
     let reload_lines: Vec<&str> = reload_log.lines().collect();
     assert_eq!(
         reload_lines,
-        vec!["TriggerDropAfterApply", "HK-01"],
-        "service must re-apply previous good config to mihomo after indeterminate reload failure"
+        vec!["TriggerDropAfterApply"],
+        "indeterminate commit must NOT keep reusing the potentially-desynced old kernel"
     );
-    assert_eq!(svc.service_status().await.state, ServiceState::Ready);
+    let st_after_drop = svc.service_status().await;
+    assert_eq!(
+        st_after_drop.state,
+        ServiceState::Alert,
+        "indeterminate PUT /configs commit must NEVER stay Ready"
+    );
+    assert!(
+        !st_after_drop.process_alive,
+        "indeterminate PUT /configs commit must stop old mihomo kernel"
+    );
+
+    // Explicitly stop to clear desync lock, then restart cleanly for Part 2 (snapshot-missing fault lock).
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+    let restarted = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: Some(personal_good.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(restarted.state, ServiceState::Ready);
 
     // 2. Snapshot-missing fault lock: remove runtime.yaml while tunnel is running ->
     //    subscription.apply locks `config_desync_locked` and enters Alert.
@@ -4946,12 +4973,13 @@ rules:
     let _ = svc.tunnel_stop(TunnelStopParams { force: true }).await;
 }
 
-/// P0-C: Kill-Switch hot-reload MUST call and confirm `DELETE /connections` to sever pre-existing
-/// long-lived connections; if `DELETE /connections` fails (HTTP 500), it MUST fall back to
-/// force-stopping `mihomo` and invoking `ManagedProcessTerminator`.
+/// P0-B + P0-C: Kill-Switch MUST force-stop and confirm OS exit of the old `mihomo` process
+/// (terminating all queued `PUT /configs` and all in-flight unregistered TCP/UDP dials) and spawn
+/// a brand-new clean Kill-Switch `mihomo` instance; if spawning the new Kill-Switch kernel fails,
+/// it MUST immediately invoke `ManagedProcessTerminator` fallback.
 #[cfg(unix)]
 #[tokio::test]
-async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_stop_and_terminator_on_failure()
+async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_kernel_and_falls_back_on_spawn_failure()
 {
     let dir = TempDir::new().unwrap();
     let (sk, vk) = generate_keypair().unwrap();
@@ -4963,12 +4991,9 @@ async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_sto
     let leaked: Ipv4Addr = "203.0.113.251".parse().unwrap();
 
     let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
-    let conn_log = PathBuf::from(format!(
-        "{}.connections.log",
-        cfg.runtime_yaml_path.display()
-    ));
-    let fail_marker = PathBuf::from(format!(
-        "{}.fail_close_connections",
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let fail_spawn_marker = PathBuf::from(format!(
+        "{}.fail_killswitch_spawn",
         cfg.runtime_yaml_path.display()
     ));
 
@@ -4976,24 +5001,24 @@ async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_sto
         // Round 1 (start): Ready
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
-            host: "probe.example.test".into(),
+            host: "probe-primary.example.test".into(),
         },
-        // Round 2 (patrol 1): IpMismatch -> Kill-Switch reload + DELETE /connections succeeds
+        // Round 2 (patrol 1): IpMismatch -> Kill-Switch kills old PID and spawns clean new PID
         ProbeRoundOutcome::IpMismatch {
             observed_ip: leaked,
             expected_ip: expected,
-            host: "probe.example.test".into(),
+            host: "probe-primary.example.test".into(),
         },
         // Round 3 (restart): Ready
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
-            host: "probe.example.test".into(),
+            host: "probe-primary.example.test".into(),
         },
-        // Round 4 (patrol 2): IpMismatch -> DELETE /connections returns 500 -> fallback stop + terminator
+        // Round 4 (patrol 2): IpMismatch -> new Kill-Switch spawn fails -> ManagedProcessTerminator fallback
         ProbeRoundOutcome::IpMismatch {
             observed_ip: leaked,
             expected_ip: expected,
-            host: "probe.example.test".into(),
+            host: "probe-primary.example.test".into(),
         },
     ]));
     let terminator = Arc::new(MockProcessTerminator::new());
@@ -5011,7 +5036,7 @@ async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_sto
     .await
     .unwrap();
 
-    // Part 1: Normal Kill-Switch confirms `DELETE /connections` and keeps mihomo in REJECT mode.
+    // Part 1: Normal Kill-Switch kills old PID (confirmed dead!) and spawns a brand-new PID serving Kill-Switch config.
     assert_eq!(
         svc.tunnel_start(TunnelStartParams {
             personal_yaml_opt: None,
@@ -5021,23 +5046,33 @@ async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_sto
         .state,
         ServiceState::Ready
     );
+    let old_pid = svc.service_status().await.mihomo_pid.unwrap();
+
     assert!(matches!(
         svc.run_probe_patrol_once().await.unwrap(),
         ProbeDecision::Alert(_)
     ));
-    let log_text = fs::read_to_string(&conn_log).unwrap();
-    assert!(
-        log_text.contains("DELETE /connections"),
-        "Kill-Switch must call DELETE /connections after PUT /configs, got: {log_text}"
-    );
     let st1 = svc.service_status().await;
     assert_eq!(st1.state, ServiceState::Alert);
     assert!(st1.killswitch_active);
     assert!(st1.process_alive);
+    let ks_pid = st1.mihomo_pid.unwrap();
+    assert_ne!(
+        ks_pid, old_pid,
+        "Kill-Switch must replace old mihomo process with a brand-new clean Kill-Switch instance"
+    );
+    assert_ne!(
+        unsafe { libc::kill(old_pid as libc::pid_t, 0) },
+        0,
+        "old mihomo PID {old_pid} must be confirmed exited so zero in-flight PUTs or dials survive"
+    );
+    let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+    assert!(ks_yaml.contains("proxies: []"));
+    assert!(ks_yaml.contains("SRC-IP-CIDR,::/0,REJECT"));
+    assert!(ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
     assert_eq!(terminator.call_count(), 0);
 
-    // Part 2: Restart cleanly, inject HTTP 500 on `DELETE /connections`, trigger Kill-Switch ->
-    // MUST fall back to force-stop + ManagedProcessTerminator!
+    // Part 2: Restart cleanly, inject Kill-Switch spawn failure -> old PID exits & ManagedProcessTerminator fires!
     svc.tunnel_stop(TunnelStopParams { force: true })
         .await
         .unwrap();
@@ -5050,7 +5085,8 @@ async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_sto
         .state,
         ServiceState::Ready
     );
-    fs::write(&fail_marker, b"fail").unwrap();
+    let old_pid_2 = svc.service_status().await.mihomo_pid.unwrap();
+    fs::write(&fail_spawn_marker, b"fail").unwrap();
 
     assert!(matches!(
         svc.run_probe_patrol_once().await.unwrap(),
@@ -5061,11 +5097,16 @@ async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_sto
     assert!(st2.killswitch_active);
     assert!(
         !st2.process_alive,
-        "failed DELETE /connections must fall back to force-stopping mihomo"
+        "failed clean Kill-Switch spawn must leave no running mihomo"
+    );
+    assert_ne!(
+        unsafe { libc::kill(old_pid_2 as libc::pid_t, 0) },
+        0,
+        "old mihomo PID {old_pid_2} must be dead before fallback"
     );
     assert!(
         terminator.call_count() >= 1,
-        "failed DELETE /connections must invoke ManagedProcessTerminator fallback"
+        "failed clean Kill-Switch spawn must invoke ManagedProcessTerminator fallback"
     );
 }
 
@@ -5248,7 +5289,7 @@ async fn p1_b_stop_unconfirmed_blocks_subscription_apply_and_proxies_select() {
 async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_start() {
     use guard_service::{
         atomic_write_protected_file, mihomo_state_file_path, query_process_start_time_raw,
-        save_mihomo_state, PersistedMihomoState,
+        save_mihomo_state, PersistedMihomoState, MIHOMO_STATE_SCHEMA_VERSION,
     };
 
     let dir = TempDir::new().unwrap();
@@ -5332,8 +5373,10 @@ async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_sta
     save_mihomo_state(
         &state_path,
         &PersistedMihomoState {
+            schema_version: MIHOMO_STATE_SCHEMA_VERSION,
             pid: benign_pid,
-            process_start_time_raw: benign_start.saturating_add(77), // proved reused -> safe to clear
+            process_start_time_raw: Some(benign_start.saturating_add(77)), // proved reused -> safe to clear
+            process_start_time_secs: None,
             runtime_yaml_path: cfg.runtime_yaml_path.clone(),
             exe_path: cfg.mihomo_bin.clone(),
         },
@@ -5361,6 +5404,247 @@ async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_sta
         .await
         .unwrap();
     assert_eq!(started.state, ServiceState::Ready);
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+}
+
+/// P0-D: (1) Calling `tunnel.start` directly after a prior `mihomo` crash MUST STILL invoke
+/// `ManagedProcessTerminator` rather than silently clearing the crashed handle; (2) a late-arriving
+/// slow crash fallback task MUST check `crash_generation` and NEVER overwrite an explicit `Stopped`
+/// or newer `Ready` session!
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation()
+{
+    struct SlowProcessTerminator {
+        delay: Duration,
+        calls: AtomicUsize,
+    }
+    impl guard_service::ManagedProcessTerminator for SlowProcessTerminator {
+        fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+            std::thread::sleep(self.delay);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![91001])
+        }
+    }
+
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    // Part A: `mihomo` crashes -> caller immediately invokes `tunnel.start` directly ->
+    // terminator MUST still fire AND fresh tunnel reaches Ready!
+    {
+        let dir = TempDir::new().unwrap();
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let terminator = Arc::new(MockProcessTerminator::new());
+        let svc = GuardService::with_hooks_and_terminator(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(expected)),
+            Arc::new(MockEnvOps::clean()),
+            Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+        )
+        .unwrap();
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap()
+            .state,
+            ServiceState::Ready
+        );
+        let crashed_pid = svc.service_status().await.mihomo_pid.unwrap();
+        unsafe {
+            libc::kill(crashed_pid as libc::pid_t, libc::SIGKILL);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Directly call `tunnel.start` WITHOUT calling `service.status` first!
+        let restarted = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(restarted.state, ServiceState::Ready);
+        assert_eq!(
+            terminator.call_count(),
+            1,
+            "implicit tunnel.start after prior crash MUST still invoke ManagedProcessTerminator"
+        );
+        svc.tunnel_stop(TunnelStopParams { force: true })
+            .await
+            .unwrap();
+    }
+
+    // Part B: Slow crash fallback finishes AFTER explicit `tunnel.stop` -> MUST NOT re-latch Alert!
+    {
+        let dir = TempDir::new().unwrap();
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let slow_term = Arc::new(SlowProcessTerminator {
+            delay: Duration::from_millis(220),
+            calls: AtomicUsize::new(0),
+        });
+        let svc = Arc::new(
+            GuardService::with_hooks_and_terminator(
+                cfg,
+                Arc::new(ScriptedProbeRunner::always_match(expected)),
+                Arc::new(MockEnvOps::clean()),
+                Arc::clone(&slow_term) as Arc<dyn guard_service::ManagedProcessTerminator>,
+            )
+            .unwrap(),
+        );
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap()
+            .state,
+            ServiceState::Ready
+        );
+        let pid = svc.service_status().await.mihomo_pid.unwrap();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Kick off `service_status` in background to reap crash and start the 220ms slow terminator.
+        let svc_reap = Arc::clone(&svc);
+        let reap_task = tokio::spawn(async move { svc_reap.service_status().await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Immediately execute explicit `tunnel.stop` while the slow terminator is still running!
+        let stopped = svc
+            .tunnel_stop(TunnelStopParams { force: true })
+            .await
+            .unwrap();
+        assert_eq!(stopped.state, ServiceState::Stopped);
+
+        // Wait for the slow crash fallback task to complete its writeback check.
+        let _ = reap_task.await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(slow_term.calls.load(Ordering::SeqCst), 1);
+        let final_st = svc.service_status().await;
+        assert_eq!(
+            final_st.state,
+            ServiceState::Stopped,
+            "late-arriving crash fallback MUST NOT overwrite explicit Stopped back to Alert"
+        );
+        assert!(
+            !final_st.killswitch_active,
+            "late-arriving crash fallback MUST NOT re-latch killswitch_active after explicit stop"
+        );
+    }
+}
+
+/// P1-B: Concurrent `tunnel.stop` and `proxies.select` MUST be serialized via `operation_lock`
+/// so a `proxies.select` arriving mid-stop can NEVER bypass `stop_unconfirmed` and mutate the node!
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_b_concurrent_tunnel_stop_and_proxies_select_serialized_by_operation_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.mihomo_stop_grace_period = Duration::from_secs(2);
+
+    let slow_stop_bin = dir.path().join("bin").join("p1-b-race-stop-mihomo");
+    let orig_script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
+    let wrapper = orig_script.replace(
+        "signal.signal(signal.SIGTERM, handle_term)",
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    );
+    fs::write(&slow_stop_bin, wrapper).unwrap();
+    fs::set_permissions(&slow_stop_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&slow_stop_bin, "mihomo").unwrap();
+    cfg.mihomo_bin = slow_stop_bin;
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+
+    // Launch graceful stop (holds `operation_lock` and latches `stop_unconfirmed = true` before awaiting exit).
+    let svc_stop = Arc::clone(&svc);
+    let stop_handle = tokio::spawn(async move {
+        svc_stop
+            .tunnel_stop(TunnelStopParams { force: false })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Launch concurrent `proxies.select` while `tunnel.stop` is in-flight!
+    let svc_sel = Arc::clone(&svc);
+    let select_handle = tokio::spawn(async move {
+        svc_sel
+            .proxies_select(ProxiesSelectParams {
+                group: "Daily".into(),
+                proxy: "JP-01".into(),
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Abort `tunnel.stop` mid-flight so `stop_unconfirmed = true` stays latched and `operation_lock` releases.
+    stop_handle.abort();
+    let _ = stop_handle.await;
+
+    // Waiting `proxies.select` now enters `operation_lock` and MUST be rejected fail-closed!
+    let sel_err = select_handle.await.unwrap().unwrap_err();
+    assert!(
+        matches!(sel_err, ServiceError::ConflictDetected(_)),
+        "concurrent proxies.select serialized behind cancelled tunnel.stop must fail closed, got {sel_err:?}"
+    );
+    let proxies = svc.proxies_list().await.unwrap();
+    let daily = proxies.groups.iter().find(|g| g.name == "Daily").unwrap();
+    assert_eq!(
+        daily.now, "HK-01",
+        "blocked concurrent proxies.select must NEVER mutate the selected proxy in mihomo"
+    );
+
     svc.tunnel_stop(TunnelStopParams { force: true })
         .await
         .unwrap();

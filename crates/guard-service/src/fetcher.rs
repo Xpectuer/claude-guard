@@ -780,6 +780,10 @@ impl ConstrainedFetcher {
                         }
                     }
 
+                    // P1-D: Always enforce cumulative deadline at the end of each group's candidate
+                    // scan even when the final batch had fewer than 64 candidates!
+                    self.ensure_within_deadline(total_deadline)?;
+
                     if !additions.is_empty() {
                         let pkey = Value::String("proxies".into());
                         let gproxies = match gmap.get_mut(&pkey) {
@@ -993,6 +997,9 @@ impl ConstrainedFetcher {
             ));
         }
 
+        // P1-D: Enforce cumulative deadline BEFORE final serialization and BEFORE returning Ok.
+        self.ensure_within_deadline(total_deadline)?;
+
         let serialized = Zeroizing::new(
             serde_yaml::to_string(&root)
                 .map_err(|_| ServiceError::Fetch("failed to serialize expanded subscription".into()))?,
@@ -1004,6 +1011,8 @@ impl ConstrainedFetcher {
             )));
         }
 
+        self.ensure_within_deadline(total_deadline)?;
+
         Ok(ExpandedSubscription {
             yaml: serialized,
             expanded_proxy_providers,
@@ -1012,6 +1021,16 @@ impl ConstrainedFetcher {
             expanded_rules_count,
             warnings,
         })
+    }
+
+    fn ensure_within_deadline(&self, total_deadline: Instant) -> Result<(), ServiceError> {
+        if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(ServiceError::Fetch(format!(
+                "cumulative subscription expansion timeout exceeded ({}s)",
+                self.policy.total_timeout.as_secs().max(1)
+            )));
+        }
+        Ok(())
     }
 
     async fn resolve_and_validate_target(
@@ -3236,6 +3255,40 @@ proxy-groups:
             .await
             .expect("pre-deduping duplicate use references must avoid double-scanning provider");
         assert_eq!(expanded.expanded_proxies_count, 8);
+
+        // 4. P1-D: Final batch with < 64 filtered candidates (and zero rules afterward) MUST STILL
+        //    trip `total_deadline` at end of group scan / before return instead of succeeding!
+        let mut policy_tiny_deadline = FetcherPolicy::allow_loopback_for_tests();
+        policy_tiny_deadline.total_timeout = Duration::from_nanos(1);
+        let fetcher_tiny = ConstrainedFetcher::new(policy_tiny_deadline);
+        let sub_tiny_last_batch = r#"
+proxies:
+  - name: "NodeA"
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pass
+  - name: "NodeB"
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: aes-128-gcm
+    password: pass
+proxy-groups:
+  - name: "SmallFinalBatch"
+    type: select
+    include-all: true
+    exclude-filter: ".*"
+"#;
+        let timeout_err = fetcher_tiny
+            .expand_personal_subscription(sub_tiny_last_batch)
+            .await
+            .unwrap_err();
+        assert!(
+            timeout_err.to_string().contains("timeout exceeded"),
+            "final <64 filtered batch past total_deadline must return timeout error, got {timeout_err}"
+        );
 
         server.abort();
     }
