@@ -1326,6 +1326,19 @@ mod windows_proc {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_for_exit_ms(proc_handle: *mut c_void, timeout_ms: u32) -> (u32, Option<u32>) {
+        let rc = unsafe { WaitForSingleObject(proc_handle, timeout_ms) };
+        if rc == WAIT_OBJECT_0 {
+            let mut code: u32 = 1;
+            let ok = unsafe { GetExitCodeProcess(proc_handle, &mut code) };
+            if ok != 0 {
+                return (rc, Some(code));
+            }
+        }
+        (rc, None)
+    }
+
     pub(super) fn query_process_start_time_raw_win(pid: u32) -> Option<u64> {
         let handle = OwnedHandle::new(unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
@@ -2427,5 +2440,80 @@ mod tests {
             StopOutcome::ForceKilledUnconfirmedOrigin,
             "r7 P0-D: force=false SIGTERM->SIGKILL escalation with external SIGKILL between try_wait & kill MUST NEVER return TerminatedByService (got {out_2:?})"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_kill_on_close_terminates_child_within_3s() {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+
+        struct ChildDropGuard(Option<std::process::Child>);
+        impl Drop for ChildDropGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let ping_bin = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|r| r.join("System32").join("ping.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("ping.exe"));
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const STILL_ACTIVE: u32 = 259;
+
+        let child = std::process::Command::new(&ping_bin)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("must spawn harmless Windows ping.exe child process");
+        let mut guard = ChildDropGuard(Some(child));
+
+        let proc_raw = guard.0.as_ref().unwrap().as_raw_handle();
+        let job = windows_proc::JobObjectGuard::attach_to_process(proc_raw)
+            .expect("must attach child process to production JobObjectGuard");
+
+        // Confirm the child remains alive while JobObjectGuard is held open.
+        let (pre_wait_rc, _) = windows_proc::wait_for_exit_ms(proc_raw, 100);
+        assert_eq!(
+            pre_wait_rc, WAIT_TIMEOUT,
+            "child must remain alive before JobObjectGuard drop (rc={pre_wait_rc:#x})"
+        );
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "child must still be running before JobObjectGuard drop"
+        );
+
+        // Dropping the JobObjectGuard closes the only Job Object handle (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+        drop(job);
+
+        let (wait_rc, exit_code) = windows_proc::wait_for_exit_ms(proc_raw, 3000);
+        assert_eq!(
+            wait_rc, WAIT_OBJECT_0,
+            "Windows kernel must terminate child within 3s of JobObjectGuard close (rc={wait_rc:#x})"
+        );
+        let code = exit_code.expect("GetExitCodeProcess must succeed after WAIT_OBJECT_0");
+        assert_ne!(
+            code, STILL_ACTIVE,
+            "child exit code must not remain STILL_ACTIVE after JobObjectGuard close"
+        );
+        let status = guard
+            .0
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .expect("try_wait must succeed")
+            .expect("child process must have exited");
+        let _ = status;
     }
 }
