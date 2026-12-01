@@ -362,13 +362,87 @@ pub fn render_traffic_light_rgba(light: TrafficLight) -> (Vec<u8>, u32, u32) {
     (rgba, size, size)
 }
 
+/// Monotonic tray & emit state gate preventing out-of-order async polls from overwriting newer tray
+/// state with stale icons or enabled quick-launch items (R3 P1-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraySyncState {
+    pub last_seq: u64,
+    pub last_light: Option<TrafficLight>,
+    pub ready_for_launch: bool,
+}
+
+impl Default for TraySyncState {
+    fn default() -> Self {
+        Self {
+            last_seq: 0,
+            last_light: Some(TrafficLight::Gray),
+            ready_for_launch: false,
+        }
+    }
+}
+
+impl TraySyncState {
+    /// Advance tray state strictly monotonically; returns `Some(light_changed)` when `seq > last_seq`,
+    /// or `None` when `seq <= last_seq` (no-op for stale snapshots).
+    pub fn try_advance(
+        &mut self,
+        seq: u64,
+        light: TrafficLight,
+        ready_for_launch: bool,
+    ) -> Option<bool> {
+        if seq <= self.last_seq {
+            return None;
+        }
+        self.last_seq = seq;
+        self.ready_for_launch = ready_for_launch;
+        let light_changed = self.last_light != Some(light);
+        if light_changed {
+            self.last_light = Some(light);
+        }
+        Some(light_changed)
+    }
+}
+
+/// Synchronized tray holder binding monotonic sequence tracking and OS tray controller together
+/// under a single mutex so check-and-apply cannot race across threads (R3 P1-3).
+pub struct TrayHolder<R: Runtime> {
+    pub controller: Option<TrayController<R>>,
+    pub sync_state: TraySyncState,
+}
+
+impl<R: Runtime> Default for TrayHolder<R> {
+    fn default() -> Self {
+        Self {
+            controller: None,
+            sync_state: TraySyncState::default(),
+        }
+    }
+}
+
+impl<R: Runtime> TrayHolder<R> {
+    pub fn apply_snapshot(
+        &mut self,
+        seq: u64,
+        light: TrafficLight,
+        ready_for_launch: bool,
+    ) -> bool {
+        let Some(light_changed) = self.sync_state.try_advance(seq, light, ready_for_launch) else {
+            return false;
+        };
+        if let Some(ref ctrl) = self.controller {
+            ctrl.apply_ui_update(light, ready_for_launch, light_changed);
+        }
+        true
+    }
+}
+
 /// Tray controller synchronizing the OS tray icon, tooltip, and dynamic quick-launch items.
 pub struct TrayController<R: Runtime> {
     tray: TrayIcon<R>,
     status_item: MenuItem<R>,
     open_chrome_item: MenuItem<R>,
     open_claude_item: MenuItem<R>,
-    last_light: std::sync::Mutex<Option<TrafficLight>>,
+    sync_state: std::sync::Mutex<TraySyncState>,
 }
 
 impl<R: Runtime> TrayController<R> {
@@ -449,25 +523,12 @@ impl<R: Runtime> TrayController<R> {
             status_item,
             open_chrome_item,
             open_claude_item,
-            last_light: std::sync::Mutex::new(Some(TrafficLight::Gray)),
+            sync_state: std::sync::Mutex::new(TraySyncState::default()),
         })
     }
 
-    pub fn sync(&self, light: TrafficLight, ready_for_launch: bool) {
-        let changed = {
-            let mut guard = self
-                .last_light
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *guard == Some(light) {
-                false
-            } else {
-                *guard = Some(light);
-                true
-            }
-        };
-
-        if changed {
+    fn apply_ui_update(&self, light: TrafficLight, ready_for_launch: bool, light_changed: bool) {
+        if light_changed {
             let (rgba, w, h) = render_traffic_light_rgba(light);
             let _ = self.tray.set_icon(Some(Image::new_owned(rgba, w, h)));
             let _ = self.tray.set_tooltip(Some(light.tray_tooltip()));
@@ -476,6 +537,18 @@ impl<R: Runtime> TrayController<R> {
 
         let _ = self.open_chrome_item.set_enabled(ready_for_launch);
         let _ = self.open_claude_item.set_enabled(ready_for_launch);
+    }
+
+    pub fn sync_with_seq(&self, seq: u64, light: TrafficLight, ready_for_launch: bool) -> bool {
+        let mut guard = self
+            .sync_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(light_changed) = guard.try_advance(seq, light, ready_for_launch) else {
+            return false;
+        };
+        self.apply_ui_update(light, ready_for_launch, light_changed);
+        true
     }
 }
 

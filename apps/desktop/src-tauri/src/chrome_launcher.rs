@@ -267,15 +267,30 @@ pub fn launch_isolated_chrome() -> Result<u32, ChromeLaunchError> {
 }
 
 /// Governance-aware launch: terminate any unmanaged/pre-existing isolated Chrome instances
-/// for this profile FIRST (matched by exact `(pid, start_stamp)`), re-scan to confirm zero
-/// unmanaged instances remain before spawning, force-reset `Local State` / `Default/Preferences`,
-/// and track active `(pid, start_stamp)` identities.
+/// Launch isolated Chrome using an explicit pre-spawn verification closure executed strictly AFTER
+/// unmanaged Chrome cleanup, post-cleanup rescan, and DoH/proxy profile preparation, immediately
+/// before `Command::spawn`.
 pub fn launch_isolated_chrome_managed(
     known_managed: &[os_proc::ProcInstanceId],
 ) -> Result<ChromeLaunchOutcome, ChromeLaunchError> {
+    launch_isolated_chrome_managed_gated(known_managed, || Ok(()))
+}
+
+pub fn launch_isolated_chrome_managed_gated<FGate>(
+    known_managed: &[os_proc::ProcInstanceId],
+    pre_spawn_verify: FGate,
+) -> Result<ChromeLaunchOutcome, ChromeLaunchError>
+where
+    FGate: FnMut() -> Result<(), String>,
+{
     let profile_dir = user_storage::isolated_chrome_profile_dir()?;
     let browser_exe = discover_chrome_executable()?;
-    launch_isolated_chrome_managed_with(&browser_exe, &profile_dir, known_managed)
+    launch_isolated_chrome_managed_with_gate(
+        &browser_exe,
+        &profile_dir,
+        known_managed,
+        pre_spawn_verify,
+    )
 }
 
 /// Identify pre-existing/unmanaged isolated Chrome instances running outside the current
@@ -296,6 +311,18 @@ pub fn launch_isolated_chrome_managed_with(
     profile_dir: &Path,
     known_managed: &[os_proc::ProcInstanceId],
 ) -> Result<ChromeLaunchOutcome, ChromeLaunchError> {
+    launch_isolated_chrome_managed_with_gate(browser_exe, profile_dir, known_managed, || Ok(()))
+}
+
+pub fn launch_isolated_chrome_managed_with_gate<FGate>(
+    browser_exe: &Path,
+    profile_dir: &Path,
+    known_managed: &[os_proc::ProcInstanceId],
+    mut pre_spawn_verify: FGate,
+) -> Result<ChromeLaunchOutcome, ChromeLaunchError>
+where
+    FGate: FnMut() -> Result<(), String>,
+{
     ensure_safe_dir(profile_dir)?;
     let existing = detect_isolated_chrome_instances_for_profile(profile_dir)?;
     let unmanaged = classify_unmanaged_chrome_instances(&existing, known_managed);
@@ -312,15 +339,58 @@ pub fn launch_isolated_chrome_managed_with(
         }
     }
 
-    let spawned_pid = launch_isolated_chrome_with(browser_exe, profile_dir)?;
+    // R3 P2-2: Reset DoH / proxy preferences BEFORE running final live readiness/clean check & spawn.
+    prepare_isolated_chrome_profile(profile_dir)?;
+    pre_spawn_verify().map_err(ChromeLaunchError::Process)?;
+
+    let mut child = spawn_isolated_chrome_prepared(browser_exe, profile_dir)?;
+    let spawned_pid = child.id();
+
+    for _ in 0..5 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
 
     let mut active_managed: Vec<os_proc::ProcInstanceId> = existing
         .into_iter()
         .filter(|inst| known_managed.contains(inst))
         .collect();
-    if let Some(new_inst) = os_proc::capture_proc_instance_id(spawned_pid) {
-        if !active_managed.contains(&new_inst) {
-            active_managed.push(new_inst);
+
+    match child.try_wait() {
+        Ok(Some(exit_status)) => {
+            if !exit_status.success() {
+                return Err(ChromeLaunchError::Process(format!(
+                    "isolated Chrome exited immediately with status {exit_status}"
+                )));
+            }
+            // Browser handed off tab/window to an already-running managed Chrome instance: verify
+            // at least one known managed instance is STILL live holding this profile!
+            let live_after = detect_isolated_chrome_instances_for_profile(profile_dir)?;
+            let live_known: Vec<os_proc::ProcInstanceId> = live_after
+                .into_iter()
+                .filter(|inst| known_managed.contains(inst))
+                .collect();
+            if live_known.is_empty() {
+                return Err(ChromeLaunchError::Process(
+                    "isolated Chrome exited without any active verified managed profile instance"
+                        .into(),
+                ));
+            }
+            active_managed = live_known;
+        }
+        Ok(None) => {
+            if let Some(new_inst) = os_proc::capture_proc_instance_id(spawned_pid) {
+                if !active_managed.contains(&new_inst) {
+                    active_managed.push(new_inst);
+                }
+            }
+        }
+        Err(e) => {
+            return Err(ChromeLaunchError::Process(format!(
+                "failed checking spawned Chrome status: {e}"
+            )));
         }
     }
 
@@ -331,11 +401,10 @@ pub fn launch_isolated_chrome_managed_with(
     })
 }
 
-pub fn launch_isolated_chrome_with(
+fn spawn_isolated_chrome_prepared(
     browser_exe: &Path,
     profile_dir: &Path,
-) -> Result<u32, ChromeLaunchError> {
-    prepare_isolated_chrome_profile(profile_dir)?;
+) -> Result<std::process::Child, ChromeLaunchError> {
     let args = build_isolated_chrome_args(profile_dir);
 
     let mut cmd = Command::new(browser_exe);
@@ -356,25 +425,69 @@ pub fn launch_isolated_chrome_with(
         cmd.env_remove(var);
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| ChromeLaunchError::Process(format!("spawn failed: {}", e.kind())))?;
+    cmd.spawn()
+        .map_err(|e| ChromeLaunchError::Process(format!("spawn failed: {}", e.kind())))
+}
+
+pub fn launch_isolated_chrome_with(
+    browser_exe: &Path,
+    profile_dir: &Path,
+) -> Result<u32, ChromeLaunchError> {
+    prepare_isolated_chrome_profile(profile_dir)?;
+    let child = spawn_isolated_chrome_prepared(browser_exe, profile_dir)?;
     Ok(child.id())
 }
 
-/// Normalize path segments strictly per platform:
-/// - Unix/macOS: ONLY `/` separates components (`\` is a literal filename char!).
-/// - Windows: `/` and `\` separate components, case-folded ASCII.
-fn clean_profile_segments(raw: &str, is_windows: bool) -> Option<Vec<String>> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    if trimmed.is_empty() {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NormalizedProfilePath {
+    is_absolute: bool,
+    segments: Vec<String>,
+}
+
+fn is_windows_absolute_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Normalize path segments strictly per platform WITHOUT trimming whitespace/quotes from Unix argv
+/// values and preserving absolute vs relative distinction (R3 P1-1):
+/// - Unix/macOS: NEVER `.trim()` or strip quotes; ONLY `/` separates components; `is_absolute = raw.starts_with('/')`.
+/// - Windows: `/` and `\` separate components, case-folded ASCII; `is_absolute` distinguishes UNC/drive-root paths from relative ones.
+fn clean_profile_segments(raw: &str, is_windows: bool) -> Option<NormalizedProfilePath> {
+    if raw.is_empty() {
         return None;
     }
+    let effective = if is_windows {
+        let stripped = if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        if stripped.is_empty() {
+            return None;
+        }
+        stripped
+    } else {
+        raw
+    };
+
+    let is_absolute = if is_windows {
+        is_windows_absolute_path(effective)
+    } else {
+        effective.starts_with('/')
+    };
+
     let mut segs = Vec::new();
     let iter: Box<dyn Iterator<Item = &str>> = if is_windows {
-        Box::new(trimmed.split(['/', '\\']))
+        Box::new(effective.split(['/', '\\']))
     } else {
-        Box::new(trimmed.split('/'))
+        Box::new(effective.split('/'))
     };
     for part in iter {
         if part.is_empty() || part == "." {
@@ -392,16 +505,23 @@ fn clean_profile_segments(raw: &str, is_windows: bool) -> Option<Vec<String>> {
     if segs.is_empty() {
         None
     } else {
-        Some(segs)
+        Some(NormalizedProfilePath {
+            is_absolute,
+            segments: segs,
+        })
     }
 }
 
 fn is_trusted_chrome_executable_name(exe_path: &str, is_windows: bool) -> bool {
-    let trimmed = exe_path.trim().trim_matches('"');
-    let file_name = if is_windows {
-        trimmed.rsplit(['/', '\\']).next().unwrap_or("").trim()
+    let effective = if is_windows {
+        exe_path.trim().trim_matches('"')
     } else {
-        trimmed.rsplit('/').next().unwrap_or("").trim()
+        exe_path
+    };
+    let file_name = if is_windows {
+        effective.rsplit(['/', '\\']).next().unwrap_or("")
+    } else {
+        effective.rsplit('/').next().unwrap_or("")
     };
     matches!(
         file_name.to_ascii_lowercase().as_str(),
@@ -417,39 +537,40 @@ fn is_trusted_chrome_executable_name(exe_path: &str, is_windows: bool) -> bool {
 }
 
 fn profile_value_matches(raw_val: &str, expected_profile: Option<&Path>, is_windows: bool) -> bool {
-    let Some(actual_segs) = clean_profile_segments(raw_val, is_windows) else {
+    let Some(actual) = clean_profile_segments(raw_val, is_windows) else {
         return false;
     };
     if let Some(expected) = expected_profile {
         let mut expected_variants = Vec::new();
-        if let Some(segs) = clean_profile_segments(&expected.to_string_lossy(), is_windows) {
-            expected_variants.push(segs);
+        if let Some(norm_p) = clean_profile_segments(&expected.to_string_lossy(), is_windows) {
+            expected_variants.push(norm_p);
         }
         if let Ok(norm) = fs_guard::normalize_os_alias_path(expected) {
-            if let Some(segs) = clean_profile_segments(&norm.to_string_lossy(), is_windows) {
-                if !expected_variants.contains(&segs) {
-                    expected_variants.push(segs);
+            if let Some(norm_p) = clean_profile_segments(&norm.to_string_lossy(), is_windows) {
+                if !expected_variants.contains(&norm_p) {
+                    expected_variants.push(norm_p);
                 }
             }
         }
-        expected_variants.contains(&actual_segs)
+        expected_variants.contains(&actual)
     } else {
-        // Strict adjacent component suffix equality; rejects `chrome-profile-backup` or `ClaudeGuard\chrome-profile` on Unix!
-        if actual_segs.len() < 2 {
+        // Strict absolute path + adjacent component suffix equality; rejects relative paths,
+        // `chrome-profile-backup`, trailing-space names, or `ClaudeGuard\chrome-profile` on Unix!
+        if !actual.is_absolute || actual.segments.len() < 2 {
             return false;
         }
-        let n = actual_segs.len();
+        let n = actual.segments.len();
         if is_windows {
-            actual_segs[n - 2].eq_ignore_ascii_case("ClaudeGuard")
-                && actual_segs[n - 1].eq_ignore_ascii_case("chrome-profile")
+            actual.segments[n - 2].eq_ignore_ascii_case("ClaudeGuard")
+                && actual.segments[n - 1].eq_ignore_ascii_case("chrome-profile")
         } else {
-            actual_segs[n - 2] == "ClaudeGuard" && actual_segs[n - 1] == "chrome-profile"
+            actual.segments[n - 2] == "ClaudeGuard" && actual.segments[n - 1] == "chrome-profile"
         }
     }
 }
 
-/// Exact browser executable + Chromium argv `--user-data-dir` matching (respects `--` terminator
-/// and platform-strict path separators; zero substring false positives).
+/// Exact browser executable + Chromium argv `--user-data-dir` matching (respects `--` terminator,
+/// preserves whitespace/quotes on parsed Unix argv tokens, and preserves absolute vs relative paths).
 pub fn browser_argv_matches_isolated_chrome(
     exe_path: &str,
     argv: &[String],
@@ -462,7 +583,7 @@ pub fn browser_argv_matches_isolated_chrome(
     let mut last_udd: Option<String> = None;
     let mut idx = 0usize;
     while idx < argv.len() {
-        let arg = argv[idx].trim();
+        let arg = argv[idx].as_str();
         if arg == "--" {
             // Stop parsing options after POSIX/Chromium `--` option terminator.
             break;
@@ -689,6 +810,8 @@ pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
 #[cfg(target_os = "macos")]
 fn query_macos_chrome_path_and_argv(
     pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
 ) -> Result<os_proc::ProcInspectStatus<(String, Vec<String>)>, ChromeLaunchError> {
     const KERN_PROCARGS2: libc::c_int = 49;
 
@@ -723,6 +846,10 @@ fn query_macos_chrome_path_and_argv(
         if errno == Some(libc::ESRCH) {
             return Ok(os_proc::ProcInspectStatus::Gone);
         }
+        if errno == Some(libc::EINVAL) {
+            return os_proc::recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp)
+                .map_err(ChromeLaunchError::Process);
+        }
         return Err(ChromeLaunchError::Process(format!(
             "KERN_PROCARGS2 size query failed for pid {pid} (errno={errno:?})"
         )));
@@ -751,6 +878,10 @@ fn query_macos_chrome_path_and_argv(
             let errno = std::io::Error::last_os_error().raw_os_error();
             if errno == Some(libc::ESRCH) {
                 return Ok(os_proc::ProcInspectStatus::Gone);
+            }
+            if errno == Some(libc::EINVAL) {
+                return os_proc::recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp)
+                    .map_err(ChromeLaunchError::Process);
             }
             if errno == Some(libc::ENOMEM) && cap < 4 * 1024 * 1024 {
                 cap = (cap * 2).min(4 * 1024 * 1024);
@@ -906,15 +1037,16 @@ pub fn detect_isolated_chrome_instances_for_profile(
             if pid == 0 || pid == self_pid {
                 continue;
             }
-            let bsd = match os_proc::query_macos_proc_bsd_checked(pid, my_uid)
-                .map_err(ChromeLaunchError::Process)?
+            let (start_stamp, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
+                pid,
+                my_uid,
+                None,
+                |p, stamp| {
+                    query_macos_chrome_path_and_argv(p, my_uid, stamp).map_err(|e| e.to_string())
+                },
+            )
+            .map_err(ChromeLaunchError::Process)?
             {
-                os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                    continue;
-                }
-                os_proc::ProcInspectStatus::Alive(b) => b,
-            };
-            let (exe_path, argv) = match query_macos_chrome_path_and_argv(pid)? {
                 os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                     continue;
                 }
@@ -922,10 +1054,7 @@ pub fn detect_isolated_chrome_instances_for_profile(
             };
             let flags = argv.get(1..).unwrap_or(&[]);
             if browser_argv_matches_isolated_chrome(&exe_path, flags, Some(profile_dir), false) {
-                matched.push(os_proc::ProcInstanceId {
-                    pid,
-                    start_stamp: bsd.start_stamp_string(),
-                });
+                matched.push(os_proc::ProcInstanceId { pid, start_stamp });
             }
         }
         Ok(matched)
@@ -1054,10 +1183,14 @@ fn terminate_specific_isolated_chrome_instances(
     {
         let mut terminated = Vec::new();
         for target in targets {
+            let expected_stamp = target.start_stamp.clone();
             os_proc::terminate_verified_unix_pid(target.pid, Some(&target.start_stamp), |p| {
                 #[cfg(target_os = "macos")]
                 {
-                    match query_macos_chrome_path_and_argv(p).map_err(|e| e.to_string())? {
+                    let my_uid = unsafe { libc::geteuid() };
+                    match query_macos_chrome_path_and_argv(p, my_uid, &expected_stamp)
+                        .map_err(|e| e.to_string())?
+                    {
                         os_proc::ProcInspectStatus::Gone => Ok(os_proc::VerifyTargetResult::AlreadyExited),
                         os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                             Ok(os_proc::VerifyTargetResult::Mismatch)
@@ -1079,7 +1212,7 @@ fn terminate_specific_isolated_chrome_instances(
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = (p, profile_dir);
+                    let _ = (p, profile_dir, &expected_stamp);
                     Ok(os_proc::VerifyTargetResult::Confirmed)
                 }
             })
@@ -1427,5 +1560,87 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("start time") || err.contains("differs"));
+    }
+
+    #[test]
+    fn r3_p1_1_unix_trailing_space_quotes_and_relative_vs_absolute_paths_never_alias() {
+        let mac_exe = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let expected_abs = Path::new("/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile");
+
+        // Trailing whitespace or quotes on parsed Unix argv tokens MUST NOT match clean path.
+        assert!(!browser_argv_matches_isolated_chrome(
+            mac_exe,
+            &["--user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile ".into()],
+            Some(expected_abs),
+            false,
+        ));
+        assert!(!browser_argv_matches_isolated_chrome(
+            mac_exe,
+            &[
+                "--user-data-dir".into(),
+                "\"/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile\"".into(),
+            ],
+            Some(expected_abs),
+            false,
+        ));
+
+        // Relative path MUST NOT match an expected absolute path (or absolute fallback when expected is None).
+        assert!(!browser_argv_matches_isolated_chrome(
+            mac_exe,
+            &["--user-data-dir=Users/alice/Library/Application Support/ClaudeGuard/chrome-profile".into()],
+            Some(expected_abs),
+            false,
+        ));
+        assert!(!browser_argv_matches_isolated_chrome(
+            mac_exe,
+            &["--user-data-dir=ClaudeGuard/chrome-profile".into()],
+            None,
+            false,
+        ));
+
+        // Exact absolute path still matches cleanly.
+        assert!(browser_argv_matches_isolated_chrome(
+            mac_exe,
+            &["--user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile".into()],
+            Some(expected_abs),
+            false,
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_p2_2_gate_runs_after_profile_prep_and_blocks_spawn_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("chrome-profile");
+        let marker = dir.path().join("spawned.txt");
+        let stub = dir.path().join("fake-chrome.sh");
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\necho spawned > {}\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub, perms).unwrap();
+
+        let err = launch_isolated_chrome_managed_with_gate(&stub, &profile, &[], || {
+            // By the time pre_spawn_verify executes, DoH & profile prep MUST already be complete!
+            assert!(profile.join("Local State").is_file());
+            assert!(profile.join("Default").join("Preferences").is_file());
+            Err("tunnel became unhealthy right before spawn".into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("unhealthy"));
+        assert!(!marker.exists(), "stub executable MUST NOT be spawned when pre-spawn gate fails");
+
+        // When gate passes but spawned process exits 0 immediately with NO active managed instance,
+        // takeover verification MUST fail closed (`Err`) instead of falsely succeeding.
+        let exit_err =
+            launch_isolated_chrome_managed_with_gate(Path::new("/usr/bin/true"), &profile, &[], || {
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(exit_err.to_string().contains("managed profile instance"));
     }
 }

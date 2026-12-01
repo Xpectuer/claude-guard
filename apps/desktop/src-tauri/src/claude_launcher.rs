@@ -880,8 +880,42 @@ pub fn is_trusted_windows_claude_exe_path(
     false
 }
 
+/// Extract the script entrypoint token for a JS/TS runtime (`node`/`bun`/`deno`) while ignoring
+/// user/application arguments passed AFTER the entrypoint script (R3 P1-2).
+fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Option<&'a str> {
+    let mut idx = 1usize;
+    let is_deno = exe_base.starts_with("deno");
+    while idx < argv.len() {
+        let tok = argv[idx].as_str();
+        if tok == "--" {
+            return None;
+        }
+        if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
+            return None;
+        }
+        if matches!(
+            tok,
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" | "--conditions" | "-C" | "--env-file"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        if is_deno && tok.eq_ignore_ascii_case("run") {
+            idx += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
 /// Determine whether a Unix process `(exe_path, argv)` is a terminal `claude` CLI session,
-/// enforcing strict mutual exclusion with macOS/Linux Claude Desktop and Claude Guard.
+/// enforcing strict mutual exclusion with macOS/Linux Claude Desktop and Claude Guard ONLY on
+/// the executable/entrypoint path — never dropping CLI sessions due to user prompt arguments (R3 P1-2).
 pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) -> bool {
     let exe_trimmed = exe_path.trim();
     if exe_trimmed.is_empty() {
@@ -889,17 +923,10 @@ pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) ->
     }
     let exe_lower = exe_trimmed.to_ascii_lowercase();
     if exe_lower.contains("claude-guard")
+        || exe_lower.contains("claudeguard")
         || is_trusted_macos_claude_exe(exe_trimmed)
         || is_trusted_linux_claude_exe(exe_trimmed)
     {
-        return false;
-    }
-    if argv.iter().any(|a| {
-        let la = a.to_ascii_lowercase();
-        la.contains("claude-guard")
-            || la.contains("claude.app")
-            || la.starts_with("--type=")
-    }) {
         return false;
     }
 
@@ -912,20 +939,22 @@ pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) ->
         return true;
     }
 
-    // JS/TS runtime launchers running npm-installed `@anthropic-ai/claude-code` or a `claude` entrypoint.
+    // JS/TS runtime launchers: inspect ONLY the runtime's script entrypoint token, never later user args.
     if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "deno") {
-        for arg in argv {
-            if arg == "--" {
-                break;
-            }
-            let la = arg.trim().to_ascii_lowercase();
-            if la.contains("/@anthropic-ai/claude-code/")
-                || la == "claude"
-                || la.ends_with("/claude")
-            {
-                return true;
-            }
+        let Some(entry) = find_js_runtime_entrypoint_arg(&exe_base, argv) else {
+            return false;
+        };
+        let entry_lower = entry.trim().to_ascii_lowercase();
+        if entry_lower.contains("claude-guard")
+            || entry_lower.contains("claudeguard")
+            || entry_lower.contains("claude.app")
+        {
+            return false;
         }
+        return entry_lower.contains("/@anthropic-ai/claude-code/")
+            || entry_lower == "claude"
+            || entry_lower.ends_with("/claude")
+            || entry_lower.ends_with("npm:@anthropic-ai/claude-code");
     }
 
     false
@@ -944,57 +973,63 @@ fn is_trusted_linux_claude_exe(exe_path: &str) -> bool {
         || lower.ends_with("/claude.appimage")
 }
 
-/// Determine whether a Windows process `(exe_path, cmdline)` is a terminal `claude` CLI session,
-/// strictly excluding ALL approved Desktop install paths (`TrustedWindowsClaudeLayout`),
-/// `ClaudeGuard`, and Electron helper sub-processes (`--type=...`).
+/// Evaluate whether an active Windows process `(exe_path, cmdline)` is a terminal `claude` CLI session.
+/// Fails closed (`Err`) if an active JS runtime process (`node.exe`/`bun.exe`/`deno.exe`) lacks
+/// `CommandLine` metadata instead of silently omitting it (R3 P1-2).
+pub fn evaluate_windows_cli_candidate(
+    exe_path: &str,
+    cmdline: Option<&str>,
+    desktop_layout: &TrustedWindowsClaudeLayout,
+) -> Result<bool, ClaudeLaunchError> {
+    if is_trusted_windows_claude_exe_path(exe_path, desktop_layout) {
+        return Ok(false);
+    }
+    let Some(exe_segs) = win_path_segments(exe_path) else {
+        return Ok(false);
+    };
+    let lower_full = exe_segs.join("/");
+    if lower_full.contains("claudeguard") || lower_full.contains("claude-guard") {
+        return Ok(false);
+    }
+    let Some(exe_base) = exe_segs.last().map(String::as_str) else {
+        return Ok(false);
+    };
+
+    // Standalone `claude.exe` outside verified Desktop layouts IS CLI regardless of user arguments.
+    if exe_base == "claude.exe" {
+        return Ok(true);
+    }
+
+    if matches!(exe_base, "node.exe" | "nodejs.exe" | "bun.exe" | "deno.exe") {
+        let Some(cmd) = cmdline else {
+            return Err(ClaudeLaunchError::Process(format!(
+                "active Windows runtime `{exe_path}` omitted CommandLine metadata (fail-closed)"
+            )));
+        };
+        let parsed_argv = crate::chrome_launcher::parse_windows_command_line(cmd);
+        let Some(entry) = find_js_runtime_entrypoint_arg(exe_base, &parsed_argv) else {
+            return Ok(false);
+        };
+        let entry_norm = entry.trim().to_ascii_lowercase().replace('\\', "/");
+        if entry_norm.contains("claudeguard") || entry_norm.contains("claude-guard") {
+            return Ok(false);
+        }
+        return Ok(entry_norm.contains("/@anthropic-ai/claude-code/"));
+    }
+
+    Ok(false)
+}
+
+/// Pure boolean wrapper evaluating Windows CLI candidacy when `CommandLine` is present.
 pub fn classify_windows_claude_cli_candidate(
     exe_path: &str,
     cmdline: Option<&str>,
     desktop_layout: &TrustedWindowsClaudeLayout,
 ) -> bool {
-    if is_trusted_windows_claude_exe_path(exe_path, desktop_layout) {
-        return false;
-    }
-    let Some(exe_segs) = win_path_segments(exe_path) else {
-        return false;
-    };
-    let lower_full = exe_segs.join("/");
-    if lower_full.contains("claudeguard") || lower_full.contains("claude-guard") {
-        return false;
-    }
-    let Some(exe_base) = exe_segs.last().map(String::as_str) else {
-        return false;
-    };
-
-    let parsed_argv = cmdline
-        .map(crate::chrome_launcher::parse_windows_command_line)
-        .unwrap_or_default();
-    if parsed_argv.iter().any(|a| {
-        let la = a.to_ascii_lowercase();
-        la.contains("claudeguard")
-            || la.contains("claude-guard")
-            || la.starts_with("--type=")
-    }) {
-        return false;
-    }
-
-    if exe_base == "claude.exe" {
-        return true;
-    }
-
-    if matches!(exe_base, "node.exe" | "bun.exe" | "deno.exe") {
-        for arg in &parsed_argv {
-            if arg == "--" {
-                break;
-            }
-            let la = arg.to_ascii_lowercase().replace('\\', "/");
-            if la.contains("/@anthropic-ai/claude-code/") {
-                return true;
-            }
-        }
-    }
-
-    false
+    matches!(
+        evaluate_windows_cli_candidate(exe_path, cmdline, desktop_layout),
+        Ok(true)
+    )
 }
 
 /// Pure Unix `ps -axo pid=,uid=,args=` parser matching Claude Desktop main/helper processes
@@ -1074,7 +1109,15 @@ pub fn parse_unix_claude_cli_pids(
             continue;
         }
         let args = args_raw.trim();
-        if args.to_ascii_lowercase().contains("claude.app") {
+        let exe_part = args
+            .find(" -")
+            .map(|idx| args[..idx].trim())
+            .unwrap_or(args);
+        let exe_lower = exe_part.to_ascii_lowercase();
+        if exe_lower.contains("claude.app")
+            || exe_lower.contains("claude-guard")
+            || exe_lower.contains("claudeguard")
+        {
             continue;
         }
         let tokens: Vec<String> = args.split_whitespace().map(str::to_string).collect();
@@ -1089,20 +1132,12 @@ pub fn parse_unix_claude_cli_pids(
 }
 
 #[cfg(target_os = "macos")]
-fn query_macos_proc_path_and_argv_checked(
+fn query_macos_proc_argv_checked(
     pid: u32,
-) -> Result<os_proc::ProcInspectStatus<(String, Vec<String>)>, ClaudeLaunchError> {
+    expected_uid: u32,
+    prior_stamp: &str,
+) -> Result<os_proc::ProcInspectStatus<Vec<String>>, String> {
     const KERN_PROCARGS2: libc::c_int = 49;
-
-    let exe_path = match os_proc::query_macos_proc_path_checked(pid)
-        .map_err(ClaudeLaunchError::Process)?
-    {
-        os_proc::ProcInspectStatus::Gone => return Ok(os_proc::ProcInspectStatus::Gone),
-        os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-            return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
-        }
-        os_proc::ProcInspectStatus::Alive(p) => p,
-    };
 
     let mut argmax: libc::c_int = 0;
     let mut argmax_len = std::mem::size_of::<libc::c_int>();
@@ -1140,7 +1175,7 @@ fn query_macos_proc_path_and_argv_checked(
         };
         if rc == 0 {
             if asize == 0 {
-                return Err(format!("empty KERN_PROCARGS2 buffer for pid {pid}")).map_err(ClaudeLaunchError::Process);
+                return Err(format!("empty KERN_PROCARGS2 buffer for pid {pid}"));
             }
             if asize >= abuf.len() && cap < max_cap {
                 cap = (cap * 2).min(max_cap);
@@ -1148,28 +1183,30 @@ fn query_macos_proc_path_and_argv_checked(
             }
             abuf.truncate(asize);
             let argv = crate::chrome_launcher::parse_kern_procargs2_buffer(&abuf)
-                .map_err(|e| ClaudeLaunchError::Process(format!("pid {pid}: {e}")))?;
-            return Ok(os_proc::ProcInspectStatus::Alive((exe_path, argv)));
+                .map_err(|e| format!("pid {pid}: {e}"))?;
+            return Ok(os_proc::ProcInspectStatus::Alive(argv));
         }
 
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::ESRCH) | Some(libc::EINVAL) => return Ok(os_proc::ProcInspectStatus::Gone),
+            Some(libc::ESRCH) => return Ok(os_proc::ProcInspectStatus::Gone),
+            Some(libc::EINVAL) => {
+                // Only treat EINVAL as Gone if BSD proves the process exited or PID reused!
+                return os_proc::recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp);
+            }
             Some(libc::ENOMEM) if cap < max_cap => {
                 cap = (cap * 2).min(max_cap);
                 continue;
             }
             _ => {
-                return Err(ClaudeLaunchError::Process(format!(
-                    "sysctl KERN_PROCARGS2 failed for pid {pid}: {err}"
-                )));
+                return Err(format!("sysctl KERN_PROCARGS2 failed for pid {pid}: {err}"));
             }
         }
     }
 
-    Err(ClaudeLaunchError::Process(format!(
+    Err(format!(
         "KERN_PROCARGS2 exceeded buffer capacity for pid {pid}"
-    )))
+    ))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1193,25 +1230,20 @@ pub fn detect_running_claude_desktop_instances(
             if pid == 0 || pid == self_pid {
                 continue;
             }
-            let bsd = match os_proc::query_macos_proc_bsd_checked(pid, my_uid)
-                .map_err(ClaudeLaunchError::Process)?
+            let (start_stamp, exe_path) = match os_proc::inspect_macos_same_instance(
+                pid,
+                my_uid,
+                None,
+                |p, _| os_proc::query_macos_proc_path_checked(p),
+            )
+            .map_err(ClaudeLaunchError::Process)?
             {
-                os_proc::ProcInspectStatus::Alive(info) => info,
-                os_proc::ProcInspectStatus::Gone
-                | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
-            };
-            let exe_path = match os_proc::query_macos_proc_path_checked(pid)
-                .map_err(ClaudeLaunchError::Process)?
-            {
-                os_proc::ProcInspectStatus::Alive(path) => path,
+                os_proc::ProcInspectStatus::Alive(v) => v,
                 os_proc::ProcInspectStatus::Gone
                 | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
             };
             if is_trusted_macos_claude_exe(&exe_path) {
-                matched.push(os_proc::ProcInstanceId {
-                    pid,
-                    start_stamp: bsd.start_stamp_string(),
-                });
+                matched.push(os_proc::ProcInstanceId { pid, start_stamp });
             }
         }
         Ok(matched)
@@ -1378,43 +1410,57 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
             if pid == 0 || pid == self_pid {
                 continue;
             }
-            match os_proc::query_macos_proc_bsd_checked(pid, my_uid)
-                .map_err(ClaudeLaunchError::Process)?
+            let (_, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
+                pid,
+                my_uid,
+                None,
+                |p, stamp| {
+                    let exe = match os_proc::query_macos_proc_path_checked(p)? {
+                        os_proc::ProcInspectStatus::Alive(path) => path,
+                        os_proc::ProcInspectStatus::Gone => {
+                            return Ok(os_proc::ProcInspectStatus::Gone)
+                        }
+                        os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                            return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
+                        }
+                    };
+                    if is_trusted_macos_claude_exe(&exe)
+                        || exe.to_ascii_lowercase().contains("claude-guard")
+                    {
+                        return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
+                    }
+                    let exe_base = Path::new(&exe)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if exe_base == "claude" {
+                        return Ok(os_proc::ProcInspectStatus::Alive((exe, Vec::new())));
+                    }
+                    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "deno") {
+                        match query_macos_proc_argv_checked(p, my_uid, stamp)? {
+                            os_proc::ProcInspectStatus::Alive(args) => {
+                                return Ok(os_proc::ProcInspectStatus::Alive((exe, args)))
+                            }
+                            os_proc::ProcInspectStatus::Gone => {
+                                return Ok(os_proc::ProcInspectStatus::Gone)
+                            }
+                            os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                                return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
+                            }
+                        }
+                    }
+                    Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
+                },
+            )
+            .map_err(ClaudeLaunchError::Process)?
             {
-                os_proc::ProcInspectStatus::Alive(_) => {}
-                os_proc::ProcInspectStatus::Gone
-                | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
-            }
-            let exe_path = match os_proc::query_macos_proc_path_checked(pid)
-                .map_err(ClaudeLaunchError::Process)?
-            {
-                os_proc::ProcInspectStatus::Alive(p) => p,
+                os_proc::ProcInspectStatus::Alive(v) => v,
                 os_proc::ProcInspectStatus::Gone
                 | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
             };
-            if is_trusted_macos_claude_exe(&exe_path)
-                || exe_path.to_ascii_lowercase().contains("claude-guard")
-            {
-                continue;
-            }
-            let exe_base = Path::new(&exe_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if exe_base == "claude" {
+            if classify_unix_claude_cli_exe_and_argv(&exe_path, &argv) {
                 matched.push(pid);
-                continue;
-            }
-            if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "deno") {
-                let (live_exe, argv) = match query_macos_proc_path_and_argv_checked(pid)? {
-                    os_proc::ProcInspectStatus::Alive(v) => v,
-                    os_proc::ProcInspectStatus::Gone
-                    | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
-                };
-                if classify_unix_claude_cli_exe_and_argv(&live_exe, &argv) {
-                    matched.push(pid);
-                }
             }
         }
         Ok(matched)
@@ -1518,7 +1564,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
 
         let ps = "$ErrorActionPreference = 'Stop'; \
                   [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                  @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -ieq 'claude.exe' -or $_.CommandLine -match '@anthropic-ai(/|\\\\)claude-code') } | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; SessionId = $_.SessionId; CommandLine = $_.CommandLine; CreationFileTime = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null } } }) | ConvertTo-Json -Compress";
+                  @(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'claude.exe' -or $_.Name -ieq 'node.exe' -or $_.Name -ieq 'nodejs.exe' -or $_.Name -ieq 'bun.exe' -or $_.Name -ieq 'deno.exe' } | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; SessionId = $_.SessionId; CommandLine = $_.CommandLine; CreationFileTime = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null } } }) | ConvertTo-Json -Compress";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps])
             .stdin(Stdio::null())
@@ -1556,11 +1602,11 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                 os_proc::ProcInspectStatus::Gone
                 | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
             };
-            if classify_windows_claude_cli_candidate(
+            if evaluate_windows_cli_candidate(
                 &details.image_path,
                 row.command_line.as_deref(),
                 &desktop_layout,
-            ) {
+            )? {
                 matched.push(pid);
             }
         }
@@ -1978,6 +2024,77 @@ mod tests {
         assert!(!is_trusted_windows_claude_exe_path(
             r"C:\Users\Alice\AppData\Local\Microsoft\WindowsApps\Claude.exe",
             &no_msix_layout
+        ));
+    }
+
+    #[test]
+    fn r3_p1_2_cli_user_args_never_suppress_detection_and_missing_runtime_cmdline_fails_closed() {
+        let layout = TrustedWindowsClaudeLayout::from_msix_target(
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            None,
+        );
+
+        // 1. Standalone Windows `claude.exe` carrying `claude-guard`, `claudeguard`, or `--type=renderer`
+        //    in user prompt args MUST still classify as CLI (`Ok(true)`).
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Users\Alice\.local\bin\claude.exe",
+                Some(r#""C:\Users\Alice\.local\bin\claude.exe" --type=renderer "review claude-guard and claudeguard""#),
+                &layout
+            )
+            .unwrap()
+        );
+
+        // 2. Windows JS runtime running `@anthropic-ai/claude-code` with `claude-guard` in prompt args
+        //    after the entrypoint script MUST still classify as CLI (`Ok(true)`).
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Program Files\nodejs\node.exe",
+                Some(
+                    r#""C:\Program Files\nodejs\node.exe" --max-old-space-size=4096 "C:\Users\Alice\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js" --prompt "fix claude-guard --type=renderer""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
+
+        // 3. Windows JS runtime whose entrypoint ITSELF is `claude-guard` stays excluded (`Ok(false)`).
+        assert!(
+            !evaluate_windows_cli_candidate(
+                r"C:\Program Files\nodejs\node.exe",
+                Some(r#""C:\Program Files\nodejs\node.exe" "C:\repo\claude-guard\build.js""#),
+                &layout
+            )
+            .unwrap()
+        );
+
+        // 4. Active Windows JS runtime with `command_line: None` MUST fail closed (`Err`), NEVER `Ok(false)`!
+        assert!(evaluate_windows_cli_candidate(
+            r"C:\Program Files\nodejs\node.exe",
+            None,
+            &layout
+        )
+        .is_err());
+
+        // 5. Unix native `claude` & JS runtime carrying `claude-guard` or `--type=renderer` in prompt args
+        //    MUST classify as CLI (`true`).
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/usr/local/bin/claude",
+            &[
+                "claude".into(),
+                "--type=renderer".into(),
+                "inspect claude-guard repo".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/node",
+            &[
+                "node".into(),
+                "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+                "-p".into(),
+                "claude-guard".into(),
+            ]
         ));
     }
 }

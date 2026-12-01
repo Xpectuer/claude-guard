@@ -30,8 +30,8 @@ use crate::claude_launcher::{ClaudeEarlyLaunchStatus, EarlyLaunchTracker};
 use crate::ipc_client::{IpcClient, IpcClientError};
 use crate::tray::{
     evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState, ExitPromptPayload,
-    LaunchReadiness, TrafficLight, TrayController, MENU_ID_OPEN_CHROME, MENU_ID_OPEN_CLAUDE,
-    MENU_ID_QUIT, MENU_ID_SHOW,
+    LaunchReadiness, TrafficLight, TrayController, TrayHolder, MENU_ID_OPEN_CHROME,
+    MENU_ID_OPEN_CLAUDE, MENU_ID_QUIT, MENU_ID_SHOW,
 };
 #[cfg(windows)]
 use crate::win_proxy::DisableWinProxyResult;
@@ -41,6 +41,7 @@ const MAX_TEAMKEY_B64_BYTES: usize = 64 * 1024;
 const MAX_TEAMKEY_RAW_BYTES: usize = 48 * 1024;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(4);
 const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const SUBSCRIPTION_SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
 
 const FORBIDDEN_UI_PROXY_NAMES: &[&str] = &[
     "TEAM-CLAUDE-EXIT",
@@ -131,7 +132,7 @@ pub struct AppState {
     pub lifecycle_lock: Arc<Mutex<()>>,
     pub managed_chrome_instances: Arc<Mutex<Vec<os_proc::ProcInstanceId>>>,
     pub snapshot_seq: Arc<AtomicU64>,
-    pub tray: Arc<std::sync::Mutex<Option<TrayController<tauri::Wry>>>>,
+    pub tray: Arc<std::sync::Mutex<TrayHolder<tauri::Wry>>>,
 }
 
 impl AppState {
@@ -142,7 +143,7 @@ impl AppState {
             lifecycle_lock: Arc::new(Mutex::new(())),
             managed_chrome_instances: Arc::new(Mutex::new(Vec::new())),
             snapshot_seq: Arc::new(AtomicU64::new(0)),
-            tray: Arc::new(std::sync::Mutex::new(None)),
+            tray: Arc::new(std::sync::Mutex::new(TrayHolder::default())),
         }
     }
 }
@@ -763,15 +764,17 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
         }
     };
 
-    if committed {
-        if let Ok(guard) = state.tray.lock() {
-            if let Some(ref tray) = *guard {
-                tray.sync(snap.traffic_light, snap.ready_for_launch);
-            }
+    let tray_applied = if committed {
+        if let Ok(mut guard) = state.tray.lock() {
+            guard.apply_snapshot(snap.snapshot_seq, snap.traffic_light, snap.ready_for_launch)
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
 
-    (snap, committed)
+    (snap, committed && tray_applied)
 }
 
 async fn collect_snapshot(state: &AppState) -> UiSnapshot {
@@ -1006,9 +1009,25 @@ async fn resolve_and_validate_public_addrs(
 fn subscription_client_builder(host_for_tls: &str, addrs: &[SocketAddr]) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
+        .no_proxy()
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host_for_tls, addrs)
+}
+
+/// Enforce a single overall deadline across DNS resolution, redirect hops, and body streaming
+/// while redacting secret query tokens on timeout (R3 P2-3).
+pub async fn with_subscription_total_timeout<T, F>(
+    total_timeout: Duration,
+    redacted_label: &str,
+    fut: F,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    tokio::time::timeout(total_timeout, fut)
+        .await
+        .map_err(|_| format!("拉取个人订阅整体超时（来源：{redacted_label}）"))?
 }
 
 async fn apply_and_persist_personal_yaml(
@@ -1057,95 +1076,114 @@ async fn sync_subscription_url(
     subscription_url: String,
 ) -> Result<SubscriptionSyncResult, String> {
     const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
-    let _guard = state.lifecycle_lock.lock().await;
     let (mut current_url, redacted_label) = validate_and_redact_subscription_url(&subscription_url)?;
+    let label_for_fetch = redacted_label.clone();
 
-    let mut final_resp = None;
-    for hop in 0..=MAX_SUBSCRIPTION_REDIRECTS {
-        let (host, addrs) = resolve_and_validate_public_addrs(&current_url, &redacted_label).await?;
-        let client = subscription_client_builder(&host, &addrs)
-            .build()
-            .map_err(|_| format!("初始化订阅同步客户端失败（来源：{redacted_label}）"))?;
+    // Execute ALL network/DNS/redirect/body work OUTSIDE `state.lifecycle_lock` and under a single
+    // overall deadline so slow DNS/streams cannot starve tunnel/exit lifecycle operations (R3 P2-3).
+    let yaml_text = with_subscription_total_timeout(
+        SUBSCRIPTION_SYNC_TOTAL_TIMEOUT,
+        &redacted_label,
+        async move {
+            let mut final_resp = None;
+            for hop in 0..=MAX_SUBSCRIPTION_REDIRECTS {
+                let (host, addrs) =
+                    resolve_and_validate_public_addrs(&current_url, &label_for_fetch).await?;
+                let client = subscription_client_builder(&host, &addrs)
+                    .build()
+                    .map_err(|_| format!("初始化订阅同步客户端失败（来源：{label_for_fetch}）"))?;
 
-        let resp = client
-            .get(current_url.clone())
-            .send()
-            .await
-            .map_err(|e| {
-                let reason = if e.is_timeout() {
-                    "请求超时"
-                } else if e.is_connect() {
-                    "无法连接服务器"
-                } else if e.is_redirect() {
-                    "重定向次数过多或异常"
-                } else {
-                    "网络请求失败"
-                };
-                format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
+                let resp = client
+                    .get(current_url.clone())
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        let reason = if e.is_timeout() {
+                            "请求超时"
+                        } else if e.is_connect() {
+                            "无法连接服务器"
+                        } else if e.is_redirect() {
+                            "重定向次数过多或异常"
+                        } else {
+                            "网络请求失败"
+                        };
+                        format!("拉取个人订阅失败（来源：{label_for_fetch}，原因：{reason}）")
+                    })?;
+
+                if resp.status().is_redirection() {
+                    if hop == MAX_SUBSCRIPTION_REDIRECTS {
+                        return Err(format!(
+                            "拉取个人订阅失败（来源：{label_for_fetch}，原因：重定向次数过多或异常）"
+                        ));
+                    }
+                    let location = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            format!(
+                                "拉取个人订阅失败（来源：{label_for_fetch}，原因：重定向缺少目标地址）"
+                            )
+                        })?;
+                    current_url = validate_subscription_redirect_target(
+                        &current_url,
+                        location,
+                        &label_for_fetch,
+                    )?;
+                    continue;
+                }
+
+                final_resp = Some(resp);
+                break;
+            }
+
+            let mut resp = final_resp.ok_or_else(|| {
+                format!("拉取个人订阅失败（来源：{label_for_fetch}，原因：未获得有效响应）")
             })?;
 
-        if resp.status().is_redirection() {
-            if hop == MAX_SUBSCRIPTION_REDIRECTS {
+            if !resp.status().is_success() {
                 return Err(format!(
-                    "拉取个人订阅失败（来源：{redacted_label}，原因：重定向次数过多或异常）"
+                    "拉取个人订阅失败（来源：{label_for_fetch}，HTTP 状态 {}）",
+                    resp.status().as_u16()
                 ));
             }
-            let location = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    format!("拉取个人订阅失败（来源：{redacted_label}，原因：重定向缺少目标地址）")
-                })?;
-            current_url =
-                validate_subscription_redirect_target(&current_url, location, &redacted_label)?;
-            continue;
-        }
 
-        final_resp = Some(resp);
-        break;
-    }
+            if let Some(cl) = resp.content_length() {
+                if cl > user_storage::MAX_PERSONAL_YAML_BYTES as u64 {
+                    return Err(format!(
+                        "订阅响应体积超过 8 MiB 安全限制（来源：{label_for_fetch}）"
+                    ));
+                }
+            }
 
-    let mut resp = final_resp.ok_or_else(|| {
-        format!("拉取个人订阅失败（来源：{redacted_label}，原因：未获得有效响应）")
-    })?;
+            let mut raw_bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|_| format!("读取个人订阅响应流失败（来源：{label_for_fetch}）"))?
+            {
+                if raw_bytes.len().saturating_add(chunk.len())
+                    > user_storage::MAX_PERSONAL_YAML_BYTES
+                {
+                    return Err(format!(
+                        "个人订阅内容超过 8 MiB 安全限制，已中止同步（来源：{label_for_fetch}）"
+                    ));
+                }
+                raw_bytes.extend_from_slice(&chunk);
+            }
 
-    if !resp.status().is_success() {
-        return Err(format!(
-            "拉取个人订阅失败（来源：{redacted_label}，HTTP 状态 {}）",
-            resp.status().as_u16()
-        ));
-    }
-
-    if let Some(cl) = resp.content_length() {
-        if cl > user_storage::MAX_PERSONAL_YAML_BYTES as u64 {
-            return Err(format!(
-                "订阅响应体积超过 8 MiB 安全限制（来源：{redacted_label}）"
-            ));
-        }
-    }
-
-    let mut raw_bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| format!("读取个人订阅响应流失败（来源：{redacted_label}）"))?
-    {
-        if raw_bytes.len().saturating_add(chunk.len()) > user_storage::MAX_PERSONAL_YAML_BYTES {
-            return Err(format!(
-                "个人订阅内容超过 8 MiB 安全限制，已中止同步（来源：{redacted_label}）"
-            ));
-        }
-        raw_bytes.extend_from_slice(&chunk);
-    }
-
-    let yaml_text = String::from_utf8(raw_bytes)
-        .map_err(|_| format!("个人订阅内容不是有效的 UTF-8 文本（来源：{redacted_label}）"))?;
-    if yaml_text.trim().is_empty() {
-        return Err(format!("个人订阅返回为空内容（来源：{redacted_label}）"));
-    }
+            let text = String::from_utf8(raw_bytes)
+                .map_err(|_| format!("个人订阅内容不是有效的 UTF-8 文本（来源：{label_for_fetch}）"))?;
+            if text.trim().is_empty() {
+                return Err(format!("个人订阅返回为空内容（来源：{label_for_fetch}）"));
+            }
+            Ok(text)
+        },
+    )
+    .await?;
 
     let byte_len = yaml_text.len();
+    let _guard = state.lifecycle_lock.lock().await;
     let apply_result = apply_and_persist_personal_yaml(&state, yaml_text).await?;
     let _ = refresh_and_emit(&app, &state).await;
     Ok(SubscriptionSyncResult {
@@ -1265,26 +1303,16 @@ async fn perform_launch_isolated_chrome(state: &AppState) -> Result<u32, String>
         let guard = state.managed_chrome_instances.lock().await;
         guard.clone()
     };
-    if known_managed.is_empty() {
-        tokio::task::spawn_blocking(|| -> Result<(), String> {
-            if !chrome_launcher::detect_isolated_chrome_pids()
-                .map_err(|e| sanitize_display_text(&e.to_string()))?
-                .is_empty()
-            {
-                chrome_launcher::terminate_isolated_chrome_instances()
-                    .map_err(|e| sanitize_display_text(&e.to_string()))?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| "清理未受管隔离浏览器任务异常".to_string())??;
-    }
 
-    // Re-verify live tunnel & clean proxy/env immediately BEFORE spawning after any cleanup (R2 P2-C).
-    verify_live_ready_and_clean_before_spawn(&state.ipc).await?;
-
+    // R3 P2-2: Execute live ready/env/HKCU verification INSIDE `launch_isolated_chrome_managed_gated`
+    // strictly AFTER unmanaged Chrome cleanup, post-cleanup rescan, AND DoH/proxy profile prep,
+    // immediately before `Command::spawn`.
+    let ipc_for_gate = Arc::clone(&state.ipc);
+    let rt_handle = tokio::runtime::Handle::current();
     let outcome = tokio::task::spawn_blocking(move || {
-        chrome_launcher::launch_isolated_chrome_managed(&known_managed)
+        chrome_launcher::launch_isolated_chrome_managed_gated(&known_managed, || {
+            rt_handle.block_on(verify_live_ready_and_clean_before_spawn(&ipc_for_gate))
+        })
     })
     .await
     .map_err(|_| "启动隔离浏览器任务异常".to_string())?
@@ -1904,7 +1932,7 @@ pub fn run() {
             {
                 let state = app.state::<AppState>();
                 if let Ok(mut guard) = state.tray.lock() {
-                    *guard = Some(controller);
+                    guard.controller = Some(controller);
                 };
             }
 
@@ -2571,5 +2599,105 @@ mod tests {
                 "diagnostics report leaked `{forbidden}`: {all_text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r3_p1_2_missing_windows_runtime_cmdline_blocks_exit_stop_tunnel() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+        let layout = claude_launcher::TrustedWindowsClaudeLayout::default();
+        let stop_called = Arc::new(AtomicU64::new(0));
+        let stop_called_c = Arc::clone(&stop_called);
+
+        let err = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async {
+                claude_launcher::evaluate_windows_cli_candidate(
+                    r"C:\Program Files\nodejs\node.exe",
+                    None,
+                    &layout,
+                )
+                .map(|is_cli| if is_cli { vec![999] } else { vec![] })
+                .map_err(|e| e.to_string())
+            },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_called_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("CommandLine"));
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn r3_p1_3_interleaved_tray_updates_never_overwrite_newer_snapshot() {
+        let tray_holder = std::sync::Mutex::new(TrayHolder::<tauri::Wry>::default());
+
+        // Task A captures seq=10 (`Green`, `ready_for_launch = true`),
+        // Task B captures seq=11 (`Red`, `ready_for_launch = false`) and updates tray first.
+        let applied_b = {
+            let mut guard = tray_holder.lock().unwrap();
+            guard.apply_snapshot(11, TrafficLight::Red, false)
+        };
+        assert!(applied_b);
+
+        // Delayed Task A resumes later and attempts to apply stale seq=10 (`Green`, `true`):
+        let applied_a = {
+            let mut guard = tray_holder.lock().unwrap();
+            guard.apply_snapshot(10, TrafficLight::Green, true)
+        };
+        assert!(!applied_a, "stale seq=10 tray apply MUST be rejected");
+
+        let final_state = &tray_holder.lock().unwrap().sync_state;
+        assert_eq!(final_state.last_seq, 11);
+        assert_eq!(final_state.last_light, Some(TrafficLight::Red));
+        assert!(!final_state.ready_for_launch);
+    }
+
+    #[tokio::test]
+    async fn r3_p2_3_subscription_client_no_proxy_and_unified_total_deadline() {
+        let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let client = subscription_client_builder(
+            "sub.example.com",
+            &[SocketAddr::new(public_ip, 443)],
+        )
+        .build();
+        assert!(client.is_ok());
+
+        let err = with_subscription_total_timeout(
+            Duration::from_millis(25),
+            "https://sub.example.com/***",
+            std::future::pending::<Result<String, String>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("整体超时"));
+        assert!(err.contains("https://sub.example.com/***"));
+        assert!(!err.contains("secret"));
     }
 }

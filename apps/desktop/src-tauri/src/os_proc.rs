@@ -203,6 +203,114 @@ pub fn query_macos_proc_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Verify that a pre-read and post-read instance stamp match identically.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn verify_before_after_stamp_match(
+    pid: u32,
+    before_stamp: &str,
+    after_stamp: &str,
+) -> Result<(), String> {
+    if before_stamp != after_stamp {
+        return Err(format!(
+            "pid {pid} start time drifted during inspection (`{before_stamp}` -> `{after_stamp}`, possible PID reuse)"
+        ));
+    }
+    Ok(())
+}
+
+/// Pure helper classifying `sysctl KERN_PROCARGS2` returning `EINVAL` after checking live BSD info:
+/// only confirmed `Gone` (`ESRCH`) or a changed `start_stamp` (old process already exited) maps to
+/// `Gone`; if the same instance is still `Alive` (or recheck fails), fail closed with `Err`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn classify_macos_einval_recheck_result<T>(
+    pid: u32,
+    bsd_recheck: Result<ProcInspectStatus<String>, String>,
+    prior_stamp: &str,
+) -> Result<ProcInspectStatus<T>, String> {
+    match bsd_recheck {
+        Ok(ProcInspectStatus::Gone) => Ok(ProcInspectStatus::Gone),
+        Ok(ProcInspectStatus::ForeignOrNonTarget) => {
+            Ok(ProcInspectStatus::ForeignOrNonTarget)
+        }
+        Ok(ProcInspectStatus::Alive(live_stamp)) => {
+            if live_stamp != prior_stamp {
+                Ok(ProcInspectStatus::Gone)
+            } else {
+                Err(format!(
+                    "KERN_PROCARGS2 returned EINVAL for live process pid {pid} (stamp={prior_stamp})"
+                ))
+            }
+        }
+        Err(err) => Err(format!(
+            "KERN_PROCARGS2 returned EINVAL for pid {pid} and BSD recheck failed: {err}"
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn recheck_macos_einval_after_sysctl<T>(
+    pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
+) -> Result<ProcInspectStatus<T>, String> {
+    let recheck = query_macos_proc_bsd_checked(pid, expected_uid)
+        .map(|st| match st {
+            ProcInspectStatus::Gone => ProcInspectStatus::Gone,
+            ProcInspectStatus::ForeignOrNonTarget => ProcInspectStatus::ForeignOrNonTarget,
+            ProcInspectStatus::Alive(b) => ProcInspectStatus::Alive(b.start_stamp_string()),
+        });
+    classify_macos_einval_recheck_result(pid, recheck, prior_stamp)
+}
+
+/// Inspect a macOS process under `before_stamp -> read_fn(pid) -> after_stamp` instance binding
+/// so exe/argv reads cannot bridge across PID reuse (R3 P1-1).
+#[cfg(target_os = "macos")]
+pub fn inspect_macos_same_instance<T, F>(
+    pid: u32,
+    expected_uid: u32,
+    expected_stamp: Option<&str>,
+    read_fn: F,
+) -> Result<ProcInspectStatus<(String, T)>, String>
+where
+    F: FnOnce(u32, &str) -> Result<ProcInspectStatus<T>, String>,
+{
+    let before_stamp = match query_macos_proc_bsd_checked(pid, expected_uid)? {
+        ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
+        ProcInspectStatus::ForeignOrNonTarget => {
+            return Ok(ProcInspectStatus::ForeignOrNonTarget);
+        }
+        ProcInspectStatus::Alive(b) => b.start_stamp_string(),
+    };
+    if let Some(exp) = expected_stamp {
+        if before_stamp != exp {
+            return Err(format!(
+                "pid {pid} start time `{before_stamp}` differs from expected `{exp}` (PID reused)"
+            ));
+        }
+    }
+
+    let payload = match read_fn(pid, &before_stamp)? {
+        ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
+        ProcInspectStatus::ForeignOrNonTarget => {
+            return Ok(ProcInspectStatus::ForeignOrNonTarget);
+        }
+        ProcInspectStatus::Alive(v) => v,
+    };
+
+    let after_stamp = match query_macos_proc_bsd_checked(pid, expected_uid)? {
+        ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
+        ProcInspectStatus::ForeignOrNonTarget => {
+            return Err(format!(
+                "pid {pid} UID changed during inspection (before_stamp={before_stamp})"
+            ));
+        }
+        ProcInspectStatus::Alive(b) => b.start_stamp_string(),
+    };
+    verify_before_after_stamp_match(pid, &before_stamp, &after_stamp)?;
+
+    Ok(ProcInspectStatus::Alive((before_stamp, payload)))
+}
+
 /// Enumerate all PIDs owned by `uid` on macOS, growing capacity until output fits strictly below
 /// buffer capacity so no live UID processes are ever truncated (R2 P1-B).
 #[cfg(target_os = "macos")]
@@ -341,6 +449,33 @@ pub fn terminate_verified_unix_pid(
         }
     }
 
+    // Re-capture start_stamp strictly AFTER reading/verifying exe+argv and BEFORE signaling SIGTERM
+    // so PID reuse cannot occur across the inspection window (macOS lacks pidfd_send_signal; this
+    // shrinks the residual PID-signal TOCTOU window to the immediate adjacent syscall).
+    #[cfg(target_os = "macos")]
+    match query_macos_proc_bsd_checked(pid, my_uid)? {
+        ProcInspectStatus::Gone => return Ok(()),
+        ProcInspectStatus::ForeignOrNonTarget => {
+            return Err(format!(
+                "refusing to terminate pid {pid}: UID drifted before SIGTERM"
+            ));
+        }
+        ProcInspectStatus::Alive(info) => {
+            let after_stamp = info.start_stamp_string();
+            verify_before_after_stamp_match(pid, &start_before, &after_stamp)?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    match query_linux_proc_starttime(pid)? {
+        ProcInspectStatus::Gone => return Ok(()),
+        ProcInspectStatus::ForeignOrNonTarget => {
+            return Err(format!("refusing to terminate pid {pid}"));
+        }
+        ProcInspectStatus::Alive(after_stamp) => {
+            verify_before_after_stamp_match(pid, &start_before, &after_stamp)?;
+        }
+    }
+
     let pid_t = pid as libc::pid_t;
     let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
     if rc != 0 {
@@ -361,7 +496,7 @@ pub fn terminate_verified_unix_pid(
         }
         #[cfg(target_os = "macos")]
         match query_macos_proc_bsd_checked(pid, my_uid) {
-            Ok(ProcInspectStatus::Gone) => {
+            Ok(ProcInspectStatus::Gone) | Ok(ProcInspectStatus::ForeignOrNonTarget) => {
                 gone = true;
                 break;
             }
@@ -387,15 +522,15 @@ pub fn terminate_verified_unix_pid(
 
     if !gone {
         #[cfg(target_os = "macos")]
-        let still_same = matches!(
-            query_macos_proc_bsd_checked(pid, my_uid),
-            Ok(ProcInspectStatus::Alive(now)) if now.start_stamp_string() == start_before
-        );
+        let still_same = match query_macos_proc_bsd_checked(pid, my_uid)? {
+            ProcInspectStatus::Gone | ProcInspectStatus::ForeignOrNonTarget => false,
+            ProcInspectStatus::Alive(now) => now.start_stamp_string() == start_before,
+        };
         #[cfg(target_os = "linux")]
-        let still_same = matches!(
-            query_linux_proc_starttime(pid),
-            Ok(ProcInspectStatus::Alive(now)) if now == start_before
-        );
+        let still_same = match query_linux_proc_starttime(pid)? {
+            ProcInspectStatus::Gone | ProcInspectStatus::ForeignOrNonTarget => false,
+            ProcInspectStatus::Alive(now) => now == start_before,
+        };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let still_same = true;
 
@@ -640,6 +775,18 @@ pub unsafe fn query_windows_handle_details(
     }))
 }
 
+/// Maximum allowed rounding discrepancy between Windows `Win32_Process.CreationDate.ToFileTimeUtc()`
+/// and `GetProcessTimes` FILETIME (15 ms = 150,000 100ns ticks) so sub-second PID reuse is rejected.
+pub const WINDOWS_CIM_FILETIME_TOLERANCE_TICKS: u64 = 150_000;
+
+/// Compare Win32 live handle `creation_filetime` with CIM `CreationDate.ToFileTimeUtc()` tightly.
+pub fn windows_cim_filetime_matches_handle(handle_ft: u64, cim_ft: i64) -> bool {
+    if cim_ft < 0 {
+        return false;
+    }
+    handle_ft.abs_diff(cim_ft as u64) <= WINDOWS_CIM_FILETIME_TOLERANCE_TICKS
+}
+
 #[cfg(windows)]
 pub fn inspect_windows_process_strict(
     pid: u32,
@@ -689,9 +836,10 @@ pub fn inspect_windows_process_strict(
     };
 
     if let Some(cim_ft) = expected_cim_filetime {
-        if (details.creation_filetime as i64).abs_diff(cim_ft) > 20_000_000 {
+        if !windows_cim_filetime_matches_handle(details.creation_filetime, cim_ft) {
             return Err(format!(
-                "pid {pid} creation timestamp diverged from CIM row (possible PID reuse)"
+                "pid {pid} creation timestamp `{}` diverged from CIM row `{cim_ft}` (possible PID reuse)",
+                details.creation_filetime
             ));
         }
     }
@@ -832,4 +980,62 @@ pub fn terminate_verified_windows_process(
 
     unsafe { CloseHandle(handle) };
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r3_p1_1_windows_cim_filetime_rejects_200ms_pid_reuse() {
+        let base_ft: i64 = 133_500_000_000_000_000;
+        assert!(windows_cim_filetime_matches_handle(base_ft as u64, base_ft));
+        // Sub-15ms conversion rounding passes.
+        assert!(windows_cim_filetime_matches_handle(
+            (base_ft + 100_000) as u64,
+            base_ft
+        ));
+        // 200ms (2,000,000 100ns ticks) PID reuse delta MUST be rejected!
+        assert!(!windows_cim_filetime_matches_handle(
+            (base_ft + 2_000_000) as u64,
+            base_ft
+        ));
+        assert!(!windows_cim_filetime_matches_handle(base_ft as u64, -1));
+    }
+
+    #[test]
+    fn r3_p1_1_and_p1_2_macos_double_stamp_and_einval_recheck_behave_fail_closed() {
+        assert!(verify_before_after_stamp_match(42, "100:1", "100:1").is_ok());
+        assert!(verify_before_after_stamp_match(42, "100:1", "100:2").is_err());
+
+        assert!(matches!(
+            classify_macos_einval_recheck_result::<Vec<String>>(
+                42,
+                Ok(ProcInspectStatus::Gone),
+                "100:1"
+            ),
+            Ok(ProcInspectStatus::Gone)
+        ));
+        assert!(matches!(
+            classify_macos_einval_recheck_result::<Vec<String>>(
+                42,
+                Ok(ProcInspectStatus::Alive("100:2".into())),
+                "100:1"
+            ),
+            Ok(ProcInspectStatus::Gone)
+        ));
+        // Still-alive same instance returning EINVAL MUST return Err (fail-closed), never Gone!
+        assert!(classify_macos_einval_recheck_result::<Vec<String>>(
+            42,
+            Ok(ProcInspectStatus::Alive("100:1".into())),
+            "100:1"
+        )
+        .is_err());
+        assert!(classify_macos_einval_recheck_result::<Vec<String>>(
+            42,
+            Err("EPERM".into()),
+            "100:1"
+        )
+        .is_err());
+    }
 }
