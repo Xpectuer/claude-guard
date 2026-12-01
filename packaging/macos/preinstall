@@ -1,0 +1,181 @@
+#!/bin/bash
+set -euo pipefail
+
+# Claude Guard macOS pkg preinstall script (runs as root BEFORE payload extraction).
+# Enforces path trust boundaries (P2-02) and cleanly stops/verifies exit of any prior
+# Claude Guard LaunchDaemon or managed mihomo processes BEFORE replacing binaries (P1-07).
+
+SUPPORT_DIR="/Library/Application Support/ClaudeGuard"
+BIN_DIR="${SUPPORT_DIR}/bin"
+DATA_DIR="${SUPPORT_DIR}/data"
+LOG_DIR="/Library/Logs/ClaudeGuard"
+PLIST_PATH="/Library/LaunchDaemons/com.claudeguard.service.plist"
+LEGACY_PLIST_PATH="/Library/LaunchDaemons/com.team.claude-guard.plist"
+LEGACY_HELPER_PATH="/Library/PrivilegedHelperTools/com.team.claude-guard"
+APP_PATH="/Applications/Claude Guard.app"
+RUN_DIR="/private/var/run"
+SOCKET_PATH="${RUN_DIR}/claude-guard.sock"
+SOCKET_LOCK_PATH="${RUN_DIR}/claude-guard.sock.lock"
+SERVICE_LABEL="com.claudeguard.service"
+LEGACY_LABEL="com.team.claude-guard"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: preinstall must run as root" >&2
+    exit 1
+fi
+
+verify_no_symlink_if_exists() {
+    local target="$1"
+    if [ -L "${target}" ]; then
+        echo "ERROR: security boundary violation: symlink not permitted at ${target}" >&2
+        exit 1
+    fi
+}
+
+verify_root_dir_component() {
+    local dir_path="$1"
+    local allow_admin_group_write="$2"
+    verify_no_symlink_if_exists "${dir_path}"
+    if [ ! -e "${dir_path}" ]; then
+        return 0
+    fi
+    if [ ! -d "${dir_path}" ]; then
+        echo "ERROR: expected directory at ${dir_path}, found non-directory" >&2
+        exit 1
+    fi
+    local uid mode_oct
+    uid="$(/usr/bin/stat -f '%u' "${dir_path}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${dir_path}")"
+    if [ "${uid}" -ne 0 ]; then
+        echo "ERROR: untrusted owner uid=${uid} at ${dir_path} (expected root)" >&2
+        exit 1
+    fi
+    local mode_dec=$((8#${mode_oct}))
+    if [ $((mode_dec & 0002)) -ne 0 ]; then
+        echo "ERROR: world-writable directory ${dir_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+    if [ "${allow_admin_group_write}" -eq 0 ] && [ $((mode_dec & 0020)) -ne 0 ]; then
+        echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+}
+
+verify_existing_install_tree() {
+    # Note: on macOS /var -> private/var, so validate /private, /private/var, /private/var/run directly.
+    verify_root_dir_component "/Library" 0
+    verify_root_dir_component "/Library/Application Support" 1
+    verify_root_dir_component "${SUPPORT_DIR}" 0
+    verify_root_dir_component "${BIN_DIR}" 0
+    verify_root_dir_component "${DATA_DIR}" 0
+    verify_root_dir_component "/Library/Logs" 1
+    verify_root_dir_component "${LOG_DIR}" 0
+    verify_root_dir_component "/Library/LaunchDaemons" 0
+    verify_root_dir_component "/Applications" 1
+    verify_root_dir_component "/private" 0
+    verify_root_dir_component "/private/var" 0
+    verify_root_dir_component "${RUN_DIR}" 1
+
+    verify_no_symlink_if_exists "${PLIST_PATH}"
+    verify_no_symlink_if_exists "${LEGACY_PLIST_PATH}"
+    verify_no_symlink_if_exists "${APP_PATH}"
+    verify_no_symlink_if_exists "${BIN_DIR}/claude-guard-service"
+    verify_no_symlink_if_exists "${BIN_DIR}/mihomo"
+    verify_no_symlink_if_exists "${DATA_DIR}/geoip.metadb"
+    verify_no_symlink_if_exists "${DATA_DIR}/geosite.dat"
+    verify_no_symlink_if_exists "${SOCKET_PATH}"
+    verify_no_symlink_if_exists "${SOCKET_LOCK_PATH}"
+}
+
+pids_for_exact_binary() {
+    local target_path="$1"
+    if [ ! -e "${target_path}" ] || [ ! -x /usr/sbin/lsof ]; then
+        return 0
+    fi
+    /usr/sbin/lsof -nP -d txt -F p -- "${target_path}" 2>/dev/null \
+        | sed -n 's/^p//p' \
+        | sort -u || true
+}
+
+wait_launchd_unloaded() {
+    local label="$1"
+    local attempts=25
+    local i=0
+    while [ "${i}" -lt "${attempts}" ]; do
+        if ! launchctl print "system/${label}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    echo "ERROR: LaunchDaemon system/${label} remained loaded after bootout; aborting before replacing binaries" >&2
+    exit 1
+}
+
+terminate_and_confirm_binary_exit() {
+    local target_path="$1"
+    local pids
+    pids="$(pids_for_exact_binary "${target_path}")"
+    if [ -z "${pids}" ]; then
+        return 0
+    fi
+
+    echo "==> Stopping active process(es) executing ${target_path}..."
+    for pid in ${pids}; do
+        kill -TERM "${pid}" >/dev/null 2>&1 || true
+    done
+
+    local i=0
+    while [ "${i}" -lt 25 ]; do
+        pids="$(pids_for_exact_binary "${target_path}")"
+        if [ -z "${pids}" ]; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+
+    echo "==> Sending SIGKILL to remaining process(es) executing ${target_path}..."
+    for pid in ${pids}; do
+        kill -KILL "${pid}" >/dev/null 2>&1 || true
+    done
+
+    i=0
+    while [ "${i}" -lt 15 ]; do
+        pids="$(pids_for_exact_binary "${target_path}")"
+        if [ -z "${pids}" ]; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+
+    echo "ERROR: failed confirming exit of process(es) running ${target_path} (remaining pids: ${pids})" >&2
+    exit 1
+}
+
+verify_existing_install_tree
+
+if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
+    echo "==> Booting out existing ${SERVICE_LABEL} prior to upgrade..."
+    launchctl bootout "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
+    wait_launchd_unloaded "${SERVICE_LABEL}"
+fi
+
+if launchctl print "system/${LEGACY_LABEL}" >/dev/null 2>&1; then
+    echo "==> Booting out legacy ${LEGACY_LABEL} prior to upgrade..."
+    launchctl bootout "system/${LEGACY_LABEL}" >/dev/null 2>&1 || true
+    launchctl disable "system/${LEGACY_LABEL}" >/dev/null 2>&1 || true
+    wait_launchd_unloaded "${LEGACY_LABEL}"
+fi
+
+terminate_and_confirm_binary_exit "${BIN_DIR}/claude-guard-service"
+terminate_and_confirm_binary_exit "${BIN_DIR}/mihomo"
+terminate_and_confirm_binary_exit "${LEGACY_HELPER_PATH}"
+
+if [ -e "${LEGACY_PLIST_PATH}" ]; then
+    rm -f "${LEGACY_PLIST_PATH}"
+fi
+rm -f "${SOCKET_PATH}" "${SOCKET_LOCK_PATH}"
+
+exit 0

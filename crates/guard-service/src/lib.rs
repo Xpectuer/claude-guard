@@ -61,7 +61,8 @@ pub use integrity::{
 };
 pub use ipc::{
     rpc_response_timeout_for_method, run_ipc_server, run_ipc_server_with_initial_session,
-    run_ipc_server_with_options, SessionRefreshSignal,
+    run_ipc_server_with_options, run_service_with_bounded_cleanup, SessionChangeKind,
+    SessionChangeNotice, SessionRefreshSignal,
 };
 #[cfg(unix)]
 pub use ipc::{
@@ -85,7 +86,8 @@ pub use peer_auth::{
     verify_client_handshake_proof, verify_handshake_token, verify_peer_identity,
     verify_peer_session_still_active, verify_server_handshake_proof,
     verify_unix_peer_uid_for_context, verify_windows_peer_sid_and_session_for_context,
-    write_handshake_token_file, PeerIdentity, RpcSessionContext, SessionEpochState,
+    write_handshake_token_file, PeerIdentity, RevokedSessionBarrier, RpcSessionContext,
+    SessionEpochState, WindowsSessionCoordinator, WindowsSessionUpdate,
     WINDOWS_PIPE_CLIENT_ACCESS_MASK, WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX,
     WINDOWS_PIPE_CLIENT_OPEN_FLAGS,
 };
@@ -98,3 +100,4 @@ pub use service::{
     build_system_proxy_diagnostic_check, build_system_proxy_diagnostic_check_with_state,
     GuardService, MAX_PERSONAL_YAML_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };
+pub use trust_root_validation::validate_release_trust_root_bytes;

@@ -126,17 +126,21 @@ impl SessionEpochState {
             let is_system = current_sid
                 .as_deref()
                 .is_some_and(platform_user::is_local_system_sid);
-            let active_windows_sid = if is_system {
-                platform_user::resolve_interactive_console_user_sid()
-            } else {
-                current_sid
-            };
-            let active_windows_session_id = platform_user::resolve_active_console_session_id();
-            let active_windows_auth_id = if is_system {
-                platform_user::resolve_interactive_console_auth_id()
-            } else {
-                None
-            };
+            let (active_windows_sid, active_windows_session_id, active_windows_auth_id) =
+                if is_system {
+                    match platform_user::resolve_interactive_console_session_snapshot() {
+                        Some((sess_id, sid, auth_id)) => {
+                            (Some(sid), Some(sess_id), Some(auth_id))
+                        }
+                        None => (None, None, None),
+                    }
+                } else {
+                    (
+                        current_sid,
+                        platform_user::resolve_active_console_session_id(),
+                        None,
+                    )
+                };
             Self {
                 epoch,
                 active_unix_uid: None,
@@ -224,6 +228,7 @@ pub fn verify_peer_session_still_active(
     #[cfg(windows)]
     {
         let current_sid = platform_user::resolve_current_process_user_sid();
+        let console_snapshot = platform_user::resolve_interactive_console_session_snapshot();
         verify_windows_peer_sid_and_session_for_context(
             peer.pid,
             &peer.user_sid,
@@ -231,9 +236,9 @@ pub fn verify_peer_session_still_active(
             peer.login_auth_id,
             config.allowed_sids.as_deref(),
             current_sid.as_deref(),
-            platform_user::resolve_interactive_console_user_sid,
-            platform_user::resolve_active_console_session_id,
-            platform_user::resolve_interactive_console_auth_id,
+            || console_snapshot.as_ref().map(|(_, sid, _)| sid.clone()),
+            || console_snapshot.as_ref().map(|(sess, _, _)| *sess),
+            || console_snapshot.as_ref().map(|(_, _, auth)| *auth),
         )?;
     }
 
@@ -410,7 +415,11 @@ where
     }
 }
 
-/// Build a tightened Windows Named Pipe protected DACL SDDL string (R-01, N-03).
+/// Build a tightened Windows Named Pipe protected DACL SDDL string (R-01, N-03, P1-01).
+///
+/// When running as `LocalSystem` with no active interactive console user (`console_sid == None`),
+/// strictly grants ONLY `SY` (`SYSTEM`) and `BA` (`BUILTIN\Administrators`) — NEVER falls back
+/// to `IU` (`INTERACTIVE`) or `AU`.
 pub fn build_windows_pipe_sddl(console_sid: Option<&str>, current_sid: Option<&str>) -> String {
     let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     if let Some(sid) = console_sid.and_then(sanitize_windows_sid) {
@@ -428,8 +437,260 @@ pub fn build_windows_pipe_sddl(console_sid: Option<&str>, current_sid: Option<&s
         ));
         return sddl;
     }
-    sddl.push_str(&format!("(A;;{WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX};;;IU)"));
     sddl
+}
+
+/// Revoked Windows logon session barrier (P1-01): keeps a disconnected/logged-off `(session_id,
+/// auth_id, sid)` tuple blocked across delayed WTS API reads until a distinct active logon is seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedSessionBarrier {
+    pub session_id: Option<u32>,
+    pub auth_id: Option<u64>,
+    pub sid: Option<String>,
+}
+
+impl RevokedSessionBarrier {
+    /// Returns `true` if `snap` still represents this revoked session.
+    pub fn matches_snapshot(&self, snap: &SessionEpochState) -> bool {
+        if snap.active_windows_session_id.is_none()
+            && snap.active_windows_auth_id.is_none()
+            && snap.active_windows_sid.is_none()
+        {
+            return false;
+        }
+        let session_matches = match (self.session_id, snap.active_windows_session_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let auth_matches = match (self.auth_id, snap.active_windows_auth_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        let sid_matches = match (&self.sid, &snap.active_windows_sid) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        session_matches && auth_matches && sid_matches
+    }
+
+    /// Returns `true` if `peer` belongs to this revoked session.
+    pub fn matches_peer(&self, peer: &PeerIdentity) -> bool {
+        let session_matches = match (self.session_id, peer.login_session_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let auth_matches = match (self.auth_id, peer.login_auth_id) {
+            (Some(a), Some(b)) => a == b,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        #[cfg(windows)]
+        let sid_matches = self
+            .sid
+            .as_deref()
+            .is_none_or(|s| s.eq_ignore_ascii_case(&peer.user_sid));
+        #[cfg(not(windows))]
+        let sid_matches = true;
+
+        session_matches && auth_matches && sid_matches
+    }
+}
+
+/// Outcome of evaluating a live Windows session snapshot through `WindowsSessionCoordinator`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsSessionUpdate {
+    pub effective: SessionEpochState,
+    pub session_changed: bool,
+    pub isolated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WindowsSessionCoordinatorInner {
+    effective: SessionEpochState,
+    revoked_barrier: Option<RevokedSessionBarrier>,
+    isolated: bool,
+}
+
+/// Cross-platform stateful coordinator enforcing P1-01 session revocation barriers:
+/// - Teardown events (`WTS_CONSOLE_DISCONNECT` / `WTS_SESSION_LOGOFF`) matching the active
+///   session immediately quarantine it into `revoked_barrier`, clear `effective`, and set `isolated`.
+/// - Teardown events for unrelated `wts_session_id`s do NOT disrupt the active session.
+/// - Delayed WTS polls returning the same revoked `(session_id, auth_id, sid)` stay quarantined
+///   with `effective` cleared (`ServiceOnly` token & `SYSTEM`-only pipe DACL) until a genuinely
+///   new active logon (distinct `session_id` or `auth_id`) is observed.
+#[derive(Debug, Clone)]
+pub struct WindowsSessionCoordinator {
+    inner: std::sync::Arc<std::sync::Mutex<WindowsSessionCoordinatorInner>>,
+}
+
+impl WindowsSessionCoordinator {
+    pub fn new(initial: SessionEpochState) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(WindowsSessionCoordinatorInner {
+                effective: initial,
+                revoked_barrier: None,
+                isolated: false,
+            })),
+        }
+    }
+
+    pub fn is_isolated(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("WindowsSessionCoordinator mutex poisoned")
+            .isolated
+    }
+
+    pub fn revoked_barrier(&self) -> Option<RevokedSessionBarrier> {
+        self.inner
+            .lock()
+            .expect("WindowsSessionCoordinator mutex poisoned")
+            .revoked_barrier
+            .clone()
+    }
+
+    pub fn current_effective(&self) -> SessionEpochState {
+        self.inner
+            .lock()
+            .expect("WindowsSessionCoordinator mutex poisoned")
+            .effective
+            .clone()
+    }
+
+    /// Process an immediate `WTS_CONSOLE_DISCONNECT` / `WTS_SESSION_LOGOFF` notification.
+    ///
+    /// Returns `Some(cleared_epoch)` when the active session was quarantined and must immediately
+    /// revoke connections + suspend handshakes + lock pipe DACL to `SYSTEM`-only.
+    /// Returns `None` when `wts_session_id` targets an unrelated inactive session.
+    pub fn on_scm_teardown(&self, wts_session_id: Option<u32>) -> Option<SessionEpochState> {
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("WindowsSessionCoordinator mutex poisoned");
+
+        let active_sess = guard.effective.active_windows_session_id;
+        match (wts_session_id, active_sess) {
+            (Some(ev), Some(act)) if ev != act => {
+                // Unrelated session disconnect/logoff MUST NOT disrupt active session.
+                return None;
+            }
+            (Some(_), None) if !guard.isolated => {
+                // No active interactive session was tracked; nothing active to disrupt.
+                return None;
+            }
+            (Some(ev), None)
+                if guard.isolated
+                    && guard
+                        .revoked_barrier
+                        .as_ref()
+                        .and_then(|b| b.session_id)
+                        == Some(ev) =>
+            {
+                // Already quarantined for this exact session ID.
+                return None;
+            }
+            _ => {}
+        }
+
+        if guard.effective.active_windows_session_id.is_some()
+            || guard.effective.active_windows_auth_id.is_some()
+            || guard.effective.active_windows_sid.is_some()
+        {
+            guard.revoked_barrier = Some(RevokedSessionBarrier {
+                session_id: guard.effective.active_windows_session_id,
+                auth_id: guard.effective.active_windows_auth_id,
+                sid: guard.effective.active_windows_sid.clone(),
+            });
+        } else if let Some(ev_sess) = wts_session_id {
+            if guard.revoked_barrier.is_none() {
+                guard.revoked_barrier = Some(RevokedSessionBarrier {
+                    session_id: Some(ev_sess),
+                    auth_id: None,
+                    sid: None,
+                });
+            }
+        }
+
+        guard.isolated = true;
+        guard.effective = SessionEpochState {
+            epoch: guard.effective.epoch.saturating_add(1),
+            active_unix_uid: None,
+            active_unix_console_stamp: None,
+            active_windows_sid: None,
+            active_windows_session_id: None,
+            active_windows_auth_id: None,
+        };
+        Some(guard.effective.clone())
+    }
+
+    /// Reconcile a newly queried live WTS snapshot against `revoked_barrier` and current state.
+    pub fn evaluate_live_snapshot(
+        &self,
+        mut live: SessionEpochState,
+        force_refresh: bool,
+    ) -> WindowsSessionUpdate {
+        let mut guard = self
+            .inner
+            .lock()
+            .expect("WindowsSessionCoordinator mutex poisoned");
+
+        if let Some(ref barrier) = guard.revoked_barrier {
+            if barrier.matches_snapshot(&live) {
+                // WTS API lagged and still reports the revoked session: stay quarantined!
+                guard.isolated = true;
+                return WindowsSessionUpdate {
+                    effective: guard.effective.clone(),
+                    session_changed: false,
+                    isolated: true,
+                };
+            }
+
+            // If live snapshot shows an actual new active interactive session (different session_id
+            // or different auth_id), lift quarantine and admit the new session cleanly!
+            if live.active_windows_sid.is_some()
+                || live.active_windows_session_id.is_some()
+                || live.active_windows_auth_id.is_some()
+            {
+                guard.revoked_barrier = None;
+                guard.isolated = false;
+                live.epoch = guard.effective.epoch.saturating_add(1);
+                guard.effective = live.clone();
+                return WindowsSessionUpdate {
+                    effective: live,
+                    session_changed: true,
+                    isolated: false,
+                };
+            }
+
+            // Live snapshot is now empty (None, None, None): keep barrier until an actual new
+            // logon is observed (so delayed stale reads can't reappear), while staying ServiceOnly.
+            return WindowsSessionUpdate {
+                effective: guard.effective.clone(),
+                session_changed: false,
+                isolated: guard.isolated,
+            };
+        }
+
+        let changed = !guard.effective.same_session(&live);
+        if changed || force_refresh {
+            live.epoch = guard.effective.epoch.saturating_add(1);
+            guard.effective = live.clone();
+            guard.isolated = false;
+            WindowsSessionUpdate {
+                effective: live,
+                session_changed: true,
+                isolated: false,
+            }
+        } else {
+            WindowsSessionUpdate {
+                effective: guard.effective.clone(),
+                session_changed: false,
+                isolated: guard.isolated,
+            }
+        }
+    }
 }
 
 fn sanitize_windows_sid(raw: &str) -> Option<&str> {
@@ -1147,18 +1408,96 @@ mod tests {
             SECURITY_IDENTIFICATION
         );
 
-        // Verify client ACEs use exact client-only mask 0x0012019b (NO FILE_CREATE_PIPE_INSTANCE).
+        // Verify client ACEs use exact client-only mask 0x0012019b (NO FILE_CREATE_PIPE_INSTANCE),
+        // and P1-01: LocalSystem with no active console user strictly grants ONLY SY + BA (NEVER IU/AU!).
         assert_eq!(WINDOWS_PIPE_CLIENT_ACCESS_MASK & 0x0000_0004, 0);
         for sddl in [
             build_windows_pipe_sddl(Some(alice_sid), Some("S-1-5-18")),
-            build_windows_pipe_sddl(None, Some("S-1-5-18")),
             build_windows_pipe_sddl(None, Some(alice_sid)),
         ] {
             assert!(sddl.contains(WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX));
             assert!(!sddl.contains("GRGW"));
             assert!(!sddl.contains(";GW;"));
             assert!(!sddl.contains(";;;AU"));
+            assert!(!sddl.contains(";;;IU"));
         }
+        let system_only_sddl = build_windows_pipe_sddl(None, Some("S-1-5-18"));
+        assert_eq!(system_only_sddl, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        assert!(!system_only_sddl.contains(";;;IU"));
+        assert!(!system_only_sddl.contains(";;;AU"));
+        assert!(!system_only_sddl.contains(WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX));
+    }
+
+    #[test]
+    fn p1_01_windows_session_coordinator_quarantines_stale_wts_reads_and_ignores_unrelated_teardown() {
+        let alice = SessionEpochState {
+            epoch: 0,
+            active_unix_uid: None,
+            active_unix_console_stamp: None,
+            active_windows_sid: Some("S-1-5-21-1000-1001".into()),
+            active_windows_session_id: Some(1),
+            active_windows_auth_id: Some(111),
+        };
+        let coord = WindowsSessionCoordinator::new(alice.clone());
+
+        // 1. Teardown on unrelated session 2 MUST NOT disrupt active session 1!
+        assert!(coord.on_scm_teardown(Some(2)).is_none());
+        assert!(!coord.is_isolated());
+        assert_eq!(coord.current_effective().active_windows_session_id, Some(1));
+
+        // 2. Teardown on active session 1 immediately clears effective session, sets isolated, and advances epoch.
+        let cleared = coord.on_scm_teardown(Some(1)).expect("active session 1 teardown must fire");
+        assert!(coord.is_isolated());
+        assert_eq!(cleared.epoch, 1);
+        assert_eq!(cleared.active_windows_sid, None);
+        assert_eq!(
+            build_windows_pipe_sddl_for_session(&cleared, Some("S-1-5-18")),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+        );
+
+        // 3. Delayed WTS queries returning the exact same stale Alice snapshot TWICE stay blocked!
+        for _ in 0..2 {
+            let upd = coord.evaluate_live_snapshot(alice.clone(), false);
+            assert!(upd.isolated);
+            assert!(!upd.session_changed);
+            assert_eq!(upd.effective.active_windows_sid, None);
+            assert_eq!(
+                build_windows_pipe_sddl_for_session(&upd.effective, Some("S-1-5-18")),
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+            );
+        }
+        let barrier = coord.revoked_barrier().expect("barrier must remain active");
+        assert!(barrier.matches_snapshot(&alice));
+
+        // 4. Even a transient empty WTS read followed by stale Alice (1, 111) still stays barred!
+        let empty_wts = SessionEpochState {
+            epoch: 0,
+            active_unix_uid: None,
+            active_unix_console_stamp: None,
+            active_windows_sid: None,
+            active_windows_session_id: None,
+            active_windows_auth_id: None,
+        };
+        let empty_upd = coord.evaluate_live_snapshot(empty_wts, false);
+        assert!(empty_upd.isolated);
+        let stale_retry = coord.evaluate_live_snapshot(alice.clone(), false);
+        assert!(stale_retry.isolated);
+
+        // 5. Real new login (same user with new AuthenticationId=222, OR new session 2) lifts barrier!
+        let alice_relogon = SessionEpochState {
+            epoch: 0,
+            active_unix_uid: None,
+            active_unix_console_stamp: None,
+            active_windows_sid: Some("S-1-5-21-1000-1001".into()),
+            active_windows_session_id: Some(1),
+            active_windows_auth_id: Some(222),
+        };
+        let admitted = coord.evaluate_live_snapshot(alice_relogon, false);
+        assert!(!admitted.isolated);
+        assert!(admitted.session_changed);
+        assert_eq!(admitted.effective.epoch, 2);
+        assert_eq!(admitted.effective.active_windows_auth_id, Some(222));
+        assert!(coord.revoked_barrier().is_none());
     }
 
     #[test]

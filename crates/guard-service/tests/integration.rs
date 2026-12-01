@@ -7107,3 +7107,115 @@ async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
     bridge.report_stopped(NO_ERROR, 0);
     assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
 }
+
+/// P1-03 regression: If the spawned IPC server task panics while a managed `mihomo` child is
+/// running, `run_service_with_bounded_cleanup()` MUST still execute `force_shutdown_stop()`,
+/// terminate & clean up the `mihomo` child/state, and map the IPC panic to
+/// `SERVICE_EXIT_CODE_IPC_FAILED` (never `INIT_FAILED` or a lingering orphan child).
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_03_ipc_task_panic_still_runs_bounded_force_shutdown_stop_and_cleans_mihomo() {
+    use guard_service::windows_scm::{
+        compute_stopped_exit_codes, ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_IPC_FAILED,
+    };
+    use guard_service::{mihomo_state_file_path, run_service_with_bounded_cleanup};
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let data_dir = cfg.data_dir.clone();
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    let before = svc.service_status().await;
+    assert!(before.process_alive);
+    let _child_pid = before.mihomo_pid.expect("mock mihomo PID should be active");
+    assert!(mihomo_state_file_path(&data_dir).exists());
+
+    let (server_res, stop_res) = run_service_with_bounded_cleanup(
+        Arc::clone(&svc),
+        async move {
+            panic!("injected IPC server panic for P1-03 cleanup regression");
+            #[allow(unreachable_code)]
+            Ok(())
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let server_err = server_res.as_ref().expect_err("IPC panic must surface as Err");
+    assert!(
+        server_err.to_string().contains("panicked"),
+        "unexpected IPC error: {server_err}"
+    );
+    assert!(
+        stop_res.is_ok(),
+        "force_shutdown_stop must succeed after IPC panic: {stop_res:?}"
+    );
+    assert_eq!(
+        compute_stopped_exit_codes(true, server_res.is_ok(), stop_res.is_ok()),
+        (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_IPC_FAILED)
+    );
+
+    let after = svc.service_status().await;
+    assert_eq!(after.state, ServiceState::Stopped);
+    assert!(!after.process_alive);
+    assert_eq!(after.mihomo_pid, None);
+    assert!(
+        !mihomo_state_file_path(&data_dir).exists(),
+        "mihomo.state.json must be removed after bounded cleanup"
+    );
+}
+
+/// P1-05 regression: `claude-guard-service --print-build-info` runs standalone without daemon
+/// asset flags and prints valid machine-readable build & trust-root JSON.
+#[test]
+fn p1_05_cli_binary_print_build_info_emits_valid_json() {
+    let bin = env!("CARGO_BIN_EXE_claude-guard-service");
+    let out = std::process::Command::new(bin)
+        .arg("--print-build-info")
+        .output()
+        .expect("spawn claude-guard-service --print-build-info");
+    assert!(
+        out.status.success(),
+        "--print-build-info exited with {}: stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(
+        parsed["release_trust_root"].as_bool(),
+        Some(cfg!(feature = "release-trust-root"))
+    );
+    assert_eq!(
+        parsed["pubkey_sha256"].as_str().map(|s| s.len()),
+        Some(64)
+    );
+    assert!(!parsed["builtin_pubkey_b64"].as_str().unwrap().is_empty());
+}

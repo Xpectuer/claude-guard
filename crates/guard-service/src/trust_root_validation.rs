@@ -18,18 +18,92 @@ pub const ED25519_CANONICAL_BASEPOINT_BYTES: [u8; 32] = [
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
 ];
 
-/// Decode and validate a base64-encoded 32-byte Ed25519 verifying key strictly fail-closed.
+/// Canonical Ed25519 negative basepoint `-B` (compressed y = 4/5 mod p with flipped x-sign bit).
 ///
-/// Rejects:
-/// - empty or whitespace-only values;
-/// - invalid base64 or decoded lengths != 32 bytes;
-/// - invalid Edwards curve encodings;
-/// - small-order weak/torsion points (`VerifyingKey::is_weak`);
-/// - the canonical Ed25519 basepoint `B`;
-/// - `DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64` (both exact text and decoded bytes) when `reject_placeholder` is true.
+/// Because `-B = (-1) * B` also has trivial known discrete logarithm, it MUST NEVER be accepted
+/// as an administrator verifying key (P1-04).
+pub const ED25519_NEGATIVE_BASEPOINT_BYTES: [u8; 32] = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xe6,
+];
+
+/// Check that the 255-bit little-endian y-coordinate in `bytes` is strictly less than
+/// `p = 2^255 - 19` (`0x7fff...ffed`).
+pub fn is_canonical_field_y(bytes: &[u8; 32]) -> bool {
+    let top_y = bytes[31] & 0x7f;
+    if top_y < 0x7f {
+        return true;
+    }
+    for &b in &bytes[1..31] {
+        if b < 0xff {
+            return true;
+        }
+    }
+    bytes[0] < 0xed
+}
+
+/// Strictly validate raw 32-byte Ed25519 verifying key bytes for `release-trust-root` builds (P1-04):
+/// - `y < p = 2^255 - 19` and re-compressed Edwards point matches `bytes` byte-for-byte (canonical encoding);
+/// - `is_torsion_free()` is true (strictly in prime-order subgroup; rejects identity, small-order, and mixed-torsion points);
+/// - `!vk.is_weak()`;
+/// - not canonical `+B` or `-B`;
+/// - not `DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64`.
+pub fn validate_release_trust_root_bytes(bytes: &[u8; 32]) -> Result<VerifyingKey, String> {
+    if !is_canonical_field_y(bytes) {
+        return Err(
+            "Ed25519 verifying key has non-canonical field encoding (y >= 2^255 - 19)".to_string(),
+        );
+    }
+
+    let vk = VerifyingKey::from_bytes(bytes)
+        .map_err(|e| format!("Ed25519 verifying key is not a valid curve point: {e}"))?;
+
+    let edwards = vk.to_edwards();
+    if edwards.compress().to_bytes() != *bytes {
+        return Err(
+            "Ed25519 verifying key has non-canonical compressed Edwards encoding".to_string(),
+        );
+    }
+
+    if vk.is_weak() || !edwards.is_torsion_free() {
+        return Err(
+            "Ed25519 verifying key is not torsion-free in the prime-order subgroup (rejects weak/small-order/mixed-torsion points)"
+                .to_string(),
+        );
+    }
+
+    let neg_compressed = (-edwards).compress().to_bytes();
+    if *bytes == ED25519_CANONICAL_BASEPOINT_BYTES
+        || *bytes == ED25519_NEGATIVE_BASEPOINT_BYTES
+        || neg_compressed == ED25519_CANONICAL_BASEPOINT_BYTES
+    {
+        return Err(
+            "Ed25519 verifying key is the forbidden positive or negative basepoint (+/-B)".to_string(),
+        );
+    }
+
+    let placeholder_bytes = BASE64
+        .decode(DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64)
+        .expect("placeholder constant must be valid base64");
+    if bytes.as_slice() == placeholder_bytes.as_slice() {
+        return Err(
+            "DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64 is strictly forbidden in `release-trust-root` builds"
+                .to_string(),
+        );
+    }
+
+    Ok(vk)
+}
+
+/// Decode and validate a base64-encoded 32-byte Ed25519 verifying key fail-closed.
+///
+/// When `strict_release_mode` is `true`, delegates to `validate_release_trust_root_bytes`
+/// (canonical encoding, prime-order `is_torsion_free()`, rejects identity, `+/-B`, and placeholder).
+/// When `false` (dev/test builds), preserves compatibility with `DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64`
+/// while still rejecting malformed encodings, weak points, and `+/-B`.
 pub fn validate_ed25519_verifying_key_b64(
     raw: &str,
-    reject_placeholder: bool,
+    strict_release_mode: bool,
 ) -> Result<(VerifyingKey, String), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -46,27 +120,27 @@ pub fn validate_ed25519_verifying_key_b64(
         )
     })?;
 
-    let vk = VerifyingKey::from_bytes(&bytes)
-        .map_err(|e| format!("Ed25519 verifying key is not a valid curve point: {e}"))?;
-
-    if vk.is_weak() || bytes == ED25519_CANONICAL_BASEPOINT_BYTES {
-        return Err(
-            "Ed25519 verifying key is a forbidden small-order weak point or canonical basepoint"
-                .to_string(),
-        );
-    }
-
-    if reject_placeholder {
-        let placeholder_bytes = BASE64
-            .decode(DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64)
-            .expect("placeholder constant must be valid base64");
-        if trimmed == DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64 || bytes.as_slice() == placeholder_bytes
-        {
+    if strict_release_mode {
+        if trimmed == DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64 {
             return Err(
                 "DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64 is strictly forbidden in `release-trust-root` builds"
                     .to_string(),
             );
         }
+        let vk = validate_release_trust_root_bytes(&bytes)?;
+        return Ok((vk, BASE64.encode(bytes)));
+    }
+
+    let vk = VerifyingKey::from_bytes(&bytes)
+        .map_err(|e| format!("Ed25519 verifying key is not a valid curve point: {e}"))?;
+    if vk.is_weak()
+        || bytes == ED25519_CANONICAL_BASEPOINT_BYTES
+        || bytes == ED25519_NEGATIVE_BASEPOINT_BYTES
+    {
+        return Err(
+            "Ed25519 verifying key is a forbidden weak point or canonical basepoint (+/-B)"
+                .to_string(),
+        );
     }
 
     Ok((vk, BASE64.encode(bytes)))
@@ -97,29 +171,63 @@ mod tests {
     }
 
     #[test]
-    fn release_trust_root_rejects_missing_empty_malformed_weak_and_basepoint() {
+    fn release_trust_root_rejects_negative_basepoint_mixed_torsion_non_canonical_and_weak() {
         assert!(validate_release_trust_root_env(None).is_err());
         assert!(validate_release_trust_root_env(Some("")).is_err());
         assert!(validate_release_trust_root_env(Some("   ")).is_err());
         assert!(validate_release_trust_root_env(Some("not-base64!!!")).is_err());
         assert!(validate_release_trust_root_env(Some(&BASE64.encode([0x42u8; 16]))).is_err());
+
+        // Positive and negative basepoints (+/-B) MUST be rejected.
         assert!(
             validate_release_trust_root_env(Some(&BASE64.encode(ED25519_CANONICAL_BASEPOINT_BYTES)))
                 .is_err()
         );
+        assert!(
+            validate_release_trust_root_env(Some(&BASE64.encode(ED25519_NEGATIVE_BASEPOINT_BYTES)))
+                .is_err()
+        );
 
-        // Identity point (order 1) and order-4 point [0; 32] are weak.
+        // Identity point (order 1) and order-4 point [0; 32] are weak/non-torsion-free.
         let mut identity = [0u8; 32];
         identity[0] = 1;
         assert!(validate_release_trust_root_env(Some(&BASE64.encode(identity))).is_err());
         assert!(validate_release_trust_root_env(Some(&BASE64.encode([0u8; 32]))).is_err());
 
-        // Distinct valid curve point (from ed25519_dalek::SigningKey) succeeds.
+        // Mixed-torsion point: P (prime-order) + T (order-4 torsion [0;32]) -> NOT weak, yet NOT torsion-free!
         let sk = ed25519_dalek::SigningKey::from_bytes(&[0x37u8; 32]);
+        let prime_point = sk.verifying_key().to_edwards();
+        let order4_torsion = VerifyingKey::from_bytes(&[0u8; 32]).unwrap().to_edwards();
+        let mixed_point = prime_point + order4_torsion;
+        assert!(!mixed_point.is_small_order());
+        assert!(!mixed_point.is_torsion_free());
+        let mixed_b64 = BASE64.encode(mixed_point.compress().to_bytes());
+        let mixed_err = validate_release_trust_root_env(Some(&mixed_b64))
+            .expect_err("mixed-torsion point MUST be rejected in release-trust-root");
+        assert!(mixed_err.contains("torsion-free"));
+
+        // Non-canonical encoding (y = p + r >= 2^255 - 19 that still decompresses via curve25519-dalek).
+        let mut found_noncanon = None;
+        for r in 0u8..19u8 {
+            let mut candidate = [0xffu8; 32];
+            candidate[0] = 0xedu8.wrapping_add(r);
+            candidate[31] = 0x7f;
+            if VerifyingKey::from_bytes(&candidate).is_ok() {
+                found_noncanon = Some(candidate);
+                break;
+            }
+        }
+        let noncanon_bytes = found_noncanon.expect("must find non-canonical y >= p encoding");
+        assert!(!is_canonical_field_y(&noncanon_bytes));
+        let noncanon_err = validate_release_trust_root_env(Some(&BASE64.encode(noncanon_bytes)))
+            .expect_err("non-canonical y >= p encoding MUST be rejected in release-trust-root");
+        assert!(noncanon_err.contains("non-canonical"));
+
+        // Distinct valid prime-order curve point (from ed25519_dalek::SigningKey) succeeds.
         let valid_b64 = BASE64.encode(sk.verifying_key().to_bytes());
         let padded = format!("  {valid_b64}\n");
         let canonical = validate_release_trust_root_env(Some(&padded))
-            .expect("valid non-placeholder Ed25519 key must pass release gate");
+            .expect("valid non-placeholder prime-order Ed25519 key must pass release gate");
         assert_eq!(canonical, valid_b64);
     }
 }

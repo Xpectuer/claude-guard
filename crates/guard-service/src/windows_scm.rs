@@ -1,10 +1,10 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::watch;
 
-use crate::ipc::SessionRefreshSignal;
+use crate::ipc::{SessionChangeKind, SessionChangeNotice, SessionRefreshSignal};
 use crate::service::GuardService;
 
 /// Registered Windows SCM service name (SPEC Section 8.2).
@@ -365,17 +365,40 @@ pub fn compute_stopped_exit_codes(init_ok: bool, ipc_ok: bool, stop_ok: bool) ->
     (NO_ERROR, 0)
 }
 
-type StatusSink = Box<dyn Fn(ScmStatusReport) + Send + Sync>;
+pub type StatusSink = Box<dyn Fn(ScmStatusReport) + Send + Sync>;
+pub type FallibleStatusSink = Box<dyn Fn(ScmStatusReport) -> Result<(), u32> + Send + Sync>;
+
+struct ScmStatusPublisher {
+    machine: ScmStateMachine,
+    stopped_published: bool,
+    first_publish_error: Option<u32>,
+    sink: FallibleStatusSink,
+}
+
+impl ScmStatusPublisher {
+    fn emit_locked(&mut self, status: ScmStatusReport) -> Result<(), u32> {
+        if let Err(err_code) = (self.sink)(status) {
+            if self.first_publish_error.is_none() {
+                self.first_publish_error = Some(err_code);
+            }
+            return Err(err_code);
+        }
+        Ok(())
+    }
+}
 
 /// Cross-platform coordination bridge shared between Windows SCM callbacks (`ServiceMain` /
 /// `HandlerEx`), the Tokio IPC server (`SessionRefreshSignal` + `shutdown_tx`), and `GuardService`.
+///
+/// All state transitions and `SetServiceStatus` emissions happen under a single serialized
+/// `Mutex<ScmStatusPublisher>` so out-of-order states (e.g. `RUNNING` after `STOP_PENDING` or
+/// any status after `STOPPED`) are structurally impossible (P1-02).
 pub struct ScmRuntimeBridge {
-    state_machine: Mutex<ScmStateMachine>,
-    service: Mutex<Option<Arc<GuardService>>>,
+    publisher: Mutex<ScmStatusPublisher>,
+    service: OnceLock<Arc<GuardService>>,
     shutdown_tx: watch::Sender<bool>,
     stop_requested: AtomicBool,
     session_refresh: SessionRefreshSignal,
-    status_sink: StatusSink,
 }
 
 impl ScmRuntimeBridge {
@@ -384,13 +407,32 @@ impl ScmRuntimeBridge {
         session_refresh: SessionRefreshSignal,
         status_sink: StatusSink,
     ) -> Self {
+        Self::with_fallible_sink(
+            shutdown_tx,
+            session_refresh,
+            Box::new(move |status| {
+                status_sink(status);
+                Ok(())
+            }),
+        )
+    }
+
+    pub fn with_fallible_sink(
+        shutdown_tx: watch::Sender<bool>,
+        session_refresh: SessionRefreshSignal,
+        status_sink: FallibleStatusSink,
+    ) -> Self {
         Self {
-            state_machine: Mutex::new(ScmStateMachine::new()),
-            service: Mutex::new(None),
+            publisher: Mutex::new(ScmStatusPublisher {
+                machine: ScmStateMachine::new(),
+                stopped_published: false,
+                first_publish_error: None,
+                sink: status_sink,
+            }),
+            service: OnceLock::new(),
             shutdown_tx,
             stop_requested: AtomicBool::new(false),
             session_refresh,
-            status_sink,
         }
     }
 
@@ -403,130 +445,154 @@ impl ScmRuntimeBridge {
     }
 
     pub fn current_state(&self) -> ScmLifecycleState {
-        self.state_machine
+        self.publisher
             .lock()
-            .expect("SCM state machine mutex poisoned")
+            .expect("SCM publisher mutex poisoned")
+            .machine
             .state()
     }
 
     pub fn current_status(&self) -> ScmStatusReport {
-        self.state_machine
+        self.publisher
             .lock()
-            .expect("SCM state machine mutex poisoned")
+            .expect("SCM publisher mutex poisoned")
+            .machine
             .current_status()
     }
 
+    pub fn first_publish_error(&self) -> Option<u32> {
+        self.publisher
+            .lock()
+            .expect("SCM publisher mutex poisoned")
+            .first_publish_error
+    }
+
     /// Attach the initialized `GuardService`; if SCM already delivered STOP/SHUTDOWN during
-    /// startup, latch `service.begin_shutdown()` immediately.
+    /// startup, latch `service.begin_shutdown()` immediately. Lock-free for `HandlerEx` reads.
     pub fn attach_service(&self, service: Arc<GuardService>) {
+        let _ = self.service.set(service);
         if self.is_stop_requested() {
-            service.begin_shutdown();
+            if let Some(svc) = self.service.get() {
+                svc.begin_shutdown();
+            }
         }
-        let mut guard = self.service.lock().expect("SCM service mutex poisoned");
-        *guard = Some(service);
     }
 
     pub fn report_start_pending(&self, wait_hint_ms: u32) -> Result<(), ScmTransitionError> {
-        let status = {
-            let mut sm = self
-                .state_machine
-                .lock()
-                .expect("SCM state machine mutex poisoned");
-            sm.enter_start_pending(wait_hint_ms)?
-        };
-        (self.status_sink)(status);
+        let mut pub_guard = self
+            .publisher
+            .lock()
+            .expect("SCM publisher mutex poisoned");
+        if pub_guard.stopped_published {
+            return Err(ScmTransitionError {
+                from: pub_guard.machine.state(),
+                attempted: ScmLifecycleState::StartPending,
+            });
+        }
+        let status = pub_guard.machine.enter_start_pending(wait_hint_ms)?;
+        let _ = pub_guard.emit_locked(status);
         Ok(())
     }
 
     pub fn report_running(&self) -> Result<(), ScmTransitionError> {
-        let status = {
-            let mut sm = self
-                .state_machine
-                .lock()
-                .expect("SCM state machine mutex poisoned");
-            if sm.state() == ScmLifecycleState::StopPending
-                || sm.state() == ScmLifecycleState::Stopped
-            {
-                return Err(ScmTransitionError {
-                    from: sm.state(),
-                    attempted: ScmLifecycleState::Running,
-                });
-            }
-            sm.enter_running()?
-        };
-        (self.status_sink)(status);
+        let mut pub_guard = self
+            .publisher
+            .lock()
+            .expect("SCM publisher mutex poisoned");
+        if pub_guard.stopped_published || self.is_stop_requested() {
+            return Err(ScmTransitionError {
+                from: pub_guard.machine.state(),
+                attempted: ScmLifecycleState::Running,
+            });
+        }
+        if pub_guard.machine.state() == ScmLifecycleState::StopPending
+            || pub_guard.machine.state() == ScmLifecycleState::Stopped
+        {
+            return Err(ScmTransitionError {
+                from: pub_guard.machine.state(),
+                attempted: ScmLifecycleState::Running,
+            });
+        }
+        let status = pub_guard.machine.enter_running()?;
+        let _ = pub_guard.emit_locked(status);
         Ok(())
     }
 
     pub fn report_stop_pending(&self, wait_hint_ms: u32) -> Result<(), ScmTransitionError> {
-        let status = {
-            let mut sm = self
-                .state_machine
-                .lock()
-                .expect("SCM state machine mutex poisoned");
-            sm.enter_stop_pending(wait_hint_ms)?
-        };
-        (self.status_sink)(status);
+        let mut pub_guard = self
+            .publisher
+            .lock()
+            .expect("SCM publisher mutex poisoned");
+        if pub_guard.stopped_published || pub_guard.machine.state() == ScmLifecycleState::Stopped {
+            return Err(ScmTransitionError {
+                from: pub_guard.machine.state(),
+                attempted: ScmLifecycleState::StopPending,
+            });
+        }
+        let status = pub_guard.machine.enter_stop_pending(wait_hint_ms)?;
+        let _ = pub_guard.emit_locked(status);
         Ok(())
     }
 
     pub fn report_stopped(&self, win32_exit_code: u32, service_specific_exit_code: u32) {
-        let status = {
-            let mut sm = self
-                .state_machine
-                .lock()
-                .expect("SCM state machine mutex poisoned");
-            if sm.state() == ScmLifecycleState::Stopped {
-                return;
-            }
-            sm.enter_stopped(win32_exit_code, service_specific_exit_code)
-        };
-        (self.status_sink)(status);
+        let mut pub_guard = self
+            .publisher
+            .lock()
+            .expect("SCM publisher mutex poisoned");
+        if pub_guard.stopped_published || pub_guard.machine.state() == ScmLifecycleState::Stopped {
+            return;
+        }
+        let status = pub_guard
+            .machine
+            .enter_stopped(win32_exit_code, service_specific_exit_code);
+        pub_guard.stopped_published = true;
+        let _ = pub_guard.emit_locked(status);
     }
 
     /// Handle an SCM control event (`SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`,
     /// `SERVICE_CONTROL_INTERROGATE`, `SERVICE_CONTROL_SESSIONCHANGE`), returning the Win32
     /// `HandlerEx` status code (`NO_ERROR` or `ERROR_CALL_NOT_IMPLEMENTED`).
     pub fn handle_control(&self, control: u32, event_type: u32) -> u32 {
+        self.handle_control_with_session(control, event_type, None)
+    }
+
+    /// Handle an SCM control event along with the parsed `WTSSESSION_NOTIFICATION.dwSessionId`.
+    ///
+    /// Strictly avoids logging or nested blocking locks so it is safe to run on the Win32
+    /// `HandlerEx` callback thread (P1-01, P1-02).
+    pub fn handle_control_with_session(
+        &self,
+        control: u32,
+        event_type: u32,
+        wts_session_id: Option<u32>,
+    ) -> u32 {
         let (action, return_code) = classify_scm_control(control, event_type);
         match action {
-            ScmControlAction::Stop { reason } => {
-                tracing::info!(control_reason = reason, "received Windows SCM stop control");
+            ScmControlAction::Stop { reason: _ } => {
                 self.stop_requested.store(true, Ordering::SeqCst);
-                let pending_status = {
-                    let mut sm = self
-                        .state_machine
-                        .lock()
-                        .expect("SCM state machine mutex poisoned");
-                    sm.enter_stop_pending(DEFAULT_SCM_WAIT_HINT_MS).ok()
-                };
-                if let Some(status) = pending_status {
-                    (self.status_sink)(status);
-                }
-                if let Some(svc) = self
-                    .service
-                    .lock()
-                    .expect("SCM service mutex poisoned")
-                    .as_ref()
-                {
+                let _ = self.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+                if let Some(svc) = self.service.get() {
                     svc.begin_shutdown();
                 }
                 let _ = self.shutdown_tx.send(true);
             }
             ScmControlAction::Interrogate => {
-                let status = self.current_status();
-                (self.status_sink)(status);
+                // Microsoft HandlerEx contract & P1-02: return NO_ERROR without calling
+                // `SetServiceStatus` (never replay cached state from HandlerEx).
             }
-            ScmControlAction::SessionRefresh {
-                event,
-                force_epoch_bump,
-            } => {
-                tracing::debug!(
-                    ?event,
-                    force_epoch_bump,
-                    "received Windows SCM session change event; waking IPC session monitor"
-                );
-                self.session_refresh.trigger(force_epoch_bump);
+            ScmControlAction::SessionRefresh { event, .. } => {
+                let kind = match event {
+                    WtsSessionEvent::ConsoleConnect | WtsSessionEvent::SessionLogon => {
+                        SessionChangeKind::ConnectOrLogon
+                    }
+                    WtsSessionEvent::ConsoleDisconnect | WtsSessionEvent::SessionLogoff => {
+                        SessionChangeKind::DisconnectOrLogoff
+                    }
+                };
+                self.session_refresh.notify_session_change(SessionChangeNotice {
+                    kind,
+                    wts_session_id,
+                });
             }
             ScmControlAction::IgnoreSessionEvent(_) | ScmControlAction::Unsupported(_) => {}
         }
@@ -545,10 +611,13 @@ mod win32_scm {
     use super::{
         ScmRuntimeBridge, ScmStatusReport, DEFAULT_SCM_WAIT_HINT_MS,
         ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
-        ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED, WINDOWS_SERVICE_NAME,
+        ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_CONTROL_SESSIONCHANGE,
+        SERVICE_EXIT_CODE_INIT_FAILED, WINDOWS_SERVICE_NAME,
     };
     use crate::error::ServiceError;
     use crate::ipc::SessionRefreshSignal;
+
+    const ERROR_INVALID_HANDLE: u32 = 6;
 
     type ServiceMainFn =
         unsafe extern "system" fn(dw_num_services_args: u32, lp_service_arg_vectors: *mut *mut u16);
@@ -563,6 +632,18 @@ mod win32_scm {
     struct ServiceTableEntryW {
         lp_service_name: *mut u16,
         lp_service_proc: Option<ServiceMainFn>,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WtsSessionNotification {
+        cb_size: u32,
+        dw_session_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -582,13 +663,16 @@ mod win32_scm {
     type LaunchCallback =
         Box<dyn FnOnce(Arc<ScmRuntimeBridge>, watch::Receiver<bool>) -> (u32, u32) + Send>;
 
+    type SharedResultCell = Arc<Mutex<Option<Result<(u32, u32), ServiceError>>>>;
+
     struct PendingLaunch {
         callback: LaunchCallback,
-        result_tx: Mutex<Option<(u32, u32)>>,
+        result_cell: SharedResultCell,
     }
 
     static PENDING_LAUNCH: OnceLock<Mutex<Option<PendingLaunch>>> = OnceLock::new();
     static ACTIVE_BRIDGE: OnceLock<Mutex<Option<Arc<ScmRuntimeBridge>>>> = OnceLock::new();
+    static ACTIVE_RESULT_CELL: OnceLock<Mutex<Option<SharedResultCell>>> = OnceLock::new();
 
     fn pending_launch_slot() -> &'static Mutex<Option<PendingLaunch>> {
         PENDING_LAUNCH.get_or_init(|| Mutex::new(None))
@@ -598,58 +682,101 @@ mod win32_scm {
         ACTIVE_BRIDGE.get_or_init(|| Mutex::new(None))
     }
 
+    fn active_result_slot() -> &'static Mutex<Option<SharedResultCell>> {
+        ACTIVE_RESULT_CELL.get_or_init(|| Mutex::new(None))
+    }
+
+    fn record_result(cell: Option<&SharedResultCell>, result: Result<(u32, u32), ServiceError>) {
+        if let Some(cell) = cell {
+            if let Ok(mut g) = cell.lock() {
+                if g.is_none() {
+                    *g = Some(result);
+                }
+            }
+        }
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn set_win32_service_status(status_handle: *mut c_void, status: ScmStatusReport) {
+    fn set_win32_service_status(
+        status_handle: *mut c_void,
+        status: ScmStatusReport,
+    ) -> Result<(), u32> {
         if status_handle.is_null() {
-            return;
+            return Err(ERROR_INVALID_HANDLE);
         }
         let ok = unsafe { SetServiceStatus(status_handle, &status) };
         if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            tracing::warn!(
-                state = status.dw_current_state,
-                error = %err,
-                "SetServiceStatus failed"
-            );
+            let code = unsafe { GetLastError() };
+            return Err(if code == 0 { 1 } else { code });
         }
+        Ok(())
+    }
+
+    unsafe fn parse_wts_session_id(dw_control: u32, lp_event_data: *mut c_void) -> Option<u32> {
+        if dw_control != SERVICE_CONTROL_SESSIONCHANGE || lp_event_data.is_null() {
+            return None;
+        }
+        let notif = ptr::read_unaligned(lp_event_data.cast::<WtsSessionNotification>());
+        if (notif.cb_size as usize) < std::mem::size_of::<WtsSessionNotification>() {
+            return None;
+        }
+        Some(notif.dw_session_id)
     }
 
     unsafe extern "system" fn service_ctrl_handler(
         dw_control: u32,
         dw_event_type: u32,
-        _lp_event_data: *mut c_void,
+        lp_event_data: *mut c_void,
         _lp_context: *mut c_void,
     ) -> u32 {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let wts_session_id = parse_wts_session_id(dw_control, lp_event_data);
             let bridge_opt = active_bridge_slot()
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().map(Arc::clone));
             match bridge_opt {
-                Some(bridge) => bridge.handle_control(dw_control, dw_event_type),
+                Some(bridge) => {
+                    bridge.handle_control_with_session(dw_control, dw_event_type, wts_session_id)
+                }
                 None => ERROR_CALL_NOT_IMPLEMENTED,
             }
         }));
         res.unwrap_or(ERROR_CALL_NOT_IMPLEMENTED)
     }
 
-    unsafe extern "system" fn service_main(
-        _dw_num_services_args: u32,
-        _lp_service_arg_vectors: *mut *mut u16,
-    ) {
+    fn service_main_inner(fallback_cell: Option<&SharedResultCell>) {
+        let launch_opt = pending_launch_slot()
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let result_cell = launch_opt
+            .as_ref()
+            .map(|p| Arc::clone(&p.result_cell))
+            .or_else(|| fallback_cell.cloned());
+
         let wide_name = to_wide_null(WINDOWS_SERVICE_NAME);
-        let status_handle = RegisterServiceCtrlHandlerExW(
-            wide_name.as_ptr(),
-            Some(service_ctrl_handler),
-            ptr::null_mut(),
-        );
+        let status_handle = unsafe {
+            RegisterServiceCtrlHandlerExW(
+                wide_name.as_ptr(),
+                Some(service_ctrl_handler),
+                ptr::null_mut(),
+            )
+        };
         if status_handle.is_null() {
+            let err_code = unsafe { GetLastError() };
             tracing::error!(
-                error = %std::io::Error::last_os_error(),
+                win32_error = err_code,
                 "RegisterServiceCtrlHandlerExW failed"
+            );
+            record_result(
+                result_cell.as_ref(),
+                Err(ServiceError::Internal(format!(
+                    "RegisterServiceCtrlHandlerExW failed (win32 error {err_code})"
+                ))),
             );
             return;
         }
@@ -657,11 +784,11 @@ mod win32_scm {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let session_refresh = SessionRefreshSignal::new();
         let status_addr = status_handle as usize;
-        let bridge = Arc::new(ScmRuntimeBridge::new(
+        let bridge = Arc::new(ScmRuntimeBridge::with_fallible_sink(
             shutdown_tx,
             session_refresh,
             Box::new(move |status| {
-                set_win32_service_status(status_addr as *mut c_void, status);
+                set_win32_service_status(status_addr as *mut c_void, status)
             }),
         ));
 
@@ -670,30 +797,44 @@ mod win32_scm {
         }
 
         let _ = bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS);
+        if let Some(status_err) = bridge.first_publish_error() {
+            tracing::error!(
+                win32_error = status_err,
+                "SetServiceStatus(SERVICE_START_PENDING) failed"
+            );
+            let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+            bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
+            if let Ok(mut slot) = active_bridge_slot().lock() {
+                *slot = None;
+            }
+            record_result(
+                result_cell.as_ref(),
+                Err(ServiceError::Internal(format!(
+                    "SetServiceStatus(SERVICE_START_PENDING) failed (win32 error {status_err})"
+                ))),
+            );
+            return;
+        }
 
-        let launch_opt = pending_launch_slot()
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-
+        let mut panicked_in_runner = false;
         let (win32_exit, specific_exit) = match launch_opt {
             Some(pending) => {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     (pending.callback)(Arc::clone(&bridge), shutdown_rx)
                 }));
-                let codes = match outcome {
+                match outcome {
                     Ok(codes) => codes,
                     Err(_) => {
+                        panicked_in_runner = true;
                         tracing::error!("panic inside Windows ServiceMain daemon runner");
                         (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED)
                     }
-                };
-                if let Ok(mut res_slot) = pending.result_tx.lock() {
-                    *res_slot = Some(codes);
                 }
-                codes
             }
-            None => (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED),
+            None => {
+                tracing::error!("Windows ServiceMain started without a registered launch callback");
+                (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED)
+            }
         };
 
         let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
@@ -701,6 +842,67 @@ mod win32_scm {
 
         if let Ok(mut slot) = active_bridge_slot().lock() {
             *slot = None;
+        }
+
+        if let Some(status_err) = bridge.first_publish_error() {
+            tracing::error!(
+                win32_error = status_err,
+                "SetServiceStatus failed during Windows SCM lifecycle"
+            );
+            if win32_exit == 0 && specific_exit == 0 {
+                record_result(
+                    result_cell.as_ref(),
+                    Err(ServiceError::Internal(format!(
+                        "SetServiceStatus failed during Windows SCM lifecycle (win32 error {status_err})"
+                    ))),
+                );
+                return;
+            }
+        }
+
+        if panicked_in_runner && win32_exit == 0 && specific_exit == 0 {
+            record_result(
+                result_cell.as_ref(),
+                Err(ServiceError::Internal(
+                    "panic inside Windows ServiceMain daemon runner".into(),
+                )),
+            );
+        } else {
+            record_result(result_cell.as_ref(), Ok((win32_exit, specific_exit)));
+        }
+    }
+
+    unsafe extern "system" fn service_main(
+        _dw_num_services_args: u32,
+        _lp_service_arg_vectors: *mut *mut u16,
+    ) {
+        let fallback_cell = active_result_slot()
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            service_main_inner(fallback_cell.as_ref());
+        }));
+        if outcome.is_err() {
+            if let Ok(mut slot) = active_bridge_slot().lock() {
+                if let Some(ref bridge) = *slot {
+                    let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+                    bridge.report_stopped(
+                        ERROR_SERVICE_SPECIFIC_ERROR,
+                        SERVICE_EXIT_CODE_INIT_FAILED,
+                    );
+                }
+                *slot = None;
+            }
+            if let Ok(mut pending_slot) = pending_launch_slot().lock() {
+                *pending_slot = None;
+            }
+            record_result(
+                fallback_cell.as_ref(),
+                Err(ServiceError::Internal(
+                    "unhandled panic inside Windows ServiceMain".into(),
+                )),
+            );
         }
     }
 
@@ -710,8 +912,7 @@ mod win32_scm {
     where
         F: FnOnce(Arc<ScmRuntimeBridge>, watch::Receiver<bool>) -> (u32, u32) + Send + 'static,
     {
-        let result_cell: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
-        let result_clone = Arc::clone(&result_cell);
+        let result_cell: SharedResultCell = Arc::new(Mutex::new(None));
 
         {
             let mut slot = pending_launch_slot()
@@ -722,15 +923,12 @@ mod win32_scm {
                     "Windows SCM dispatcher may only be started once per process".into(),
                 ));
             }
+            if let Ok(mut res_slot) = active_result_slot().lock() {
+                *res_slot = Some(Arc::clone(&result_cell));
+            }
             *slot = Some(PendingLaunch {
-                callback: Box::new(move |bridge, shutdown_rx| {
-                    let codes = launch(bridge, shutdown_rx);
-                    if let Ok(mut g) = result_clone.lock() {
-                        *g = Some(codes);
-                    }
-                    codes
-                }),
-                result_tx: Mutex::new(None),
+                callback: Box::new(launch),
+                result_cell: Arc::clone(&result_cell),
             });
         }
 
@@ -747,10 +945,14 @@ mod win32_scm {
         ];
 
         let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if let Ok(mut pending_slot) = pending_launch_slot().lock() {
+            *pending_slot = None;
+        }
+        if let Ok(mut res_slot) = active_result_slot().lock() {
+            *res_slot = None;
+        }
+
         if ok == 0 {
-            if let Ok(mut slot) = pending_launch_slot().lock() {
-                *slot = None;
-            }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT as i32) {
                 return Err(ServiceError::Internal(
@@ -762,12 +964,17 @@ mod win32_scm {
             )));
         }
 
-        let codes = result_cell
+        let recorded = result_cell
             .lock()
-            .ok()
-            .and_then(|g| *g)
-            .unwrap_or((super::NO_ERROR, 0));
-        Ok(codes)
+            .map_err(|_| ServiceError::Internal("SCM result mutex poisoned".into()))?
+            .take();
+        match recorded {
+            Some(Ok(codes)) => Ok(codes),
+            Some(Err(err)) => Err(err),
+            None => Err(ServiceError::Internal(
+                "Windows ServiceMain exited without recording an execution result".into(),
+            )),
+        }
     }
 }
 
@@ -984,10 +1191,28 @@ mod tests {
         }
         assert_eq!(session_refresh.trigger_count(), 4);
 
-        // Interrogate preserves Running and reports current status.
+        // Interrogate preserves Running and returns NO_ERROR WITHOUT emitting SetServiceStatus (P1-02).
         assert_eq!(
             bridge.handle_control(SERVICE_CONTROL_INTERROGATE, 0),
             NO_ERROR
+        );
+
+        // Exact dwSessionId from SESSIONCHANGE is preserved in queued SessionChangeNotice (P1-01).
+        assert_eq!(
+            bridge.handle_control_with_session(
+                SERVICE_CONTROL_SESSIONCHANGE,
+                WTS_CONSOLE_DISCONNECT,
+                Some(42),
+            ),
+            NO_ERROR
+        );
+        let notices = session_refresh.drain_notices();
+        assert_eq!(
+            notices.last().copied(),
+            Some(SessionChangeNotice {
+                kind: SessionChangeKind::DisconnectOrLogoff,
+                wts_session_id: Some(42),
+            })
         );
 
         // Unknown control code returns ERROR_CALL_NOT_IMPLEMENTED.
@@ -1010,12 +1235,112 @@ mod tests {
         bridge.report_stopped(NO_ERROR, 0);
         assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
 
+        // No further state changes may publish after SERVICE_STOPPED.
+        assert!(bridge.report_running().is_err());
+        assert!(bridge.report_stop_pending(1000).is_err());
+        bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, 9);
+
         let statuses = recorded.lock().unwrap();
-        assert_eq!(statuses[0].dw_current_state, SERVICE_START_PENDING);
-        assert_eq!(statuses[1].dw_current_state, SERVICE_RUNNING);
-        assert_eq!(statuses[2].dw_current_state, SERVICE_RUNNING); // interrogate
-        assert_eq!(statuses[3].dw_current_state, SERVICE_STOP_PENDING);
-        assert_eq!(statuses.last().unwrap().dw_current_state, SERVICE_STOPPED);
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|s| s.dw_current_state)
+                .collect::<Vec<_>>(),
+            vec![
+                SERVICE_START_PENDING,
+                SERVICE_RUNNING,
+                SERVICE_STOP_PENDING,
+                SERVICE_STOPPED
+            ]
+        );
         assert_eq!(statuses.last().unwrap().dw_win32_exit_code, NO_ERROR);
+    }
+
+    #[test]
+    fn p1_02_concurrent_stop_interrogate_running_reports_strictly_serialized_2_4_3_1() {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let session_refresh = SessionRefreshSignal::new();
+        let states = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let states_sink = Arc::clone(&states);
+
+        let bridge = Arc::new(ScmRuntimeBridge::with_fallible_sink(
+            shutdown_tx,
+            session_refresh,
+            Box::new(move |status| {
+                // Inject brief yield inside sink so any unlocked transition/publish race would interleave!
+                std::thread::yield_now();
+                states_sink.lock().unwrap().push(status.dw_current_state);
+                Ok(())
+            }),
+        ));
+
+        bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+        bridge.report_running().unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+
+        {
+            let b = Arc::clone(&bridge);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..8 {
+                    let _ = b.report_running();
+                }
+            }));
+        }
+        {
+            let b = Arc::clone(&bridge);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..16 {
+                    assert_eq!(b.handle_control(SERVICE_CONTROL_INTERROGATE, 0), NO_ERROR);
+                }
+            }));
+        }
+        {
+            let b = Arc::clone(&bridge);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                assert_eq!(b.handle_control(SERVICE_CONTROL_STOP, 0), NO_ERROR);
+            }));
+        }
+        {
+            let b = Arc::clone(&bridge);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                while !b.is_stop_requested() {
+                    std::thread::yield_now();
+                }
+                let _ = b.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+                b.report_stopped(NO_ERROR, 0);
+                // Any subsequent emissions must be dropped silently after STOPPED.
+                let _ = b.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+                b.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, 7);
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let seq = states.lock().unwrap().clone();
+        assert_eq!(seq.first().copied(), Some(SERVICE_START_PENDING));
+        assert_eq!(seq.get(1).copied(), Some(SERVICE_RUNNING));
+        assert_eq!(seq.last().copied(), Some(SERVICE_STOPPED));
+        // Every STOP_PENDING must appear strictly before the single final STOPPED, and RUNNING
+        // can NEVER appear after STOP_PENDING or STOPPED.
+        let stop_idx = seq
+            .iter()
+            .position(|&s| s == SERVICE_STOPPED)
+            .expect("STOPPED missing");
+        assert_eq!(stop_idx, seq.len() - 1);
+        for &s in &seq[2..stop_idx] {
+            assert_eq!(s, SERVICE_STOP_PENDING);
+        }
     }
 }

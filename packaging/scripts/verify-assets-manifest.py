@@ -5,27 +5,137 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
-
-def sha256_file(path: Path) -> tuple[str, int]:
-    h = hashlib.sha256()
-    total = 0
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            h.update(chunk)
-    return h.hexdigest(), total
+REQUIRED_TARGETS = ("darwin-arm64", "darwin-amd64", "windows-amd64")
+REQUIRED_GEO_ASSETS = ("geoip.metadb", "geosite.dat")
 
 
-def verify_exact_file(path: Path, expected_sha256: str, expected_size: int, label: str) -> str:
-    if not path.is_file():
-        raise FileNotFoundError(f"missing {label}: {path}")
-    actual_sha, actual_size = sha256_file(path)
+def is_valid_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def validate_single_basename(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"manifest field `{field_name}` must be a non-empty string")
+    if "/" in value or "\\" in value or value in (".", ".."):
+        raise ValueError(
+            f"manifest field `{field_name}` must be a single safe filename without path separators: {value!r}"
+        )
+    if Path(value).name != value:
+        raise ValueError(
+            f"manifest field `{field_name}` resolved unexpectedly beyond filename: {value!r}"
+        )
+    return value
+
+
+def validate_manifest_schema(manifest: object) -> None:
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest root must be a JSON object")
+    if manifest.get("schema_version") != 1:
+        raise ValueError(f"unsupported manifest schema_version: {manifest.get('schema_version')!r}")
+
+    mihomo = manifest.get("mihomo")
+    if not isinstance(mihomo, dict):
+        raise ValueError("manifest missing `mihomo` object")
+    if not isinstance(mihomo.get("version"), str) or not mihomo["version"].strip():
+        raise ValueError("manifest `mihomo.version` must be a non-empty string")
+
+    targets = mihomo.get("targets")
+    if not isinstance(targets, dict):
+        raise ValueError("manifest missing `mihomo.targets` object")
+    for req_target in REQUIRED_TARGETS:
+        if req_target not in targets:
+            raise ValueError(f"manifest missing required target `{req_target}`")
+
+    for target_name, spec in targets.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"target `{target_name}` entry must be a JSON object")
+        validate_single_basename(spec.get("archive_name"), f"{target_name}.archive_name")
+        validate_single_basename(
+            spec.get("install_binary_name"), f"{target_name}.install_binary_name"
+        )
+        stage_names = spec.get("stage_binary_names")
+        if not isinstance(stage_names, list) or not stage_names:
+            raise ValueError(f"`{target_name}.stage_binary_names` must be a non-empty list")
+        for idx, cand in enumerate(stage_names):
+            validate_single_basename(cand, f"{target_name}.stage_binary_names[{idx}]")
+
+        for size_key in ("archive_size", "binary_size"):
+            sz = spec.get(size_key)
+            if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0:
+                raise ValueError(f"`{target_name}.{size_key}` must be a positive integer")
+        for hash_key in ("archive_sha256", "binary_sha256"):
+            if not is_valid_sha256_hex(spec.get(hash_key)):
+                raise ValueError(f"`{target_name}.{hash_key}` must be a 64-hex SHA-256 string")
+
+    geo_section = manifest.get("geo_databases")
+    if not isinstance(geo_section, dict):
+        raise ValueError("manifest missing `geo_databases` object")
+    geo_assets = geo_section.get("assets")
+    if not isinstance(geo_assets, dict):
+        raise ValueError("manifest missing `geo_databases.assets` object")
+    for req_geo in REQUIRED_GEO_ASSETS:
+        if req_geo not in geo_assets:
+            raise ValueError(f"manifest missing required geo asset `{req_geo}`")
+    for geo_name, geo_spec in geo_assets.items():
+        if not isinstance(geo_spec, dict):
+            raise ValueError(f"geo asset `{geo_name}` entry must be a JSON object")
+        validate_single_basename(geo_spec.get("filename"), f"geo_databases.assets.{geo_name}.filename")
+        sz = geo_spec.get("size")
+        if not isinstance(sz, int) or isinstance(sz, bool) or sz <= 0:
+            raise ValueError(f"geo asset `{geo_name}.size` must be a positive integer")
+        if not is_valid_sha256_hex(geo_spec.get("sha256")):
+            raise ValueError(f"geo asset `{geo_name}.sha256` must be a 64-hex SHA-256 string")
+
+
+def sha256_regular_file_nofollow(path: Path, stage_dir_resolved: Path, label: str) -> tuple[str, int]:
+    # Verify filename resolution stays strictly inside stage_dir and reject symlinks cleanly.
+    if path.parent.resolve() != stage_dir_resolved:
+        raise ValueError(f"{label} parent escaped stage directory: {path}")
+    try:
+        lstat_res = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"missing {label}: {path}") from exc
+    if stat.S_ISLNK(lstat_res.st_mode):
+        raise ValueError(f"{label} MUST NOT be a symlink: {path}")
+    if not stat.S_ISREG(lstat_res.st_mode):
+        raise ValueError(f"{label} must be a regular file (found mode {oct(lstat_res.st_mode)}): {path}")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, open_flags)
+    try:
+        fstat_res = os.fstat(fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            raise ValueError(f"{label} opened descriptor is not a regular file: {path}")
+        if (fstat_res.st_dev, fstat_res.st_ino) != (lstat_res.st_dev, lstat_res.st_ino):
+            raise ValueError(f"{label} changed inode concurrently during open: {path}")
+        h = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb", closefd=True) as f:
+            fd = -1
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                h.update(chunk)
+        return h.hexdigest(), total
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def verify_exact_file(
+    path: Path, stage_dir_resolved: Path, expected_sha256: str, expected_size: int, label: str
+) -> str:
+    actual_sha, actual_size = sha256_regular_file_nofollow(path, stage_dir_resolved, label)
     if actual_size != expected_size:
         raise ValueError(
             f"{label} size mismatch at {path}: expected {expected_size} bytes, got {actual_size}"
@@ -40,10 +150,16 @@ def verify_exact_file(path: Path, expected_sha256: str, expected_size: int, labe
 def resolve_stage_binary(stage_dir: Path, candidates: list[str], label: str) -> Path:
     for name in candidates:
         p = stage_dir / name
-        if p.is_file():
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{label} candidate MUST NOT be a symlink: {p}")
+        if stat.S_ISREG(st.st_mode):
             return p
     raise FileNotFoundError(
-        f"missing extracted {label} in {stage_dir} (checked: {', '.join(candidates)})"
+        f"missing regular extracted {label} in {stage_dir} (checked: {', '.join(candidates)})"
     )
 
 
@@ -82,11 +198,23 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        validate_manifest_schema(manifest)
+    except Exception as exc:
+        print(f"ERROR: invalid manifest {args.manifest}: {exc}", file=sys.stderr)
+        return 2
+
     stage_dir: Path = args.stage_dir
-    if not stage_dir.is_dir():
+    try:
+        stage_lstat = os.lstat(stage_dir)
+    except FileNotFoundError:
         print(f"ERROR: stage directory does not exist: {stage_dir}", file=sys.stderr)
         return 2
+    if stat.S_ISLNK(stage_lstat.st_mode) or not stat.S_ISDIR(stage_lstat.st_mode):
+        print(f"ERROR: stage path must be a real non-symlink directory: {stage_dir}", file=sys.stderr)
+        return 2
+    stage_dir_resolved = stage_dir.resolve()
 
     targets_map = manifest["mihomo"]["targets"]
     selected_targets = list(targets_map.keys()) if args.target == "all" else [args.target]
@@ -99,19 +227,24 @@ def main() -> int:
         spec = targets_map[target_name]
         if not args.skip_archives:
             archive_path = stage_dir / spec["archive_name"]
-            if archive_path.exists() or args.target == "all":
-                try:
-                    verify_exact_file(
-                        archive_path,
+            try:
+                verify_exact_file(
+                    archive_path,
+                    stage_dir_resolved,
+                    spec["archive_sha256"],
+                    spec["archive_size"],
+                    f"{target_name} archive",
+                )
+                verified_records.append(
+                    (
+                        f"{target_name} archive",
+                        archive_path.name,
                         spec["archive_sha256"],
                         spec["archive_size"],
-                        f"{target_name} archive",
                     )
-                    verified_records.append(
-                        (f"{target_name} archive", archive_path.name, spec["archive_sha256"], spec["archive_size"])
-                    )
-                except Exception as exc:
-                    errors.append(str(exc))
+                )
+            except Exception as exc:
+                errors.append(str(exc))
 
         try:
             bin_path = resolve_stage_binary(
@@ -119,6 +252,7 @@ def main() -> int:
             )
             verify_exact_file(
                 bin_path,
+                stage_dir_resolved,
                 spec["binary_sha256"],
                 spec["binary_size"],
                 f"{target_name} binary",
@@ -134,6 +268,7 @@ def main() -> int:
         try:
             verify_exact_file(
                 geo_path,
+                stage_dir_resolved,
                 geo_spec["sha256"],
                 geo_spec["size"],
                 geo_name,

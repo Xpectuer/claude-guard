@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use clap::Parser;
+use sha2::{Digest, Sha256};
 use shared_types::ValidationPolicy;
 use tokio::sync::{oneshot, watch};
 use tracing::{error, info};
@@ -12,11 +14,52 @@ use guard_service::{
     default_builtin_verifying_key, default_protected_handshake_token_path,
     default_protected_teamkey_path, handshake_token_acl_policy_for_session,
     parse_verifying_key_b64, rotate_handshake_token_file, run_ipc_server_with_options,
-    validate_production_asset_pins, FetcherPolicy, GuardService, IntegrityManifest, IpcConfig,
-    PeerAuthConfig, ProbeConfig, ServiceConfig, ServiceError, SessionEpochState,
-    SessionRefreshSignal, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
+    run_service_with_bounded_cleanup, validate_production_asset_pins, FetcherPolicy, GuardService,
+    IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig, ServiceError,
+    SessionEpochState, SessionRefreshSignal, BUILTIN_ADMIN_VERIFYING_KEY_B64,
+    DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64, DEFAULT_UNIX_SOCKET_PATH,
     DEFAULT_WINDOWS_PIPE_NAME,
 };
+
+const DAEMON_SHUTDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, serde::Serialize)]
+struct BuildInfoReport<'a> {
+    version: &'a str,
+    target_os: &'a str,
+    target_arch: &'a str,
+    release_trust_root: bool,
+    builtin_pubkey_b64: &'a str,
+    pubkey_sha256: String,
+    is_placeholder_pubkey: bool,
+}
+
+fn build_build_info_report() -> Result<BuildInfoReport<'static>, String> {
+    let trimmed = BUILTIN_ADMIN_VERIFYING_KEY_B64.trim();
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("invalid built-in Ed25519 verifying key base64: {e}"))?;
+    #[cfg(feature = "release-trust-root")]
+    {
+        let key_arr: [u8; 32] = raw_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "built-in Ed25519 verifying key must decode to 32 bytes".to_string())?;
+        guard_service::validate_release_trust_root_bytes(&key_arr)
+            .map_err(|e| format!("release-trust-root validation failed: {e}"))?;
+    }
+    let pubkey_sha256 = hex::encode(Sha256::digest(&raw_bytes));
+    Ok(BuildInfoReport {
+        version: env!("CARGO_PKG_VERSION"),
+        target_os: std::env::consts::OS,
+        target_arch: std::env::consts::ARCH,
+        release_trust_root: cfg!(feature = "release-trust-root"),
+        builtin_pubkey_b64: trimmed,
+        pubkey_sha256,
+        is_placeholder_pubkey: trimmed == DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64,
+    })
+}
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
@@ -49,21 +92,26 @@ struct Cli {
     #[arg(long)]
     handshake_token_file: Option<PathBuf>,
 
+    /// Print machine-readable build & trust-root provenance JSON (`release_trust_root`,
+    /// `pubkey_sha256`, `builtin_pubkey_b64`, `target_os`, `target_arch`) and exit.
+    #[arg(long, default_value_t = false)]
+    print_build_info: bool,
+
     /// Absolute path to the embedded, SHA-256 verified `mihomo` binary.
-    #[arg(long)]
-    mihomo_bin: PathBuf,
+    #[arg(long, required_unless_present = "print_build_info")]
+    mihomo_bin: Option<PathBuf>,
 
     /// Expected lowercase SHA-256 hex digest of `mihomo`.
-    #[arg(long)]
-    mihomo_sha256: String,
+    #[arg(long, required_unless_present = "print_build_info")]
+    mihomo_sha256: Option<String>,
 
     /// Absolute path to the `mihomo` data directory containing offline `geoip.metadb`.
-    #[arg(long)]
-    data_dir: PathBuf,
+    #[arg(long, required_unless_present = "print_build_info")]
+    data_dir: Option<PathBuf>,
 
     /// Expected lowercase SHA-256 hex digest of `<data_dir>/geoip.metadb`.
-    #[arg(long)]
-    geoip_sha256: String,
+    #[arg(long, required_unless_present = "print_build_info")]
+    geoip_sha256: Option<String>,
 
     /// Expected lowercase SHA-256 hex digest of `<data_dir>/geosite.dat` (mandatory in production
     /// unless `--allow-dev-unpinned-assets` is explicitly passed).
@@ -163,10 +211,64 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn check_release_trust_root_overrides(
+    cli: &Cli,
+    env_override: Option<&str>,
+) -> Result<(), (i32, String)> {
+    if cfg!(feature = "release-trust-root") {
+        if cli.verifying_key_b64.is_some() {
+            return Err((
+                2,
+                "--verifying-key-b64 is forbidden in release-trust-root builds (trust root is sealed at compile time)"
+                    .into(),
+            ));
+        }
+        if cli.verifying_key_file.is_some() {
+            return Err((
+                2,
+                "--verifying-key-file is forbidden in release-trust-root builds (trust root is sealed at compile time)"
+                    .into(),
+            ));
+        }
+        if env_override.is_some_and(|v| !v.is_empty()) {
+            return Err((
+                2,
+                "CLAUDE_GUARD_ADMIN_PUBKEY_B64 runtime override is forbidden in release-trust-root builds"
+                    .into(),
+            ));
+        }
+        if cli.allow_dev_unpinned_assets {
+            return Err((
+                2,
+                "--allow-dev-unpinned-assets is forbidden in release-trust-root production builds"
+                    .into(),
+            ));
+        }
+    }
+    let _ = env_override;
+    Ok(())
+}
+
 fn build_service_config(
     cli: Cli,
     initial_session: &SessionEpochState,
 ) -> Result<ServiceConfig, (i32, String)> {
+    let runtime_env_pubkey = std::env::var("CLAUDE_GUARD_ADMIN_PUBKEY_B64").ok();
+    check_release_trust_root_overrides(&cli, runtime_env_pubkey.as_deref())?;
+
+    let mihomo_bin = cli
+        .mihomo_bin
+        .ok_or_else(|| (2, "--mihomo-bin is required".to_string()))?;
+    let mihomo_sha256 = cli
+        .mihomo_sha256
+        .ok_or_else(|| (2, "--mihomo-sha256 is required".to_string()))?;
+    let data_dir = cli
+        .data_dir
+        .ok_or_else(|| (2, "--data-dir is required".to_string()))?;
+    let geoip_sha256 = cli
+        .geoip_sha256
+        .ok_or_else(|| (2, "--geoip-sha256 is required".to_string()))?;
+
     // P1-E: Fail closed at startup if mandatory offline Geo / Windows Wintun SHA-256 pins are omitted.
     if let Err(e) = validate_production_asset_pins(
         cli.geosite_sha256.as_deref(),
@@ -180,7 +282,7 @@ fn build_service_config(
         ));
     }
 
-    // F-10: Strictly fail-closed verifying key loading (zero silent fallback).
+    // F-10 + P1-04/P1-05: Strictly fail-closed verifying key loading (zero silent fallback).
     let verifying_key = if let Some(ref b64) = cli.verifying_key_b64 {
         parse_verifying_key_b64(b64)
             .map_err(|e| (2, format!("invalid --verifying-key-b64: {e}")))?
@@ -217,7 +319,7 @@ fn build_service_config(
     // accepts `PUT /configs?force=true` hot-reloads without external `SAFE_PATHS` workarounds.
     let runtime_yaml_path = cli
         .runtime_yaml
-        .unwrap_or_else(|| cli.data_dir.join("runtime.yaml"));
+        .unwrap_or_else(|| data_dir.join("runtime.yaml"));
     let teamkey_path = cli
         .teamkey_path
         .unwrap_or_else(default_protected_teamkey_path);
@@ -267,13 +369,13 @@ fn build_service_config(
         verifying_key,
         validation_policy: ValidationPolicy::strict(),
         allow_documentation_ips_in_compiler: false,
-        mihomo_bin: cli.mihomo_bin,
-        data_dir: cli.data_dir,
+        mihomo_bin,
+        data_dir,
         runtime_yaml_path,
         teamkey_path,
         integrity: IntegrityManifest {
-            mihomo_sha256: cli.mihomo_sha256,
-            geoip_metadb_sha256: cli.geoip_sha256,
+            mihomo_sha256,
+            geoip_metadb_sha256: geoip_sha256,
             geosite_dat_sha256: cli.geosite_sha256,
             require_geosite_dat: !cli.allow_dev_unpinned_assets,
             wintun_dll_sha256: cli.wintun_sha256,
@@ -310,17 +412,24 @@ async fn run_daemon_lifecycle(
         endpoint = %service.config().ipc.endpoint,
         "starting claude-guard-service IPC server"
     );
-    let server_res = run_ipc_server_with_options(
-        Arc::clone(&service),
-        shutdown_rx,
-        initial_session,
-        session_refresh,
-        ready_tx,
-    )
-    .await;
+    let server_svc = Arc::clone(&service);
+    let server_future = async move {
+        run_ipc_server_with_options(
+            server_svc,
+            shutdown_rx,
+            initial_session,
+            session_refresh,
+            ready_tx,
+        )
+        .await
+    };
 
-    info!("stopping managed mihomo tunnel before process exit");
-    let stop_res = service.force_shutdown_stop().await;
+    // P1-03: Always run bounded `force_shutdown_stop()` via isolated cleanup wrapper even if
+    // the IPC server task panics or exits unexpectedly.
+    let (server_res, stop_res) =
+        run_service_with_bounded_cleanup(service, server_future, DAEMON_SHUTDOWN_STOP_TIMEOUT)
+            .await;
+
     if let Err(ref e) = stop_res {
         error!("error stopping managed tunnel during shutdown: {e}");
     }
@@ -384,6 +493,9 @@ fn run_foreground_mode(cli: Cli) {
         }
     });
 
+    // P1-03: Bounded Tokio runtime teardown so stalled blocking tasks never hang exit indefinitely.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
@@ -417,7 +529,7 @@ fn run_windows_scm_mode(cli: Cli) {
             }
         };
 
-        rt.block_on(async move {
+        let exit_codes = rt.block_on(async move {
             let service = match GuardService::new(config) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -458,7 +570,11 @@ fn run_windows_scm_mode(cli: Cli) {
 
             let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
             compute_stopped_exit_codes(true, server_res.is_ok(), stop_res.is_ok())
-        })
+        });
+
+        // P1-03: Bounded Tokio runtime teardown so stalled blocking tasks never exceed SCM timeout.
+        rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        exit_codes
     });
 
     match dispatch_res {
@@ -481,6 +597,21 @@ fn run_windows_scm_mode(cli: Cli) {
 
 fn main() {
     let cli = Cli::parse();
+
+    if cli.print_build_info {
+        match build_build_info_report()
+            .and_then(|report| serde_json::to_string(&report).map_err(|e| e.to_string()))
+        {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     tracing_subscriber::fmt()
         .with_ansi(!cli.service)
@@ -506,4 +637,88 @@ fn main() {
     }
 
     run_foreground_mode(cli);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_build_info_parses_standalone_and_emits_expected_fields() {
+        let cli = Cli::try_parse_from(["claude-guard-service", "--print-build-info"])
+            .expect("--print-build-info should not require --mihomo-bin or --data-dir");
+        assert!(cli.print_build_info);
+
+        // Normal invocation without --print-build-info must still require daemon asset args.
+        assert!(Cli::try_parse_from(["claude-guard-service"]).is_err());
+
+        let report = build_build_info_report().expect("build info should succeed");
+        assert_eq!(
+            report.release_trust_root,
+            cfg!(feature = "release-trust-root")
+        );
+        assert_eq!(report.pubkey_sha256.len(), 64);
+        assert!(!report.builtin_pubkey_b64.is_empty());
+    }
+
+    #[test]
+    fn release_trust_root_cli_rejects_verifying_key_and_env_overrides() {
+        let dummy_hex = "0".repeat(64);
+        let cli_b64 = Cli::try_parse_from([
+            "claude-guard-service",
+            "--mihomo-bin",
+            "/tmp/mihomo",
+            "--mihomo-sha256",
+            &dummy_hex,
+            "--data-dir",
+            "/tmp/data",
+            "--geoip-sha256",
+            &dummy_hex,
+            "--verifying-key-b64",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ])
+        .unwrap();
+        let cli_file = Cli::try_parse_from([
+            "claude-guard-service",
+            "--mihomo-bin",
+            "/tmp/mihomo",
+            "--mihomo-sha256",
+            &dummy_hex,
+            "--data-dir",
+            "/tmp/data",
+            "--geoip-sha256",
+            &dummy_hex,
+            "--verifying-key-file",
+            "/tmp/admin.pub",
+        ])
+        .unwrap();
+        let cli_plain = Cli::try_parse_from([
+            "claude-guard-service",
+            "--mihomo-bin",
+            "/tmp/mihomo",
+            "--mihomo-sha256",
+            &dummy_hex,
+            "--data-dir",
+            "/tmp/data",
+            "--geoip-sha256",
+            &dummy_hex,
+        ])
+        .unwrap();
+
+        #[cfg(feature = "release-trust-root")]
+        {
+            assert!(check_release_trust_root_overrides(&cli_b64, None).is_err());
+            assert!(check_release_trust_root_overrides(&cli_file, None).is_err());
+            assert!(
+                check_release_trust_root_overrides(&cli_plain, Some("deadbeef")).is_err()
+            );
+            assert!(check_release_trust_root_overrides(&cli_plain, None).is_ok());
+        }
+        #[cfg(not(feature = "release-trust-root"))]
+        {
+            assert!(check_release_trust_root_overrides(&cli_b64, None).is_ok());
+            assert!(check_release_trust_root_overrides(&cli_file, None).is_ok());
+            assert!(check_release_trust_root_overrides(&cli_plain, Some("deadbeef")).is_ok());
+        }
+    }
 }

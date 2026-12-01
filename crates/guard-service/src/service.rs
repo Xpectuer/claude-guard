@@ -227,9 +227,20 @@ impl GuardService {
     }
 
     /// Return whether IPC handshakes are currently suspended fail-closed due to a failed online
-    /// handshake token rotation (R3-03).
+    /// handshake token rotation or active Windows session teardown isolation (R3-03, P1-01).
     pub fn is_handshake_suspended(&self) -> bool {
         self.handshake_suspended.load(Ordering::SeqCst)
+    }
+
+    /// Immediately suspend new IPC handshakes and wipe any in-memory file-backed handshake secret
+    /// synchronously from an SCM session teardown callback (P1-01).
+    pub fn suspend_handshakes_immediately(&self) {
+        self.handshake_suspended.store(true, Ordering::SeqCst);
+        if self.config.peer_auth.handshake_token_path.is_some() {
+            if let Ok(mut guard) = self.handshake_token.write() {
+                *guard = None;
+            }
+        }
     }
 
     /// Return the currently active IPC handshake secret (if configured and not suspended, N-01/N-03).
@@ -245,28 +256,45 @@ impl GuardService {
 
     /// Rotate the IPC handshake token file (with updated interactive user ACL) and active in-memory
     /// secret from an explicit `SessionEpochState` snapshot so pipe DACL, epoch, and token ACL
-    /// share one consistent view (N-03, N-04, R3-03, R4-01).
+    /// share one consistent view (N-03, N-04, R3-03, R4-01, P1-01).
     ///
-    /// Returns `true` when rotation succeeded (or no token file is configured).
-    /// On failure, IMMEDIATELY invalidates the in-memory secret and latches `handshake_suspended`
-    /// so stale secrets are NEVER accepted while retries remain pending!
-    pub fn rotate_handshake_token_for_session(
+    /// When `keep_suspended` is `true` (e.g. session quarantine while awaiting a genuinely new
+    /// Windows logon), the on-disk token file is rotated to `ServiceOnly` to strip the prior user's
+    /// read ACE while in-memory handshakes remain suspended fail-closed.
+    pub fn rotate_handshake_token_for_session_with_isolation(
         &self,
         session: &crate::peer_auth::SessionEpochState,
+        keep_suspended: bool,
     ) -> bool {
         let Some(ref path) = self.config.peer_auth.handshake_token_path else {
+            if keep_suspended {
+                self.handshake_suspended.store(true, Ordering::SeqCst);
+            } else {
+                self.handshake_suspended.store(false, Ordering::SeqCst);
+            }
             return true;
         };
-        let policy = crate::peer_auth::handshake_token_acl_policy_for_session(
-            self.config.ipc.unix_socket_group.as_deref(),
-            session,
-        );
+        let policy = if keep_suspended {
+            config_compiler::ProtectedFileAclPolicy::ServiceOnly
+        } else {
+            crate::peer_auth::handshake_token_acl_policy_for_session(
+                self.config.ipc.unix_socket_group.as_deref(),
+                session,
+            )
+        };
         match crate::peer_auth::rotate_handshake_token_file(path, &policy) {
             Ok(fresh) => {
-                if let Ok(mut guard) = self.handshake_token.write() {
-                    *guard = Some(fresh);
+                if keep_suspended {
+                    self.handshake_suspended.store(true, Ordering::SeqCst);
+                    if let Ok(mut guard) = self.handshake_token.write() {
+                        *guard = None;
+                    }
+                } else {
+                    if let Ok(mut guard) = self.handshake_token.write() {
+                        *guard = Some(fresh);
+                    }
+                    self.handshake_suspended.store(false, Ordering::SeqCst);
                 }
-                self.handshake_suspended.store(false, Ordering::SeqCst);
                 true
             }
             Err(err) => {
@@ -283,6 +311,14 @@ impl GuardService {
                 false
             }
         }
+    }
+
+    /// Rotate the IPC handshake token file from an explicit `SessionEpochState` snapshot.
+    pub fn rotate_handshake_token_for_session(
+        &self,
+        session: &crate::peer_auth::SessionEpochState,
+    ) -> bool {
+        self.rotate_handshake_token_for_session_with_isolation(session, false)
     }
 
     /// Rotate the IPC handshake token file using a live session snapshot (N-03, N-04, R3-03).
@@ -1255,15 +1291,20 @@ impl GuardService {
         })
     }
 
-    /// Bounded daemon-shutdown stop called by `main.rs` after IPC server teardown (R3-11):
-    /// waits up to 3s for `operation_lock`; if a wedged operation still holds `operation_lock`,
-    /// bypasses it and acquires `runtime` with a bounded timeout to force-stop managed `mihomo`
-    /// so daemon exit can NEVER hang indefinitely or leave an orphaned `mihomo`.
+    /// Bounded daemon-shutdown stop called by `main.rs` after IPC server teardown (R3-11, P1-03):
+    /// waits up to 3s for `operation_lock` and up to 3s for `runtime` lock in BOTH normal and
+    /// contended paths so daemon exit can NEVER hang indefinitely or leave an orphaned `mihomo`.
     pub async fn force_shutdown_stop(&self) -> Result<(), ServiceError> {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         match tokio::time::timeout(Duration::from_secs(3), self.operation_lock.lock()).await {
             Ok(_op_guard) => {
-                let mut rt = self.runtime.lock().await;
+                let mut rt = tokio::time::timeout(Duration::from_secs(3), self.runtime.lock())
+                    .await
+                    .map_err(|_| {
+                        ServiceError::MihomoOperation(
+                            "timed out acquiring runtime lock during daemon shutdown".into(),
+                        )
+                    })?;
                 if rt.state == ServiceState::Ready {
                     rt.state = ServiceState::Alert;
                 }
@@ -1274,6 +1315,12 @@ impl GuardService {
                     &state_path,
                 )
                 .await?;
+                if rt.orphan_unconfirmed {
+                    rt.state = ServiceState::Alert;
+                    return Err(ServiceError::MihomoOperation(
+                        "startup orphan mihomo process exit remains unconfirmed during shutdown; preserving state file fail-closed".into(),
+                    ));
+                }
                 rt.state = ServiceState::Stopped;
                 rt.tun_up = false;
                 rt.tun_interface_confirmed = false;
@@ -1295,6 +1342,12 @@ impl GuardService {
                     rt.state = ServiceState::Alert;
                 }
                 stop_running_locked(&mut rt, true, Duration::from_secs(2), &state_path).await?;
+                if rt.orphan_unconfirmed {
+                    rt.state = ServiceState::Alert;
+                    return Err(ServiceError::MihomoOperation(
+                        "startup orphan mihomo process exit remains unconfirmed during forced shutdown; preserving state file fail-closed".into(),
+                    ));
+                }
                 rt.state = ServiceState::Stopped;
                 rt.tun_up = false;
                 rt.tun_interface_confirmed = false;

@@ -10,8 +10,9 @@ use crate::error::ServiceError;
 use crate::fetcher::FetcherPolicy;
 use crate::platform_user;
 pub use crate::trust_root_validation::{
-    validate_ed25519_verifying_key_b64, validate_release_trust_root_env,
-    DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64, ED25519_CANONICAL_BASEPOINT_BYTES,
+    validate_ed25519_verifying_key_b64, validate_release_trust_root_bytes,
+    validate_release_trust_root_env, DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64,
+    ED25519_CANONICAL_BASEPOINT_BYTES, ED25519_NEGATIVE_BASEPOINT_BYTES,
 };
 
 /// Default Unix Domain Socket path per SPEC Section 3.1.
@@ -499,13 +500,30 @@ impl ServiceConfig {
             ));
         }
 
-        // F-10: Reject weak or basepoint verifying keys even if constructed programmatically.
+        // F-10 + P1-04/P1-05: Reject weak or basepoint (+/-B) verifying keys even if constructed
+        // programmatically. In `release-trust-root` builds, enforce that `verifying_key` is
+        // strictly the compiled-in trust root and satisfies full canonical/torsion-free validation.
         if self.verifying_key.is_weak()
             || self.verifying_key.to_bytes() == ED25519_CANONICAL_BASEPOINT_BYTES
+            || self.verifying_key.to_bytes() == ED25519_NEGATIVE_BASEPOINT_BYTES
         {
             return Err(ServiceError::InvalidParams(
-                "configured verifying_key is a forbidden weak point or canonical basepoint".into(),
+                "configured verifying_key is a forbidden weak point or canonical basepoint (+/-B)"
+                    .into(),
             ));
+        }
+
+        #[cfg(feature = "release-trust-root")]
+        {
+            validate_release_trust_root_bytes(&self.verifying_key.to_bytes())
+                .map_err(ServiceError::InvalidParams)?;
+            let embedded = default_builtin_verifying_key()?;
+            if self.verifying_key.to_bytes() != embedded.to_bytes() {
+                return Err(ServiceError::SecurityBoundary {
+                    path: self.teamkey_path.clone(),
+                    reason: "release-trust-root build requires verifying_key to match compiled-in trust root".into(),
+                });
+            }
         }
 
         Ok(())
@@ -612,6 +630,55 @@ mod tests {
             validate_protected_teamkey_path_separation(bad_user_path, false, Some(user_home))
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "release-trust-root")]
+    #[test]
+    fn p1_05_release_service_config_validate_rejects_non_embedded_verifying_key() {
+        let embedded = default_builtin_verifying_key().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let other_sk = ed25519_dalek::SigningKey::from_bytes(&[0x59u8; 32]);
+        let other_vk = other_sk.verifying_key();
+        assert_ne!(embedded.to_bytes(), other_vk.to_bytes());
+
+        let base_dir = dir.path();
+        let make_cfg = |vk| ServiceConfig {
+            ipc: IpcConfig {
+                endpoint: base_dir.join("guard.sock").to_string_lossy().into_owned(),
+                ..IpcConfig::default()
+            },
+            peer_auth: PeerAuthConfig::default(),
+            verifying_key: vk,
+            validation_policy: ValidationPolicy::strict(),
+            allow_documentation_ips_in_compiler: false,
+            mihomo_bin: base_dir.join("bin").join("mihomo"),
+            data_dir: base_dir.join("data"),
+            runtime_yaml_path: base_dir.join("data").join("runtime.yaml"),
+            teamkey_path: base_dir.join("teamkey.bin"),
+            integrity: IntegrityManifest {
+                mihomo_sha256: "a".repeat(64),
+                geoip_metadb_sha256: "b".repeat(64),
+                geosite_dat_sha256: Some("c".repeat(64)),
+                require_geosite_dat: true,
+                wintun_dll_sha256: None,
+                require_wintun_dll: false,
+                enforce_unix_permissions: true,
+            },
+            fetcher_policy: FetcherPolicy::strict(),
+            probe: ProbeConfig::default(),
+            mihomo_startup_timeout: Duration::from_secs(5),
+            mihomo_stop_grace_period: Duration::from_secs(3),
+            legacy_singbox_port: DEFAULT_LEGACY_SINGBOX_PORT,
+            shell_profile_paths: Vec::new(),
+            resolve_console_user_profiles: false,
+            enforce_precheck_conflicts: true,
+        };
+
+        assert!(make_cfg(embedded).validate().is_ok());
+        assert!(matches!(
+            make_cfg(other_vk).validate(),
+            Err(ServiceError::SecurityBoundary { .. })
+        ));
     }
 
     #[test]

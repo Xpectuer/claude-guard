@@ -18,7 +18,8 @@ pub use fs_trust::{
 #[cfg(unix)]
 pub use fs_trust::verify_unix_ancestor_meta;
 pub use validate::{
-    copy_test_geo_assets_from_dir, find_mihomo_binary, find_test_geo_dir, sanitize_subprocess_text,
+    copy_test_geo_assets_from_dir, find_mihomo_binary, find_test_geo_dir,
+    require_real_mihomo_enabled, resolve_test_mihomo_binary, sanitize_subprocess_text,
     stage_test_geo_assets, truncate_utf8_safe, validate_and_atomic_write,
     validate_yaml_with_mihomo, validate_yaml_with_mihomo_timeout, MihomoValidationResult,
 };
@@ -691,7 +692,10 @@ rules:
         // 7d. Live `mihomo -t` validation (empty subscription + complex hardened personal subscription
         //     including stripped HTTP providers, rejected private proxies, dropped `relay` group,
         //     `default` collision rename, `PROCESS-*-WILDCARD` rules, offline Geo DBs, and Kill-Switch).
-        if let Some(mihomo_bin) = find_mihomo_binary() {
+        let require_real = require_real_mihomo_enabled();
+        let mihomo_opt = resolve_test_mihomo_binary()
+            .expect("resolving test mihomo binary failed (check MIHOMO_BIN / CLAUDE_GUARD_REQUIRE_REAL_MIHOMO)");
+        if let Some(mihomo_bin) = mihomo_opt {
             let dir = TempDir::new().unwrap();
             let data_dir = dir.path().join("data");
             fs::create_dir_all(&data_dir).unwrap();
@@ -703,16 +707,29 @@ rules:
 
             let geo_staged = stage_test_geo_assets(&data_dir, Some(&mihomo_bin))
                 .expect("staging offline Geo DB assets must succeed when configured");
+            if require_real {
+                assert!(
+                    geo_staged,
+                    "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 requires offline geoip.metadb + geosite.dat via CLAUDE_GUARD_TEST_GEO_DIR or mihomo sibling dir"
+                );
+            }
+
+            let assert_no_online_download = |label: &str, out: &MihomoValidationResult| {
+                if geo_staged || require_real {
+                    let merged_log = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+                    assert!(
+                        !merged_log.contains("start download"),
+                        "mihomo -t attempted online Geo DB download during {label} despite staged offline assets: {merged_log}"
+                    );
+                }
+            };
 
             // Keep runtime.yaml inside `data_dir` matching production `IsSafePath` layout.
             let target = data_dir.join("runtime.yaml");
             let res =
-                validate_and_atomic_write(&mihomo_bin, &data_dir, &target, &report.runtime_yaml);
-            assert!(
-                res.is_ok(),
-                "real mihomo -t validation failed on empty subscription: {:?}",
-                res.err()
-            );
+                validate_and_atomic_write(&mihomo_bin, &data_dir, &target, &report.runtime_yaml)
+                    .expect("real mihomo -t validation failed on empty subscription");
+            assert_no_online_download("empty subscription", &res);
 
             let mut tk_cn = sample_teamkey(DnsProfile::Cn);
             tk_cn.constraints.probe_urls = vec![
@@ -807,13 +824,7 @@ rules:
                 &complex_report.runtime_yaml,
             )
             .expect("real mihomo -t validation failed on complex sanitized subscription");
-            if geo_staged {
-                let merged_log = format!("{}\n{}", res2.stdout, res2.stderr).to_ascii_lowercase();
-                assert!(
-                    !merged_log.contains("start download"),
-                    "mihomo -t attempted online Geo DB download despite staged offline assets: {merged_log}"
-                );
-            }
+            assert_no_online_download("complex subscription + Geo", &res2);
 
             let ks_report = compile_killswitch_config(&tk_cn, &sample_options()).unwrap();
             let target_ks = data_dir.join("runtime-killswitch.yaml");
@@ -822,13 +833,14 @@ rules:
                 &data_dir,
                 &target_ks,
                 &ks_report.runtime_yaml,
-            );
-            assert!(
-                res_ks.is_ok(),
-                "real mihomo -t validation failed on Kill-Switch runtime.yaml: {:?}",
-                res_ks.err()
-            );
+            )
+            .expect("real mihomo -t validation failed on Kill-Switch runtime.yaml");
+            assert_no_online_download("Kill-Switch", &res_ks);
         } else {
+            assert!(
+                !require_real,
+                "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 forbids skipping real mihomo -t check"
+            );
             eprintln!("INFO: mihomo binary not installed on host; skipped live `mihomo -t` check");
         }
     }

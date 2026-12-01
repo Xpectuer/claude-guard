@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # Claude Guard macOS pkg postinstall script (runs as root).
+# Enforces P1-07 (stopped service verification) & P2-02 (component-walk symlink/owner verification).
 
 SUPPORT_DIR="/Library/Application Support/ClaudeGuard"
 BIN_DIR="${SUPPORT_DIR}/bin"
@@ -10,77 +11,189 @@ LOG_DIR="/Library/Logs/ClaudeGuard"
 PLIST_PATH="/Library/LaunchDaemons/com.claudeguard.service.plist"
 LEGACY_PLIST_PATH="/Library/LaunchDaemons/com.team.claude-guard.plist"
 APP_PATH="/Applications/Claude Guard.app"
+RUN_DIR="/private/var/run"
+SOCKET_PATH="${RUN_DIR}/claude-guard.sock"
+SOCKET_LOCK_PATH="${RUN_DIR}/claude-guard.sock.lock"
 SERVICE_LABEL="com.claudeguard.service"
+LEGACY_LABEL="com.team.claude-guard"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: postinstall must run as root" >&2
     exit 1
 fi
 
-# Stop any prior service instance cleanly before replacing binaries/plist.
-launchctl bootout "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
-launchctl bootout "system/com.team.claude-guard" >/dev/null 2>&1 || true
-rm -f "${LEGACY_PLIST_PATH}"
-
-# Create protected directories.
-# SUPPORT_DIR uses 0711 (traverse-only for non-root UI to reach ipc-handshake.token);
-# BIN_DIR uses 0755; DATA_DIR and LOG_DIR use 0700 root:wheel (ServiceOnly).
-install -d -o root -g wheel -m 0711 "${SUPPORT_DIR}"
-install -d -o root -g wheel -m 0755 "${BIN_DIR}"
-install -d -o root -g wheel -m 0700 "${DATA_DIR}"
-install -d -o root -g wheel -m 0700 "${LOG_DIR}"
-
-# Strip extended macOS ACLs on protected directories/files (required by fs_trust.rs).
-for protected_path in "${SUPPORT_DIR}" "${BIN_DIR}" "${DATA_DIR}" "${LOG_DIR}"; do
-    chmod -N "${protected_path}" >/dev/null 2>&1 || true
-done
-
-# Lock down binaries and offline Geo databases.
-for bin_name in "claude-guard-service" "mihomo"; do
-    bin_path="${BIN_DIR}/${bin_name}"
-    if [ ! -f "${bin_path}" ]; then
-        echo "ERROR: missing required binary ${bin_path}" >&2
+verify_no_symlink() {
+    local target="$1"
+    if [ -L "${target}" ]; then
+        echo "ERROR: security boundary violation: symlink not permitted at ${target}" >&2
         exit 1
     fi
-    chown root:wheel "${bin_path}"
-    chmod 0755 "${bin_path}"
-    chmod -N "${bin_path}" >/dev/null 2>&1 || true
-    xattr -d com.apple.quarantine "${bin_path}" >/dev/null 2>&1 || true
-done
+}
 
-for geo_name in "geoip.metadb" "geosite.dat"; do
-    geo_path="${DATA_DIR}/${geo_name}"
-    if [ ! -f "${geo_path}" ]; then
-        echo "ERROR: missing required offline Geo database ${geo_path}" >&2
+verify_root_dir_component() {
+    local dir_path="$1"
+    local allow_admin_group_write="$2"
+    verify_no_symlink "${dir_path}"
+    if [ ! -e "${dir_path}" ]; then
+        return 0
+    fi
+    if [ ! -d "${dir_path}" ]; then
+        echo "ERROR: expected directory at ${dir_path}" >&2
         exit 1
     fi
-    chown root:wheel "${geo_path}"
-    chmod 0644 "${geo_path}"
-    chmod -N "${geo_path}" >/dev/null 2>&1 || true
-    xattr -d com.apple.quarantine "${geo_path}" >/dev/null 2>&1 || true
-done
+    local uid mode_oct mode_dec
+    uid="$(/usr/bin/stat -f '%u' "${dir_path}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${dir_path}")"
+    if [ "${uid}" -ne 0 ]; then
+        echo "ERROR: untrusted owner uid=${uid} on ${dir_path} (expected root)" >&2
+        exit 1
+    fi
+    mode_dec=$((8#${mode_oct}))
+    if [ $((mode_dec & 0002)) -ne 0 ]; then
+        echo "ERROR: world-writable directory ${dir_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+    if [ "${allow_admin_group_write}" -eq 0 ] && [ $((mode_dec & 0020)) -ne 0 ]; then
+        echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+}
 
-if [ ! -f "${PLIST_PATH}" ]; then
-    echo "ERROR: missing LaunchDaemon plist ${PLIST_PATH}" >&2
+ensure_trusted_dir() {
+    local dir_path="$1"
+    local mode="$2"
+    verify_no_symlink "${dir_path}"
+    if [ -e "${dir_path}" ] && [ ! -d "${dir_path}" ]; then
+        echo "ERROR: expected directory at ${dir_path}, found non-directory" >&2
+        exit 1
+    fi
+    install -d -o root -g wheel -m "${mode}" "${dir_path}"
+    verify_no_symlink "${dir_path}"
+    chown -h root:wheel "${dir_path}"
+    chmod -h "${mode}" "${dir_path}"
+    chmod -N "${dir_path}" >/dev/null 2>&1 || true
+    verify_root_dir_component "${dir_path}" 0
+}
+
+harden_regular_file() {
+    local file_path="$1"
+    local mode="$2"
+    verify_no_symlink "${file_path}"
+    if [ ! -f "${file_path}" ]; then
+        echo "ERROR: missing required file ${file_path}" >&2
+        exit 1
+    fi
+    chown -h root:wheel "${file_path}"
+    chmod -h "${mode}" "${file_path}"
+    chmod -N "${file_path}" >/dev/null 2>&1 || true
+    xattr -d com.apple.quarantine "${file_path}" >/dev/null 2>&1 || true
+}
+
+pids_for_exact_binary() {
+    local target_path="$1"
+    if [ ! -e "${target_path}" ] || [ ! -x /usr/sbin/lsof ]; then
+        return 0
+    fi
+    /usr/sbin/lsof -nP -d txt -F p -- "${target_path}" 2>/dev/null \
+        | sed -n 's/^p//p' \
+        | sort -u || true
+}
+
+# Verify ancestor chain before touching target paths.
+verify_root_dir_component "/Library" 0
+verify_root_dir_component "/Library/Application Support" 1
+verify_root_dir_component "/Library/Logs" 1
+verify_root_dir_component "/Library/LaunchDaemons" 0
+verify_root_dir_component "/Applications" 1
+verify_root_dir_component "/private" 0
+verify_root_dir_component "/private/var" 0
+verify_root_dir_component "${RUN_DIR}" 1
+
+# Defensive stop confirmation (in case postinstall runs directly without preinstall).
+if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
+    launchctl bootout "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
+    for _ in $(seq 1 25); do
+        if ! launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.2
+    done
+    if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
+        echo "ERROR: ${SERVICE_LABEL} remained loaded during postinstall" >&2
+        exit 1
+    fi
+fi
+launchctl bootout "system/${LEGACY_LABEL}" >/dev/null 2>&1 || true
+if [ -e "${LEGACY_PLIST_PATH}" ]; then
+    verify_no_symlink "${LEGACY_PLIST_PATH}"
+    rm -f "${LEGACY_PLIST_PATH}"
+fi
+
+# Reject if any previous binary instance is somehow still alive before starting new daemon.
+if [ -n "$(pids_for_exact_binary "${BIN_DIR}/claude-guard-service")" ] || [ -n "$(pids_for_exact_binary "${BIN_DIR}/mihomo")" ]; then
+    echo "ERROR: running claude-guard-service/mihomo process detected before daemon bootstrap" >&2
     exit 1
 fi
-chown root:wheel "${PLIST_PATH}"
-chmod 0644 "${PLIST_PATH}"
-chmod -N "${PLIST_PATH}" >/dev/null 2>&1 || true
-xattr -d com.apple.quarantine "${PLIST_PATH}" >/dev/null 2>&1 || true
+
+# Create & verify protected directories:
+# SUPPORT_DIR uses 0711 (traverse-only for non-root UI to reach ipc-handshake.token);
+# BIN_DIR uses 0755; DATA_DIR and LOG_DIR use 0700 root:wheel (ServiceOnly).
+ensure_trusted_dir "${SUPPORT_DIR}" 0711
+ensure_trusted_dir "${BIN_DIR}" 0755
+ensure_trusted_dir "${DATA_DIR}" 0700
+ensure_trusted_dir "${LOG_DIR}" 0700
+
+harden_regular_file "${BIN_DIR}/claude-guard-service" 0755
+harden_regular_file "${BIN_DIR}/mihomo" 0755
+harden_regular_file "${DATA_DIR}/geoip.metadb" 0644
+harden_regular_file "${DATA_DIR}/geosite.dat" 0644
+harden_regular_file "${PLIST_PATH}" 0644
 plutil -lint "${PLIST_PATH}" >/dev/null
 
-if [ -d "${APP_PATH}" ]; then
-    chown -R root:wheel "${APP_PATH}"
-    chmod -R go-w "${APP_PATH}"
+# Lock down UI app bundle safely without dereferencing external symlinks.
+if [ -e "${APP_PATH}" ]; then
+    verify_no_symlink "${APP_PATH}"
+    if [ ! -d "${APP_PATH}" ]; then
+        echo "ERROR: ${APP_PATH} exists and is not a directory" >&2
+        exit 1
+    fi
+    app_real="$(cd "${APP_PATH}" && pwd -P)"
+    while IFS= read -r -d '' sym; do
+        link_dir="$(dirname "${sym}")"
+        link_dest="$(readlink "${sym}")"
+        case "${link_dest}" in
+            /*)
+                echo "ERROR: absolute symlink inside ${APP_PATH} is forbidden: ${sym} -> ${link_dest}" >&2
+                exit 1
+                ;;
+        esac
+        dest_parent="$(dirname -- "${link_dest}")"
+        resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
+        if [ -z "${resolved_parent}" ]; then
+            echo "ERROR: invalid or broken external symlink inside ${APP_PATH}: ${sym} -> ${link_dest}" >&2
+            exit 1
+        fi
+        case "${resolved_parent}" in
+            "${app_real}"|"${app_real}/"*) ;;
+            *)
+                echo "ERROR: escaping symlink inside ${APP_PATH}: ${sym} -> ${resolved_parent}" >&2
+                exit 1
+                ;;
+        esac
+    done < <(find "${APP_PATH}" -type l -print0)
+
+    find "${APP_PATH}" -exec chown -h root:wheel {} +
+    find "${APP_PATH}" ! -type l -exec chmod go-w {} +
     xattr -dr com.apple.quarantine "${APP_PATH}" >/dev/null 2>&1 || true
 fi
 
-# Remove stale socket files before bootstrapping LaunchDaemon.
-rm -f /var/run/claude-guard.sock /var/run/claude-guard.sock.lock
+verify_no_symlink "${SOCKET_PATH}"
+verify_no_symlink "${SOCKET_LOCK_PATH}"
+rm -f "${SOCKET_PATH}" "${SOCKET_LOCK_PATH}"
 
-launchctl bootstrap system "${PLIST_PATH}"
 launchctl enable "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
-launchctl kickstart -k "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
+launchctl bootstrap system "${PLIST_PATH}"
+launchctl enable "system/${SERVICE_LABEL}"
+launchctl print "system/${SERVICE_LABEL}" >/dev/null
 
 exit 0
