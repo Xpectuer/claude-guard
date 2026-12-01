@@ -612,12 +612,15 @@ impl GuardService {
                 &state_path,
             )
             .await?;
-            // r4 P0-D: Any outcome other than `NotRunning` or confirmed `TerminatedByService`
-            // (i.e. `AlreadyExited(_)`) MUST dispatch `ManagedProcessTerminator` crash fallback!
-            let prior_crashed = !matches!(
-                stop_outcome,
-                StopOutcome::NotRunning | StopOutcome::TerminatedByService
-            ) && !rt.crash_fallback_dispatched;
+            // r4/r7 P0-D: Exhaustively dispatch `ManagedProcessTerminator` crash fallback for ANY
+            // outcome other than `NotRunning` or affirmatively confirmed `TerminatedByService` —
+            // including both `AlreadyExited(_)` AND `ForceKilledUnconfirmedOrigin` (POSIX `SIGKILL`
+            // whose origin cannot be distinguished from an external pre-kill between `try_wait` & `kill`)!
+            let needs_crash_fallback = match stop_outcome {
+                StopOutcome::NotRunning | StopOutcome::TerminatedByService => false,
+                StopOutcome::AlreadyExited(_) | StopOutcome::ForceKilledUnconfirmedOrigin => true,
+            };
+            let prior_crashed = needs_crash_fallback && !rt.crash_fallback_dispatched;
             if prior_crashed {
                 rt.crash_fallback_dispatched = true;
             }

@@ -203,14 +203,22 @@ type ManagedChild = Child;
 type ManagedChild = windows_proc::WindowsManagedChild;
 
 /// Distinguishes whether a managed `mihomo` child had ALREADY exited before the service issued
-/// any stop signal (unexpected crash) or exited in response to service-initiated termination (P0-D).
+/// any stop signal (unexpected crash), was force-killed via `SIGKILL` (unconfirmed origin on POSIX),
+/// or exited in confirmed response to service-initiated termination (P0-D).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutcome {
     /// No managed child process was running.
     NotRunning,
     /// The managed child had ALREADY exited before any termination signal was sent by the service.
     AlreadyExited(Option<i32>),
-    /// The managed child was alive and exited after service-initiated termination.
+    /// The managed child exited with `SIGKILL` after forceful termination (`force=true` or `SIGTERM`
+    /// grace-period escalation). On POSIX, `kill(pid, SIGKILL)` on an un-reaped zombie already
+    /// killed by an external `SIGKILL` still returns `0` and yields `SIGKILL` from `wait()`, so
+    /// the kill origin cannot be proven to be the service — implicit restart MUST conservatively
+    /// run crash fallback!
+    ForceKilledUnconfirmedOrigin,
+    /// The managed child was alive and affirmatively confirmed to exit in response to
+    /// service-initiated termination (`SIGTERM` on Unix, or `TerminateProcess` on Windows).
     TerminatedByService,
 }
 
@@ -311,27 +319,49 @@ fn classify_unix_exit_status(
     sent_sigkill: bool,
 ) -> StopOutcome {
     use std::os::unix::process::ExitStatusExt;
-    let terminated_by_sent_signal = (sent_sigterm && status.signal() == Some(libc::SIGTERM))
-        || (sent_sigkill && status.signal() == Some(libc::SIGKILL));
-    if terminated_by_sent_signal {
+    if sent_sigterm && !sent_sigkill && status.signal() == Some(libc::SIGTERM) {
         StopOutcome::TerminatedByService
+    } else if sent_sigkill && status.signal() == Some(libc::SIGKILL) {
+        // r7 P0-D: POSIX cannot distinguish our `kill(pid, SIGKILL)` from an external `SIGKILL`
+        // that turned the child into an un-reaped zombie right between `try_wait()` and
+        // `kill(pid, SIGKILL)`. NEVER classify `SIGKILL` as `TerminatedByService`!
+        StopOutcome::ForceKilledUnconfirmedOrigin
     } else {
         StopOutcome::AlreadyExited(status.code())
     }
 }
 
-/// Execute the Unix stop sequence AFTER the initial `try_check_exited()` check (r5/r6 P0-D).
+/// Execute the Unix stop sequence AFTER the initial `try_check_exited()` check (r5/r6/r7 P0-D).
 ///
-/// Even if the child exits on its own (or is killed by an external `SIGKILL`) right after
-/// `try_check_exited()` and enters un-reaped zombie state `Z` before `libc::kill(pid, SIGTERM)`
-/// or `SIGKILL` runs, binding classification strictly to `(sent_sigterm, sent_sigkill)` ensures
-/// we NEVER misclassify a pre-existing crash or external `SIGKILL` as `StopOutcome::TerminatedByService`!
+/// Only an un-escalated graceful `SIGTERM` exit (`signal() == Some(SIGTERM)` with
+/// `sent_sigkill == false`) returns `StopOutcome::TerminatedByService`. Any pre-signal exit,
+/// non-`SIGTERM` exit, or `SIGKILL` termination (`ForceKilledUnconfirmedOrigin`) NEVER returns
+/// `TerminatedByService`, ensuring implicit `tunnel.start` conservatively runs crash fallback.
 #[cfg(unix)]
 async fn stop_unix_after_initial_liveness_check(
     child: &mut Child,
     pid: u32,
     force: bool,
     grace_period: Duration,
+) -> Result<StopOutcome, ServiceError> {
+    stop_unix_after_initial_liveness_check_inner(
+        child,
+        pid,
+        force,
+        grace_period,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn stop_unix_after_initial_liveness_check_inner(
+    child: &mut Child,
+    pid: u32,
+    force: bool,
+    grace_period: Duration,
+    #[cfg(test)] before_sigkill_hook: Option<&(dyn Fn(u32) + Send + Sync)>,
 ) -> Result<StopOutcome, ServiceError> {
     let mut sent_sigterm = false;
     if !force {
@@ -368,8 +398,16 @@ async fn stop_unix_after_initial_liveness_check(
     }
 
     // N-07 + P0-D: Propagate exact `StopOutcome` directly from the low-level kill helper
-    // instead of folding pre-signal exits into `TerminatedByService`.
-    force_kill_and_confirm_exit_unix(child, pid, Duration::from_secs(3), sent_sigterm).await
+    // instead of folding pre-signal exits or SIGKILL into `TerminatedByService`.
+    force_kill_and_confirm_exit_unix_inner(
+        child,
+        pid,
+        Duration::from_secs(3),
+        sent_sigterm,
+        #[cfg(test)]
+        before_sigkill_hook,
+    )
+    .await
 }
 
 /// Immediately signal forceful termination and await exit strictly within `wait_timeout` (N-07, P0-D).
@@ -379,15 +417,24 @@ async fn force_kill_and_confirm_exit(
     pid: u32,
     wait_timeout: Duration,
 ) -> Result<StopOutcome, ServiceError> {
-    force_kill_and_confirm_exit_unix(child, pid, wait_timeout, false).await
+    force_kill_and_confirm_exit_unix_inner(
+        child,
+        pid,
+        wait_timeout,
+        false,
+        #[cfg(test)]
+        None,
+    )
+    .await
 }
 
 #[cfg(unix)]
-async fn force_kill_and_confirm_exit_unix(
+async fn force_kill_and_confirm_exit_unix_inner(
     child: &mut Child,
     pid: u32,
     wait_timeout: Duration,
     sent_sigterm: bool,
+    #[cfg(test)] before_sigkill_hook: Option<&(dyn Fn(u32) + Send + Sync)>,
 ) -> Result<StopOutcome, ServiceError> {
     if let Some(status) = child.try_wait().map_err(|e| {
         ServiceError::MihomoOperation(format!(
@@ -397,6 +444,11 @@ async fn force_kill_and_confirm_exit_unix(
     })? {
         // SIGKILL has NOT been sent yet (`sent_sigkill = false`).
         return Ok(classify_unix_exit_status(status, sent_sigterm, false));
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = before_sigkill_hook {
+        hook(pid);
     }
 
     if pid > 0 {
@@ -2041,8 +2093,9 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, StopOutcome::AlreadyExited(Some(42)));
 
-        // 2. Child still alive when stop is called -> `StopOutcome::TerminatedByService`.
-        let live_child = Command::new("/bin/sleep")
+        // 2. Child still alive when graceful stop (`force=false`) is called -> `StopOutcome::TerminatedByService`,
+        //    whereas forceful SIGKILL (`force=true`) returns `StopOutcome::ForceKilledUnconfirmedOrigin` (r7 P0-D).
+        let live_child_graceful = Command::new("/bin/sleep")
             .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2050,18 +2103,39 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let pid_live = live_child.id().unwrap();
-        let mut live_handle = RunningMihomo {
-            pid: pid_live,
+        let pid_live_graceful = live_child_graceful.id().unwrap();
+        let mut live_handle_graceful = RunningMihomo {
+            pid: pid_live_graceful,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
-            child: live_child,
+            child: live_child_graceful,
             stderr_buffer: StderrRingBuffer::new(4, 256),
         };
-        let outcome_live = live_handle
+        let outcome_graceful = live_handle_graceful
+            .stop(false, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(outcome_graceful, StopOutcome::TerminatedByService);
+
+        let live_child_force = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_live_force = live_child_force.id().unwrap();
+        let mut live_handle_force = RunningMihomo {
+            pid: pid_live_force,
+            controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
+            child: live_child_force,
+            stderr_buffer: StderrRingBuffer::new(4, 256),
+        };
+        let outcome_force = live_handle_force
             .stop(true, Duration::from_secs(1))
             .await
             .unwrap();
-        assert_eq!(outcome_live, StopOutcome::TerminatedByService);
+        assert_eq!(outcome_force, StopOutcome::ForceKilledUnconfirmedOrigin);
 
         // 3. r4 P0-D: Direct low-level `force_kill_and_confirm_exit` helper MUST return
         // `StopOutcome::AlreadyExited` (never fold to `TerminatedByService`) when a child has
@@ -2250,5 +2324,108 @@ mod tests {
                 "RunningMihomo::stop(force={force_flag}) on external SIGKILL zombie MUST return AlreadyExited(None)"
             );
         }
+    }
+
+    /// r7 P0-D deterministic timing checkpoint:
+    /// Inject an external `SIGKILL` strictly AFTER the final `try_wait()` returns `None` and
+    /// strictly BEFORE `libc::kill(pid, SIGKILL)` runs, confirming via `waitid(P_PID, pid,
+    /// &mut siginfo, WEXITED | WNOWAIT)` that the child is an un-reaped `CLD_KILLED / SIGKILL`
+    /// zombie, then allow the service's own `kill(SIGKILL)` + `wait()` + classification to proceed.
+    /// Verify BOTH `force=true` AND `force=false` (SIGTERM ignored -> SIGKILL escalation) NEVER
+    /// return `StopOutcome::TerminatedByService`!
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r7_p0_d_external_sigkill_between_final_try_wait_and_kill_never_returns_terminated_by_service()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let inject_external_sigkill_zombie = |hook_fired: &AtomicBool, target_pid: u32| {
+            let krc = unsafe { libc::kill(target_pid as libc::pid_t, libc::SIGKILL) };
+            assert_eq!(krc, 0, "external SIGKILL to PID {target_pid} failed");
+            let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let wrc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    target_pid as libc::id_t,
+                    &mut siginfo,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(
+                wrc, 0,
+                "waitid(WEXITED | WNOWAIT) must confirm un-reaped zombie for PID {target_pid}"
+            );
+            assert_eq!(
+                siginfo.si_code,
+                libc::CLD_KILLED,
+                "expected CLD_KILLED in waitid siginfo"
+            );
+            assert_eq!(
+                siginfo.si_status,
+                libc::SIGKILL,
+                "expected SIGKILL in waitid siginfo"
+            );
+            hook_fired.store(true, Ordering::SeqCst);
+        };
+
+        // Case 1: Direct force kill (`force=true`) with external SIGKILL right between try_wait() & kill(SIGKILL).
+        let hook_fired_1 = AtomicBool::new(false);
+        let mut child_force = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_1 = child_force.id().unwrap();
+        let hook_1 = |pid: u32| inject_external_sigkill_zombie(&hook_fired_1, pid);
+        let out_1 = stop_unix_after_initial_liveness_check_inner(
+            &mut child_force,
+            pid_1,
+            true,
+            Duration::from_secs(1),
+            Some(&hook_1),
+        )
+        .await
+        .unwrap();
+        assert!(hook_fired_1.load(Ordering::SeqCst));
+        assert_eq!(
+            out_1,
+            StopOutcome::ForceKilledUnconfirmedOrigin,
+            "r7 P0-D: force=true with external SIGKILL between try_wait & kill MUST NEVER return TerminatedByService (got {out_1:?})"
+        );
+
+        // Case 2: Graceful stop (`force=false`) on a child ignoring SIGTERM -> escalates to SIGKILL,
+        // with external SIGKILL injected right between final try_wait() & kill(SIGKILL).
+        let hook_fired_2 = AtomicBool::new(false);
+        let mut child_escalate = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("trap '' TERM; sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_2 = child_escalate.id().unwrap();
+        // Give `/bin/sh` a brief moment to install its `trap '' TERM`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let hook_2 = |pid: u32| inject_external_sigkill_zombie(&hook_fired_2, pid);
+        let out_2 = stop_unix_after_initial_liveness_check_inner(
+            &mut child_escalate,
+            pid_2,
+            false,
+            Duration::from_millis(120),
+            Some(&hook_2),
+        )
+        .await
+        .unwrap();
+        assert!(hook_fired_2.load(Ordering::SeqCst));
+        assert_eq!(
+            out_2,
+            StopOutcome::ForceKilledUnconfirmedOrigin,
+            "r7 P0-D: force=false SIGTERM->SIGKILL escalation with external SIGKILL between try_wait & kill MUST NEVER return TerminatedByService (got {out_2:?})"
+        );
     }
 }

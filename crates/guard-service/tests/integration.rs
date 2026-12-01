@@ -6894,3 +6894,85 @@ async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatche
         st.last_error
     );
 }
+
+/// r7 P0-D: When implicit `tunnel.start` stops a prior `mihomo` that ignores `SIGTERM` and
+/// escalates to `SIGKILL`, `StopOutcome::ForceKilledUnconfirmedOrigin` MUST conservatively invoke
+/// `ManagedProcessTerminator` (because POSIX cannot prove `SIGKILL` did not originate externally
+/// between final `try_wait()` and `kill(SIGKILL)`)!
+#[cfg(unix)]
+#[tokio::test]
+async fn r7_p0_d_implicit_tunnel_start_sigkill_escalation_conservatively_invokes_terminator() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.probe.patrol_interval = Duration::from_secs(3600);
+    cfg.mihomo_stop_grace_period = Duration::from_millis(120);
+
+    // Mock mihomo ignoring SIGTERM so implicit `tunnel.start` escalates to SIGKILL.
+    let ign_term_bin = dir.path().join("bin").join("r7-p0-d-ign-term-mihomo");
+    let orig_script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
+    let patched = orig_script.replace(
+        "signal.signal(signal.SIGTERM, handle_term)",
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    );
+    assert_ne!(patched, orig_script, "failed patching mock mihomo script");
+    fs::write(&ign_term_bin, patched).unwrap();
+    fs::set_permissions(&ign_term_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&ign_term_bin, "mihomo").unwrap();
+    cfg.mihomo_bin = ign_term_bin;
+
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert_eq!(terminator.call_count(), 0);
+
+    // Implicit `tunnel.start` escalates SIGTERM -> SIGKILL -> `ForceKilledUnconfirmedOrigin`
+    // -> MUST conservatively run `ManagedProcessTerminator`!
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert_eq!(
+        terminator.call_count(),
+        1,
+        "r7 P0-D: implicit tunnel.start escalating to SIGKILL MUST conservatively run ManagedProcessTerminator"
+    );
+
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+}
