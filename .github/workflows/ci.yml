@@ -52,7 +52,7 @@ jobs:
             python3 --version
           fi
 
-      # Run all three gates even when an earlier gate fails. A failure still
+      # Run all gates even when an earlier gate fails. A failure still
       # fails the job; the other platform also completes independently.
       - name: Check all workspace targets
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
@@ -65,3 +65,7 @@ jobs:
       - name: Test workspace
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo test --workspace --all-targets --locked
+
+      - name: Test workspace documentation
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo test --workspace --doc --locked
