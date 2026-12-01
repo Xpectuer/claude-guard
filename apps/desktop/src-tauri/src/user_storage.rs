@@ -412,17 +412,19 @@ mod tests {
         let yaml_path = dir.path().join("personal.yaml");
 
         fs::write(&yaml_path, [0xffu8, 0xfeu8, 0xfdu8]).unwrap();
-        assert!(matches!(
-            load_personal_yaml_at(&yaml_path),
-            Err(StorageError::InvalidUtf8)
-        ));
+        let utf8_res = load_personal_yaml_at(&yaml_path);
+        assert!(
+            matches!(utf8_res, Err(StorageError::InvalidUtf8)),
+            "expected Err(StorageError::InvalidUtf8), got {utf8_res:?}"
+        );
 
         let big_bytes = vec![b'x'; MAX_PERSONAL_YAML_BYTES + 10];
         fs::write(&yaml_path, big_bytes).unwrap();
-        assert!(matches!(
-            load_personal_yaml_at(&yaml_path),
-            Err(StorageError::PayloadTooLarge)
-        ));
+        let big_res = load_personal_yaml_at(&yaml_path);
+        assert!(
+            matches!(big_res, Err(StorageError::PayloadTooLarge)),
+            "expected Err(StorageError::PayloadTooLarge), got {big_res:?}"
+        );
     }
 
     #[cfg(unix)]
