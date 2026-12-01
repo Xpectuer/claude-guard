@@ -494,7 +494,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 def handle_term(signum, frame):
-    os._exit(0)
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
 
 signal.signal(signal.SIGTERM, handle_term)
 signal.signal(signal.SIGINT, handle_term)
@@ -6276,7 +6277,7 @@ rules:
         "old mihomo PID {old_pid_1} must be confirmed dead after terminator"
     );
 
-    // --- Part 2: Terminator returns Err -> old PID alive during terminator, in-place Kill-Switch PUT + DELETE /connections attempted BEFORE force-stop ---
+    // --- Part 2: Terminator returns Err -> old PID alive during terminator, in-place Kill-Switch PUT + DELETE /connections attempted, AND old TUN MUST NOT be actively torn down! ---
     svc.tunnel_stop(TunnelStopParams { force: true })
         .await
         .unwrap();
@@ -6306,34 +6307,51 @@ rules:
     );
     assert!(
         terminator.pid_alive_during_term.load(Ordering::SeqCst),
-        "r4 P0-B ORDERING (Err path): ManagedProcessTerminator MUST run strictly BEFORE stopping old mihomo PID {old_pid_2}!"
+        "r4/r5 P0-B ORDERING (Err path): ManagedProcessTerminator MUST run strictly BEFORE touching old mihomo PID {old_pid_2}!"
     );
     let conn_log = fs::read_to_string(&conn_log_path).unwrap_or_default();
     assert!(
         conn_log.contains("DELETE /connections"),
-        "r4 P0-B: when terminator fails, in-place Kill-Switch PUT + DELETE /connections must run BEFORE tearing down old TUN; log={conn_log:?}"
+        "r4/r5 P0-B: when terminator fails, in-place Kill-Switch PUT + DELETE /connections must run on old TUN; log={conn_log:?}"
     );
     let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
     assert!(
         ks_yaml.contains("proxies: []") && ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"),
-        "r4 P0-B: in-place Kill-Switch runtime.yaml must be written before force-stop"
+        "r4/r5 P0-B: in-place Kill-Switch runtime.yaml must be written"
     );
     let st2 = svc.service_status().await;
     assert_eq!(st2.state, ServiceState::Alert);
     assert!(st2.killswitch_active);
-    assert!(!st2.process_alive);
-    assert_ne!(
+    assert!(
+        st2.process_alive && st2.mihomo_pid == Some(old_pid_2),
+        "r5 P0-B: when managed-app termination is unconfirmed, MUST NOT actively tear down still-live old TUN PID {old_pid_2}! status={st2:?}"
+    );
+    assert_eq!(
         unsafe { libc::kill(old_pid_2 as libc::pid_t, 0) },
         0,
-        "old mihomo PID {old_pid_2} must STILL be confirmed dead to close indeterminate PUT tail work"
+        "preserved old TUN PID {old_pid_2} must remain alive while managed apps are unconfirmed"
     );
     assert!(
         st2.last_error
             .as_deref()
             .unwrap_or("")
-            .contains("未确认受管应用阻断"),
-        "last_error must record explicit unconfirmed-protection warning: {:?}",
+            .contains("严禁主动撤掉存活旧 TUN"),
+        "last_error must record refusal to tear down live old TUN: {:?}",
         st2.last_error
+    );
+    // Verify 200ms crash watcher is attached to preserved PID: SIGKILL old_pid_2 -> auto-reap + retry terminator!
+    let calls_before_crash = terminator.calls.load(Ordering::SeqCst);
+    assert_eq!(unsafe { libc::kill(old_pid_2 as libc::pid_t, libc::SIGKILL) }, 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    while tokio::time::Instant::now() < deadline {
+        if terminator.calls.load(Ordering::SeqCst) > calls_before_crash {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        terminator.calls.load(Ordering::SeqCst) > calls_before_crash,
+        "r5 P0-B: 200ms background crash watcher must reap preserved old PID if it crashes on its own and retry terminator"
     );
 }
 
@@ -6477,7 +6495,7 @@ async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on
         st1.last_error
     );
 
-    // --- Part 2: Handover terminator returns Err AND in-place DELETE /connections fails -> force-stop ---
+    // --- Part 2: Handover terminator returns Err AND in-place DELETE /connections fails -> STILL MUST NOT actively tear down live old TUN! ---
     svc.tunnel_stop(TunnelStopParams { force: true })
         .await
         .unwrap();
@@ -6504,31 +6522,134 @@ async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on
     ));
     assert!(
         terminator.pid_alive_during_term.load(Ordering::SeqCst),
-        "r4 P0-C ORDERING (in-place failure): handover terminator must run while old PID {old_pid_2} is alive"
+        "r5 P0-C ORDERING (in-place failure): handover terminator must run while old PID {old_pid_2} is alive"
     );
     let conn_log_2 = fs::read_to_string(&conn_log_path).unwrap_or_default();
     assert!(
         conn_log_2.contains("DELETE /connections"),
-        "in-place Kill-Switch must be attempted BEFORE stopping old kernel"
+        "in-place Kill-Switch must be attempted on old kernel"
     );
     let st2 = svc.service_status().await;
     assert_eq!(st2.state, ServiceState::Alert);
     assert!(st2.killswitch_active);
     assert!(
-        !st2.process_alive && !st2.tun_up && !st2.tun_interface_confirmed,
-        "when BOTH handover terminator AND in-place Kill-Switch fail, old kernel must be force-stopped with no clean replacement claimed: {st2:?}"
+        st2.process_alive && st2.mihomo_pid == Some(old_pid_2),
+        "r5 P0-C: even when in-place DELETE /connections fails while handover terminator is unconfirmed, MUST NOT actively tear down still-live old TUN PID {old_pid_2}! status={st2:?}"
     );
-    assert_ne!(
+    assert_eq!(
         unsafe { libc::kill(old_pid_2 as libc::pid_t, 0) },
         0,
-        "uncontrollable old PID {old_pid_2} must be confirmed dead"
+        "preserved old TUN PID {old_pid_2} must remain alive instead of being actively torn down"
     );
     assert!(
         st2.last_error
             .as_deref()
             .unwrap_or("")
-            .contains("未确认保护告警"),
-        "last_error must record explicit unconfirmed protection alert: {:?}",
+            .contains("未确认保护告警")
+            && st2
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("严禁主动撤掉存活旧 TUN"),
+        "last_error must record explicit unconfirmed protection alert and refusal to tear down live TUN: {:?}",
         st2.last_error
     );
+
+    // Verify 200ms crash watcher is attached to preserved old_pid_2: SIGKILL -> auto-reap + retry terminator!
+    let calls_before_crash = terminator.calls.load(Ordering::SeqCst);
+    assert_eq!(unsafe { libc::kill(old_pid_2 as libc::pid_t, libc::SIGKILL) }, 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    while tokio::time::Instant::now() < deadline {
+        if terminator.calls.load(Ordering::SeqCst) > calls_before_crash {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        terminator.calls.load(Ordering::SeqCst) > calls_before_crash,
+        "r5 P0-C: 200ms crash watcher must reap preserved old PID on self-crash and retry terminator"
+    );
+}
+
+/// r5 P0-D: When an old `mihomo` exits with a non-signal exit code (e.g. `exit 23` — identical to
+/// an un-reaped zombie `Z` receiving `SIGTERM` `rc == 0` and returning `code=23, signal=None` from
+/// `wait()`), implicit `tunnel.start` MUST conservatively classify the stop as `AlreadyExited` and
+/// dispatch `ManagedProcessTerminator` rather than swallowing it as `TerminatedByService`!
+#[cfg(unix)]
+#[tokio::test]
+async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits_without_sigterm_signal()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.probe.patrol_interval = Duration::from_secs(3600);
+
+    // Build a mock mihomo whose SIGTERM handler exits with code 23 (signal=None), exercising the
+    // exact OS wait status (`code=Some(23), signal=None`) returned when `kill(zombie, SIGTERM)==0`!
+    let zombie_exit_bin = dir.path().join("bin").join("r5-p0-d-exit23-mihomo");
+    let orig_script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
+    let patched = orig_script.replace(
+        "def handle_term(signum, frame):\n    signal.signal(signum, signal.SIG_DFL)\n    os.kill(os.getpid(), signum)",
+        "def handle_term(signum, frame):\n    os._exit(23)",
+    );
+    assert_ne!(patched, orig_script, "failed patching mock mihomo script");
+    fs::write(&zombie_exit_bin, patched).unwrap();
+    fs::set_permissions(&zombie_exit_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&zombie_exit_bin, "mihomo").unwrap();
+    cfg.mihomo_bin = zombie_exit_bin;
+
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert_eq!(terminator.call_count(), 0);
+
+    // Implicit restart via `tunnel.start` receives exit status `code=Some(23), signal=None` after
+    // `SIGTERM` rc==0 -> MUST conservatively classify as `AlreadyExited(Some(23))` and run terminator!
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert_eq!(
+        terminator.call_count(),
+        1,
+        "r5 P0-D: implicit tunnel.start observing non-signal exit status after SIGTERM rc==0 MUST conservatively invoke ManagedProcessTerminator"
+    );
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
 }

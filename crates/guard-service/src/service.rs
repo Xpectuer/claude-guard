@@ -1675,13 +1675,16 @@ impl GuardService {
     /// `ServiceState::Alert`, THEN confirm `ManagedProcessTerminator::terminate_managed_claude_apps()`
     /// **BEFORE** tearing down the old TUN via `stop_running_locked(force=true)`!
     ///
-    /// - If `ManagedProcessTerminator` fails (`Err`), attempts in-place Kill-Switch `runtime.yaml` +
-    ///   `PUT /configs` + `DELETE /connections` on the still-running kernel BEFORE force-stopping it,
-    ///   and still confirms old kernel exit so no indeterminate `PUT /configs` tail work survives,
-    ///   recording explicit unconfirmed-protection details in `last_error`.
-    /// - Because this runs under `operation_lock` and advances `session_generation`, this transaction
-    ///   assumes complete ownership of terminating managed apps before stopping old TUN, eliminating
-    ///   any handover gap with concurrently waiting Kill-Switch patrol tasks!
+    /// - If `ManagedProcessTerminator` returns `Ok` (managed apps confirmed exited): force-stops
+    ///   the old kernel and affirmatively confirms its OS exit so no indeterminate `PUT /configs`
+    ///   tail work survives, with zero exposure window.
+    /// - If `ManagedProcessTerminator` returns `Err` (managed apps may still be alive): **NEVER**
+    ///   actively call `stop_running_locked` to tear down a still-running old TUN! Writes
+    ///   Kill-Switch `runtime.yaml` and makes a best-effort in-place `PUT /configs` +
+    ///   `DELETE /connections` on the existing kernel, locks `Alert + config_desync_locked +
+    ///   killswitch_active`, records explicit diagnostics in `last_error`, and attaches a 200ms
+    ///   background crash-watcher for the preserved PID (reaping only if the old kernel crashes on
+    ///   its own).
     async fn lock_config_desync_and_stop(&self, reason: &str) -> Result<(), ServiceError> {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
 
@@ -1712,7 +1715,7 @@ impl GuardService {
             )
         };
 
-        // Step 2 (r4 P0-B): Confirm termination of managed Claude Desktop / isolated Chrome apps
+        // Step 2 (r4/r5 P0-B): Confirm termination of managed Claude Desktop / isolated Chrome apps
         // STRICTLY BEFORE calling `stop_running_locked(force=true)` to tear down old TUN!
         let mut pre_stop_notes = String::new();
         let ran_terminator = had_running || ks_was_latched;
@@ -1741,9 +1744,11 @@ impl GuardService {
                 }
             };
 
-            // If managed-app termination could NOT be confirmed while old TUN is still up, attempt
-            // in-place Kill-Switch `runtime.yaml` + `PUT /configs` + `DELETE /connections` BEFORE
-            // force-stopping the old kernel so equivalent protection is established first!
+            // r5 P0-B: When managed-app termination is NOT confirmed (`!term_ok`) while an old
+            // TUN kernel was running, NEVER actively call `stop_running_locked` to tear down a
+            // still-alive old TUN! Make a best-effort in-place Kill-Switch `PUT /configs` +
+            // `DELETE /connections`, lock Alert + config_desync_locked + killswitch_active, and
+            // attach a 200ms crash watcher to the preserved PID (only reaping if it died itself).
             if !term_ok && had_running {
                 if let (Some(tk), Some((old_ctrl, old_port, old_secret))) =
                     (active_tk.as_ref(), old_ctrl_info.as_ref())
@@ -1769,26 +1774,63 @@ impl GuardService {
                             let close_res = old_ctrl.close_all_connections().await;
                             match (reload_res, close_res) {
                                 (Ok(()), Ok(())) => pre_stop_notes.push_str(
-                                    "；强停旧内核前已原地下发 Kill-Switch REJECT 配置并切断既有连接",
+                                    "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接",
                                 ),
                                 (Err(e), _) => pre_stop_notes.push_str(&format!(
-                                    "；强停旧内核前原地下发 Kill-Switch 配置失败（保护未确认）：{e}"
+                                    "；原地下发 Kill-Switch 配置失败（保护未确认）：{e}"
                                 )),
                                 (Ok(()), Err(e)) => pre_stop_notes.push_str(&format!(
-                                    "；强停旧内核前原地下发 Kill-Switch 已生效但切断既有连接失败（保护未确认）：{e}"
+                                    "；原地下发 Kill-Switch 已生效但切断既有连接失败（保护未确认）：{e}"
                                 )),
                             }
                         }
                         Err(e) => pre_stop_notes.push_str(&format!(
-                            "；强停旧内核前编译/写入原地 Kill-Switch 配置失败（保护未确认）：{e}"
+                            "；编译/写入原地 Kill-Switch 配置失败（保护未确认）：{e}"
                         )),
                     }
                 }
+
+                let preserved_gen = {
+                    let mut rt = self.runtime.lock().await;
+                    let _ = reap_crashed_mihomo_locked(&mut rt, &state_path);
+                    rt.session_generation = rt.session_generation.wrapping_add(1);
+                    if let Some(cancel) = rt.patrol_cancel.take() {
+                        let _ = cancel.send(true);
+                    }
+                    rt.config_desync_locked = true;
+                    rt.killswitch_active = true;
+                    rt.state = ServiceState::Alert;
+                    rt.crash_fallback_dispatched = false;
+                    if let Some(old_pid) = rt.running.as_ref().map(|r| r.pid()) {
+                        rt.last_error = Some(format!(
+                            "{reason}{pre_stop_notes}（受管应用退出未确认，严禁主动撤掉存活旧 TUN pid={old_pid}；已锁死 config_desync_locked + killswitch_active + Alert 并挂接 200ms 后台崩溃监视，需排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
+                        ));
+                        Some(rt.session_generation)
+                    } else {
+                        rt.tun_up = false;
+                        rt.tun_interface_confirmed = false;
+                        rt.last_error = Some(format!(
+                            "{reason}{pre_stop_notes}（旧内核已自行退出，受管应用退出未确认；已锁死 config_desync_locked + killswitch_active + Alert）"
+                        ));
+                        None
+                    }
+                };
+
+                if let Some(ks_gen) = preserved_gen {
+                    spawn_killswitch_crash_watcher(
+                        Arc::clone(&self.runtime),
+                        Arc::clone(&self.process_terminator),
+                        state_path,
+                        ks_gen,
+                    )
+                    .await;
+                }
+                return Ok(());
             }
         }
 
-        // Step 3: Force-stop old `mihomo` and affirmatively confirm OS exit (closes any
-        // indeterminate `PUT /configs` background tail work!).
+        // Step 3: Managed apps confirmed terminated (or no running TUN) -> force-stop old `mihomo`
+        // and affirmatively confirm OS exit (closes any indeterminate `PUT /configs` tail work!).
         let (stop_res, need_late_terminator) = {
             let mut rt = self.runtime.lock().await;
             rt.config_desync_locked = true;
@@ -2666,11 +2708,13 @@ async fn engage_killswitch_inner(
         }
     };
 
-    // r4 P0-C: If handover app termination FAILED while an old TUN forwarder is still alive,
-    // NEVER blindly tear down the old TUN! Instead, apply Kill-Switch `runtime.yaml` IN PLACE
-    // (`PUT /configs` + `DELETE /connections`) on the existing live kernel to preserve continuous
-    // TUN blocking protection. Only force-stop the old kernel if in-place blocking ALSO fails or
-    // the old kernel is already dead (and NEVER claim clean replacement succeeded).
+    // r4/r5 P0-C: If handover app termination FAILED while an old TUN forwarder is still alive,
+    // NEVER actively call `stop_running_locked` to tear down the still-live old TUN! Attempt
+    // in-place Kill-Switch `runtime.yaml` (`PUT /configs` + `DELETE /connections`) on the existing
+    // live kernel. Whether in-place PUT/DELETE succeeds OR fails, as long as the old kernel is
+    // still alive we preserve it in `Alert + killswitch_active + config_desync_locked` and attach
+    // the 200ms crash watcher (reaping ONLY if the old kernel crashes on its own, and NEVER
+    // claiming clean replacement succeeded).
     if !handover_term_ok && had_running {
         let old_live_info = {
             let mut rt = runtime.lock().await;
@@ -2690,91 +2734,88 @@ async fn engage_killswitch_inner(
             })
         };
 
-        let inplace_failure: String = if let (Some(tk), Some((old_pid, old_ctrl, old_port, old_secret))) =
-            (active_tk.as_ref(), old_live_info)
-        {
-            let opts = CompileOptions {
-                controller_port: old_port,
-                controller_secret: old_secret.as_str().to_string(),
-                log_level: None,
-                allow_documentation_ips: config.allow_documentation_ips_in_compiler,
-            };
-            match compile_killswitch_config(tk, &opts)
-                .map_err(|e| ServiceError::Internal(format!("{e}")))
-                .and_then(|report| {
-                    atomic_write_protected_file(
-                        &config.runtime_yaml_path,
-                        report.runtime_yaml.as_bytes(),
-                    )
-                }) {
-                Ok(()) => {
-                    let reload_res = old_ctrl.reload_config(&config.runtime_yaml_path).await;
-                    let close_res = old_ctrl.close_all_connections().await;
-                    match (reload_res, close_res) {
-                        (Ok(()), Ok(())) => {
-                            // Existing TUN remains up under Kill-Switch REJECT rules with all prior
-                            // connections flushed — preserve old kernel in Alert and attach 200ms
-                            // crash watcher so any future crash triggers fallback automatically!
-                            let ks_gen = {
-                                let mut rt = runtime.lock().await;
-                                rt.session_generation = rt.session_generation.wrapping_add(1);
-                                if let Some(cancel) = rt.patrol_cancel.take() {
-                                    let _ = cancel.send(true);
-                                }
-                                rt.killswitch_active = true;
-                                rt.state = ServiceState::Alert;
-                                rt.crash_fallback_dispatched = false;
-                                rt.last_error = Some(format!(
-                                    "{reason}{pre_handover_term_note}（交接期无法确认终止受管应用，拒绝盲目撤旧 TUN；已对存活旧内核 pid={old_pid} 原地下发 Kill-Switch REJECT 配置并切断所有既有连接，维持现有 TUN 阻断保护，需显式 tunnel.stop / 重新 tunnel.start 解除）"
-                                ));
-                                rt.session_generation
-                            };
-                            spawn_killswitch_crash_watcher(
-                                Arc::clone(&runtime),
-                                Arc::clone(&process_terminator),
-                                state_path,
-                                ks_gen,
-                            )
-                            .await;
-                            return;
+        let inplace_outcome: Result<u32, String> =
+            if let (Some(tk), Some((old_pid, old_ctrl, old_port, old_secret))) =
+                (active_tk.as_ref(), old_live_info)
+            {
+                let opts = CompileOptions {
+                    controller_port: old_port,
+                    controller_secret: old_secret.as_str().to_string(),
+                    log_level: None,
+                    allow_documentation_ips: config.allow_documentation_ips_in_compiler,
+                };
+                match compile_killswitch_config(tk, &opts)
+                    .map_err(|e| ServiceError::Internal(format!("{e}")))
+                    .and_then(|report| {
+                        atomic_write_protected_file(
+                            &config.runtime_yaml_path,
+                            report.runtime_yaml.as_bytes(),
+                        )
+                    }) {
+                    Ok(()) => {
+                        let reload_res = old_ctrl.reload_config(&config.runtime_yaml_path).await;
+                        let close_res = old_ctrl.close_all_connections().await;
+                        match (reload_res, close_res) {
+                            (Ok(()), Ok(())) => Ok(old_pid),
+                            (Err(e), _) => Err(format!(
+                                "原地 Kill-Switch PUT /configs 失败（旧内核不可控）：{e}"
+                            )),
+                            (Ok(()), Err(e)) => Err(format!(
+                                "原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}"
+                            )),
                         }
-                        (Err(e), _) => format!(
-                            "原地 Kill-Switch PUT /configs 失败（旧内核不可控）：{e}"
-                        ),
-                        (Ok(()), Err(e)) => format!(
-                            "原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}"
-                        ),
                     }
+                    Err(e) => Err(format!("原地 Kill-Switch 配置编译/写盘失败：{e}")),
                 }
-                Err(e) => format!("原地 Kill-Switch 配置编译/写盘失败：{e}"),
+            } else {
+                Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
+            };
+
+        // Reap ONLY if old kernel died on its own; if still alive, NEVER actively tear down old TUN!
+        let preserved_gen = {
+            let mut rt = runtime.lock().await;
+            let _ = reap_crashed_mihomo_locked(&mut rt, &state_path);
+            rt.session_generation = rt.session_generation.wrapping_add(1);
+            if let Some(cancel) = rt.patrol_cancel.take() {
+                let _ = cancel.send(true);
             }
-        } else {
-            "旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into()
+            rt.killswitch_active = true;
+            rt.config_desync_locked = true;
+            rt.state = ServiceState::Alert;
+            rt.crash_fallback_dispatched = false;
+            if let Some(live_pid) = rt.running.as_ref().map(|r| r.pid()) {
+                rt.last_error = Some(match inplace_outcome {
+                    Ok(old_pid) => format!(
+                        "{reason}{pre_handover_term_note}（交接期无法确认终止受管应用，拒绝盲目撤旧 TUN；已对存活旧内核 pid={old_pid} 原地下发 Kill-Switch REJECT 配置并切断所有既有连接，维持现有 TUN 阻断保护并挂接 200ms 崩溃监视，需显式 tunnel.stop / 重新 tunnel.start 解除）"
+                    ),
+                    Err(inplace_err) => format!(
+                        "{reason}{pre_handover_term_note}；{inplace_err}（未确认保护告警：交接期受管应用终止未确认且原地阻断未完全确认，严禁主动撤掉存活旧 TUN pid={live_pid}；已锁死 Alert + killswitch_active + config_desync_locked 并挂接 200ms 后台崩溃监视，请立即排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
+                    ),
+                });
+                Some(rt.session_generation)
+            } else {
+                rt.tun_up = false;
+                rt.tun_interface_confirmed = false;
+                let extra = match inplace_outcome {
+                    Ok(_) => String::new(),
+                    Err(e) => format!("；{e}"),
+                };
+                rt.last_error = Some(format!(
+                    "{reason}{pre_handover_term_note}{extra}（未确认保护告警：旧内核已自行退出且受管应用终止未确认，请立即排查受管应用并显式 tunnel.stop / 重新 tunnel.start）"
+                ));
+                None
+            }
         };
 
-        // In-place Kill-Switch failed or old kernel is dead -> force-stop old kernel and remain in
-        // Alert with explicit unconfirmed-protection warning (NEVER claim clean replacement!).
-        let stop_note = {
-            let mut rt = runtime.lock().await;
-            let stop_res =
-                stop_running_locked(&mut rt, true, config.mihomo_stop_grace_period, &state_path)
-                    .await;
-            rt.killswitch_active = true;
-            rt.state = ServiceState::Alert;
-            match stop_res {
-                Ok(_) => "；已强制停止不可控旧内核".to_string(),
-                Err(e) => {
-                    rt.stop_unconfirmed = true;
-                    format!("；强制停止不可控旧内核未确认：{e}")
-                }
-            }
-        };
-        let mut rt = runtime.lock().await;
-        rt.killswitch_active = true;
-        rt.state = ServiceState::Alert;
-        rt.last_error = Some(format!(
-            "{reason}{pre_handover_term_note}；{inplace_failure}{stop_note}（未确认保护告警：无法确认受管应用终止且无法原地维持旧 TUN 阻断，请立即检查受管应用并显式 tunnel.stop / 重新 tunnel.start）"
-        ));
+        if let Some(ks_gen) = preserved_gen {
+            spawn_killswitch_crash_watcher(
+                Arc::clone(&runtime),
+                Arc::clone(&process_terminator),
+                state_path,
+                ks_gen,
+            )
+            .await;
+        }
         return;
     }
 

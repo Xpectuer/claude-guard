@@ -286,38 +286,11 @@ impl RunningMihomo {
 
         #[cfg(unix)]
         {
-            let mut sent_sigterm = false;
-            if !force {
-                // Send SIGTERM for graceful TUN & routing teardown.
-                let rc = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
-                if rc == 0 {
-                    sent_sigterm = true;
-                    match tokio::time::timeout(grace_period, self.child.wait()).await {
-                        Ok(Ok(_exit_status)) => return Ok(StopOutcome::TerminatedByService),
-                        Ok(Err(wait_err)) => {
-                            return Err(ServiceError::MihomoOperation(format!(
-                                "failed waiting for graceful mihomo exit after SIGTERM: {}",
-                                wait_err.kind()
-                            )));
-                        }
-                        Err(_elapsed) => {
-                            // Grace period expired; fall through to SIGKILL + confirmed wait.
-                        }
-                    }
-                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    if let Some(status) = self.try_check_exited()? {
-                        return Ok(StopOutcome::AlreadyExited(status.code()));
-                    }
-                }
-            }
-
-            // N-07 + P0-D: Propagate exact `StopOutcome` directly from the low-level kill helper
-            // instead of folding pre-signal exits into `TerminatedByService`.
-            force_kill_and_confirm_exit_unix(
+            stop_unix_after_initial_liveness_check(
                 &mut self.child,
                 self.pid,
-                Duration::from_secs(3),
-                sent_sigterm,
+                force,
+                grace_period,
             )
             .await
         }
@@ -329,6 +302,75 @@ impl RunningMihomo {
             force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await
         }
     }
+}
+
+#[cfg(unix)]
+fn classify_unix_exit_status(
+    status: std::process::ExitStatus,
+    sent_sigterm: bool,
+) -> StopOutcome {
+    use std::os::unix::process::ExitStatusExt;
+    let terminated_by_expected_signal = if sent_sigterm {
+        matches!(status.signal(), Some(libc::SIGTERM) | Some(libc::SIGKILL))
+    } else {
+        status.signal() == Some(libc::SIGKILL)
+    };
+    if terminated_by_expected_signal {
+        StopOutcome::TerminatedByService
+    } else {
+        StopOutcome::AlreadyExited(status.code())
+    }
+}
+
+/// Execute the Unix stop sequence AFTER the initial `try_check_exited()` check (r5 P0-D).
+///
+/// Even if the child exits on its own right after `try_check_exited()` and enters un-reaped zombie
+/// state `Z` before `libc::kill(pid, SIGTERM)` runs (causing `kill(pid, SIGTERM)` to still return
+/// `0` while `wait()` returns the child's own exit code with `signal() == None`), checking the OS
+/// exit signal via `classify_unix_exit_status` ensures we NEVER misclassify that crash as
+/// `StopOutcome::TerminatedByService`!
+#[cfg(unix)]
+async fn stop_unix_after_initial_liveness_check(
+    child: &mut Child,
+    pid: u32,
+    force: bool,
+    grace_period: Duration,
+) -> Result<StopOutcome, ServiceError> {
+    let mut sent_sigterm = false;
+    if !force {
+        // Send SIGTERM for graceful TUN & routing teardown.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            sent_sigterm = true;
+            match tokio::time::timeout(grace_period, child.wait()).await {
+                Ok(Ok(exit_status)) => {
+                    return Ok(classify_unix_exit_status(exit_status, true));
+                }
+                Ok(Err(wait_err)) => {
+                    return Err(ServiceError::MihomoOperation(format!(
+                        "failed waiting for graceful mihomo exit after SIGTERM: {}",
+                        wait_err.kind()
+                    )));
+                }
+                Err(_elapsed) => {
+                    // Grace period expired; fall through to SIGKILL + confirmed wait.
+                }
+            }
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            if let Some(status) = child.try_wait().map_err(|e| {
+                ServiceError::MihomoOperation(format!(
+                    "failed polling mihomo child PID {pid} after SIGTERM ESRCH: {}",
+                    e.kind()
+                ))
+            })? {
+                return Ok(StopOutcome::AlreadyExited(status.code()));
+            }
+        }
+    }
+
+    // N-07 + P0-D: Propagate exact `StopOutcome` directly from the low-level kill helper
+    // instead of folding pre-signal exits into `TerminatedByService`.
+    force_kill_and_confirm_exit_unix(child, pid, Duration::from_secs(3), sent_sigterm).await
 }
 
 /// Immediately signal forceful termination and await exit strictly within `wait_timeout` (N-07, P0-D).
@@ -348,19 +390,13 @@ async fn force_kill_and_confirm_exit_unix(
     wait_timeout: Duration,
     sent_sigterm: bool,
 ) -> Result<StopOutcome, ServiceError> {
-    use std::os::unix::process::ExitStatusExt;
-
     if let Some(status) = child.try_wait().map_err(|e| {
         ServiceError::MihomoOperation(format!(
             "failed polling mihomo child PID {pid} before SIGKILL: {}",
             e.kind()
         ))
     })? {
-        return Ok(if sent_sigterm {
-            StopOutcome::TerminatedByService
-        } else {
-            StopOutcome::AlreadyExited(status.code())
-        });
+        return Ok(classify_unix_exit_status(status, sent_sigterm));
     }
 
     if pid > 0 {
@@ -374,11 +410,7 @@ async fn force_kill_and_confirm_exit_unix(
                         e.kind()
                     ))
                 })? {
-                    return Ok(if sent_sigterm {
-                        StopOutcome::TerminatedByService
-                    } else {
-                        StopOutcome::AlreadyExited(status.code())
-                    });
+                    return Ok(classify_unix_exit_status(status, sent_sigterm));
                 }
             }
             return Err(ServiceError::MihomoOperation(format!(
@@ -393,11 +425,7 @@ async fn force_kill_and_confirm_exit_unix(
                 e.kind()
             ))
         })? {
-            return Ok(if sent_sigterm {
-                StopOutcome::TerminatedByService
-            } else {
-                StopOutcome::AlreadyExited(status.code())
-            });
+            return Ok(classify_unix_exit_status(status, sent_sigterm));
         }
         return Err(ServiceError::MihomoOperation(format!(
             "failed signaling termination to mihomo child PID {pid}: {}",
@@ -406,15 +434,7 @@ async fn force_kill_and_confirm_exit_unix(
     }
 
     match tokio::time::timeout(wait_timeout, child.wait()).await {
-        Ok(Ok(exit_status)) => {
-            if !sent_sigterm && exit_status.signal() != Some(libc::SIGKILL) {
-                // Child exited on its own (e.g. normal exit code or another fatal signal) right
-                // before our SIGKILL took effect -> classify as AlreadyExited, NOT service-stopped!
-                Ok(StopOutcome::AlreadyExited(exit_status.code()))
-            } else {
-                Ok(StopOutcome::TerminatedByService)
-            }
-        }
+        Ok(Ok(exit_status)) => Ok(classify_unix_exit_status(exit_status, sent_sigterm)),
         Ok(Err(wait_err)) => Err(ServiceError::MihomoOperation(format!(
             "failed confirming mihomo child PID {pid} exit: {}",
             wait_err.kind()
@@ -2084,5 +2104,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(force_outcome, StopOutcome::AlreadyExited(Some(23)));
+
+        // 4. r5 P0-D: Child exits `23` and remains in un-reaped zombie state `Z` AFTER the outer
+        // liveness check and BEFORE `libc::kill(pid, SIGTERM)`. Even though `kill(zombie, SIGTERM)`
+        // returns `0`, `stop_unix_after_initial_liveness_check(..., force=false, ...)` MUST return
+        // `StopOutcome::AlreadyExited(Some(23))` (NEVER `TerminatedByService`)!
+        let mut zombie_child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 23")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let zombie_pid = zombie_child.id().unwrap();
+        // Wait for child to finish `exit 23` WITHOUT reaping it so it stays in zombie `Z` state!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let zombie_outcome = stop_unix_after_initial_liveness_check(
+            &mut zombie_child,
+            zombie_pid,
+            false,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            zombie_outcome,
+            StopOutcome::AlreadyExited(Some(23)),
+            "un-reaped zombie child receiving SIGTERM rc==0 MUST be classified as AlreadyExited(Some(23)), NOT TerminatedByService"
+        );
+
+        // 5. Conversely, a genuinely live child killed by SIGTERM (`force=false`) returns `TerminatedByService`.
+        let mut live_term_child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let live_term_pid = live_term_child.id().unwrap();
+        let live_term_outcome = stop_unix_after_initial_liveness_check(
+            &mut live_term_child,
+            live_term_pid,
+            false,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_term_outcome, StopOutcome::TerminatedByService);
     }
 }

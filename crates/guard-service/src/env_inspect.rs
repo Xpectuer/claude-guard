@@ -2663,10 +2663,24 @@ pub(crate) fn build_windows_terminate_managed_apps_ps_script(owner_sid: &str) ->
            $isClaude = ($exe -match '(?i)\\\\(AnthropicClaude|Claude)\\\\claude\\.exe$'); \
            $isIsoChrome = ($exe -match '(?i)\\\\(chrome|msedge|chromium)\\.exe$') -and ($cl -match '(?i)ClaudeGuard(\\\\|/)chrome-profile'); \
            if ($isClaude -or $isIsoChrome) {{ \
-             $sidRes = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue; \
-             $procSid = if ($sidRes -and $sidRes.Sid) {{ [string]$sidRes.Sid }} else {{ '' }}; \
-             if ($procSid -ieq $targetSid) {{ \
-               $targetPid = [int]$_.ProcessId; \
+             $targetPid = [int]$_.ProcessId; \
+             $procSid = $null; \
+             try {{ \
+               $owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop; \
+               if (-not $owner -or $owner.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace([string]$owner.Sid)) {{ \
+                 if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ \
+                   $rv = if ($owner) {{ $owner.ReturnValue }} else {{ 'null' }}; \
+                   $failed.Add(\"pid=$targetPid GetOwnerSid failed (ReturnValue=$rv)\"); \
+                 }} \
+               }} else {{ \
+                 $procSid = [string]$owner.Sid; \
+               }} \
+             }} catch {{ \
+               if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ \
+                 $failed.Add(\"pid=$targetPid GetOwnerSid exception: $($_.Exception.Message)\"); \
+               }} \
+             }}; \
+             if ($procSid -and ($procSid -ieq $targetSid)) {{ \
                try {{ \
                  Stop-Process -Id $targetPid -Force -ErrorAction Stop; \
                  $gone = $false; \
@@ -3706,6 +3720,13 @@ default            192.168.1.1        UGScg                 en0
     fn r4_p0_c_process_terminator_never_silently_swallows_errors() {
         let win_ps = build_windows_terminate_managed_apps_ps_script("S-1-5-21-100-200-300-1001");
         assert!(win_ps.contains("Get-CimInstance Win32_Process -ErrorAction Stop"));
+        assert!(win_ps.contains("GetOwnerSid -ErrorAction Stop"));
+        assert!(
+            !win_ps.contains("GetOwnerSid -ErrorAction SilentlyContinue"),
+            "Windows terminator MUST NOT silently skip candidate processes on GetOwnerSid failure"
+        );
+        assert!(win_ps.contains("$owner.ReturnValue -ne 0"));
+        assert!(win_ps.contains("IsNullOrWhiteSpace([string]$owner.Sid)"));
         assert!(win_ps.contains("Stop-Process -Id $targetPid -Force -ErrorAction Stop"));
         assert!(win_ps.contains("$failed.Add("));
         assert!(win_ps.contains("exit 1"));
