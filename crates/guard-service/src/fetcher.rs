@@ -256,7 +256,16 @@ impl ConstrainedFetcher {
                         timeout.as_secs().max(1)
                     ))
                 })?
-                .map_err(|_| ServiceError::Fetch("failed reading remote response stream".into()))?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        ServiceError::Fetch(format!(
+                            "request timed out after {}s",
+                            timeout.as_secs().max(1)
+                        ))
+                    } else {
+                        ServiceError::Fetch("failed reading remote response stream".into())
+                    }
+                })?
             {
                 if body.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(ServiceError::Fetch(format!(

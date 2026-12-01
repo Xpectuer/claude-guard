@@ -1,17 +1,17 @@
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tempfile::Builder;
-
 use crate::error::CompileError;
-use crate::fs_trust::verify_protected_dir_chain;
+use crate::fs_trust::{
+    apply_protected_dir_acl, verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile,
+};
 
 const DEFAULT_MIHOMO_VALIDATE_TIMEOUT_SECS: u64 = 30;
 const MAX_DIAGNOSTIC_LINES: usize = 12;
@@ -116,9 +116,21 @@ pub fn validate_yaml_with_mihomo_timeout(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    // N-08: Bounded reap after kill so a wedged child/grandchild holding inherited
+                    // pipes can NEVER block the caller indefinitely.
+                    let reap_deadline = Instant::now() + Duration::from_secs(2);
+                    let mut reaped = false;
+                    while Instant::now() < reap_deadline {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            reaped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if reaped {
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                    }
                     return Err(CompileError::MihomoTimeout {
                         timeout_secs: timeout.as_secs().max(1),
                     });
@@ -127,9 +139,19 @@ pub fn validate_yaml_with_mihomo_timeout(
             }
             Err(source) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                let reap_deadline = Instant::now() + Duration::from_secs(2);
+                let mut reaped = false;
+                while Instant::now() < reap_deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        reaped = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if reaped {
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                }
                 return Err(CompileError::MihomoSpawn {
                     binary: mihomo_bin.to_path_buf(),
                     source,
@@ -178,47 +200,40 @@ pub fn validate_and_atomic_write(
     target_path: &Path,
     runtime_yaml: &str,
 ) -> Result<MihomoValidationResult, CompileError> {
-    let parent = target_path
+    let abs_target = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|source| CompileError::Io {
+                path: target_path.to_path_buf(),
+                source,
+            })?
+            .join(target_path)
+    };
+    let parent = abs_target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    ensure_secure_runtime_dir_and_target(parent, data_dir, target_path)?;
-
-    let mut tmp = Builder::new()
-        .prefix("runtime.yaml.tmp.")
-        .tempfile_in(parent)
-        .map_err(|source| CompileError::Io {
-            path: parent.to_path_buf(),
-            source,
+        .ok_or_else(|| CompileError::SecurityBoundary {
+            path: abs_target.clone(),
+            reason: "runtime.yaml target path has no parent directory".into(),
         })?;
 
-    // Tighten permissions on the open file descriptor/handle BEFORE writing any credential-bearing YAML.
-    harden_temp_file_permissions(tmp.as_file(), tmp.path())?;
+    ensure_secure_runtime_dir_and_target(parent, data_dir, &abs_target)?;
 
-    tmp.write_all(runtime_yaml.as_bytes())
-        .map_err(|source| CompileError::Io {
-            path: tmp.path().to_path_buf(),
-            source,
-        })?;
-    tmp.as_file().sync_all().map_err(|source| CompileError::Io {
-        path: tmp.path().to_path_buf(),
-        source,
-    })?;
+    // N-02: Unified protected temporary file creation (requests WRITE_DAC | DELETE on Windows so
+    // handle-anchored SetSecurityInfo succeeds BEFORE writing any credential-bearing YAML).
+    let mut tmp = ProtectedTempFile::create_in(
+        parent,
+        "runtime.yaml.tmp.",
+        ProtectedFileAclPolicy::ServiceOnly,
+    )?;
+    tmp.write_all_and_sync(runtime_yaml.as_bytes())?;
 
     // Validate before replacing target_path; if validation fails, `tmp` is dropped & deleted.
     let validation = validate_yaml_with_mihomo(mihomo_bin, data_dir, tmp.path())?;
 
-    // Re-check parent trust boundary and target path right before atomic replace.
-    verify_directory_trust_boundary(parent, "runtime.yaml parent directory")?;
-    reject_symlink_or_reparse_point(target_path, "runtime.yaml target")?;
-
-    tmp.persist(target_path).map_err(|err| CompileError::Io {
-        path: target_path.to_path_buf(),
-        source: err.error,
-    })?;
-
-    verify_persisted_file_permissions(target_path)?;
+    // Re-check parent trust boundary, atomically replace, and handle-verify persisted ACL/mode.
+    tmp.persist_to(&abs_target)?;
 
     Ok(validation)
 }
@@ -240,26 +255,12 @@ fn ensure_secure_runtime_dir_and_target(
             path: parent.to_path_buf(),
             source,
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                CompileError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
+        apply_protected_dir_acl(parent)?;
     }
 
     verify_directory_trust_boundary(parent, "runtime.yaml parent directory")?;
     verify_directory_trust_boundary(data_dir, "mihomo data_dir")?;
     reject_symlink_or_reparse_point(target_path, "runtime.yaml target")?;
-
-    #[cfg(windows)]
-    {
-        windows_acl::apply_protected_dacl_to_path(parent, true)?;
-    }
 
     Ok(())
 }
@@ -384,332 +385,6 @@ fn reject_symlink_or_reparse_point(path: &Path, label: &str) -> Result<(), Compi
             path: path.to_path_buf(),
             source,
         }),
-    }
-}
-
-#[cfg(unix)]
-fn harden_temp_file_permissions(file: &fs::File, path: &Path) -> Result<(), CompileError> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|source| CompileError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-#[cfg(windows)]
-fn harden_temp_file_permissions(file: &fs::File, path: &Path) -> Result<(), CompileError> {
-    reject_symlink_or_reparse_point(path, "temporary runtime.yaml")?;
-    windows_acl::apply_protected_dacl_to_file_handle(file, path)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn harden_temp_file_permissions(_file: &fs::File, _path: &Path) -> Result<(), CompileError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn verify_persisted_file_permissions(path: &Path) -> Result<(), CompileError> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = fs::symlink_metadata(path).map_err(|source| CompileError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(CompileError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: "persisted runtime.yaml must not be a symlink".into(),
-        });
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(CompileError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: format!("expected mode 0600 on runtime.yaml, got {mode:04o}"),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn verify_persisted_file_permissions(path: &Path) -> Result<(), CompileError> {
-    reject_symlink_or_reparse_point(path, "persisted runtime.yaml")?;
-    windows_acl::apply_protected_dacl_to_path(path, false)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn verify_persisted_file_permissions(_path: &Path) -> Result<(), CompileError> {
-    Ok(())
-}
-
-/// Explicit Windows DACL enforcement using Win32 security APIs (`advapi32`/`kernel32`):
-/// builds a protected DACL (`D:P`, inheritance disabled) granting full control ONLY to
-/// `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators`, and the current process user SID.
-#[cfg(windows)]
-mod windows_acl {
-    use std::ffi::c_void;
-    use std::fs::File;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
-    use std::ptr;
-
-    use crate::error::CompileError;
-use crate::fs_trust::verify_protected_dir_chain;
-
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
-    const SE_FILE_OBJECT: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    const ERROR_SUCCESS: u32 = 0;
-
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut c_void,
-        attributes: u32,
-    }
-
-    #[repr(C)]
-    struct TokenUser {
-        user: SidAndAttributes,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process_handle: *mut c_void,
-            desired_access: u32,
-            token_handle: *mut *mut c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token_handle: *mut c_void,
-            token_information_class: u32,
-            token_information: *mut c_void,
-            token_information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string_security_descriptor: *const u16,
-            string_sd_revision: u32,
-            security_descriptor: *mut *mut c_void,
-            security_descriptor_size: *mut u32,
-        ) -> i32;
-        fn GetSecurityDescriptorDacl(
-            p_security_descriptor: *mut c_void,
-            lpb_dacl_present: *mut i32,
-            p_dacl: *mut *mut c_void,
-            lpb_dacl_defaulted: *mut i32,
-        ) -> i32;
-        fn SetSecurityInfo(
-            handle: *mut c_void,
-            object_type: u32,
-            security_info: u32,
-            psid_owner: *mut c_void,
-            psid_group: *mut c_void,
-            p_dacl: *mut c_void,
-            p_sacl: *mut c_void,
-        ) -> u32;
-        fn SetNamedSecurityInfoW(
-            p_object_name: *mut u16,
-            object_type: u32,
-            security_info: u32,
-            psid_owner: *mut c_void,
-            psid_group: *mut c_void,
-            p_dacl: *mut c_void,
-            p_sacl: *mut c_void,
-        ) -> u32;
-    }
-
-    struct LocalMemGuard(*mut c_void);
-    impl Drop for LocalMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
-        }
-    }
-
-    struct HandleGuard(*mut c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn current_user_sid_string(path: &Path) -> Result<String, CompileError> {
-        let mut token: *mut c_void = ptr::null_mut();
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        if ok == 0 || token.is_null() {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to open Windows process token for ACL enforcement".into(),
-            });
-        }
-        let _token_guard = HandleGuard(token);
-
-        let mut needed: u32 = 0;
-        unsafe {
-            GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
-        }
-        if (needed as usize) < std::mem::size_of::<TokenUser>() {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to query Windows TokenUser buffer size".into(),
-            });
-        }
-
-        // Aligned `Vec<usize>` avoids alignment UB when reading `TokenUser` (R-02).
-        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
-        let mut buf = vec![0usize; words];
-        let mut returned: u32 = 0;
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TOKEN_USER_CLASS,
-                buf.as_mut_ptr().cast::<c_void>(),
-                (buf.len() * std::mem::size_of::<usize>()) as u32,
-                &mut returned,
-            )
-        };
-        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenUser>() {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to read Windows TokenUser SID".into(),
-            });
-        }
-
-        let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
-        let mut wide_sid: *mut u16 = ptr::null_mut();
-        let ok = unsafe { ConvertSidToStringSidW(token_user.user.sid, &mut wide_sid) };
-        if ok == 0 || wide_sid.is_null() {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to convert Windows user SID to string".into(),
-            });
-        }
-        let _sid_guard = LocalMemGuard(wide_sid.cast::<c_void>());
-
-        let mut len = 0usize;
-        unsafe {
-            while *wide_sid.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(wide_sid, len);
-            Ok(String::from_utf16_lossy(slice))
-        }
-    }
-
-    fn build_protected_sddl(path: &Path, is_dir: bool) -> Result<String, CompileError> {
-        let user_sid = current_user_sid_string(path)?;
-        let flags = if is_dir { "OICI" } else { "" };
-        let mut sddl = format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
-        if user_sid != "S-1-5-18" && user_sid != "S-1-5-32-544" {
-            sddl.push_str(&format!("(A;{flags};FA;;;{user_sid})"));
-        }
-        Ok(sddl)
-    }
-
-    fn with_protected_dacl<F>(path: &Path, is_dir: bool, apply: F) -> Result<(), CompileError>
-    where
-        F: FnOnce(*mut c_void) -> u32,
-    {
-        let sddl = build_protected_sddl(path, is_dir)?;
-        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let mut sd: *mut c_void = ptr::null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to build Windows protected security descriptor".into(),
-            });
-        }
-        let _sd_guard = LocalMemGuard(sd);
-
-        let mut dacl_present: i32 = 0;
-        let mut dacl_defaulted: i32 = 0;
-        let mut dacl: *mut c_void = ptr::null_mut();
-        let ok = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        };
-        if ok == 0 || dacl_present == 0 || dacl.is_null() {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to extract Windows DACL from security descriptor".into(),
-            });
-        }
-
-        let rc = apply(dacl);
-        if rc != ERROR_SUCCESS {
-            return Err(CompileError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: format!("failed to apply Windows protected DACL (win32 error {rc})"),
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) fn apply_protected_dacl_to_file_handle(
-        file: &File,
-        path: &Path,
-    ) -> Result<(), CompileError> {
-        let handle = file.as_raw_handle();
-        with_protected_dacl(path, false, |dacl| unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        })
-    }
-
-    pub(super) fn apply_protected_dacl_to_path(
-        path: &Path,
-        is_dir: bool,
-    ) -> Result<(), CompileError> {
-        let mut wide_path: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        with_protected_dacl(path, is_dir, |dacl| unsafe {
-            SetNamedSecurityInfoW(
-                wide_path.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        })
     }
 }
 

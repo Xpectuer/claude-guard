@@ -22,8 +22,8 @@ pub use config::{
     DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
 };
 pub use controller::{
-    is_forbidden_proxy_name, verify_loopback_listener_owned_by_pid, MihomoControllerClient,
-    FORBIDDEN_PROXY_NAMES,
+    is_forbidden_proxy_name, verify_established_loopback_connection_owned_by_pid,
+    verify_loopback_listener_owned_by_pid, MihomoControllerClient, FORBIDDEN_PROXY_NAMES,
 };
 pub use env_inspect::{
     check_legacy_port_listening, cmdline_matches_legacy_rollout,
@@ -42,13 +42,20 @@ pub use ipc::run_ipc_server;
 #[cfg(unix)]
 pub use ipc::{
     bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
-    send_unix_rpc_with_handshake, serve_unix_listener, BoundUnixSocket,
+    send_unix_rpc_with_handshake, serve_unix_listener, serve_unix_listener_with_session_watch,
+    BoundUnixSocket,
 };
+#[cfg(windows)]
+pub use ipc::send_windows_pipe_rpc_with_handshake;
 pub use mihomo::{atomic_write_protected_file, StderrRingBuffer};
 pub use peer_auth::{
-    build_windows_pipe_sddl, compute_handshake_mac, generate_handshake_nonce, verify_handshake_mac,
-    verify_handshake_token, verify_peer_identity, verify_peer_session_still_active,
-    verify_unix_peer_uid_for_context, verify_windows_peer_sid_for_context, PeerIdentity,
+    build_windows_pipe_sddl, compute_client_handshake_proof, compute_server_handshake_proof,
+    generate_handshake_nonce, handshake_token_acl_policy, is_valid_handshake_nonce,
+    load_or_create_handshake_token_file, rotate_handshake_token_file,
+    verify_client_handshake_proof, verify_handshake_token, verify_peer_identity,
+    verify_peer_session_still_active, verify_server_handshake_proof,
+    verify_unix_peer_uid_for_context, verify_windows_peer_sid_and_session_for_context,
+    write_handshake_token_file, PeerIdentity, SessionEpochState, WINDOWS_PIPE_CLIENT_ACCESS_MASK,
     WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX,
 };
 pub use platform_user::{resolve_default_shell_profile_paths, shell_profile_paths_for_home};

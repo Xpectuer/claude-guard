@@ -276,9 +276,10 @@ pub fn resolve_target_user_home_dir() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub use windows_user::{
-    is_local_system_sid, resolve_current_process_user_sid, resolve_interactive_console_user_sid,
+    is_local_system_sid, resolve_active_console_session_id, resolve_current_process_user_sid,
+    resolve_interactive_console_user_sid, resolve_process_user_sid_and_session_from_handle,
     resolve_process_user_sid_from_handle, resolve_target_user_home_dir,
-    token_user_sid_from_token_handle,
+    token_session_id_from_token_handle, token_user_sid_from_token_handle,
 };
 
 #[cfg(windows)]
@@ -292,6 +293,7 @@ mod windows_user {
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_SESSION_ID_CLASS: u32 = 12;
     const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
 
     // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
@@ -454,6 +456,37 @@ mod windows_user {
         }
     }
 
+    /// Extract the Windows login session ID (`TokenSessionId`) from an open access token (N-04).
+    pub fn token_session_id_from_token_handle(token: *mut c_void) -> Option<u32> {
+        let mut session_id: u32 = 0;
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_SESSION_ID_CLASS,
+                (&mut session_id as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<u32>() {
+            None
+        } else {
+            Some(session_id)
+        }
+    }
+
+    /// Return the active Windows interactive console session ID (`WTSGetActiveConsoleSessionId`),
+    /// or `None` when no interactive session is attached (N-04).
+    pub fn resolve_active_console_session_id() -> Option<u32> {
+        let id = unsafe { WTSGetActiveConsoleSessionId() };
+        if id == INVALID_SESSION_ID {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
     fn token_profile_dir(token: *mut c_void) -> Option<PathBuf> {
         let mut size: u32 = 0;
         unsafe {
@@ -529,12 +562,12 @@ mod windows_user {
         }
     }
 
-    /// Query the user SID from an ALREADY-OPEN Windows process handle (R-02: eliminates
-    /// close-then-reopen PID TOCTOU between executable path and token SID lookups).
-    pub fn resolve_process_user_sid_from_handle(
+    /// Query BOTH user SID and login session ID (`TokenSessionId`) from an ALREADY-OPEN Windows
+    /// process handle (R-02, N-04: eliminates PID TOCTOU and binds peer to exact logon session).
+    pub fn resolve_process_user_sid_and_session_from_handle(
         proc_handle: *mut c_void,
         pid: u32,
-    ) -> Result<String, ServiceError> {
+    ) -> Result<(String, u32), ServiceError> {
         let mut token: *mut c_void = ptr::null_mut();
         let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) };
         if ok == 0 || token.is_null() {
@@ -544,9 +577,22 @@ mod windows_user {
         }
         let _tok_guard = HandleGuard(token);
 
-        token_user_sid_from_token_handle(token).ok_or_else(|| {
+        let sid = token_user_sid_from_token_handle(token).ok_or_else(|| {
             ServiceError::UnauthorizedPeer(format!("failed extracting user SID for peer pid {pid}"))
-        })
+        })?;
+        let session_id = token_session_id_from_token_handle(token).ok_or_else(|| {
+            ServiceError::UnauthorizedPeer(format!(
+                "failed extracting login session ID for peer pid {pid}"
+            ))
+        })?;
+        Ok((sid, session_id))
+    }
+
+    pub fn resolve_process_user_sid_from_handle(
+        proc_handle: *mut c_void,
+        pid: u32,
+    ) -> Result<String, ServiceError> {
+        resolve_process_user_sid_and_session_from_handle(proc_handle, pid).map(|(sid, _)| sid)
     }
 
     /// Resolve the interactive user's `Documents` folder via `SHGetKnownFolderPath(FOLDERID_Documents)`

@@ -1,17 +1,18 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
-use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use config_compiler::{sanitize_subprocess_text, verify_protected_dir_chain};
+use config_compiler::{
+    apply_protected_dir_acl, sanitize_subprocess_text, verify_protected_dir_chain,
+    ProtectedFileAclPolicy, ProtectedTempFile,
+};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use tempfile::Builder;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
@@ -233,31 +234,43 @@ impl RunningMihomo {
         #[cfg(not(unix))]
         let _ = (force, grace_period);
 
-        // Forceful termination fallback with mandatory exit confirmation (never swallow errors).
-        if let Err(kill_err) = self.child.kill().await {
-            // If the process already exited just before `kill`, `try_wait` will confirm it.
-            if self.try_check_exited()?.is_some() {
-                return Ok(());
-            }
-            return Err(ServiceError::MihomoOperation(format!(
-                "failed terminating mihomo child PID {}: {}",
-                self.pid,
-                kill_err.kind()
-            )));
-        }
+        // N-07: Use non-blocking `start_kill()` followed by a strictly bounded `wait()` timeout
+        // (never Tokio's `Child::kill().await`, which internally blocks on an unbounded `wait()`).
+        force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await
+    }
+}
 
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
-            Ok(Ok(_exit_status)) => Ok(()),
-            Ok(Err(wait_err)) => Err(ServiceError::MihomoOperation(format!(
-                "failed confirming mihomo child PID {} exit: {}",
-                self.pid,
-                wait_err.kind()
-            ))),
-            Err(_) => Err(ServiceError::MihomoOperation(format!(
-                "mihomo child PID {} did not exit within 3s kill confirmation timeout",
-                self.pid
-            ))),
+/// Immediately signal forceful termination via `Child::start_kill()` (non-blocking) and await exit
+/// strictly within `wait_timeout` (N-07). Never swallows kill or wait errors.
+async fn force_kill_and_confirm_exit(
+    child: &mut Child,
+    pid: u32,
+    wait_timeout: Duration,
+) -> Result<(), ServiceError> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
+
+    if let Err(kill_err) = child.start_kill() {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok(());
         }
+        return Err(ServiceError::MihomoOperation(format!(
+            "failed signaling termination to mihomo child PID {pid}: {}",
+            kill_err.kind()
+        )));
+    }
+
+    match tokio::time::timeout(wait_timeout, child.wait()).await {
+        Ok(Ok(_exit_status)) => Ok(()),
+        Ok(Err(wait_err)) => Err(ServiceError::MihomoOperation(format!(
+            "failed confirming mihomo child PID {pid} exit: {}",
+            wait_err.kind()
+        ))),
+        Err(_) => Err(ServiceError::MihomoOperation(format!(
+            "mihomo child PID {pid} did not exit within {}s kill confirmation timeout",
+            wait_timeout.as_secs().max(1)
+        ))),
     }
 }
 
@@ -283,9 +296,11 @@ pub async fn spawn_mihomo(
 
     #[cfg(windows)]
     {
-        // Suppress console window creation for headless Windows service child processes.
+        // N-07: Spawn headless (`CREATE_NO_WINDOW`) AND suspended (`CREATE_SUSPENDED`) so the
+        // child executes ZERO instructions before being bound to our mandatory Job Object!
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -295,29 +310,45 @@ pub async fn spawn_mihomo(
     let pid = match child.id() {
         Some(p) => p,
         None => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = force_kill_and_confirm_exit(&mut child, 0, Duration::from_secs(2)).await;
             return Err(ServiceError::MihomoOperation(
                 "spawned mihomo process exited immediately without PID".into(),
             ));
         }
     };
 
-    // R-05: Windows Job Object binding is MANDATORY (fail-closed); if attachment fails,
-    // immediately terminate the child so an unguarded process can never continue running.
+    // R-05 + N-07: Bind suspended child to mandatory Windows Job Object BEFORE resuming its
+    // primary thread; if attach or resume fails, confirm termination and fail closed.
     #[cfg(windows)]
     let job_object = match child
         .raw_handle()
         .ok_or(())
         .and_then(windows_job::JobObjectGuard::attach_to_process)
     {
-        Ok(job) => job,
+        Ok(job) => {
+            if windows_job::resume_suspended_process_threads(pid).is_err() {
+                let kill_res =
+                    force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(3)).await;
+                let suffix = match kill_res {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" (and termination confirmation failed: {e})"),
+                };
+                return Err(ServiceError::MihomoOperation(format!(
+                    "failed resuming suspended mihomo child after Windows Job Object bind{suffix}"
+                )));
+            }
+            job
+        }
         Err(()) => {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-            return Err(ServiceError::MihomoOperation(
-                "failed binding managed mihomo child to Windows Job Object (fail-closed)".into(),
-            ));
+            let kill_res =
+                force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(3)).await;
+            let suffix = match kill_res {
+                Ok(()) => String::new(),
+                Err(e) => format!(" (and termination confirmation failed: {e})"),
+            };
+            return Err(ServiceError::MihomoOperation(format!(
+                "failed binding suspended mihomo child to Windows Job Object (fail-closed){suffix}"
+            )));
         }
     };
 
@@ -370,10 +401,14 @@ pub async fn spawn_mihomo(
         }
 
         if start.elapsed() >= startup_timeout {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let kill_res =
+                force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(3)).await;
+            let suffix = match kill_res {
+                Ok(()) => String::new(),
+                Err(e) => format!("; cleanup kill confirmation failed: {e}"),
+            };
             return Err(ServiceError::MihomoOperation(format!(
-                "mihomo external-controller did not become ready within {}s",
+                "mihomo external-controller did not become ready within {}s{suffix}",
                 startup_timeout.as_secs().max(1)
             )));
         }
@@ -471,7 +506,7 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
     })?;
 
     // R-03: Verify the ENTIRE existing ancestor directory chain from root before creating
-    // missing subdirectories or writing files (Unix ownership/mode/symlinks & Windows reparse/owner/DACL).
+    // missing subdirectories or writing files.
     verify_protected_dir_chain(parent, "protected file parent directory")
         .map_err(ServiceError::from_dir_trust_error)?;
 
@@ -480,113 +515,22 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
             path: parent.to_path_buf(),
             source,
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                ServiceError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
-        #[cfg(windows)]
-        {
-            windows_dacl::apply_protected_dacl_to_path(parent, true)?;
-        }
+        apply_protected_dir_acl(parent).map_err(ServiceError::from_dir_trust_error)?;
     }
 
-    // Re-verify full ancestor chain now that `parent` is guaranteed to exist.
-    verify_protected_dir_chain(parent, "protected file parent directory")
+    // N-02 + N-05: Unified protected temporary file (Windows requests WRITE_DAC | DELETE so
+    // handle-anchored SetSecurityInfo succeeds BEFORE writing secret bytes; post-persist handle
+    // verification enforces owner, mode/DACL, and macOS extended ACL).
+    let mut tmp = ProtectedTempFile::create_in(
+        parent,
+        ".claude-guard-protected.tmp.",
+        ProtectedFileAclPolicy::ServiceOnly,
+    )
+    .map_err(ServiceError::from_dir_trust_error)?;
+    tmp.write_all_and_sync(bytes)
         .map_err(ServiceError::from_dir_trust_error)?;
-
-    if let Ok(target_meta) = fs::symlink_metadata(path) {
-        if target_meta.file_type().is_symlink() {
-            return Err(ServiceError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "target file must not be a symlink".into(),
-            });
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (target_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(ServiceError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: "target file must not be a Windows reparse point".into(),
-                });
-            }
-        }
-    }
-
-    let mut tmp = Builder::new()
-        .prefix(".claude-guard-protected.tmp.")
-        .tempfile_in(parent)
-        .map_err(|source| ServiceError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|source| ServiceError::Io {
-                path: tmp.path().to_path_buf(),
-                source,
-            })?;
-    }
-
-    #[cfg(windows)]
-    {
-        windows_dacl::apply_protected_dacl_to_handle(tmp.as_file(), tmp.path())?;
-    }
-
-    tmp.write_all(bytes).map_err(|source| ServiceError::Io {
-        path: tmp.path().to_path_buf(),
-        source,
-    })?;
-    tmp.as_file().sync_all().map_err(|source| ServiceError::Io {
-        path: tmp.path().to_path_buf(),
-        source,
-    })?;
-
-    tmp.persist(path).map_err(|e| ServiceError::Io {
-        path: path.to_path_buf(),
-        source: e.error,
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let persisted_meta = fs::symlink_metadata(path).map_err(|source| ServiceError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if !persisted_meta.file_type().is_file() {
-            return Err(ServiceError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "persisted protected file is no longer a regular file".into(),
-            });
-        }
-        let persisted_mode = persisted_meta.permissions().mode() & 0o7777;
-        if (persisted_mode & 0o077) != 0 {
-            return Err(ServiceError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "persisted protected file has overly permissive mode {persisted_mode:04o} (expected 0600)"
-                ),
-            });
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        windows_dacl::apply_protected_dacl_to_path(path, false)?;
-    }
-
+    tmp.persist_to(path)
+        .map_err(ServiceError::from_dir_trust_error)?;
     Ok(())
 }
 
@@ -597,6 +541,19 @@ mod windows_job {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -647,6 +604,12 @@ mod windows_job {
             cb_job_object_information_length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Thread32First(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(h_snapshot: *mut c_void, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(dw_desired_access: u32, b_inherit_handle: i32, dw_thread_id: u32)
+            -> *mut c_void;
+        fn ResumeThread(h_thread: *mut c_void) -> u32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
@@ -693,170 +656,53 @@ mod windows_job {
             Ok(guard)
         }
     }
-}
 
-#[cfg(windows)]
-mod windows_dacl {
-    use std::ffi::c_void;
-    use std::fs::File;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
-    use std::ptr;
-
-    use crate::error::ServiceError;
-    use crate::platform_user;
-
-    const SDDL_REVISION_1: u32 = 1;
-    const SE_FILE_OBJECT: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
-    const ERROR_SUCCESS: u32 = 0;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string_security_descriptor: *const u16,
-            string_sd_revision: u32,
-            security_descriptor: *mut *mut c_void,
-            security_descriptor_size: *mut u32,
-        ) -> i32;
-        fn GetSecurityDescriptorDacl(
-            p_security_descriptor: *mut c_void,
-            lpb_dacl_present: *mut i32,
-            p_dacl: *mut *mut c_void,
-            lpb_dacl_defaulted: *mut i32,
-        ) -> i32;
-        fn SetSecurityInfo(
-            handle: *mut c_void,
-            object_type: u32,
-            security_info: u32,
-            psid_owner: *mut c_void,
-            psid_group: *mut c_void,
-            p_dacl: *mut c_void,
-            p_sacl: *mut c_void,
-        ) -> u32;
-        fn SetNamedSecurityInfoW(
-            p_object_name: *mut u16,
-            object_type: u32,
-            security_info: u32,
-            psid_owner: *mut c_void,
-            psid_group: *mut c_void,
-            p_dacl: *mut c_void,
-            p_sacl: *mut c_void,
-        ) -> u32;
-    }
-
-    fn build_protected_sddl(is_dir: bool) -> String {
-        let flags = if is_dir { "OICI" } else { "" };
-        let mut sddl = format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
-        // Include current non-SYSTEM user SID in dev/test runs so tests can read their own TempDir files.
-        if let Some(cur) = platform_user::resolve_current_process_user_sid() {
-            if !platform_user::is_local_system_sid(&cur)
-                && !cur.eq_ignore_ascii_case("S-1-5-32-544")
-            {
-                sddl.push_str(&format!("(A;{flags};FA;;;{cur})"));
+    /// Resume the suspended primary thread(s) of `pid` AFTER `AssignProcessToJobObject` succeeded
+    /// so `mihomo.exe` executes ZERO instructions outside its mandatory Job Object (N-07).
+    pub(super) fn resume_suspended_process_threads(pid: u32) -> Result<(), ()> {
+        let invalid = (-1isize) as *mut c_void;
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap.is_null() || snap == invalid {
+            return Err(());
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut resumed_any = false;
+        if unsafe { Thread32First(snap, &mut entry) } != 0 {
+            loop {
+                if entry.th32_owner_process_id == pid {
+                    let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                    if !th.is_null() {
+                        let prev = unsafe { ResumeThread(th) };
+                        unsafe {
+                            CloseHandle(th);
+                        }
+                        if prev != u32::MAX {
+                            resumed_any = true;
+                        }
+                    }
+                }
+                entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+                if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+                    break;
+                }
             }
         }
-        sddl
-    }
-
-    fn with_protected_dacl<F>(path: &Path, is_dir: bool, apply: F) -> Result<(), ServiceError>
-    where
-        F: FnOnce(*mut c_void) -> u32,
-    {
-        let sddl = build_protected_sddl(is_dir);
-        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut sd: *mut c_void = ptr::null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(ServiceError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to construct Windows protected file security descriptor".into(),
-            });
-        }
-
-        let mut dacl_present = 0i32;
-        let mut dacl_defaulted = 0i32;
-        let mut dacl: *mut c_void = ptr::null_mut();
-        let got = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        };
-        if got == 0 || dacl_present == 0 || dacl.is_null() {
-            unsafe {
-                LocalFree(sd);
-            }
-            return Err(ServiceError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: "failed to extract Windows file DACL".into(),
-            });
-        }
-
-        let rc = apply(dacl);
         unsafe {
-            LocalFree(sd);
+            CloseHandle(snap);
         }
-
-        if rc != ERROR_SUCCESS {
-            return Err(ServiceError::SecurityBoundary {
-                path: path.to_path_buf(),
-                reason: format!("failed to apply Windows protected DACL (win32 error {rc})"),
-            });
+        if resumed_any {
+            Ok(())
+        } else {
+            Err(())
         }
-        Ok(())
-    }
-
-    /// Apply protected DACL directly on the open file handle (R-03 handle-anchored ACL).
-    pub(super) fn apply_protected_dacl_to_handle(
-        file: &File,
-        path: &Path,
-    ) -> Result<(), ServiceError> {
-        let handle = file.as_raw_handle();
-        with_protected_dacl(path, false, |dacl| unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        })
-    }
-
-    pub(super) fn apply_protected_dacl_to_path(
-        path: &Path,
-        is_dir: bool,
-    ) -> Result<(), ServiceError> {
-        let mut wide_path: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        with_protected_dacl(path, is_dir, |dacl| unsafe {
-            SetNamedSecurityInfoW(
-                wide_path.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        })
     }
 }
 
@@ -909,5 +755,29 @@ mod tests {
             verify_unix_protected_parent_meta(svc_dir, 0, 0, 0o770),
             Err(ServiceError::SecurityBoundary { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n07_start_kill_and_bounded_wait_confirms_exit_on_sigterm_ignoring_child() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        // Let shell install its SIGTERM trap.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let started = Instant::now();
+        force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(2))
+            .await
+            .expect("start_kill + bounded wait must confirm SIGKILL exit");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Confirm child is reaped / no longer alive.
+        assert!(child.try_wait().unwrap().is_some());
     }
 }

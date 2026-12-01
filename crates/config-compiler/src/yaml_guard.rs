@@ -57,18 +57,28 @@ impl fmt::Display for YamlGuardError {
 
 impl std::error::Error for YamlGuardError {}
 
+/// Recorded stats for a completed anchor definition (N-10: includes `max_relative_depth`
+/// so expanded alias depth is strictly bounded BEFORE `serde_yaml::Value` materialization).
+#[derive(Debug, Clone, Copy)]
+struct AnchorStats {
+    nodes: usize,
+    scalar_bytes: usize,
+    max_relative_depth: usize,
+}
+
 /// Active anchor frame tracked while streaming a container decorated with `&anchor`.
 struct ActiveAnchorFrame {
     anchor_id: usize,
     start_depth: usize,
     nodes: usize,
     scalar_bytes: usize,
+    max_relative_depth: usize,
 }
 
 /// Validate untrusted YAML text at the true YAML 1.2 streaming-event level (`saphyr-parser`)
-/// BEFORE `serde_yaml::Value` allocates anything, enforcing nesting depth, total nodes,
-/// total decoded scalar bytes (including alias expansion), anchor/alias caps, and forbidding
-/// nested/chained aliases (R-14).
+/// BEFORE `serde_yaml::Value` allocates anything, enforcing nesting depth (including expanded
+/// alias container depth), total nodes, total decoded scalar bytes (including alias expansion),
+/// anchor/alias caps, and forbidding nested/chained aliases (R-14, N-10).
 pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), YamlGuardError> {
     if raw.len() > limits.max_bytes {
         return Err(YamlGuardError::BudgetExceeded(format!(
@@ -84,8 +94,7 @@ pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), Y
     let mut total_nodes: usize = 0;
     let mut total_scalar_bytes: usize = 0;
 
-    // Anchor ID -> (node_count, decoded_scalar_bytes) of the anchored subtree.
-    let mut anchor_stats: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut anchor_stats: HashMap<usize, AnchorStats> = HashMap::new();
     let mut active_anchors: Vec<ActiveAnchorFrame> = Vec::new();
 
     for item in &mut parser {
@@ -118,6 +127,10 @@ pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), Y
 
                 for frame in &mut active_anchors {
                     frame.nodes = frame.nodes.saturating_add(1);
+                    let rel_depth = depth.saturating_sub(frame.start_depth).saturating_add(1);
+                    if rel_depth > frame.max_relative_depth {
+                        frame.max_relative_depth = rel_depth;
+                    }
                 }
 
                 if anchor_id != 0 {
@@ -133,6 +146,7 @@ pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), Y
                         start_depth: depth,
                         nodes: 1,
                         scalar_bytes: 0,
+                        max_relative_depth: 1,
                     });
                 }
             }
@@ -140,8 +154,14 @@ pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), Y
                 if let Some(top) = active_anchors.last() {
                     if top.start_depth == depth {
                         let finished = active_anchors.pop().expect("checked last");
-                        anchor_stats
-                            .insert(finished.anchor_id, (finished.nodes, finished.scalar_bytes));
+                        anchor_stats.insert(
+                            finished.anchor_id,
+                            AnchorStats {
+                                nodes: finished.nodes,
+                                scalar_bytes: finished.scalar_bytes,
+                                max_relative_depth: finished.max_relative_depth,
+                            },
+                        );
                     }
                 }
                 depth = depth.saturating_sub(1);
@@ -177,7 +197,14 @@ pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), Y
                             limits.max_anchors
                         )));
                     }
-                    anchor_stats.insert(anchor_id, (1, scalar_len));
+                    anchor_stats.insert(
+                        anchor_id,
+                        AnchorStats {
+                            nodes: 1,
+                            scalar_bytes: scalar_len,
+                            max_relative_depth: 0,
+                        },
+                    );
                 }
             }
             Event::Alias(target_id) => {
@@ -198,18 +225,24 @@ pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), Y
                     )));
                 }
 
-                // Account for the FULL expanded nodes and decoded scalar bytes of the referenced
-                // anchor BEFORE `serde_yaml` materializes the alias copy!
-                let (exp_nodes, exp_bytes) = anchor_stats.get(&target_id).copied().ok_or_else(
-                    || {
-                        YamlGuardError::SyntaxError(
-                            "YAML alias references an unknown or forward anchor".to_string(),
-                        )
-                    },
-                )?;
+                // Account for the FULL expanded depth, nodes, and decoded scalar bytes of the
+                // referenced anchor BEFORE `serde_yaml` materializes the alias copy! (R-14, N-10)
+                let stats = anchor_stats.get(&target_id).copied().ok_or_else(|| {
+                    YamlGuardError::SyntaxError(
+                        "YAML alias references an unknown or forward anchor".to_string(),
+                    )
+                })?;
 
-                total_nodes = total_nodes.saturating_add(exp_nodes);
-                total_scalar_bytes = total_scalar_bytes.saturating_add(exp_bytes);
+                let expanded_depth = depth.saturating_add(stats.max_relative_depth);
+                if expanded_depth > limits.max_nesting_depth {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "expanded YAML alias nesting depth ({expanded_depth}) exceeds maximum limit ({})",
+                        limits.max_nesting_depth
+                    )));
+                }
+
+                total_nodes = total_nodes.saturating_add(stats.nodes);
+                total_scalar_bytes = total_scalar_bytes.saturating_add(stats.scalar_bytes);
 
                 if total_nodes > limits.max_nodes {
                     return Err(YamlGuardError::BudgetExceeded(format!(
@@ -382,5 +415,38 @@ rules:
             matches!(err, YamlGuardError::SyntaxError(_)),
             "expected SyntaxError, got {err:?}"
         );
+    }
+
+    #[test]
+    fn n10_enforces_expanded_alias_container_nesting_depth_boundaries() {
+        // Anchor subtree has relative container depth = 30 (well under 64).
+        let anchor_val = format!("{}1{}", "[".repeat(30), "]".repeat(30));
+
+        // Reference at depth = 40 (root map = 1 + 39 nested sequences = 40) -> expanded depth = 70 > 64 -> MUST reject!
+        let over_limit = format!(
+            "a: &a {anchor_val}\nb: {}*a{}\n",
+            "[".repeat(39),
+            "]".repeat(39)
+        );
+        let err = precheck_yaml_safety(&over_limit, YamlSafetyLimits::default()).unwrap_err();
+        assert!(
+            matches!(err, YamlGuardError::BudgetExceeded(ref m) if m.contains("expanded YAML alias nesting depth")),
+            "expected expanded alias depth rejection, got {err:?}"
+        );
+
+        // Reference at depth = 34 (root map = 1 + 33 nested sequences = 34) -> expanded depth = 64 <= 64 -> MUST accept!
+        let at_limit = format!(
+            "a: &a {anchor_val}\nb: {}*a{}\n",
+            "[".repeat(33),
+            "]".repeat(33)
+        );
+        assert!(
+            precheck_yaml_safety(&at_limit, YamlSafetyLimits::default()).is_ok(),
+            "expanded alias depth exactly equal to max_nesting_depth (64) must be allowed"
+        );
+        // Also verify serde_yaml materializes a normal shallow anchor reference cleanly.
+        let normal = "a: &a [1, [2, 3]]\nb: [[*a]]\n";
+        let parsed = parse_safe_yaml(normal, YamlSafetyLimits::default()).unwrap();
+        assert!(parsed.is_mapping());
     }
 }

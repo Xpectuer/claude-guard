@@ -604,7 +604,24 @@ pub fn inspect_shell_profile_for_legacy_rollout(
     None
 }
 
-/// Safely open a shell profile file without following symlinks or blocking on FIFOs (R-09).
+/// Pure policy check verifying a Windows PowerShell profile file owner SID matches the active
+/// interactive user SID or `SYSTEM` / `Administrators` (N-13).
+pub fn is_allowed_windows_profile_owner_sid(
+    owner_sid: &str,
+    target_user_sid: Option<&str>,
+) -> bool {
+    let trimmed = owner_sid.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("S-1-5-18") || trimmed.eq_ignore_ascii_case("S-1-5-32-544") {
+        return true;
+    }
+    target_user_sid.is_some_and(|target| trimmed.eq_ignore_ascii_case(target.trim()))
+}
+
+/// Safely open a shell profile file without following symlinks/reparse points or blocking on FIFOs
+/// (R-09, N-13).
 fn open_shell_profile_safely(path: &Path) -> Option<fs::File> {
     #[cfg(unix)]
     {
@@ -618,8 +635,6 @@ fn open_shell_profile_safely(path: &Path) -> Option<fs::File> {
         if !fd_meta.is_file() {
             return None;
         }
-        // When running as root, only read profiles owned by the active interactive console user
-        // or root; when non-root, only read profiles owned by current euid or root.
         let euid = platform_user::current_euid();
         let owner = fd_meta.uid();
         let allowed_owner = if euid == 0 {
@@ -635,19 +650,171 @@ fn open_shell_profile_safely(path: &Path) -> Option<fs::File> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let sym_meta = fs::symlink_metadata(path).ok()?;
-        if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !sym_meta.is_file() {
-            return None;
-        }
-        let file = fs::File::open(path).ok()?;
-        let fd_meta = file.metadata().ok()?;
-        if !fd_meta.is_file() {
-            return None;
-        }
-        Some(file)
+        open_windows_shell_profile_safely(path)
     }
+}
+
+#[cfg(windows)]
+fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Component, PathBuf};
+    use std::ptr;
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const ERROR_SUCCESS: u32 = 0;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    if !path.is_absolute() {
+        return None;
+    }
+
+    // 1. Reject any reparse point / junction anywhere along the parent directory chain (N-13).
+    let parent = path.parent()?;
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                continue;
+            }
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => continue,
+            Component::Normal(part) => cur.push(part),
+            Component::ParentDir => return None,
+        }
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
+            return None;
+        }
+    }
+
+    // 2. Open target with FILE_FLAG_OPEN_REPARSE_POINT so symlinks/reparse points are NOT followed.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+
+    // 3. Validate regular file & non-reparse attribute on THAT SAME open handle.
+    let handle = file.as_raw_handle();
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
+        return None;
+    }
+
+    // 4. Validate owner SID on THAT SAME open handle matches the interactive user (or SYSTEM/Admin).
+    let mut owner_sid: *mut c_void = ptr::null_mut();
+    let mut sd: *mut c_void = ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS || sd.is_null() || owner_sid.is_null() {
+        if !sd.is_null() {
+            unsafe {
+                LocalFree(sd);
+            }
+        }
+        return None;
+    }
+
+    let mut wide_sid: *mut u16 = ptr::null_mut();
+    let conv_ok = unsafe { ConvertSidToStringSidW(owner_sid, &mut wide_sid) };
+    unsafe {
+        LocalFree(sd);
+    }
+    if conv_ok == 0 || wide_sid.is_null() {
+        return None;
+    }
+    let owner_str = unsafe {
+        let mut len = 0usize;
+        while *wide_sid.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide_sid, len));
+        LocalFree(wide_sid.cast::<c_void>());
+        s
+    };
+
+    let current_sid = platform_user::resolve_current_process_user_sid();
+    let target_sid = if current_sid
+        .as_deref()
+        .is_none_or(platform_user::is_local_system_sid)
+    {
+        platform_user::resolve_interactive_console_user_sid()
+    } else {
+        current_sid
+    };
+
+    if !is_allowed_windows_profile_owner_sid(&owner_str, target_sid.as_deref()) {
+        return None;
+    }
+
+    Some(file)
 }
 
 /// Check whether a local TCP service is currently listening on `127.0.0.1:<port>`.
@@ -1188,5 +1355,17 @@ Thunderbolt Bridge
             inspect_shell_profile_for_legacy_rollout(&fifo, 17890).is_none(),
             "FIFO trap must return None immediately without blocking"
         );
+    }
+
+    #[test]
+    fn n13_windows_profile_owner_sid_policy_restricts_to_target_user_system_or_admins() {
+        let alice = "S-1-5-21-1000-2000-3000-1001";
+        let bob = "S-1-5-21-1000-2000-3000-1002";
+        assert!(is_allowed_windows_profile_owner_sid(alice, Some(alice)));
+        assert!(is_allowed_windows_profile_owner_sid("S-1-5-18", Some(alice)));
+        assert!(is_allowed_windows_profile_owner_sid("S-1-5-32-544", Some(alice)));
+        assert!(!is_allowed_windows_profile_owner_sid(bob, Some(alice)));
+        assert!(!is_allowed_windows_profile_owner_sid(alice, None));
+        assert!(!is_allowed_windows_profile_owner_sid("", Some(alice)));
     }
 }

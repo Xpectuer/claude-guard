@@ -34,14 +34,14 @@ use guard_service::{
     shell_profile_paths_for_home, verify_integrity_manifest, ConstrainedFetcher, EnvOperations,
     ExitProbeRunner, FetcherPolicy, GuardService, HttpExitProbeRunner, IntegrityManifest,
     IpcConfig, MihomoControllerClient, PeerAuthConfig, ProbeConfig, ProbeDecision,
-    ProbeRoundOutcome, ProbeTracker, ServiceConfig, ServiceError, DEFAULT_MAX_IPC_FRAME_BYTES,
-    DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
+    ProbeRoundOutcome, ProbeTracker, ServiceConfig, ServiceError, SessionEpochState,
+    DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };
 
 #[cfg(unix)]
 use guard_service::{
     bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
-    send_unix_rpc_with_handshake, serve_unix_listener,
+    send_unix_rpc_with_handshake, serve_unix_listener, serve_unix_listener_with_session_watch,
 };
 
 fn synthetic_reality_pubkey() -> String {
@@ -414,6 +414,7 @@ fn build_test_service_config(
             #[cfg(windows)]
             allowed_sids: None,
             handshake_token: None,
+            handshake_token_path: None,
         },
         verifying_key,
         validation_policy: ValidationPolicy::allow_documentation(),
@@ -1650,17 +1651,17 @@ async fn f4_peer_uid_mismatch_and_handshake_token_rejected_over_unix_socket() {
         .unwrap();
         assert_eq!(no_hs.error().unwrap().code, error_codes::UNAUTHORIZED_PEER);
 
-        // Wrong handshake token -> rejected.
+        // Wrong handshake token -> client rejects server_proof BEFORE sending client proof or RPC (N-01/N-03)!
         let wrong_hs = send_unix_rpc_with_handshake(
             &sock,
             Some("wrong-token"),
             &RpcRequest::new(RpcId::Number(2), methods::SERVICE_STATUS, None),
         )
         .await
-        .unwrap();
-        assert_eq!(
-            wrong_hs.error().unwrap().code,
-            error_codes::UNAUTHORIZED_PEER
+        .unwrap_err();
+        assert!(
+            matches!(wrong_hs, ServiceError::UnauthorizedPeer(ref m) if m.contains("server_proof")),
+            "client must reject server_proof mismatch under mutual v2 auth, got {wrong_hs:?}"
         );
 
         // Valid handshake token -> succeeds.
@@ -3094,4 +3095,324 @@ async fn r14_fetcher_rejects_yaml_scalar_amplification_without_fallback() {
         matches!(err, ServiceError::Fetch(ref msg) if msg.contains("unsafe personal subscription YAML")),
         "expected immediate Fetch budget rejection without fallback, got {err:?}"
     );
+}
+
+/// N-01: Mutual v2 IPC handshake rejects missing `hello` timeout AND forged `client_proof` on
+/// server side while accepting legitimate v2 mutual handshake.
+#[cfg(unix)]
+#[tokio::test]
+async fn n01_mutual_v2_handshake_rejects_missing_hello_timeout_and_bad_client_proof() {
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = TempDir::new().unwrap();
+    let (_, vk) = generate_keypair().unwrap();
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.ipc.read_timeout = Duration::from_millis(200);
+    cfg.peer_auth.handshake_token = Some(Zeroizing::new(
+        "synthetic-n01-mutual-token-0123456789abcdef".into(),
+    ));
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_unix_listener(listener, svc, rx));
+
+    // 1. Silent client (never sends `hello`) times out cleanly and receives UNAUTHORIZED_PEER.
+    {
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, _w) = tokio::io::split(stream);
+        let mut reader = tokio::io::BufReader::new(r);
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("server must time out missing hello promptly")
+            .unwrap();
+        assert!(n > 0);
+        let resp: shared_types::ipc::RpcResponse = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(resp.error().unwrap().code, error_codes::UNAUTHORIZED_PEER);
+    }
+
+    // 2. Client sends valid `hello`, ignores server_proof, sends forged `client_proof` -> server rejects!
+    {
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = tokio::io::split(stream);
+        let mut reader = tokio::io::BufReader::new(r);
+        let hello = serde_json::json!({
+            "type": "hello",
+            "v": 2,
+            "client_nonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        });
+        let mut bytes = serde_json::to_vec(&hello).unwrap();
+        bytes.push(b'\n');
+        w.write_all(&bytes).await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut challenge_line = String::new();
+        reader.read_line(&mut challenge_line).await.unwrap();
+        let chal: serde_json::Value = serde_json::from_str(challenge_line.trim()).unwrap();
+        assert_eq!(chal["type"], "challenge");
+        assert_eq!(chal["v"], 2);
+
+        let bad_auth = serde_json::json!({
+            "type": "auth",
+            "v": 2,
+            "client_proof": "0000000000000000000000000000000000000000000000000000000000000000"
+        });
+        let mut auth_bytes = serde_json::to_vec(&bad_auth).unwrap();
+        auth_bytes.push(b'\n');
+        w.write_all(&auth_bytes).await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut err_line = String::new();
+        reader.read_line(&mut err_line).await.unwrap();
+        let resp: shared_types::ipc::RpcResponse = serde_json::from_str(err_line.trim()).unwrap();
+        assert_eq!(resp.error().unwrap().code, error_codes::UNAUTHORIZED_PEER);
+    }
+
+    let _ = tx.send(true);
+    let _ = srv.await;
+}
+
+/// N-04: Advancing `SessionEpochState` (even switching away and switching BACK to the SAME UID!)
+/// immediately revokes an existing idle IPC connection; subsequent RPCs on that connection fail
+/// while a fresh connection on the new epoch succeeds.
+#[cfg(unix)]
+#[tokio::test]
+async fn n04_session_epoch_bump_immediately_revokes_idle_connection_even_after_switch_back() {
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = TempDir::new().unwrap();
+    let (_, vk) = generate_keypair().unwrap();
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let my_uid = unsafe { libc::geteuid() };
+    let (session_tx, session_rx) = watch::channel(SessionEpochState {
+        epoch: 0,
+        active_unix_uid: Some(my_uid),
+        active_windows_sid: None,
+        active_windows_session_id: None,
+    });
+    let srv = tokio::spawn(serve_unix_listener_with_session_watch(
+        listener,
+        svc,
+        shutdown_rx,
+        session_rx,
+    ));
+
+    // Open a persistent connection on epoch 0 and execute one valid RPC.
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(r);
+
+    let req1 = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+    let mut p1 = serde_json::to_vec(&req1).unwrap();
+    p1.push(b'\n');
+    w.write_all(&p1).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).await.unwrap();
+    let r1: shared_types::ipc::RpcResponse = serde_json::from_str(line1.trim()).unwrap();
+    assert!(r1.is_success());
+
+    // Simulate user switching AWAY (epoch 1) and immediately switching BACK to the SAME UID (epoch 2)!
+    let _ = session_tx.send(SessionEpochState {
+        epoch: 1,
+        active_unix_uid: Some(my_uid.wrapping_add(1)),
+        active_windows_sid: None,
+        active_windows_session_id: None,
+    });
+    let _ = session_tx.send(SessionEpochState {
+        epoch: 2,
+        active_unix_uid: Some(my_uid),
+        active_windows_sid: None,
+        active_windows_session_id: None,
+    });
+
+    // The idle epoch-0 connection MUST immediately receive UNAUTHORIZED_PEER revocation!
+    let mut rev_line = String::new();
+    let rev_n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut rev_line))
+        .await
+        .expect("idle old-epoch connection must be revoked promptly")
+        .unwrap();
+    assert!(rev_n > 0);
+    let rev_resp: shared_types::ipc::RpcResponse = serde_json::from_str(rev_line.trim()).unwrap();
+    assert_eq!(rev_resp.error().unwrap().code, error_codes::UNAUTHORIZED_PEER);
+
+    // A brand-new connection on epoch 2 succeeds cleanly.
+    let fresh = send_unix_rpc(
+        &sock,
+        &RpcRequest::new(RpcId::Number(2), methods::SERVICE_STATUS, None),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.is_success());
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+}
+
+/// N-06: Handle-level permission tampering (`0644`) on `runtime.yaml` with IDENTICAL bytes MUST
+/// NOT be bypassed during `subscription.apply` failure/snapshot verification.
+#[cfg(unix)]
+#[tokio::test]
+async fn n06_runtime_yaml_permission_tampering_not_bypassed_by_byte_equality() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(
+            "198.51.100.95".parse().unwrap(),
+        )),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+
+    // Tamper permissions on runtime.yaml to 0644 WITHOUT changing its bytes.
+    fs::set_permissions(&runtime_yaml_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // `subscription.apply` reads protected snapshot via handle-anchored `open_and_verify_protected_file`,
+    // MUST reject `0644` with `SecurityBoundary` and engage `config_desync_locked` Alert!
+    let err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ServiceError::SecurityBoundary { .. }),
+        "permissive runtime.yaml must fail SecurityBoundary even if bytes are identical, got {err:?}"
+    );
+    assert_eq!(svc.service_status().await.state, ServiceState::Alert);
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+}
+
+/// N-08: Cancelling an in-flight `tunnel.stop` future mid-await does NOT drop supervisor ownership
+/// of `RunningMihomo`; a subsequent `tunnel.stop(force=true)` still holds the child handle and
+/// affirmatively confirms process exit.
+#[cfg(unix)]
+#[tokio::test]
+async fn n08_cancelled_stop_retains_supervisor_ownership_and_final_stop_confirms_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.mihomo_stop_grace_period = Duration::from_secs(2);
+
+    // Build a mock mihomo that ignores SIGTERM so graceful stop waits up to grace_period.
+    let slow_stop_bin = dir.path().join("bin").join("slow-stop-mihomo");
+    let orig_script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
+    let wrapper = orig_script.replace(
+        "signal.signal(signal.SIGTERM, handle_term)",
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    );
+    assert_ne!(wrapper, orig_script, "mock mihomo SIGTERM patch must match");
+    fs::write(&slow_stop_bin, wrapper).unwrap();
+    fs::set_permissions(&slow_stop_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&slow_stop_bin, "mihomo").unwrap();
+    cfg.mihomo_bin = slow_stop_bin;
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    let pid = svc.service_status().await.mihomo_pid.unwrap();
+
+    // Start a graceful stop and ABORT the task mid-await!
+    let svc_clone = Arc::clone(&svc);
+    let stop_task = tokio::spawn(async move {
+        svc_clone
+            .tunnel_stop(TunnelStopParams { force: false })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    stop_task.abort();
+    let _ = stop_task.await;
+
+    // N-08: Supervisor MUST still own `rt.running` (same PID, NOT silently dropped)!
+    let mid_status = svc.service_status().await;
+    assert_eq!(
+        mid_status.mihomo_pid,
+        Some(pid),
+        "cancelling stop future must not lose supervisor ownership of RunningMihomo"
+    );
+
+    // Final forced stop affirmatively confirms exit and clears ownership.
+    let final_stop = svc
+        .tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    assert_eq!(final_stop.state, ServiceState::Stopped);
+    assert_eq!(svc.service_status().await.mihomo_pid, None);
 }

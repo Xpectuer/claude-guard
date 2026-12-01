@@ -6,7 +6,11 @@ pub mod yaml_guard;
 
 pub use compiler::{compile_runtime_config, CompileOptions, CompileReport};
 pub use error::CompileError;
-pub use fs_trust::verify_protected_dir_chain;
+pub use fs_trust::{
+    apply_protected_dir_acl, build_windows_protected_file_sddl, classify_windows_ace_type,
+    open_and_verify_protected_file, verify_protected_dir_chain, ProtectedFileAclPolicy,
+    ProtectedTempFile, WindowsAceDecision, WINDOWS_FILE_READONLY_ACCESS_MASK_HEX,
+};
 #[cfg(unix)]
 pub use fs_trust::verify_unix_ancestor_meta;
 pub use validate::{

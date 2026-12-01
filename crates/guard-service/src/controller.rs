@@ -4,14 +4,21 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::redirect::Policy as RedirectPolicy;
 use serde::Deserialize;
 use serde_json::json;
 use shared_types::ipc::{ProxiesListResult, ProxyGroupInfo};
 use shared_types::TEAM_EXIT_PROXY_NAME;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::error::ServiceError;
+
+const CONTROLLER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROLLER_ACCEPT_VERIFY_TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_CONTROLLER_HEADER_BYTES: usize = 32 * 1024;
+const MAX_CONTROLLER_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Reserved team and built-in proxy names that MUST NEVER be listed or targeted via IPC.
 pub const FORBIDDEN_PROXY_NAMES: &[&str] = &[
@@ -79,10 +86,7 @@ fn encode_path_segment(input: &str) -> String {
 }
 
 /// Verify via OS kernel socket tables that `expected_pid` actively holds a TCP `LISTEN` socket
-/// bound to `127.0.0.1:<port>` BEFORE transmitting `Authorization: Bearer <secret>` (R-07).
-///
-/// Prevents a local port-squatter process that grabbed the ephemeral port from receiving the
-/// controller session secret or spoofing `/version`.
+/// bound to `127.0.0.1:<port>` (R-07).
 pub fn verify_loopback_listener_owned_by_pid(
     port: u16,
     expected_pid: u32,
@@ -95,23 +99,75 @@ pub fn verify_loopback_listener_owned_by_pid(
 
     #[cfg(target_os = "macos")]
     {
-        macos_socket_owner::verify_pid_listens_on_loopback_port(expected_pid, port)
+        macos_socket_owner::verify_pid_loopback_socket(expected_pid, port, None)
     }
 
     #[cfg(target_os = "linux")]
     {
-        linux_socket_owner::verify_pid_listens_on_loopback_port(expected_pid, port)
+        linux_socket_owner::verify_pid_loopback_socket(expected_pid, port, None)
     }
 
     #[cfg(windows)]
     {
-        windows_socket_owner::verify_pid_listens_on_loopback_port(expected_pid, port)
+        windows_socket_owner::verify_pid_loopback_socket(expected_pid, port, None)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(ServiceError::UnsupportedOnPlatform(
             "loopback controller PID ownership verification is not supported on this OS".into(),
+        ))
+    }
+}
+
+/// Verify via OS kernel socket tables that `expected_pid` owns the EXACT server-side `ESTABLISHED`
+/// TCP 4-tuple `(local=127.0.0.1:<controller_port>, remote=127.0.0.1:<client_port>)` on an
+/// already-connected TCP stream BEFORE transmitting a single byte of `Authorization: Bearer` (N-09).
+///
+/// Closes the snapshot-to-connect TOCTOU window completely: authentication is bound to the exact
+/// live TCP connection carrying the HTTP request.
+pub fn verify_established_loopback_connection_owned_by_pid(
+    controller_port: u16,
+    client_port: u16,
+    expected_pid: u32,
+) -> Result<(), ServiceError> {
+    if controller_port == 0 || client_port == 0 || expected_pid == 0 {
+        return Err(ServiceError::MihomoOperation(
+            "invalid controller 4-tuple or expected PID".into(),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_socket_owner::verify_pid_loopback_socket(
+            expected_pid,
+            controller_port,
+            Some(client_port),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_socket_owner::verify_pid_loopback_socket(
+            expected_pid,
+            controller_port,
+            Some(client_port),
+        )
+    }
+
+    #[cfg(windows)]
+    {
+        windows_socket_owner::verify_pid_loopback_socket(
+            expected_pid,
+            controller_port,
+            Some(client_port),
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Err(ServiceError::UnsupportedOnPlatform(
+            "loopback controller TCP 4-tuple verification is not supported on this OS".into(),
         ))
     }
 }
@@ -125,24 +181,27 @@ mod macos_socket_owner {
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
     const SOCKINFO_TCP: i32 = 2;
     const TSI_S_LISTEN: i32 = 1;
+    const TSI_S_ESTABLISHED: i32 = 4;
     const INI_IPV4: u8 = 1;
     // Exact byte offsets in Darwin `struct socket_fdinfo` (792 bytes on arm64/x86_64 macOS):
     const SOCKET_FDINFO_SIZE: usize = 792;
     const OFF_SOI_FAMILY: usize = 184;
     const OFF_SOI_KIND: usize = 256;
+    const OFF_INSI_FPORT: usize = 264;
     const OFF_INSI_LPORT: usize = 268;
     const OFF_INSI_VFLAG: usize = 288;
-    const OFF_INA46_ADDR4: usize = 324;
+    const OFF_INSI_FADDR4: usize = 308;
+    const OFF_INSI_LADDR4: usize = 324;
     const OFF_TCPSI_STATE: usize = 344;
 
-    pub(super) fn verify_pid_listens_on_loopback_port(
+    pub(super) fn verify_pid_loopback_socket(
         expected_pid: u32,
-        port: u16,
+        controller_port: u16,
+        expected_client_port: Option<u16>,
     ) -> Result<(), ServiceError> {
         let pid = expected_pid as libc::c_int;
         let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
 
-        // First call with NULL buffer queries required buffer size in bytes.
         let bytes_needed = unsafe {
             libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
         };
@@ -152,8 +211,7 @@ mod macos_socket_owner {
             )));
         }
 
-        // Allocate with slack in case FDs opened between size query and fetch.
-        let count = (bytes_needed as usize / fd_size).saturating_add(16);
+        let count = (bytes_needed as usize / fd_size).saturating_add(32);
         let mut fds: Vec<libc::proc_fdinfo> = vec![
             libc::proc_fdinfo {
                 proc_fd: 0,
@@ -175,15 +233,20 @@ mod macos_socket_owner {
                 "failed listing file descriptors for managed mihomo PID {expected_pid}"
             )));
         }
-        let actual_count = (actual_bytes as usize) / fd_size;
+        let actual_count = ((actual_bytes as usize) / fd_size).min(fds.len());
 
-        // 8-byte aligned scratch buffer holding `struct socket_fdinfo` (792 bytes).
         let mut raw_words = [0u64; 100];
         let raw_bytes: &mut [u8] = unsafe {
             std::slice::from_raw_parts_mut(
                 raw_words.as_mut_ptr().cast::<u8>(),
                 SOCKET_FDINFO_SIZE,
             )
+        };
+
+        let expected_state = if expected_client_port.is_some() {
+            TSI_S_ESTABLISHED
+        } else {
+            TSI_S_LISTEN
         };
 
         for entry in &fds[..actual_count] {
@@ -200,7 +263,8 @@ mod macos_socket_owner {
                     SOCKET_FDINFO_SIZE as libc::c_int,
                 )
             };
-            if (rc as usize) < SOCKET_FDINFO_SIZE {
+            // Check signed return strictly > 0 BEFORE casting to usize (N-09 / R-07).
+            if rc <= 0 || (rc as usize) < SOCKET_FDINFO_SIZE {
                 continue;
             }
 
@@ -226,21 +290,36 @@ mod macos_socket_owner {
                     .unwrap(),
             );
             let local_port = u16::from_be(raw_lport as u16);
-            let addr4 = &raw_bytes[OFF_INA46_ADDR4..OFF_INA46_ADDR4 + 4];
+            let laddr4 = &raw_bytes[OFF_INSI_LADDR4..OFF_INSI_LADDR4 + 4];
 
-            if family == libc::AF_INET
-                && kind == SOCKINFO_TCP
-                && tcp_state == TSI_S_LISTEN
-                && (vflag & INI_IPV4) != 0
-                && local_port == port
-                && addr4 == [127, 0, 0, 1]
+            if family != libc::AF_INET
+                || kind != SOCKINFO_TCP
+                || tcp_state != expected_state
+                || (vflag & INI_IPV4) == 0
+                || local_port != controller_port
+                || laddr4 != [127, 0, 0, 1]
             {
+                continue;
+            }
+
+            if let Some(client_port) = expected_client_port {
+                let raw_fport = i32::from_ne_bytes(
+                    raw_bytes[OFF_INSI_FPORT..OFF_INSI_FPORT + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                let foreign_port = u16::from_be(raw_fport as u16);
+                let faddr4 = &raw_bytes[OFF_INSI_FADDR4..OFF_INSI_FADDR4 + 4];
+                if foreign_port == client_port && faddr4 == [127, 0, 0, 1] {
+                    return Ok(());
+                }
+            } else {
                 return Ok(());
             }
         }
 
         Err(ServiceError::MihomoOperation(format!(
-            "controller loopback port {port} is NOT owned by managed mihomo PID {expected_pid} (refusing to transmit controller secret)"
+            "controller loopback connection on port {controller_port} is NOT owned by managed mihomo PID {expected_pid} (refusing to transmit controller secret)"
         )))
     }
 }
@@ -252,9 +331,10 @@ mod linux_socket_owner {
 
     use crate::error::ServiceError;
 
-    pub(super) fn verify_pid_listens_on_loopback_port(
+    pub(super) fn verify_pid_loopback_socket(
         expected_pid: u32,
-        port: u16,
+        controller_port: u16,
+        expected_client_port: Option<u16>,
     ) -> Result<(), ServiceError> {
         let fd_dir = format!("/proc/{expected_pid}/fd");
         let entries = fs::read_dir(&fd_dir).map_err(|_| {
@@ -282,7 +362,14 @@ mod linux_socket_owner {
             )));
         }
 
-        let target_local = format!("0100007F:{port:04X}");
+        let target_local = format!("0100007F:{controller_port:04X}");
+        let target_remote = expected_client_port.map(|cp| format!("0100007F:{cp:04X}"));
+        let expected_state = if expected_client_port.is_some() {
+            "01" // TCP_ESTABLISHED
+        } else {
+            "0A" // TCP_LISTEN
+        };
+
         let tcp_table = fs::read_to_string("/proc/net/tcp").map_err(|_| {
             ServiceError::MihomoOperation(
                 "failed reading /proc/net/tcp for controller ownership verification".into(),
@@ -291,18 +378,23 @@ mod linux_socket_owner {
 
         for line in tcp_table.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            // Columns: sl local_address rem_address st ... inode
             if cols.len() >= 10
                 && cols[1].eq_ignore_ascii_case(&target_local)
-                && cols[3] == "0A"
+                && cols[3] == expected_state
                 && socket_inodes.contains(cols[9])
             {
-                return Ok(());
+                if let Some(ref rem) = target_remote {
+                    if cols[2].eq_ignore_ascii_case(rem) {
+                        return Ok(());
+                    }
+                } else {
+                    return Ok(());
+                }
             }
         }
 
         Err(ServiceError::MihomoOperation(format!(
-            "controller loopback port {port} is NOT owned by managed mihomo PID {expected_pid} (refusing to transmit controller secret)"
+            "controller loopback connection on port {controller_port} is NOT owned by managed mihomo PID {expected_pid} (refusing to transmit controller secret)"
         )))
     }
 }
@@ -315,6 +407,9 @@ mod windows_socket_owner {
 
     const AF_INET: u32 = 2;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+    const MIB_TCP_STATE_LISTEN: u32 = 2;
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const NO_ERROR: u32 = 0;
 
@@ -340,10 +435,22 @@ mod windows_socket_owner {
         ) -> u32;
     }
 
-    pub(super) fn verify_pid_listens_on_loopback_port(
+    pub(super) fn verify_pid_loopback_socket(
         expected_pid: u32,
-        port: u16,
+        controller_port: u16,
+        expected_client_port: Option<u16>,
     ) -> Result<(), ServiceError> {
+        let table_class = if expected_client_port.is_some() {
+            TCP_TABLE_OWNER_PID_CONNECTIONS
+        } else {
+            TCP_TABLE_OWNER_PID_LISTENER
+        };
+        let expected_state = if expected_client_port.is_some() {
+            MIB_TCP_STATE_ESTAB
+        } else {
+            MIB_TCP_STATE_LISTEN
+        };
+
         let mut size: u32 = 0;
         let rc = unsafe {
             GetExtendedTcpTable(
@@ -351,7 +458,7 @@ mod windows_socket_owner {
                 &mut size,
                 0,
                 AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER,
+                table_class,
                 0,
             )
         };
@@ -361,17 +468,17 @@ mod windows_socket_owner {
             )));
         }
 
-        // Aligned `Vec<u32>` guarantees alignment for `dwNumEntries` and `MibTcpRowOwnerPid`.
-        let words = (size as usize).div_ceil(std::mem::size_of::<u32>()) + 16;
+        let words = (size as usize).div_ceil(std::mem::size_of::<u32>()) + 32;
         let mut buf = vec![0u32; words];
-        let mut buf_bytes = (buf.len() * std::mem::size_of::<u32>()) as u32;
+        let alloc_bytes = buf.len() * std::mem::size_of::<u32>();
+        let mut buf_bytes = alloc_bytes as u32;
         let rc = unsafe {
             GetExtendedTcpTable(
                 buf.as_mut_ptr().cast::<c_void>(),
                 &mut buf_bytes,
                 0,
                 AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER,
+                table_class,
                 0,
             )
         };
@@ -383,25 +490,38 @@ mod windows_socket_owner {
 
         let num_entries = buf[0] as usize;
         let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
-        let max_rows = (buf_bytes as usize).saturating_sub(4) / row_size;
-        let rows_count = num_entries.min(max_rows);
+        // Bound row count strictly by BOTH returned bytes AND allocated buffer capacity (N-09).
+        let max_rows_returned = (buf_bytes as usize).saturating_sub(4) / row_size;
+        let max_rows_alloc = alloc_bytes.saturating_sub(4) / row_size;
+        let rows_count = num_entries.min(max_rows_returned).min(max_rows_alloc);
         let rows_ptr = unsafe { buf.as_ptr().add(1).cast::<MibTcpRowOwnerPid>() };
 
         let loopback_net_order = u32::from_ne_bytes([127, 0, 0, 1]);
-        let expected_port_be = u32::from(port.to_be());
+        let expected_local_port_be = u32::from(controller_port.to_be());
+        let expected_remote_port_be = expected_client_port.map(|cp| u32::from(cp.to_be()));
 
         for idx in 0..rows_count {
             let row = unsafe { &*rows_ptr.add(idx) };
-            if row.dw_owning_pid == expected_pid
-                && row.dw_local_addr == loopback_net_order
-                && (row.dw_local_port & 0xFFFF) == expected_port_be
+            if row.dw_owning_pid != expected_pid
+                || row.dw_state != expected_state
+                || row.dw_local_addr != loopback_net_order
+                || (row.dw_local_port & 0xFFFF) != expected_local_port_be
             {
+                continue;
+            }
+            if let Some(rem_port_be) = expected_remote_port_be {
+                if row.dw_remote_addr == loopback_net_order
+                    && (row.dw_remote_port & 0xFFFF) == rem_port_be
+                {
+                    return Ok(());
+                }
+            } else {
                 return Ok(());
             }
         }
 
         Err(ServiceError::MihomoOperation(format!(
-            "controller loopback port {port} is NOT owned by managed mihomo PID {expected_pid} (refusing to transmit controller secret)"
+            "controller loopback connection on port {controller_port} is NOT owned by managed mihomo PID {expected_pid} (refusing to transmit controller secret)"
         )))
     }
 }
@@ -428,20 +548,25 @@ struct MihomoProxyEntry {
     all: Option<Vec<String>>,
 }
 
-/// Privileged local HTTP client for the managed `mihomo` `external-controller`.
+struct ControllerHttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Privileged local HTTP/1.1 client for the managed `mihomo` `external-controller`.
 ///
-/// Strictly enforces:
-/// - Loopback-only target (`127.0.0.1:<port>`)
-/// - Kernel-verified listener PID ownership BEFORE transmitting `Authorization: Bearer` (R-07)
-/// - `.no_proxy()` (never routed through system/env proxies)
-/// - In-memory `Zeroizing<String>` secret (never logged or returned via IPC)
+/// Strictly enforces (R-07, N-09):
+/// - Loopback-only target (`127.0.0.1:<port>`) with zero proxy routing
+/// - Single-connection TCP 4-tuple kernel ownership binding: establishes `TcpStream` FIRST (0 bytes
+///   sent), verifies the exact `ESTABLISHED` 4-tuple `(127.0.0.1:controller_port, 127.0.0.1:client_port)`
+///   belongs to `expected_pid`, and ONLY THEN writes `Authorization: Bearer <secret>` onto THAT SAME stream
+/// - `Connection: close` (no pooled connection reuse), bounded headers/body/timeout, zeroized request buffer
 /// - Server-side hard filtering of `TEAM-CLAUDE-EXIT` and built-in proxy targets
 #[derive(Clone)]
 pub struct MihomoControllerClient {
     addr: SocketAddr,
     secret: Zeroizing<String>,
     expected_pid: Option<u32>,
-    http: reqwest::Client,
 }
 
 impl fmt::Debug for MihomoControllerClient {
@@ -460,26 +585,17 @@ impl MihomoControllerClient {
     }
 
     /// Construct a controller client bound to `expected_pid` so every outbound request verifies
-    /// OS socket ownership before sending the session Bearer secret (R-07).
+    /// the exact connected TCP 4-tuple belongs to `expected_pid` BEFORE sending `Authorization: Bearer` (N-09).
     pub fn new_for_pid(
         port: u16,
         secret: Zeroizing<String>,
         expected_pid: Option<u32>,
     ) -> Result<Self, ServiceError> {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(RedirectPolicy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| {
-                ServiceError::MihomoOperation("failed to construct controller HTTP client".into())
-            })?;
         Ok(Self {
             addr,
             secret,
             expected_pid,
-            http,
         })
     }
 
@@ -491,43 +607,111 @@ impl MihomoControllerClient {
         self.secret.clone()
     }
 
-    fn verify_controller_owner(&self) -> Result<(), ServiceError> {
-        if let Some(pid) = self.expected_pid {
-            verify_loopback_listener_owned_by_pid(self.addr.port(), pid)?;
-        }
-        Ok(())
-    }
+    /// Connect to `127.0.0.1:<port>` (writing ZERO bytes), verify the exact live TCP 4-tuple is
+    /// owned by `expected_pid`, and only then transmit the HTTP/1.1 request over THAT SAME stream (N-09).
+    async fn send_bound_request(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        json_body: Option<&[u8]>,
+        op_label: &str,
+    ) -> Result<ControllerHttpResponse, ServiceError> {
+        let deadline = Instant::now() + CONTROLLER_IO_TIMEOUT;
 
-    fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    fn auth_header_value(&self) -> Zeroizing<String> {
-        Zeroizing::new(format!("Bearer {}", self.secret.as_str()))
-    }
-
-    /// Check controller liveness (`GET /version`), verifying PID socket ownership BEFORE sending
-    /// the Bearer token and validating a non-empty JSON `version` field (R-07).
-    pub async fn health_check(&self) -> Result<(), ServiceError> {
-        self.verify_controller_owner()?;
-        let url = format!("{}/version", self.base_url());
-        let auth = self.auth_header_value();
-        let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, auth.as_str())
-            .send()
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
             .await
             .map_err(|_| {
-                ServiceError::MihomoOperation("controller health check request failed".into())
+                ServiceError::MihomoOperation(format!("controller {op_label} connect timed out"))
+            })?
+            .map_err(|_| {
+                ServiceError::MihomoOperation(format!("controller {op_label} request failed"))
             })?;
-        if !resp.status().is_success() {
+
+        let client_port = stream
+            .local_addr()
+            .map_err(|_| {
+                ServiceError::MihomoOperation(format!(
+                    "failed inspecting local TCP endpoint for controller {op_label}"
+                ))
+            })?
+            .port();
+
+        // N-09: Verify the EXACT connected TCP 4-tuple belongs to `expected_pid` BEFORE writing a
+        // single byte (0 bytes sent if ownership verification fails!).
+        if let Some(pid) = self.expected_pid {
+            let verify_deadline =
+                (Instant::now() + CONTROLLER_ACCEPT_VERIFY_TIMEOUT).min(deadline);
+            let last_err = loop {
+                match verify_established_loopback_connection_owned_by_pid(
+                    self.addr.port(),
+                    client_port,
+                    pid,
+                ) {
+                    Ok(()) => break None,
+                    Err(e) => {
+                        if Instant::now() >= verify_deadline {
+                            break Some(e);
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            };
+            if let Some(err) = last_err {
+                drop(stream);
+                return Err(err);
+            }
+        }
+
+        // Build HTTP/1.1 request in a Zeroizing buffer so Bearer secret is scrubbed on drop.
+        let mut req_buf = Zeroizing::new(Vec::with_capacity(256 + json_body.map_or(0, |b| b.len())));
+        let host_header = format!("127.0.0.1:{}", self.addr.port());
+        req_buf.extend_from_slice(format!("{method} {path_and_query} HTTP/1.1\r\n").as_bytes());
+        req_buf.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
+        req_buf.extend_from_slice(b"Authorization: Bearer ");
+        req_buf.extend_from_slice(self.secret.as_bytes());
+        req_buf.extend_from_slice(b"\r\nConnection: close\r\n");
+        if let Some(body) = json_body {
+            req_buf.extend_from_slice(b"Content-Type: application/json\r\n");
+            req_buf.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        req_buf.extend_from_slice(b"\r\n");
+        if let Some(body) = json_body {
+            req_buf.extend_from_slice(body);
+        }
+
+        tokio::time::timeout_at(deadline, stream.write_all(&req_buf))
+            .await
+            .map_err(|_| {
+                ServiceError::MihomoOperation(format!("controller {op_label} write timed out"))
+            })?
+            .map_err(|_| {
+                ServiceError::MihomoOperation(format!("controller {op_label} request failed"))
+            })?;
+        drop(req_buf);
+
+        tokio::time::timeout_at(deadline, read_http1_response(&mut stream))
+            .await
+            .map_err(|_| {
+                ServiceError::MihomoOperation(format!("controller {op_label} read timed out"))
+            })?
+            .map_err(|_| {
+                ServiceError::MihomoOperation(format!("controller {op_label} request failed"))
+            })
+    }
+
+    /// Check controller liveness (`GET /version`), verifying exact connected TCP 4-tuple PID
+    /// ownership BEFORE sending Bearer and validating a non-empty JSON `version` field (R-07, N-09).
+    pub async fn health_check(&self) -> Result<(), ServiceError> {
+        let resp = self
+            .send_bound_request("GET", "/version", None, "health check")
+            .await?;
+        if !(200..300).contains(&resp.status) {
             return Err(ServiceError::MihomoOperation(format!(
                 "controller health check returned HTTP {}",
-                resp.status().as_u16()
+                resp.status
             )));
         }
-        let parsed: MihomoVersionResponse = resp.json().await.map_err(|_| {
+        let parsed: MihomoVersionResponse = serde_json::from_slice(&resp.body).map_err(|_| {
             ServiceError::MihomoOperation(
                 "controller /version returned unexpected non-mihomo payload".into(),
             )
@@ -542,30 +726,22 @@ impl MihomoControllerClient {
 
     /// Hot-reload `mihomo` configuration from `runtime_yaml_path` (`PUT /configs?force=true`).
     pub async fn reload_config(&self, runtime_yaml_path: &Path) -> Result<(), ServiceError> {
-        self.verify_controller_owner()?;
-        let url = format!("{}/configs?force=true", self.base_url());
-        let auth = self.auth_header_value();
         let path_str = runtime_yaml_path.to_str().ok_or_else(|| {
             ServiceError::MihomoOperation("runtime.yaml path is not valid UTF-8".into())
         })?;
-
+        let body = serde_json::to_vec(&json!({ "path": path_str })).map_err(|_| {
+            ServiceError::MihomoOperation("failed serializing reload payload".into())
+        })?;
         let resp = self
-            .http
-            .put(&url)
-            .header(reqwest::header::AUTHORIZATION, auth.as_str())
-            .json(&json!({ "path": path_str }))
-            .send()
-            .await
-            .map_err(|_| {
-                ServiceError::MihomoOperation("controller config reload request failed".into())
-            })?;
+            .send_bound_request("PUT", "/configs?force=true", Some(&body), "config reload")
+            .await?;
 
-        if resp.status().is_success() {
+        if (200..300).contains(&resp.status) {
             Ok(())
         } else {
             Err(ServiceError::MihomoOperation(format!(
                 "mihomo hot-reload rejected with HTTP {}",
-                resp.status().as_u16()
+                resp.status
             )))
         }
     }
@@ -573,27 +749,18 @@ impl MihomoControllerClient {
     /// Query `GET /proxies` and hard-filter out `TEAM-CLAUDE-EXIT`, `GLOBAL`, `DIRECT`,
     /// `REJECT`, `REJECT-DROP`, `PASS`, `COMPATIBLE`, `DEFAULT`, and non-selectable entries.
     pub async fn list_filtered_proxies(&self) -> Result<ProxiesListResult, ServiceError> {
-        self.verify_controller_owner()?;
-        let url = format!("{}/proxies", self.base_url());
-        let auth = self.auth_header_value();
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, auth.as_str())
-            .send()
-            .await
-            .map_err(|_| {
-                ServiceError::MihomoOperation("controller proxies.list request failed".into())
-            })?;
+            .send_bound_request("GET", "/proxies", None, "proxies.list")
+            .await?;
 
-        if !resp.status().is_success() {
+        if !(200..300).contains(&resp.status) {
             return Err(ServiceError::MihomoOperation(format!(
                 "controller proxies.list returned HTTP {}",
-                resp.status().as_u16()
+                resp.status
             )));
         }
 
-        let parsed: MihomoProxiesResponse = resp.json().await.map_err(|_| {
+        let parsed: MihomoProxiesResponse = serde_json::from_slice(&resp.body).map_err(|_| {
             ServiceError::MihomoOperation("controller returned malformed proxies JSON".into())
         })?;
 
@@ -638,9 +805,6 @@ impl MihomoControllerClient {
     }
 
     /// Switch a member within a verified personal selectable proxy group.
-    ///
-    /// Rejects any attempt to touch `TEAM-CLAUDE-EXIT` (case-insensitive), built-in reserved names,
-    /// or groups/proxies absent from the server-side filtered allowlist.
     pub async fn select_proxy(&self, group: &str, proxy: &str) -> Result<(), ServiceError> {
         validate_proxy_identifier(group, "group")?;
         validate_proxy_identifier(proxy, "proxy")?;
@@ -648,7 +812,6 @@ impl MihomoControllerClient {
         let group_trimmed = group.trim();
         let proxy_trimmed = proxy.trim();
 
-        // Enforce strict allowlist membership against live filtered groups before forwarding PUT.
         let allowed = self.list_filtered_proxies().await?;
         let target_group = allowed
             .groups
@@ -667,31 +830,213 @@ impl MihomoControllerClient {
             ));
         }
 
-        self.verify_controller_owner()?;
         let encoded_group = encode_path_segment(group_trimmed);
-        let url = format!("{}/proxies/{encoded_group}", self.base_url());
-        let auth = self.auth_header_value();
-
+        let body = serde_json::to_vec(&json!({ "name": proxy_trimmed })).map_err(|_| {
+            ServiceError::MihomoOperation("failed serializing select payload".into())
+        })?;
         let resp = self
-            .http
-            .put(&url)
-            .header(reqwest::header::AUTHORIZATION, auth.as_str())
-            .json(&json!({ "name": proxy_trimmed }))
-            .send()
-            .await
-            .map_err(|_| {
-                ServiceError::MihomoOperation("controller proxies.select request failed".into())
-            })?;
+            .send_bound_request(
+                "PUT",
+                &format!("/proxies/{encoded_group}"),
+                Some(&body),
+                "proxies.select",
+            )
+            .await?;
 
-        if resp.status().is_success() {
+        if (200..300).contains(&resp.status) {
             Ok(())
         } else {
             Err(ServiceError::MihomoOperation(format!(
                 "controller proxies.select returned HTTP {}",
-                resp.status().as_u16()
+                resp.status
             )))
         }
     }
+}
+
+async fn read_http1_response(stream: &mut TcpStream) -> std::io::Result<ControllerHttpResponse> {
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_crlfcrlf(&raw) {
+            break pos;
+        }
+        if raw.len() >= MAX_CONTROLLER_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "controller HTTP header too large",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "controller closed before completing HTTP headers",
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "controller HTTP headers not UTF-8",
+        )
+    })?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status line")
+    })?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported HTTP response version",
+        ));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP status code")
+        })?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = Some(val.parse::<usize>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid Content-Length header",
+                    )
+                })?);
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let mut body_buf = raw.split_off(header_end + 4);
+
+    if status == 204 || status == 304 {
+        return Ok(ControllerHttpResponse {
+            status,
+            body: Vec::new(),
+        });
+    }
+
+    if is_chunked {
+        while !chunked_complete(&body_buf) {
+            if body_buf.len() >= MAX_CONTROLLER_BODY_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunked controller response exceeds limit",
+                ));
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+        }
+        let decoded = decode_chunked_body(&body_buf)?;
+        return Ok(ControllerHttpResponse {
+            status,
+            body: decoded,
+        });
+    }
+
+    if let Some(expected_len) = content_length {
+        if expected_len > MAX_CONTROLLER_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "controller Content-Length exceeds limit",
+            ));
+        }
+        while body_buf.len() < expected_len {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "controller closed before Content-Length",
+                ));
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+        }
+        body_buf.truncate(expected_len);
+        return Ok(ControllerHttpResponse {
+            status,
+            body: body_buf,
+        });
+    }
+
+    // No Content-Length and not chunked: read until EOF (we sent `Connection: close`).
+    loop {
+        if body_buf.len() > MAX_CONTROLLER_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "controller response body exceeds limit",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        body_buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(ControllerHttpResponse {
+        status,
+        body: body_buf,
+    })
+}
+
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn chunked_complete(buf: &[u8]) -> bool {
+    buf.windows(5).any(|w| w == b"0\r\n\r\n")
+}
+
+fn decode_chunked_body(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed chunked response length line",
+            ));
+        };
+        let len_line = std::str::from_utf8(&raw[pos..pos + rel_end]).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk length UTF-8")
+        })?;
+        let hex_len = len_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk hex size")
+        })?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_CONTROLLER_BODY_BYTES
+            || pos.saturating_add(chunk_len + 2) > raw.len()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked response truncated or exceeds limit",
+            ));
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -699,50 +1044,81 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn r07_controller_refuses_to_send_bearer_secret_to_non_owned_loopback_listener() {
+    async fn n09_controller_binds_exact_tcp_four_tuple_and_transmits_zero_bytes_to_squatter() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let accepted_count = Arc::new(AtomicUsize::new(0));
         let received_bytes = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted_count);
         let received_clone = Arc::clone(&received_bytes);
 
         let srv = tokio::spawn(async move {
-            if let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 1024];
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
                 if let Ok(n) = s.read(&mut buf).await {
                     received_clone.fetch_add(n, Ordering::SeqCst);
+                    if n > 0 {
+                        let body = r#"{"version":"v1.18.0-test"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
                 }
             }
         });
 
-        // Positive check: current process owns `listener`.
-        assert!(verify_loopback_listener_owned_by_pid(port, std::process::id()).is_ok());
+        // 1. Positive: current process owns the accepted TCP 4-tuple -> health_check succeeds!
+        let ok_client = MihomoControllerClient::new_for_pid(
+            port,
+            Zeroizing::new("synthetic-valid-secret".into()),
+            Some(std::process::id()),
+        )
+        .unwrap();
+        ok_client.health_check().await.unwrap();
+        assert!(received_bytes.load(Ordering::SeqCst) > 0);
 
-        // Negative check: pretend our managed mihomo is a DIFFERENT PID (e.g. PID 1 or nonexistent).
+        // Reset counters for negative test!
+        accepted_count.store(0, Ordering::SeqCst);
+        received_bytes.store(0, Ordering::SeqCst);
+
+        // 2. Negative (N-09): squatter listener ACCEPTS the TCP connection, but expected_pid is a
+        //    different PID. Exact 4-tuple check MUST fail and write ZERO bytes (0 Bearer leaked)!
         let wrong_pid = if std::process::id() == 1 { 2 } else { 1 };
-        let client = MihomoControllerClient::new_for_pid(
+        let bad_client = MihomoControllerClient::new_for_pid(
             port,
             Zeroizing::new("secret-must-never-be-transmitted".into()),
             Some(wrong_pid),
         )
         .unwrap();
 
-        let err = client.health_check().await.unwrap_err();
+        let err = bad_client.health_check().await.unwrap_err();
         assert!(
             err.to_string().contains("NOT owned by managed mihomo PID")
                 || err.to_string().contains("not accessible"),
             "unexpected error: {err}"
         );
 
-        // Give acceptor brief moment; ZERO bytes must ever reach the squatter listener!
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted_count.load(Ordering::SeqCst),
+            1,
+            "TCP connection was established before 4-tuple verification"
+        );
         assert_eq!(
             received_bytes.load(Ordering::SeqCst),
             0,
-            "controller transmitted bytes to an unverified loopback squatter!"
+            "ZERO bytes (and zero Bearer secret) may ever be transmitted to an unverified TCP peer!"
         );
 
         srv.abort();

@@ -1,26 +1,21 @@
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use config_compiler::verify_protected_dir_chain;
 use shared_types::ValidationPolicy;
 use tokio::sync::watch;
 use tracing::{error, info};
-use zeroize::Zeroizing;
 
 use guard_service::{
-    atomic_write_protected_file, default_builtin_verifying_key,
-    default_protected_handshake_token_path, default_protected_runtime_yaml_path,
-    default_protected_teamkey_path, generate_handshake_nonce, parse_verifying_key_b64,
+    default_builtin_verifying_key, default_protected_handshake_token_path,
+    default_protected_runtime_yaml_path, default_protected_teamkey_path,
+    handshake_token_acl_policy, load_or_create_handshake_token_file, parse_verifying_key_b64,
     run_ipc_server, FetcherPolicy, GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig,
     ProbeConfig, ServiceConfig, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
     DEFAULT_WINDOWS_PIPE_NAME,
 };
-
-const MAX_HANDSHAKE_TOKEN_FILE_BYTES: usize = 4096;
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
@@ -105,89 +100,6 @@ struct Cli {
     /// Exit-IP probe request timeout in seconds (default 8).
     #[arg(long, default_value_t = 8)]
     probe_timeout_secs: u64,
-}
-
-/// Load or initialize the protected per-session HMAC-SHA256 IPC handshake secret (R-02).
-///
-/// Strictly fail-closed: validates parent ancestor chain, rejects symlinks/oversized/permissive
-/// files, and generates a fresh 256-bit CSPRNG secret when the file does not exist yet.
-fn load_or_create_handshake_token(path: &Path) -> Result<Zeroizing<String>, String> {
-    if !path.is_absolute() {
-        return Err("handshake token path must be absolute".into());
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "handshake token path has no parent directory".to_string())?;
-    verify_protected_dir_chain(parent, "IPC handshake token parent directory")
-        .map_err(|e| e.to_string())?;
-
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("handshake token path must be a regular file (not a symlink)".into());
-            }
-            #[cfg(unix)]
-            let mut file = {
-                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-                let f = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
-                    .map_err(|e| format!("failed opening handshake token file: {}", e.kind()))?;
-                let fd_meta = f
-                    .metadata()
-                    .map_err(|e| format!("failed stat on handshake token fd: {}", e.kind()))?;
-                if !fd_meta.is_file() {
-                    return Err("handshake token fd is not a regular file".into());
-                }
-                let mode = fd_meta.permissions().mode() & 0o7777;
-                if (mode & 0o027) != 0 {
-                    return Err(format!(
-                        "handshake token file permissions too permissive (mode {mode:04o})"
-                    ));
-                }
-                let euid = unsafe { libc::geteuid() };
-                if fd_meta.uid() != euid && fd_meta.uid() != 0 {
-                    return Err(format!(
-                        "handshake token file owned by untrusted uid {}",
-                        fd_meta.uid()
-                    ));
-                }
-                f
-            };
-            #[cfg(not(unix))]
-            let mut file = fs::File::open(path)
-                .map_err(|e| format!("failed opening handshake token file: {}", e.kind()))?;
-
-            let mut buf = Zeroizing::new(Vec::new());
-            file.by_ref()
-                .take((MAX_HANDSHAKE_TOKEN_FILE_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("failed reading handshake token file: {}", e.kind()))?;
-            if buf.len() > MAX_HANDSHAKE_TOKEN_FILE_BYTES {
-                return Err("handshake token file exceeds maximum allowed size".into());
-            }
-            let text = String::from_utf8(buf.to_vec())
-                .map_err(|_| "handshake token file is not valid UTF-8".to_string())?;
-            let trimmed = text.trim();
-            if trimmed.len() < 32 {
-                return Err(
-                    "handshake token must be at least 32 characters of high-entropy secret".into(),
-                );
-            }
-            Ok(Zeroizing::new(trimmed.to_string()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let fresh = Zeroizing::new(
-                generate_handshake_nonce()
-                    .map_err(|err| format!("failed generating handshake secret: {err}"))?,
-            );
-            atomic_write_protected_file(path, fresh.as_bytes())
-                .map_err(|err| format!("failed persisting handshake secret: {err}"))?;
-            Ok(fresh)
-        }
-        Err(e) => Err(format!("failed stat on handshake token file: {}", e.kind())),
-    }
 }
 
 /// Wait for OS termination signals (`SIGTERM` or `SIGINT` on Unix; `Ctrl+C` on Windows).
@@ -303,20 +215,23 @@ async fn main() {
         .teamkey_path
         .unwrap_or_else(default_protected_teamkey_path);
 
-    // R-02: Production daemon ALWAYS enforces per-connection HMAC-SHA256 challenge-response handshake.
+    // R-02, N-01, N-03, N-05: Production daemon ALWAYS enforces v2 mutual-authentication
+    // HMAC-SHA256 handshake with cross-privilege read-only token file delivery.
     let handshake_token_path = cli.handshake_token_file.unwrap_or_else(|| {
         runtime_yaml_path
             .parent()
             .map(|p| p.join("ipc-handshake.token"))
             .unwrap_or_else(default_protected_handshake_token_path)
     });
-    let handshake_token = match load_or_create_handshake_token(&handshake_token_path) {
-        Ok(tok) => tok,
-        Err(e) => {
-            error!("failed initializing IPC handshake secret (fail-closed): {e}");
-            std::process::exit(2);
-        }
-    };
+    let token_acl_policy = handshake_token_acl_policy(cli.socket_group.as_deref());
+    let handshake_token =
+        match load_or_create_handshake_token_file(&handshake_token_path, &token_acl_policy) {
+            Ok(tok) => tok,
+            Err(e) => {
+                error!("failed initializing IPC handshake secret (fail-closed): {e}");
+                std::process::exit(2);
+            }
+        };
 
     let mut peer_auth = if cli.allow_peer_exe.is_empty() {
         PeerAuthConfig::default()
@@ -327,6 +242,7 @@ async fn main() {
         }
     };
     peer_auth.handshake_token = Some(handshake_token);
+    peer_auth.handshake_token_path = Some(handshake_token_path);
     #[cfg(unix)]
     if !cli.allow_peer_uid.is_empty() {
         peer_auth.allowed_uids = Some(cli.allow_peer_uid);
@@ -396,15 +312,19 @@ async fn main() {
     let server_res = run_ipc_server(Arc::clone(&service), shutdown_rx).await;
 
     info!("stopping managed mihomo tunnel before process exit");
-    if let Err(e) = service
+    let stop_res = service
         .tunnel_stop(shared_types::ipc::TunnelStopParams { force: false })
-        .await
-    {
+        .await;
+    if let Err(ref e) = stop_res {
         error!("error stopping managed tunnel during shutdown: {e}");
     }
 
-    if let Err(e) = server_res {
+    if let Err(ref e) = server_res {
         error!("IPC server terminated with error: {e}");
+    }
+
+    // N-07: Propagate unconfirmed tunnel stop or IPC server failure to a non-zero exit code!
+    if server_res.is_err() || stop_res.is_err() {
         std::process::exit(1);
     }
 }

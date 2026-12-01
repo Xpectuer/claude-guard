@@ -212,6 +212,8 @@ pub struct PeerAuthConfig {
     pub allowed_sids: Option<Vec<String>>,
     /// Optional pre-RPC connection handshake token (constant-time verified when configured).
     pub handshake_token: Option<Zeroizing<String>>,
+    /// Optional protected file path storing the rotatable per-session IPC handshake token (N-03/N-04).
+    pub handshake_token_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for PeerAuthConfig {
@@ -226,6 +228,7 @@ impl fmt::Debug for PeerAuthConfig {
             "handshake_token",
             &self.handshake_token.as_ref().map(|_| "<redacted>"),
         );
+        ds.field("handshake_token_path", &self.handshake_token_path);
         ds.finish()
     }
 }
@@ -259,6 +262,7 @@ impl Default for PeerAuthConfig {
             #[cfg(windows)]
             allowed_sids: None,
             handshake_token: None,
+            handshake_token_path: None,
         }
     }
 }

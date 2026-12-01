@@ -9,7 +9,8 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use config_compiler::{
-    compile_runtime_config, validate_and_atomic_write, verify_protected_dir_chain, CompileOptions,
+    compile_runtime_config, open_and_verify_protected_file, validate_and_atomic_write,
+    CompileOptions, ProtectedFileAclPolicy,
 };
 use shared_types::ipc::{
     DiagnosticCheck, DiagnosticsBundleResult, EnvInspectResult, OkResult, ProxiesListResult,
@@ -50,9 +51,13 @@ struct RuntimeState {
     /// Monotonic session generation incremented on every tunnel start, stop, or crash reap (F-6, R-06).
     session_generation: u64,
     /// Fault lock engaged when hot-reload snapshot/rollback/re-apply cannot confirm disk+runtime
-    /// consistency (R-04). While true, healthy exit probes MUST NOT clear `Alert` back to `Ready`;
-    /// cleared only by `tunnel.stop` or a clean `tunnel.start`.
+    /// consistency (R-04, N-06). While true, healthy exit probes MUST NOT clear `Alert` back to
+    /// `Ready`; cleared only by a confirmed `tunnel.stop` or clean `tunnel.start`.
     config_desync_locked: bool,
+    /// True when stopping managed `mihomo` failed to confirm process exit (N-06, N-08).
+    /// While true, `running` handle is preserved, `tun_up` is NOT forced false, and diagnostics
+    /// honestly report that the child process may still be running.
+    stop_unconfirmed: bool,
     active_teamkey: Option<TeamKey>,
     /// Personal subscription stored in `Zeroizing<String>` to minimize lingering proxy secrets (F-20).
     personal_yaml: Option<Zeroizing<String>>,
@@ -67,6 +72,8 @@ struct RuntimeState {
 /// Core privileged Claude Guard daemon service implementing all SPEC Section 3.2 IPC methods.
 pub struct GuardService {
     config: ServiceConfig,
+    /// Dynamic per-session IPC handshake secret (rotatable on console session switches, N-03/N-04).
+    handshake_token: std::sync::RwLock<Option<Zeroizing<String>>>,
     /// Shutdown latch set immediately on `SIGTERM`/`SIGINT` to block all new mutating RPCs
     /// before draining active connections and running final `tunnel.stop` (R-05).
     shutting_down: AtomicBool,
@@ -100,8 +107,11 @@ impl GuardService {
         let fetcher = ConstrainedFetcher::new(config.fetcher_policy.clone());
         let probe_tracker = ProbeTracker::new(config.probe.alert_threshold);
 
+        let initial_token = config.peer_auth.handshake_token.clone();
+
         Ok(Self {
             config,
+            handshake_token: std::sync::RwLock::new(initial_token),
             shutting_down: AtomicBool::new(false),
             operation_lock: Mutex::new(()),
             runtime: Arc::new(Mutex::new(RuntimeState {
@@ -109,6 +119,7 @@ impl GuardService {
                 tun_up: false,
                 session_generation: 0,
                 config_desync_locked: false,
+                stop_unconfirmed: false,
                 active_teamkey,
                 personal_yaml: None,
                 running: None,
@@ -125,6 +136,30 @@ impl GuardService {
 
     pub fn config(&self) -> &ServiceConfig {
         &self.config
+    }
+
+    /// Return the currently active IPC handshake secret (if configured, N-01/N-03).
+    pub fn current_handshake_token(&self) -> Option<Zeroizing<String>> {
+        self.handshake_token
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Rotate the IPC handshake token file (with updated interactive user ACL) and active in-memory
+    /// secret whenever the active console session switches (N-03, N-04).
+    pub fn rotate_handshake_token_on_session_change(&self) {
+        let Some(ref path) = self.config.peer_auth.handshake_token_path else {
+            return;
+        };
+        let policy = crate::peer_auth::handshake_token_acl_policy(
+            self.config.ipc.unix_socket_group.as_deref(),
+        );
+        if let Ok(fresh) = crate::peer_auth::rotate_handshake_token_file(path, &policy) {
+            if let Ok(mut guard) = self.handshake_token.write() {
+                *guard = Some(fresh);
+            }
+        }
     }
 
     /// Latch shutdown mode so no in-flight connection task can start or mutate the tunnel
@@ -652,44 +687,62 @@ impl GuardService {
                 &self.config.runtime_yaml_path,
                 &report.runtime_yaml,
             ) {
-                // R-04: If post-persist verification failed after replacing target, restore backup!
-                let current_on_disk = fs::read(&self.config.runtime_yaml_path).ok();
-                if current_on_disk.as_deref() != Some(previous_backup.as_slice())
-                    && atomic_write_protected_file(
+                // N-06: NEVER skip security/ACL confirmation via raw byte equality! Verify the
+                // on-disk file handle ACL/permissions AND bytes; if EITHER is invalid or modified,
+                // restore `previous_backup` through `atomic_write_protected_file`.
+                let on_disk_verified_and_unchanged = open_and_verify_protected_file(
+                    &self.config.runtime_yaml_path,
+                    "runtime.yaml",
+                    &ProtectedFileAclPolicy::ServiceOnly,
+                )
+                .ok()
+                .and_then(|mut f| {
+                    let mut cur = Vec::new();
+                    f.read_to_end(&mut cur).ok().map(|_| cur)
+                })
+                .is_some_and(|cur| cur == previous_backup.as_slice());
+
+                if !on_disk_verified_and_unchanged {
+                    if let Err(rb_err) = atomic_write_protected_file(
                         &self.config.runtime_yaml_path,
                         previous_backup.as_slice(),
-                    )
-                    .is_err()
-                {
-                    self.lock_config_desync_and_stop(
-                        "runtime.yaml 写入后权限校验失败且无法恢复上一版本快照，已停止受管内核并锁定告警",
-                    )
-                    .await;
+                    ) {
+                        let stop_res = self
+                            .lock_config_desync_and_stop(
+                                "runtime.yaml 写入或权限校验失败且无法恢复上一版本快照，已锁定告警",
+                            )
+                            .await;
+                        let stop_note = match stop_res {
+                            Ok(()) => String::new(),
+                            Err(e) => format!("; stop unconfirmed: {e}"),
+                        };
+                        return Err(ServiceError::MihomoOperation(format!(
+                            "{write_err}; rollback of previous runtime.yaml failed: {rb_err}{stop_note}"
+                        )));
+                    }
                 }
                 return Err(ServiceError::ConfigCompile(write_err));
             }
 
-            // Trigger hot-reload via PID-verified local loopback controller API.
+            // Trigger hot-reload via TCP 4-tuple PID-verified local loopback controller API (N-09).
             if let Err(reload_err) = controller.reload_config(&self.config.runtime_yaml_path).await
             {
-                // R-04: Indeterminate commit recovery!
-                // Even if the HTTP reply failed/timed out, `mihomo` may have already applied the
-                // new config. We MUST:
-                // 1) Atomically write the previous snapshot back to disk, AND
-                // 2) Re-invoke `controller.reload_config` so running `mihomo` is confirmed back on
-                //    the exact previous config!
-                // If EITHER step fails, stop managed `mihomo` and lock `config_desync_locked` so
-                // subsequent healthy probes CANNOT silently clear `Alert` back to `Ready`!
+                // R-04 + N-06: Indeterminate commit recovery!
                 if let Err(rollback_err) = atomic_write_protected_file(
                     &self.config.runtime_yaml_path,
                     previous_backup.as_slice(),
                 ) {
-                    self.lock_config_desync_and_stop(
-                        "mihomo 热重载失败且回滚上一版本 runtime.yaml 写盘失败，已停止受管内核并锁定告警（巡检不可自动解除）",
-                    )
-                    .await;
+                    let stop_res = self
+                        .lock_config_desync_and_stop(
+                            "mihomo 热重载失败且回滚上一版本 runtime.yaml 写盘失败，已锁定告警（巡检不可自动解除）",
+                        )
+                        .await;
+                    let stop_note = match stop_res {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("; stop unconfirmed: {e}"),
+                    };
                     return Err(ServiceError::MihomoOperation(format!(
-                        "{reload_err}; rollback of previous runtime.yaml failed: {rollback_err}"
+                        "{reload_err}; rollback of previous runtime.yaml failed: {rollback_err}{stop_note}"
                     )));
                 }
 
@@ -697,12 +750,17 @@ impl GuardService {
                     .reload_config(&self.config.runtime_yaml_path)
                     .await
                 {
-                    self.lock_config_desync_and_stop(
-                        "mihomo 热重载失败且无法向运行中内核重新加载旧版 runtime.yaml（磁盘与运行态一致性无法确认），已停止受管内核并锁定告警",
-                    )
-                    .await;
+                    let stop_res = self
+                        .lock_config_desync_and_stop(
+                            "mihomo 热重载失败且无法向运行中内核重新加载旧版 runtime.yaml（磁盘与运行态一致性无法确认），已锁定告警",
+                        )
+                        .await;
+                    let stop_note = match stop_res {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("; stop unconfirmed: {e}"),
+                    };
                     return Err(ServiceError::MihomoOperation(format!(
-                        "{reload_err}; rollback recovery reload failed: {reapply_err}"
+                        "{reload_err}; rollback recovery reload failed: {reapply_err}{stop_note}"
                     )));
                 }
 
@@ -735,13 +793,29 @@ impl GuardService {
         })
     }
 
-    async fn lock_config_desync_and_stop(&self, reason: &str) {
+    /// N-06: FIRST latch `config_desync_locked = true` and `ServiceState::Alert`, THEN attempt to
+    /// stop managed `mihomo` without swallowing stop errors or falsely claiming `tun_up = false`
+    /// if child exit could not be confirmed.
+    async fn lock_config_desync_and_stop(&self, reason: &str) -> Result<(), ServiceError> {
         let mut rt = self.runtime.lock().await;
-        let _ = stop_running_locked(&mut rt, false, self.config.mihomo_stop_grace_period).await;
         rt.config_desync_locked = true;
         rt.state = ServiceState::Alert;
-        rt.tun_up = false;
         rt.last_error = Some(reason.to_string());
+
+        match stop_running_locked(&mut rt, false, self.config.mihomo_stop_grace_period).await {
+            Ok(()) => {
+                rt.last_error = Some(format!("{reason}（已确认停止受管内核）"));
+                Ok(())
+            }
+            Err(stop_err) => {
+                // N-06: Keep `rt.running`, keep `rt.stop_unconfirmed = true`, NEVER force `tun_up = false`!
+                rt.stop_unconfirmed = true;
+                rt.last_error = Some(format!(
+                    "{reason}；且停止受管内核未确认（子进程可能仍在运行，stop_unconfirmed=true）：{stop_err}"
+                ));
+                Err(stop_err)
+            }
+        }
     }
 
     /// `proxies.list` (SPEC Section 3.2): query local mihomo controller with server-side hard filtering.
@@ -784,11 +858,16 @@ impl GuardService {
     }
 
     /// `env.stop_legacy_singbox` (SPEC Section 3.2).
+    ///
+    /// N-08: Runs the blocking OS process-stop poll inside `spawn_blocking` so Tokio async
+    /// worker threads and graceful shutdown timers are never stalled.
     pub async fn env_stop_legacy_singbox(&self) -> Result<StopLegacySingboxResult, ServiceError> {
         self.reject_if_shutting_down()?;
-        let stopped_pids = self
-            .env_ops
-            .stop_legacy_singbox(self.config.legacy_singbox_port)?;
+        let env_ops = Arc::clone(&self.env_ops);
+        let port = self.config.legacy_singbox_port;
+        let stopped_pids = tokio::task::spawn_blocking(move || env_ops.stop_legacy_singbox(port))
+            .await
+            .map_err(|_| ServiceError::Internal("legacy sing-box stop task failed".into()))??;
         Ok(StopLegacySingboxResult {
             ok: true,
             stopped_pids,
@@ -803,6 +882,7 @@ impl GuardService {
         let (
             state,
             tun_up,
+            stop_unconfirmed,
             mihomo_pid,
             teamkey_summary,
             has_personal_sub,
@@ -823,6 +903,7 @@ impl GuardService {
             (
                 rt.state,
                 rt.tun_up,
+                rt.stop_unconfirmed,
                 rt.running.as_ref().map(RunningMihomo::pid),
                 rt.active_teamkey.as_ref().map(TeamKey::redacted_summary),
                 rt.personal_yaml.is_some(),
@@ -872,9 +953,9 @@ impl GuardService {
         // 2. Tunnel & process state (no controller addr / secret!)
         checks.push(DiagnosticCheck {
             name: "tunnel_state".into(),
-            ok: state == ServiceState::Ready && tun_up,
+            ok: state == ServiceState::Ready && tun_up && !stop_unconfirmed,
             detail: format!(
-                "state={state:?}, tun_up={tun_up}, mihomo_pid={:?}, personal_subscription={}",
+                "state={state:?}, tun_up={tun_up}, stop_unconfirmed={stop_unconfirmed}, mihomo_pid={:?}, personal_subscription={}",
                 mihomo_pid,
                 if has_personal_sub {
                     "configured (redacted)"
@@ -883,6 +964,16 @@ impl GuardService {
                 }
             ),
         });
+        if stop_unconfirmed {
+            checks.push(DiagnosticCheck {
+                name: "stop_confirmation".into(),
+                ok: false,
+                detail: format!(
+                    "停止受管 mihomo 内核未确认，子进程（pid={:?}）可能仍在运行，请使用 tunnel.stop(force=true) 重试确认",
+                    mihomo_pid
+                ),
+            });
+        }
 
         // 3. Binary & offline Geo DB integrity
         checks.push(DiagnosticCheck {
@@ -1166,25 +1257,21 @@ pub fn build_system_proxy_diagnostic_check(
 }
 
 fn read_protected_snapshot(path: &Path) -> Result<Zeroizing<Vec<u8>>, ServiceError> {
-    if let Some(parent) = path.parent() {
-        verify_protected_dir_chain(parent, "runtime.yaml parent directory")
-            .map_err(ServiceError::ConfigCompile)?;
-    }
-    let meta = fs::symlink_metadata(path).map_err(|source| ServiceError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(ServiceError::SecurityBoundary {
+    let mut file = open_and_verify_protected_file(
+        path,
+        "runtime.yaml snapshot",
+        &ProtectedFileAclPolicy::ServiceOnly,
+    )
+    .map_err(ServiceError::from_dir_trust_error)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.by_ref()
+        .take((MAX_PERSONAL_YAML_BYTES + 2 * 1024 * 1024) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|source| ServiceError::Io {
             path: path.to_path_buf(),
-            reason: "runtime.yaml snapshot target must be a regular file (not a symlink)".into(),
-        });
-    }
-    let bytes = fs::read(path).map_err(|source| ServiceError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(Zeroizing::new(bytes))
+            source,
+        })?;
+    Ok(bytes)
 }
 
 fn to_json_val<T: serde::Serialize>(val: T) -> Result<serde_json::Value, ServiceError> {
@@ -1192,117 +1279,33 @@ fn to_json_val<T: serde::Serialize>(val: T) -> Result<serde_json::Value, Service
         .map_err(|_| ServiceError::Internal("failed to serialize RPC response".into()))
 }
 
-/// Safely load a persisted `.teamkey` at daemon startup (R-03):
+/// Safely load a persisted `.teamkey` at daemon startup using unified handle-anchored verification
+/// (R-03, N-05):
 /// - Verifies full parent ancestor chain (Unix & Windows) before opening;
-/// - Uses `O_NOFOLLOW` on Unix and `fstat`s the open handle to enforce regular file, owner
-///   (`euid` or `root`), and strict `0600`/`0400` permissions (zero group/other bits);
+/// - Unix: `O_NOFOLLOW` + `fstat` regular file/owner/`0600` + macOS zero extended ACLs;
+/// - Windows: `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileInformationByHandle` + `GetSecurityInfo`
+///   owner SID & fail-closed DACL verification on the SAME handle;
 /// - Enforces hard `MAX_TEAMKEY_FILE_BYTES` read cap (never unbounded `fs::read`).
 fn load_persisted_teamkey_if_present(
     config: &ServiceConfig,
 ) -> Result<Option<TeamKey>, ServiceError> {
-    let parent = config
-        .teamkey_path
-        .parent()
-        .ok_or_else(|| ServiceError::SecurityBoundary {
-            path: config.teamkey_path.clone(),
-            reason: "persisted teamkey path has no parent directory".into(),
-        })?;
-
-    // Check existence cleanly without following symlinks; if parent doesn't exist yet, no teamkey yet.
     match fs::symlink_metadata(&config.teamkey_path) {
-        Ok(m) => {
-            if m.file_type().is_symlink() || !m.is_file() {
-                return Err(ServiceError::SecurityBoundary {
-                    path: config.teamkey_path.clone(),
-                    reason: "persisted teamkey path must be a regular file (not a symlink)".into(),
-                });
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    return Err(ServiceError::SecurityBoundary {
-                        path: config.teamkey_path.clone(),
-                        reason: "persisted teamkey path must not be a Windows reparse point".into(),
-                    });
-                }
-            }
-        }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(ServiceError::Io {
                 path: config.teamkey_path.clone(),
                 source,
-            })
+            });
         }
     }
 
-    // R-03: Verify the ENTIRE parent ancestor chain before opening persisted credentials.
-    verify_protected_dir_chain(parent, "persisted teamkey parent directory")
-        .map_err(ServiceError::from_dir_trust_error)?;
-
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&config.teamkey_path)
-            .map_err(|source| ServiceError::Io {
-                path: config.teamkey_path.clone(),
-                source,
-            })?;
-        let fd_meta = f.metadata().map_err(|source| ServiceError::Io {
-            path: config.teamkey_path.clone(),
-            source,
-        })?;
-        if !fd_meta.is_file() {
-            return Err(ServiceError::SecurityBoundary {
-                path: config.teamkey_path.clone(),
-                reason: "opened persisted teamkey descriptor is not a regular file".into(),
-            });
-        }
-        let mode = fd_meta.permissions().mode() & 0o7777;
-        if (mode & 0o077) != 0 {
-            return Err(ServiceError::SecurityBoundary {
-                path: config.teamkey_path.clone(),
-                reason: format!(
-                    "persisted teamkey file must not grant group or other permissions (got mode {mode:04o}, expected 0600)"
-                ),
-            });
-        }
-        let euid = unsafe { libc::geteuid() };
-        let owner = fd_meta.uid();
-        if owner != euid && owner != 0 {
-            return Err(ServiceError::SecurityBoundary {
-                path: config.teamkey_path.clone(),
-                reason: format!(
-                    "persisted teamkey file owned by untrusted uid {owner} (expected {euid} or root)"
-                ),
-            });
-        }
-        f
-    };
-
-    #[cfg(not(unix))]
-    let mut file = {
-        let f = fs::File::open(&config.teamkey_path).map_err(|source| ServiceError::Io {
-            path: config.teamkey_path.clone(),
-            source,
-        })?;
-        let fd_meta = f.metadata().map_err(|source| ServiceError::Io {
-            path: config.teamkey_path.clone(),
-            source,
-        })?;
-        if !fd_meta.is_file() {
-            return Err(ServiceError::SecurityBoundary {
-                path: config.teamkey_path.clone(),
-                reason: "opened persisted teamkey descriptor is not a regular file".into(),
-            });
-        }
-        f
-    };
+    let mut file = open_and_verify_protected_file(
+        &config.teamkey_path,
+        "persisted teamkey file",
+        &ProtectedFileAclPolicy::ServiceOnly,
+    )
+    .map_err(ServiceError::from_dir_trust_error)?;
 
     // R-03: Bounded read preventing startup OOM on corrupted/oversized persisted file.
     let mut raw = Zeroizing::new(Vec::new());
@@ -1361,6 +1364,12 @@ fn reap_crashed_mihomo_locked(rt: &mut RuntimeState) -> bool {
     false
 }
 
+/// Stop managed `mihomo` IN PLACE while keeping `RunningMihomo` ownership inside `RuntimeState`
+/// across `.await` (N-06, N-08):
+/// - If the calling RPC future is cancelled mid-stop, `rt.running` STILL retains the child handle
+///   so final `tunnel.stop` can affirmatively confirm process exit instead of losing ownership.
+/// - If `running.stop(...)` fails, `rt.running` is retained, `rt.stop_unconfirmed = true`, and
+///   `rt.tun_up` is NOT falsely cleared to `false`.
 async fn stop_running_locked(
     rt: &mut RuntimeState,
     force: bool,
@@ -1371,13 +1380,15 @@ async fn stop_running_locked(
     if let Some(cancel) = rt.patrol_cancel.take() {
         let _ = cancel.send(true);
     }
-    if let Some(mut running) = rt.running.take() {
+    if let Some(running) = rt.running.as_mut() {
         if let Err(stop_err) = running.stop(force, grace_period).await {
-            // Keep tracking handle if process exit was NOT confirmed so callers know it is still alive!
-            rt.running = Some(running);
+            rt.stop_unconfirmed = true;
             return Err(stop_err);
         }
     }
+    // Clear ownership & `tun_up` ONLY AFTER process exit is affirmatively confirmed!
+    rt.running = None;
+    rt.stop_unconfirmed = false;
     rt.tun_up = false;
     Ok(())
 }
