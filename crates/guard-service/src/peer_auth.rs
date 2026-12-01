@@ -3,13 +3,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use config_compiler::{
-    apply_protected_dir_acl, open_and_verify_protected_file, verify_protected_dir_chain,
+    apply_traversable_service_dir_acl, open_and_verify_protected_file, verify_protected_dir_chain,
     ProtectedFileAclPolicy, ProtectedTempFile,
 };
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::config::PeerAuthConfig;
@@ -32,7 +33,14 @@ const MAX_HANDSHAKE_TOKEN_FILE_BYTES: usize = 4096;
 pub const WINDOWS_PIPE_CLIENT_ACCESS_MASK: u32 = 0x0012_019b;
 pub const WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX: &str = "0x0012019b";
 
-/// Authenticated local peer process identity extracted from OS kernel IPC credentials (N-04).
+/// Explicit Windows Named Pipe client `CreateFileW` flags (R3-08):
+/// `FILE_FLAG_OVERLAPPED` (0x4000_0000) | `SECURITY_SQOS_PRESENT` (0x0010_0000) |
+/// `SECURITY_IDENTIFICATION` (0x0001_0000) = `0x4011_0000`.
+/// Prevents a rogue server from impersonating the client at `Impersonation`/`Delegation` level
+/// while still allowing our legitimate `LocalSystem` daemon to query the client token SID/AuthId.
+pub const WINDOWS_PIPE_CLIENT_OPEN_FLAGS: u32 = 0x4000_0000 | 0x0010_0000 | 0x0001_0000;
+
+/// Authenticated local peer process identity extracted from OS kernel IPC credentials (N-04, R3-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
     pub pid: u32,
@@ -45,35 +53,71 @@ pub struct PeerIdentity {
     /// - Windows: `TokenSessionId` verified against both pipe client token and process token.
     /// - Unix: active console UID observed at connection authentication (when privileged).
     pub login_session_id: Option<u32>,
+    /// True logon session LUID (`AuthenticationId` from `TokenStatistics` on Windows, R3-04) so
+    /// distinct logons of the SAME SID/SessionId are strictly separated.
+    pub login_auth_id: Option<u64>,
 }
 
-/// Live interactive console session snapshot + monotonically increasing epoch (N-04).
-///
-/// Whenever the active console user OR Windows logon session ID changes (including switching away
-/// and back to the SAME account, or logging out and logging back in), `epoch` increments and
-/// every connection bound to an older epoch is immediately revoked.
+/// Live interactive console session snapshot + monotonically increasing epoch (N-04, R3-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEpochState {
     pub epoch: u64,
     pub active_unix_uid: Option<u32>,
+    /// macOS `/dev/console` `(ctime, mtime)` stamp so logout+relogin of the SAME UID bumps epoch!
+    pub active_unix_console_stamp: Option<(i64, i64)>,
     pub active_windows_sid: Option<String>,
     pub active_windows_session_id: Option<u32>,
+    /// Windows 64-bit `AuthenticationId` LUID of the active interactive console logon token (R3-04).
+    pub active_windows_auth_id: Option<u64>,
+}
+
+/// Revocation context passed into mutating RPC handlers so in-flight RPCs abort before committing
+/// state if the active user session switches mid-execution (R3-04).
+#[derive(Clone)]
+pub struct RpcSessionContext {
+    pub conn_epoch: u64,
+    pub session_rx: watch::Receiver<SessionEpochState>,
+}
+
+impl RpcSessionContext {
+    pub fn new(conn_epoch: u64, session_rx: watch::Receiver<SessionEpochState>) -> Self {
+        Self {
+            conn_epoch,
+            session_rx,
+        }
+    }
+
+    pub fn ensure_not_revoked(&self) -> Result<(), ServiceError> {
+        if self.session_rx.borrow().epoch != self.conn_epoch {
+            return Err(ServiceError::UnauthorizedPeer(
+                "IPC session revoked during in-flight RPC execution (active user session changed)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl SessionEpochState {
     pub fn snapshot_live(epoch: u64) -> Self {
         #[cfg(unix)]
         {
-            let active_unix_uid = if platform_user::current_euid() == 0 {
-                platform_user::resolve_interactive_console_uid()
-            } else {
-                Some(platform_user::current_euid())
-            };
+            let (active_unix_uid, active_unix_console_stamp) =
+                if platform_user::current_euid() == 0 {
+                    match platform_user::resolve_interactive_console_stamp() {
+                        Some((uid, ct, mt)) => (Some(uid), Some((ct, mt))),
+                        None => (None, None),
+                    }
+                } else {
+                    (Some(platform_user::current_euid()), None)
+                };
             Self {
                 epoch,
                 active_unix_uid,
+                active_unix_console_stamp,
                 active_windows_sid: None,
                 active_windows_session_id: None,
+                active_windows_auth_id: None,
             }
         }
         #[cfg(windows)]
@@ -88,11 +132,18 @@ impl SessionEpochState {
                 current_sid
             };
             let active_windows_session_id = platform_user::resolve_active_console_session_id();
+            let active_windows_auth_id = if is_system {
+                platform_user::resolve_interactive_console_auth_id()
+            } else {
+                None
+            };
             Self {
                 epoch,
                 active_unix_uid: None,
+                active_unix_console_stamp: None,
                 active_windows_sid,
                 active_windows_session_id,
+                active_windows_auth_id,
             }
         }
         #[cfg(not(any(unix, windows)))]
@@ -100,17 +151,21 @@ impl SessionEpochState {
             Self {
                 epoch,
                 active_unix_uid: None,
+                active_unix_console_stamp: None,
                 active_windows_sid: None,
                 active_windows_session_id: None,
+                active_windows_auth_id: None,
             }
         }
     }
 
-    /// Returns `true` if `self` and `other` represent the exact same active interactive session
-    /// (ignoring `epoch`).
+    /// Returns `true` if `self` and `other` represent the exact same active interactive logon
+    /// session (ignoring `epoch`).
     pub fn same_session(&self, other: &Self) -> bool {
         self.active_unix_uid == other.active_unix_uid
+            && self.active_unix_console_stamp == other.active_unix_console_stamp
             && self.active_windows_session_id == other.active_windows_session_id
+            && self.active_windows_auth_id == other.active_windows_auth_id
             && match (&self.active_windows_sid, &other.active_windows_sid) {
                 (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                 (None, None) => true,
@@ -173,10 +228,12 @@ pub fn verify_peer_session_still_active(
             peer.pid,
             &peer.user_sid,
             peer.login_session_id,
+            peer.login_auth_id,
             config.allowed_sids.as_deref(),
             current_sid.as_deref(),
             platform_user::resolve_interactive_console_user_sid,
             platform_user::resolve_active_console_session_id,
+            platform_user::resolve_interactive_console_auth_id,
         )?;
     }
 
@@ -257,19 +314,24 @@ where
     }
 }
 
-/// Pure, testable Windows peer user SID + login session ID authorization policy (F-4, R-01, N-04).
-pub fn verify_windows_peer_sid_and_session_for_context<F, S>(
+/// Pure, testable Windows peer user SID + `TokenSessionId` + `AuthenticationId` authorization
+/// policy (F-4, R-01, N-04, R3-04).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_windows_peer_sid_and_session_for_context<F, S, A>(
     pid: u32,
     peer_sid: &str,
     peer_session_id: Option<u32>,
+    peer_auth_id: Option<u64>,
     allowed_sids: Option<&[String]>,
     current_process_sid: Option<&str>,
     resolve_console_sid: F,
     resolve_console_session_id: S,
+    resolve_console_auth_id: A,
 ) -> Result<(), ServiceError>
 where
     F: FnOnce() -> Option<String>,
     S: FnOnce() -> Option<u32>,
+    A: FnOnce() -> Option<u64>,
 {
     let trimmed_peer = peer_sid.trim();
     if trimmed_peer.is_empty() {
@@ -280,8 +342,8 @@ where
 
     let is_system = current_process_sid.is_some_and(|s| s.eq_ignore_ascii_case("S-1-5-18"));
 
-    // N-04: Under LocalSystem, ALWAYS enforce active interactive console session binding even if
-    // an explicit SID allowlist was provided so stale logon sessions of the same SID cannot talk!
+    // N-04 + R3-04: Under LocalSystem, ALWAYS enforce active interactive console session AND
+    // 64-bit logon AuthenticationId binding (even if an explicit SID allowlist was provided!).
     if is_system {
         let Some(active_sess) = resolve_console_session_id() else {
             return Err(ServiceError::UnauthorizedPeer(
@@ -292,6 +354,17 @@ where
             return Err(ServiceError::UnauthorizedPeer(format!(
                 "peer pid {pid} login session {:?} does not match active console session {active_sess}",
                 peer_session_id
+            )));
+        }
+        let Some(active_auth) = resolve_console_auth_id() else {
+            return Err(ServiceError::UnauthorizedPeer(
+                "no active Windows console logon AuthenticationId detected (fail-closed)".into(),
+            ));
+        };
+        if peer_auth_id != Some(active_auth) {
+            return Err(ServiceError::UnauthorizedPeer(format!(
+                "peer pid {pid} logon AuthenticationId {:?} does not match active console logon {active_auth}",
+                peer_auth_id
             )));
         }
     }
@@ -384,16 +457,26 @@ pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedF
     #[cfg(unix)]
     {
         let euid = platform_user::current_euid();
-        let unix_gid = unix_socket_group.and_then(|g| platform_user::resolve_unix_group_gid(g).ok());
+        // R3-03: Explicit `--socket-group` takes priority over per-console-user ACL so root
+        // delivers a clean `root:<group>` `0440` token without mixed policies.
+        if let Some(gid) =
+            unix_socket_group.and_then(|g| platform_user::resolve_unix_group_gid(g).ok())
+        {
+            return ProtectedFileAclPolicy::ReadableByPrincipal {
+                unix_uid: None,
+                unix_gid: Some(gid),
+                windows_readonly_sid: None,
+            };
+        }
         let unix_uid = if euid == 0 {
             platform_user::resolve_interactive_console_uid().filter(|&u| u != 0)
         } else {
             None
         };
-        if unix_uid.is_some() || unix_gid.is_some() {
+        if unix_uid.is_some() {
             ProtectedFileAclPolicy::ReadableByPrincipal {
                 unix_uid,
-                unix_gid,
+                unix_gid: None,
                 windows_readonly_sid: None,
             }
         } else {
@@ -424,7 +507,7 @@ pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedF
 }
 
 /// Persist a handshake token atomically under the cross-privilege `policy` using unified
-/// `ProtectedTempFile` (N-02, N-03, N-05).
+/// `ProtectedTempFile` and a traversable daemon-controlled directory (N-02, N-03, N-05, R3-03).
 pub fn write_handshake_token_file(
     path: &Path,
     token: &str,
@@ -449,7 +532,19 @@ pub fn write_handshake_token_file(
             path: parent.to_path_buf(),
             source,
         })?;
-        apply_protected_dir_acl(parent).map_err(ServiceError::from_dir_trust_error)?;
+        // R3-03: Ensure Unix root creates a traversable (`0711`) directory so the interactive UI
+        // user can reach `ipc-handshake.token` while `0600` `.teamkey`/`runtime.yaml` stay private!
+        apply_traversable_service_dir_acl(parent).map_err(ServiceError::from_dir_trust_error)?;
+    } else {
+        // R3-03: Also upgrade an existing root-owned `0700` service dir to `0711` (traverse-only,
+        // no listing/writing) when publishing a cross-privilege handshake token.
+        #[cfg(unix)]
+        if platform_user::current_euid() == 0
+            && matches!(policy, ProtectedFileAclPolicy::ReadableByPrincipal { .. })
+        {
+            apply_traversable_service_dir_acl(parent)
+                .map_err(ServiceError::from_dir_trust_error)?;
+        }
     }
 
     let mut tmp = ProtectedTempFile::create_in(parent, ".cg-hs-token.", policy.clone())
@@ -461,8 +556,11 @@ pub fn write_handshake_token_file(
     Ok(())
 }
 
-/// Load and handle-verify an existing IPC handshake token file, or create a fresh 256-bit secret
-/// under `policy` when absent (N-02, N-03, N-05).
+/// Load and handle-verify an existing IPC handshake token file, or safely replace it with a fresh
+/// 256-bit secret under `policy` when absent or stale from a previous user/session (N-02, N-03, N-05, R3-03).
+///
+/// Security: Parent directory trust chain is ALWAYS verified strictly fail-closed BEFORE any
+/// removal or replacement; only an incompatible/stale leaf token file is replaced.
 pub fn load_or_create_handshake_token_file(
     path: &Path,
     policy: &ProtectedFileAclPolicy,
@@ -473,38 +571,52 @@ pub fn load_or_create_handshake_token_file(
             reason: "IPC handshake token path must be absolute".into(),
         });
     }
+    let parent = path
+        .parent()
+        .ok_or_else(|| ServiceError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: "IPC handshake token path has no parent directory".into(),
+        })?;
+    verify_protected_dir_chain(parent, "IPC handshake token parent directory")
+        .map_err(ServiceError::from_dir_trust_error)?;
+
     match fs::symlink_metadata(path) {
-        Ok(_) => {
-            let mut file = open_and_verify_protected_file(path, "IPC handshake token file", policy)
-                .map_err(ServiceError::from_dir_trust_error)?;
-            let mut buf = Zeroizing::new(Vec::new());
-            file.by_ref()
-                .take((MAX_HANDSHAKE_TOKEN_FILE_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(|source| ServiceError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            if buf.len() > MAX_HANDSHAKE_TOKEN_FILE_BYTES {
+        Ok(meta) => {
+            // Never follow or unlink a symlink/directory at the token path; reject fail-closed!
+            if meta.file_type().is_symlink() || meta.is_dir() {
                 return Err(ServiceError::SecurityBoundary {
                     path: path.to_path_buf(),
-                    reason: "IPC handshake token file exceeds maximum allowed size".into(),
+                    reason: "IPC handshake token path must be a regular file (not a symlink or directory)".into(),
                 });
             }
-            let text = String::from_utf8(buf.to_vec()).map_err(|_| {
-                ServiceError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: "IPC handshake token file is not valid UTF-8".into(),
+            match open_and_verify_protected_file(path, "IPC handshake token file", policy) {
+                Ok(mut file) => {
+                    let mut buf = Zeroizing::new(Vec::new());
+                    file.by_ref()
+                        .take((MAX_HANDSHAKE_TOKEN_FILE_BYTES + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .map_err(|source| ServiceError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+                    if buf.len() <= MAX_HANDSHAKE_TOKEN_FILE_BYTES {
+                        if let Ok(text) = String::from_utf8(buf.to_vec()) {
+                            let trimmed = text.trim();
+                            if trimmed.len() >= 32 {
+                                return Ok(Zeroizing::new(trimmed.to_string()));
+                            }
+                        }
+                    }
+                    // Stale/corrupted regular token file inside verified daemon dir -> rotate safely!
+                    rotate_handshake_token_file(path, policy)
                 }
-            })?;
-            let trimmed = text.trim();
-            if trimmed.len() < 32 {
-                return Err(ServiceError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: "IPC handshake token must be at least 32 characters".into(),
-                });
+                Err(_) => {
+                    // R3-03: Existing regular token file does not match current session ACL/owner
+                    // (e.g., previous user logged out before restart). Parent directory trust chain
+                    // is ALREADY verified, so safely replace atomically with a fresh random token!
+                    rotate_handshake_token_file(path, policy)
+                }
             }
-            Ok(Zeroizing::new(trimmed.to_string()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             rotate_handshake_token_file(path, policy)
@@ -699,6 +811,7 @@ fn unix_peer_identity_from_fd(fd: std::os::fd::RawFd) -> Result<PeerIdentity, Se
         exe_path,
         uid: peer_uid,
         login_session_id,
+        login_auth_id: None,
     })
 }
 
@@ -737,6 +850,7 @@ fn unix_peer_identity_from_fd(fd: std::os::fd::RawFd) -> Result<PeerIdentity, Se
         exe_path,
         uid: cred.uid,
         login_session_id,
+        login_auth_id: None,
     })
 }
 
@@ -804,9 +918,10 @@ pub fn windows_pipe_peer_identity(
         }
     }
 
-    // 1. Synchronously extract client SID AND TokenSessionId from the connected Named Pipe
-    //    impersonation context (safe because caller has already read the client's first message!).
-    let (pipe_client_sid, pipe_client_session_id) = {
+    // 1. Synchronously extract client SID, TokenSessionId, AND 64-bit logon AuthenticationId
+    //    from the connected Named Pipe impersonation context (safe because caller has already read
+    //    the client's first message!).
+    let (pipe_client_sid, pipe_client_session_id, pipe_client_auth_id) = {
         let imp_ok = unsafe { ImpersonateNamedPipeClient(handle) };
         if imp_ok == 0 {
             return Err(ServiceError::UnauthorizedPeer(
@@ -819,7 +934,6 @@ pub fn windows_pipe_peer_identity(
         };
         let rev_ok = unsafe { RevertToSelf() };
         if rev_ok == 0 {
-            // Fatal thread-security invariant: abort rather than running with an impersonated token.
             std::process::abort();
         }
         if open_ok == 0 || thread_token.is_null() {
@@ -837,10 +951,16 @@ pub fn windows_pipe_peer_identity(
                     "failed extracting TokenSessionId from pipe client token".into(),
                 )
             })?;
-        (sid, sess)
+        let auth_id = platform_user::token_authentication_id_from_token_handle(thread_token)
+            .ok_or_else(|| {
+                ServiceError::UnauthorizedPeer(
+                    "failed extracting AuthenticationId from pipe client token".into(),
+                )
+            })?;
+        (sid, sess, auth_id)
     };
 
-    // 2. Open peer process ONCE and query image path, SID, and TokenSessionId on THAT SAME handle.
+    // 2. Open peer process ONCE and query image path, SID, TokenSessionId, and AuthenticationId.
     let mut pid: u32 = 0;
     let ok = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
     if ok == 0 || pid == 0 {
@@ -867,12 +987,14 @@ pub fn windows_pipe_peer_identity(
     }
     let exe_path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
 
-    let (proc_sid, proc_session_id) =
-        platform_user::resolve_process_user_sid_and_session_from_handle(proc_handle, pid)?;
-    if !proc_sid.eq_ignore_ascii_case(&pipe_client_sid) || proc_session_id != pipe_client_session_id
+    let (proc_sid, proc_session_id, proc_auth_id) =
+        platform_user::resolve_process_user_sid_session_and_auth_id_from_handle(proc_handle, pid)?;
+    if !proc_sid.eq_ignore_ascii_case(&pipe_client_sid)
+        || proc_session_id != pipe_client_session_id
+        || proc_auth_id != pipe_client_auth_id
     {
         return Err(ServiceError::UnauthorizedPeer(format!(
-            "peer pid {pid} process token (sid/session) does not match Named Pipe client token"
+            "peer pid {pid} process token (sid/session/auth_id) does not match Named Pipe client token"
         )));
     }
 
@@ -881,6 +1003,7 @@ pub fn windows_pipe_peer_identity(
         exe_path,
         user_sid: pipe_client_sid,
         login_session_id: Some(pipe_client_session_id),
+        login_auth_id: Some(pipe_client_auth_id),
     })
 }
 
@@ -909,27 +1032,45 @@ mod tests {
         let alice_sid = "S-1-5-21-1000-2000-3000-1001";
         let bob_sid = "S-1-5-21-1000-2000-3000-1002";
 
-        // Matching SID + matching active console session -> OK.
+        // Matching SID + matching active console session + matching AuthenticationId -> OK.
         assert!(verify_windows_peer_sid_and_session_for_context(
             200,
             alice_sid,
             Some(2),
+            Some(0x1001),
             None,
             Some("S-1-5-18"),
             || Some(alice_sid.into()),
             || Some(2),
+            || Some(0x1001),
         )
         .is_ok());
+
+        // R3-04: SAME SID and SAME TokenSessionId, but DIFFERENT logon AuthenticationId -> REJECTED!
+        assert!(verify_windows_peer_sid_and_session_for_context(
+            200,
+            alice_sid,
+            Some(2),
+            Some(0x1001),
+            None,
+            Some("S-1-5-18"),
+            || Some(alice_sid.into()),
+            || Some(2),
+            || Some(0x2002),
+        )
+        .is_err());
 
         // N-04: SAME SID (alice) from a STALE login session (session 1 vs active session 2) -> REJECTED!
         assert!(verify_windows_peer_sid_and_session_for_context(
             200,
             alice_sid,
             Some(1),
+            Some(0x1001),
             None,
             Some("S-1-5-18"),
             || Some(alice_sid.into()),
             || Some(2),
+            || Some(0x1001),
         )
         .is_err());
 
@@ -938,10 +1079,12 @@ mod tests {
             200,
             alice_sid,
             Some(1),
+            Some(0x1001),
             Some(&[alice_sid.to_string()]),
             Some("S-1-5-18"),
             || Some(alice_sid.into()),
             || Some(2),
+            || Some(0x1001),
         )
         .is_err());
 
@@ -950,10 +1093,12 @@ mod tests {
             200,
             bob_sid,
             Some(2),
+            Some(0x1001),
             None,
             Some("S-1-5-18"),
             || Some(alice_sid.into()),
             || Some(2),
+            || Some(0x1001),
         )
         .is_err());
 
@@ -962,12 +1107,26 @@ mod tests {
             200,
             alice_sid,
             Some(1),
+            Some(0x1001),
             None,
             Some(alice_sid),
             || None,
             || None,
+            || None,
         )
         .is_ok());
+
+        // R3-08: Verify Windows client open flags explicitly set SECURITY_SQOS_PRESENT |
+        // SECURITY_IDENTIFICATION and NEVER SECURITY_IMPERSONATION (0x0002_0000) or
+        // SECURITY_DELEGATION (0x0003_0000).
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+        const SECURITY_IMPERSONATION_MASK: u32 = 0x0003_0000;
+        assert_ne!(WINDOWS_PIPE_CLIENT_OPEN_FLAGS & SECURITY_SQOS_PRESENT, 0);
+        assert_eq!(
+            WINDOWS_PIPE_CLIENT_OPEN_FLAGS & SECURITY_IMPERSONATION_MASK,
+            SECURITY_IDENTIFICATION
+        );
 
         // Verify client ACEs use exact client-only mask 0x0012019b (NO FILE_CREATE_PIPE_INSTANCE).
         assert_eq!(WINDOWS_PIPE_CLIENT_ACCESS_MASK & 0x0000_0004, 0);
@@ -1042,6 +1201,7 @@ mod tests {
             uid: my_uid,
             exe_path: std::env::current_exe().unwrap(),
             login_session_id: Some(my_uid),
+            login_auth_id: None,
         };
         let policy = PeerAuthConfig {
             allowed_executables: vec![peer_ok.exe_path.clone()],
@@ -1056,6 +1216,7 @@ mod tests {
             uid: my_uid.wrapping_add(1),
             exe_path: peer_ok.exe_path.clone(),
             login_session_id: Some(my_uid.wrapping_add(1)),
+            login_auth_id: None,
         };
         let err = verify_peer_session_still_active(&peer_other, &policy).unwrap_err();
         assert!(matches!(err, ServiceError::UnauthorizedPeer(_)));
@@ -1086,6 +1247,15 @@ mod tests {
         // Rotating produces a fresh distinct token atomically with 0600 preserved.
         let t2 = rotate_handshake_token_file(&tok_path, &policy).unwrap();
         assert_ne!(t1.as_str(), t2.as_str());
+        assert_eq!(
+            fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // R3-03: Startup safe replacement when existing regular token has stale/incompatible mode (0644).
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let t3 = load_or_create_handshake_token_file(&tok_path, &policy).unwrap();
+        assert_ne!(t2.as_str(), t3.as_str());
         assert_eq!(
             fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777,
             0o600

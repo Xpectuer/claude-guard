@@ -101,6 +101,25 @@ pub fn resolve_interactive_console_uid() -> Option<u32> {
     }
 }
 
+/// Return `(uid, ctime, mtime)` of `/dev/console` on macOS so a fast user switch away and back
+/// (or logout + relogin of the SAME UID) changes the console ownership/timestamp stamp (R3-04).
+#[cfg(target_os = "macos")]
+pub fn resolve_interactive_console_stamp() -> Option<(u32, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata("/dev/console").ok()?;
+    let uid = meta.uid();
+    if uid == 0 {
+        None
+    } else {
+        Some((uid, meta.ctime(), meta.mtime()))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn resolve_interactive_console_stamp() -> Option<(u32, i64, i64)> {
+    resolve_interactive_console_uid().map(|u| (u, 0, 0))
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn resolve_interactive_console_uid() -> Option<u32> {
     None
@@ -276,9 +295,11 @@ pub fn resolve_target_user_home_dir() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub use windows_user::{
-    is_local_system_sid, resolve_active_console_session_id, resolve_current_process_user_sid,
+    is_local_system_sid, open_active_console_user_token_raw, resolve_active_console_session_id,
+    resolve_current_process_user_sid, resolve_interactive_console_auth_id,
     resolve_interactive_console_user_sid, resolve_process_user_sid_and_session_from_handle,
-    resolve_process_user_sid_from_handle, resolve_target_user_home_dir,
+    resolve_process_user_sid_from_handle, resolve_process_user_sid_session_and_auth_id_from_handle,
+    resolve_target_user_home_dir, token_authentication_id_from_token_handle,
     token_session_id_from_token_handle, token_user_sid_from_token_handle,
 };
 
@@ -293,8 +314,31 @@ mod windows_user {
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_STATISTICS_CLASS: u32 = 10;
     const TOKEN_SESSION_ID_CLASS: u32 = 12;
     const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TokenStatistics {
+        token_id: Luid,
+        authentication_id: Luid,
+        expiration_time: i64,
+        token_type: u32,
+        impersonation_level: u32,
+        dynamic_charged: u32,
+        dynamic_available: u32,
+        group_count: u32,
+        privilege_count: u32,
+        modified_id: Luid,
+    }
 
     // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
     #[repr(C)]
@@ -476,6 +520,29 @@ mod windows_user {
         }
     }
 
+    /// Extract the 64-bit Windows logon `AuthenticationId` LUID (`TokenStatistics`) from an open
+    /// access token — uniquely identifies each interactive logon session even for the same SID/SessionId (R3-04).
+    pub fn token_authentication_id_from_token_handle(token: *mut c_void) -> Option<u64> {
+        let mut stats = TokenStatistics::default();
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_STATISTICS_CLASS,
+                (&mut stats as *mut TokenStatistics).cast::<c_void>(),
+                std::mem::size_of::<TokenStatistics>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenStatistics>() {
+            None
+        } else {
+            let hi = (stats.authentication_id.high_part as u32) as u64;
+            let lo = stats.authentication_id.low_part as u64;
+            Some((hi << 32) | lo)
+        }
+    }
+
     /// Return the active Windows interactive console session ID (`WTSGetActiveConsoleSessionId`),
     /// or `None` when no interactive session is attached (N-04).
     pub fn resolve_active_console_session_id() -> Option<u32> {
@@ -484,6 +551,22 @@ mod windows_user {
             None
         } else {
             Some(id)
+        }
+    }
+
+    /// Open and return a raw token handle for the active interactive console user (caller MUST
+    /// close via `CloseHandle`). Used for impersonated profile reads (R3-14).
+    pub fn open_active_console_user_token_raw() -> Option<*mut c_void> {
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == INVALID_SESSION_ID {
+            return None;
+        }
+        let mut token: *mut c_void = ptr::null_mut();
+        let ok = unsafe { WTSQueryUserToken(session_id, &mut token) };
+        if ok == 0 || token.is_null() {
+            None
+        } else {
+            Some(token)
         }
     }
 
@@ -562,12 +645,21 @@ mod windows_user {
         }
     }
 
-    /// Query BOTH user SID and login session ID (`TokenSessionId`) from an ALREADY-OPEN Windows
-    /// process handle (R-02, N-04: eliminates PID TOCTOU and binds peer to exact logon session).
-    pub fn resolve_process_user_sid_and_session_from_handle(
+    pub fn resolve_interactive_console_auth_id() -> Option<u64> {
+        let token = open_active_console_user_token()?;
+        let sid = token_user_sid_from_token_handle(token.0)?;
+        if is_local_system_sid(&sid) {
+            return None;
+        }
+        token_authentication_id_from_token_handle(token.0)
+    }
+
+    /// Query user SID, `TokenSessionId`, AND 64-bit `AuthenticationId` from ONE already-open
+    /// Windows process handle (R-02, N-04, R3-04).
+    pub fn resolve_process_user_sid_session_and_auth_id_from_handle(
         proc_handle: *mut c_void,
         pid: u32,
-    ) -> Result<(String, u32), ServiceError> {
+    ) -> Result<(String, u32, u64), ServiceError> {
         let mut token: *mut c_void = ptr::null_mut();
         let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) };
         if ok == 0 || token.is_null() {
@@ -585,7 +677,20 @@ mod windows_user {
                 "failed extracting login session ID for peer pid {pid}"
             ))
         })?;
-        Ok((sid, session_id))
+        let auth_id = token_authentication_id_from_token_handle(token).ok_or_else(|| {
+            ServiceError::UnauthorizedPeer(format!(
+                "failed extracting logon AuthenticationId for peer pid {pid}"
+            ))
+        })?;
+        Ok((sid, session_id, auth_id))
+    }
+
+    pub fn resolve_process_user_sid_and_session_from_handle(
+        proc_handle: *mut c_void,
+        pid: u32,
+    ) -> Result<(String, u32), ServiceError> {
+        resolve_process_user_sid_session_and_auth_id_from_handle(proc_handle, pid)
+            .map(|(sid, sess, _)| (sid, sess))
     }
 
     pub fn resolve_process_user_sid_from_handle(

@@ -55,8 +55,9 @@ pub use peer_auth::{
     verify_client_handshake_proof, verify_handshake_token, verify_peer_identity,
     verify_peer_session_still_active, verify_server_handshake_proof,
     verify_unix_peer_uid_for_context, verify_windows_peer_sid_and_session_for_context,
-    write_handshake_token_file, PeerIdentity, SessionEpochState, WINDOWS_PIPE_CLIENT_ACCESS_MASK,
-    WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX,
+    write_handshake_token_file, PeerIdentity, RpcSessionContext, SessionEpochState,
+    WINDOWS_PIPE_CLIENT_ACCESS_MASK, WINDOWS_PIPE_CLIENT_ACCESS_MASK_HEX,
+    WINDOWS_PIPE_CLIENT_OPEN_FLAGS,
 };
 pub use platform_user::{resolve_default_shell_profile_paths, shell_profile_paths_for_home};
 pub use probe::{

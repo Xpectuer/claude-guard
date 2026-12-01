@@ -312,9 +312,7 @@ async fn main() {
     let server_res = run_ipc_server(Arc::clone(&service), shutdown_rx).await;
 
     info!("stopping managed mihomo tunnel before process exit");
-    let stop_res = service
-        .tunnel_stop(shared_types::ipc::TunnelStopParams { force: false })
-        .await;
+    let stop_res = service.force_shutdown_stop().await;
     if let Err(ref e) = stop_res {
         error!("error stopping managed tunnel during shutdown: {e}");
     }

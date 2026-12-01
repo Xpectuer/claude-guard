@@ -10,11 +10,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::config::DEFAULT_MAX_IPC_FRAME_BYTES;
 use crate::error::ServiceError;
 use crate::peer_auth::{
     compute_client_handshake_proof, compute_server_handshake_proof, generate_handshake_nonce,
     is_valid_handshake_nonce, verify_client_handshake_proof, verify_peer_session_still_active,
-    verify_server_handshake_proof, PeerIdentity, SessionEpochState,
+    verify_server_handshake_proof, PeerIdentity, RpcSessionContext, SessionEpochState,
 };
 use crate::service::GuardService;
 
@@ -22,10 +23,7 @@ const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const POST_ABORT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Shrink per-connection read buffer after handling frames larger than 64 KiB so long-lived idle
-/// connections do not retain multi-megabyte allocations beyond the global in-flight budget (N-11).
-const MAX_RETAINED_FRAME_BUF_BYTES: usize = 64 * 1024;
-const INITIAL_FRAME_BUF_CAPACITY: usize = 1024;
+const CLIENT_IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Client-to-server v2 mutual-authentication initial frame (N-01).
 ///
@@ -139,11 +137,10 @@ impl Drop for InflightByteReservation {
     }
 }
 
-fn shrink_frame_buf_if_oversized(buf: &mut Vec<u8>) {
-    buf.clear();
-    if buf.capacity() > MAX_RETAINED_FRAME_BUF_BYTES {
-        *buf = Vec::with_capacity(INITIAL_FRAME_BUF_CAPACITY);
-    }
+/// Release per-connection frame buffer back to 0 capacity when idle or after JSON decoding so
+/// idle connections retain zero residual heap allocation beyond the global in-flight budget (R3-13).
+fn release_frame_buf(buf: &mut Vec<u8>) {
+    *buf = Vec::new();
 }
 
 /// Complete server-side v2 mutual-authentication handshake (N-01, N-03, N-04).
@@ -151,9 +148,8 @@ fn shrink_frame_buf_if_oversized(buf: &mut Vec<u8>) {
 /// If `pre_read_hello` is `Some(bytes)`, those bytes were already read by the caller (used on
 /// Windows so `ImpersonateNamedPipeClient` runs AFTER reading the client's first frame!).
 #[allow(clippy::too_many_arguments)]
-async fn run_server_v2_mutual_handshake<R, W>(
-    reader: &mut R,
-    writer: &mut W,
+async fn run_server_v2_mutual_handshake<S>(
+    stream: &mut S,
     expected_token: &str,
     pre_read_hello: Option<&[u8]>,
     read_timeout: Duration,
@@ -163,16 +159,15 @@ async fn run_server_v2_mutual_handshake<R, W>(
     conn_epoch: u64,
 ) -> Result<(), ServiceError>
 where
-    R: AsyncBufReadExt + Unpin,
-    W: AsyncWrite + Unpin,
+    S: AsyncBufReadExt + AsyncWrite + Unpin,
 {
-    let mut buf = Vec::with_capacity(512);
+    let mut buf = Vec::new();
     let hello_bytes: &[u8] = if let Some(existing) = pre_read_hello {
         existing
     } else {
         let mut hs_res = InflightByteReservation::empty(inflight_budget);
         let read_outcome = read_line_with_session_and_timeout(
-            reader,
+            stream,
             &mut buf,
             MAX_HANDSHAKE_FRAME_BYTES,
             inflight_budget,
@@ -220,17 +215,17 @@ where
         server_nonce: server_nonce.clone(),
         server_proof,
     };
-    write_serialized_line_timeout(writer, &challenge, write_timeout)
+    write_serialized_line_timeout(stream, &challenge, write_timeout)
         .await
         .map_err(|_| {
             ServiceError::UnauthorizedPeer("failed writing IPC v2 handshake challenge".into())
         })?;
 
     // Read client's `auth` proof frame under strict frame limit, timeout, and session epoch watch.
-    buf.clear();
+    release_frame_buf(&mut buf);
     let mut auth_res = InflightByteReservation::empty(inflight_budget);
     let auth_outcome = read_line_with_session_and_timeout(
-        reader,
+        stream,
         &mut buf,
         MAX_HANDSHAKE_FRAME_BYTES,
         inflight_budget,
@@ -278,15 +273,17 @@ where
     Ok(())
 }
 
-/// Handle a single authenticated IPC connection with:
+/// Handle a single authenticated IPC connection over a buffered bidirectional stream with:
+/// - Fail-closed suspension when online handshake token rotation failed (R3-03)
 /// - v2 mutual-authentication HMAC-SHA256 handshake (`hello` -> `challenge(server_proof)` -> `auth(client_proof)`) (N-01, N-03)
-/// - Active `SessionEpochState` cancellation via `tokio::select!` + per-request identity re-check (N-04)
+/// - Active `SessionEpochState` cancellation via `tokio::select!`, per-request identity re-check,
+///   AND in-flight RPC revocation context (`RpcSessionContext`, R3-04)
 /// - Per-frame idle read timeout & response write timeout (F-17, R-11)
-/// - Leak-free global aggregate in-flight frame byte budget + buffer capacity shrinking (R-11, N-11)
+/// - Leak-free global aggregate in-flight frame byte budget held across JSON parse & RPC execution
+///   with zero-capacity idle buffer release (R-11, N-11, R3-13)
 #[allow(clippy::too_many_arguments)]
-async fn serve_rpc_connection_parts<R, W>(
-    mut reader: R,
-    mut writer_half: W,
+async fn serve_rpc_connection_stream<S>(
+    mut stream: S,
     peer: PeerIdentity,
     service: Arc<GuardService>,
     inflight_budget: InflightByteBudget,
@@ -294,19 +291,29 @@ async fn serve_rpc_connection_parts<R, W>(
     conn_epoch: u64,
     pre_read_first_line: Option<Vec<u8>>,
 ) where
-    R: AsyncBufReadExt + Unpin,
-    W: AsyncWrite + Unpin,
+    S: AsyncBufReadExt + AsyncWrite + Unpin,
 {
     let max_frame_bytes = service.config().ipc.max_frame_bytes;
     let read_timeout = service.config().ipc.read_timeout;
     let write_timeout = service.config().ipc.write_timeout;
 
+    // R3-03: Fail closed if online handshake secret rotation failed and handshakes are suspended.
+    if service.is_handshake_suspended() {
+        let resp = RpcResponse::failure(
+            None,
+            error_codes::UNAUTHORIZED_PEER,
+            "IPC handshakes are temporarily suspended pending secret rotation",
+            None,
+        );
+        let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
+        return;
+    }
+
     let mut pending_rpc_line: Option<Vec<u8>> = None;
 
     if let Some(expected_token) = service.current_handshake_token() {
         if let Err(err) = run_server_v2_mutual_handshake(
-            &mut reader,
-            &mut writer_half,
+            &mut stream,
             expected_token.as_str(),
             pre_read_first_line.as_deref(),
             read_timeout,
@@ -323,37 +330,40 @@ async fn serve_rpc_connection_parts<R, W>(
                 err.to_string(),
                 None,
             );
-            let _ = write_json_line_timeout(&mut writer_half, &resp, write_timeout).await;
+            let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
             return;
         }
     } else {
         pending_rpc_line = pre_read_first_line;
     }
 
-    let mut buf = Vec::with_capacity(INITIAL_FRAME_BUF_CAPACITY);
+    // R3-13: Idle connections retain 0-byte frame buffer capacity.
+    let mut buf = Vec::new();
+    let rpc_session = RpcSessionContext::new(conn_epoch, session_rx.clone());
 
     loop {
         if service.is_shutting_down() {
             break;
         }
-        if session_rx.borrow().epoch != conn_epoch {
+        if session_rx.borrow().epoch != conn_epoch || service.is_handshake_suspended() {
             break;
         }
 
-        shrink_frame_buf_if_oversized(&mut buf);
+        release_frame_buf(&mut buf);
         let mut frame_reservation = InflightByteReservation::empty(&inflight_budget);
 
         let read_outcome = if let Some(first) = pending_rpc_line.take() {
-            if first.len() > max_frame_bytes || !frame_reservation.try_grow(&inflight_budget, first.len())
+            if first.len() > max_frame_bytes
+                || !frame_reservation.try_grow(&inflight_budget, first.len())
             {
                 ReadOrRevoked::Line(BoundedLine::TooLarge)
             } else {
-                buf.extend_from_slice(&first);
+                buf = first;
                 ReadOrRevoked::Line(BoundedLine::Line)
             }
         } else {
             read_line_with_session_and_timeout(
-                &mut reader,
+                &mut stream,
                 &mut buf,
                 max_frame_bytes,
                 &inflight_budget,
@@ -376,7 +386,7 @@ async fn serve_rpc_connection_parts<R, W>(
                 "IPC connection revoked due to active user session change",
                 None,
             );
-            let _ = write_json_line_timeout(&mut writer_half, &resp, write_timeout).await;
+            let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
             break;
         }
 
@@ -387,7 +397,7 @@ async fn serve_rpc_connection_parts<R, W>(
                 err.to_string(),
                 None,
             );
-            let _ = write_json_line_timeout(&mut writer_half, &resp, write_timeout).await;
+            let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
             break;
         }
 
@@ -398,7 +408,7 @@ async fn serve_rpc_connection_parts<R, W>(
                 "service is shutting down",
                 None,
             );
-            let _ = write_json_line_timeout(&mut writer_half, &resp, write_timeout).await;
+            let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
             break;
         }
 
@@ -407,21 +417,21 @@ async fn serve_rpc_connection_parts<R, W>(
             ReadOrRevoked::SessionRevoked => break,
             ReadOrRevoked::Line(BoundedLine::TooLarge) => {
                 frame_reservation.release_all();
-                shrink_frame_buf_if_oversized(&mut buf);
+                release_frame_buf(&mut buf);
                 let err_resp = RpcResponse::failure(
                     None,
                     error_codes::INVALID_REQUEST,
                     "IPC request frame exceeds maximum allowed size or global in-flight budget",
                     None,
                 );
-                let _ = write_json_line_timeout(&mut writer_half, &err_resp, write_timeout).await;
+                let _ = write_json_line_timeout(&mut stream, &err_resp, write_timeout).await;
                 break;
             }
             ReadOrRevoked::Line(BoundedLine::Line) => {
                 let parsed = match std::str::from_utf8(&buf).map(str::trim) {
                     Ok("") => {
                         frame_reservation.release_all();
-                        shrink_frame_buf_if_oversized(&mut buf);
+                        release_frame_buf(&mut buf);
                         continue;
                     }
                     Ok(line) => serde_json::from_str::<RpcRequest>(line).map_err(|_| {
@@ -429,13 +439,13 @@ async fn serve_rpc_connection_parts<R, W>(
                     }),
                     Err(_) => Err(RpcResponse::parse_error("IPC request is not valid UTF-8")),
                 };
-                // N-11: Release raw frame bytes AND shrink oversized Vec BEFORE executing RPC!
-                frame_reservation.release_all();
-                shrink_frame_buf_if_oversized(&mut buf);
+                // R3-13: Immediately release the raw byte buffer to 0 capacity after decoding,
+                // while keeping `frame_reservation` alive throughout RPC execution so concurrent
+                // decoded payloads remain bounded by `max_total_inflight_bytes`!
+                release_frame_buf(&mut buf);
 
                 let response = match parsed {
                     Ok(req) => {
-                        // Also cancel idle/in-flight read wait if session epoch changes before dispatch.
                         if session_rx.borrow().epoch != conn_epoch {
                             RpcResponse::failure(
                                 Some(req.id),
@@ -444,13 +454,19 @@ async fn serve_rpc_connection_parts<R, W>(
                                 None,
                             )
                         } else {
-                            service.handle_rpc_request(req).await
+                            service
+                                .handle_rpc_request_with_session(req, Some(&rpc_session))
+                                .await
                         }
                     }
                     Err(err_resp) => err_resp,
                 };
 
-                if write_json_line_timeout(&mut writer_half, &response, write_timeout)
+                // Release global in-flight byte reservation only AFTER the decoded RPC request
+                // has finished executing and been dropped.
+                frame_reservation.release_all();
+
+                if write_json_line_timeout(&mut stream, &response, write_timeout)
                     .await
                     .is_err()
                 {
@@ -990,6 +1006,7 @@ async fn serve_unix_listener_ref_with_session(
     let mut active_tasks: JoinSet<()> = JoinSet::new();
     let mut session_tick = tokio::time::interval(SESSION_POLL_INTERVAL);
     session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut token_rotation_dirty = false;
 
     loop {
         while active_tasks.try_join_next().is_some() {}
@@ -1005,9 +1022,13 @@ async fn serve_unix_listener_ref_with_session(
                 if let Some(ref tx) = session_tx {
                     let prev = tx.borrow().clone();
                     let next_live = SessionEpochState::snapshot_live(prev.epoch.saturating_add(1));
-                    if !prev.same_session(&next_live) {
-                        service.rotate_handshake_token_on_session_change();
-                        let _ = tx.send(next_live);
+                    let session_changed = !prev.same_session(&next_live);
+                    if session_changed || token_rotation_dirty {
+                        let rotated_ok = service.rotate_handshake_token_on_session_change();
+                        token_rotation_dirty = !rotated_ok;
+                        if session_changed {
+                            let _ = tx.send(next_live);
+                        }
                     }
                 }
             }
@@ -1047,10 +1068,8 @@ async fn serve_unix_listener_ref_with_session(
                             return;
                         }
                     };
-                    let (read_half, write_half) = tokio::io::split(stream);
-                    serve_rpc_connection_parts(
-                        BufReader::new(read_half),
-                        write_half,
+                    serve_rpc_connection_stream(
+                        BufReader::new(stream),
                         peer,
                         svc,
                         budget,
@@ -1070,6 +1089,7 @@ async fn serve_unix_listener_ref_with_session(
 #[cfg(windows)]
 mod windows_ipc {
     use std::ffi::c_void;
+    use std::future::Future;
     use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use std::sync::Arc;
@@ -1082,7 +1102,7 @@ mod windows_ipc {
 
     use crate::error::ServiceError;
     use crate::ipc::{
-        drain_active_connections, read_line_with_session_and_timeout, serve_rpc_connection_parts,
+        drain_active_connections, read_line_with_session_and_timeout, serve_rpc_connection_stream,
         write_json_line_timeout, BoundedLine, InflightByteBudget, InflightByteReservation,
         ReadOrRevoked, MAX_HANDSHAKE_FRAME_BYTES, SESSION_POLL_INTERVAL,
     };
@@ -1098,6 +1118,13 @@ mod windows_ipc {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const ERROR_SUCCESS: u32 = 0;
+
+    /// Compile-time `Send` assertion ensuring Windows connection futures NEVER capture `!Send`
+    /// Win32 raw handles (`*mut c_void`) across `.await` points (R3-01).
+    #[inline]
+    fn assert_send<F: Future + Send>(future: F) -> F {
+        future
+    }
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -1219,9 +1246,12 @@ mod windows_ipc {
             b_inherit_handle: 0,
         };
 
+        // R3-05: Explicitly request `WRITE_DAC` on server pipe instances so subsequent
+        // `SetSecurityInfo` DACL refreshes on interactive user switch NEVER fail with ERROR_ACCESS_DENIED.
         let mut opts = ServerOptions::new();
         opts.first_pipe_instance(first_instance)
-            .reject_remote_clients(true);
+            .reject_remote_clients(true)
+            .write_dac(true);
 
         let created = unsafe {
             opts.create_with_security_attributes_raw(
@@ -1262,6 +1292,8 @@ mod windows_ipc {
         // Persistent interval outside the loop so accepts do not starve session-switch detection (N-04).
         let mut session_tick = tokio::time::interval(SESSION_POLL_INTERVAL);
         session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut token_rotation_dirty = false;
+        let mut pipe_dacl_dirty = false;
 
         loop {
             while active_tasks.try_join_next().is_some() {}
@@ -1273,38 +1305,85 @@ mod windows_ipc {
                         break;
                     }
                 }
-                // N-04: Continuously monitor active interactive session changes, bump epoch to
-                // actively revoke existing connections, rotate handshake token, AND update the
-                // pipe object DACL while ALWAYS keeping a live server handle reserved (never
-                // dropping the last instance before creating its replacement!).
+                // N-04 + R3-03 + R3-05: Continuously monitor active interactive session changes,
+                // bump epoch to actively revoke existing connections, rotate handshake token
+                // (fail-closed + retry on failure), AND update the pipe object DACL via
+                // `SetSecurityInfo` with strict error handling (never ignoring failures or
+                // dropping the last reserved server handle).
                 _ = session_tick.tick() => {
                     let prev = session_tx.borrow().clone();
                     let next_live = SessionEpochState::snapshot_live(prev.epoch.saturating_add(1));
                     let latest_sddl = current_pipe_sddl();
-                    if !prev.same_session(&next_live) {
-                        service.rotate_handshake_token_on_session_change();
-                        let _ = session_tx.send(next_live);
+                    let session_changed = !prev.same_session(&next_live);
+                    if session_changed || token_rotation_dirty {
+                        let rotated_ok = service.rotate_handshake_token_on_session_change();
+                        token_rotation_dirty = !rotated_ok;
+                        if session_changed {
+                            let _ = session_tx.send(next_live);
+                        }
                     }
-                    if latest_sddl != active_sddl {
+                    if latest_sddl != active_sddl || pipe_dacl_dirty {
                         // Create replacement instance FIRST so the pipe object NEVER loses reservation,
                         // and explicitly update the kernel pipe object DACL via SetSecurityInfo!
-                        let replacement = create_secure_pipe_instance(&pipe_name, false, &latest_sddl)?;
-                        let _ = apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl);
-                        active_sddl = latest_sddl;
-                        let old_waiting = std::mem::replace(&mut server, replacement);
-                        drop(old_waiting);
+                        match create_secure_pipe_instance(&pipe_name, false, &latest_sddl) {
+                            Ok(replacement) => {
+                                match apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl) {
+                                    Ok(()) => {
+                                        active_sddl = latest_sddl;
+                                        pipe_dacl_dirty = false;
+                                        let old_waiting = std::mem::replace(&mut server, replacement);
+                                        drop(old_waiting);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "Windows Named Pipe DACL update failed; keeping existing reserved instance and suspending client accepts until retry succeeds: {err}"
+                                        );
+                                        drop(replacement);
+                                        pipe_dacl_dirty = true;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Failed creating replacement Windows Named Pipe instance for DACL update; keeping existing reserved instance and retrying next tick: {err}"
+                                );
+                                pipe_dacl_dirty = true;
+                            }
+                        }
                     }
                 }
                 res = server.connect() => {
                     let latest_sddl = current_pipe_sddl();
                     // Create replacement instance FIRST before releasing/handling `connected`.
                     let replacement = create_secure_pipe_instance(&pipe_name, false, &latest_sddl)?;
-                    if latest_sddl != active_sddl {
-                        let _ = apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl);
-                        active_sddl = latest_sddl;
+                    if latest_sddl != active_sddl || pipe_dacl_dirty {
+                        match apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl) {
+                            Ok(()) => {
+                                active_sddl = latest_sddl;
+                                pipe_dacl_dirty = false;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Windows Named Pipe DACL update failed during accept; suspending client accepts until retry succeeds: {err}"
+                                );
+                                pipe_dacl_dirty = true;
+                            }
+                        }
                     }
                     let mut connected = std::mem::replace(&mut server, replacement);
                     if res.is_err() {
+                        continue;
+                    }
+
+                    if pipe_dacl_dirty {
+                        let resp = RpcResponse::failure(
+                            None,
+                            error_codes::UNAUTHORIZED_PEER,
+                            "IPC pipe DACL update pending retry; client connections temporarily suspended",
+                            None,
+                        );
+                        let _ = write_json_line_timeout(&mut connected, &resp, write_timeout).await;
+                        let _ = connected.shutdown().await;
                         continue;
                     }
 
@@ -1322,17 +1401,17 @@ mod windows_ipc {
                     let budget = inflight_budget.clone();
                     let mut conn_session_rx = session_rx.clone();
                     let conn_epoch = conn_session_rx.borrow_and_update().epoch;
-                    active_tasks.spawn(async move {
+                    active_tasks.spawn(assert_send(async move {
                         let _permit = permit;
 
-                        // N-01 CRITICAL WIN32 CONTRACT:
-                        // Read the client's first bounded frame (v2 `hello` when handshake enabled)
-                        // BEFORE calling `ImpersonateNamedPipeClient`, because Win32 requires at
-                        // least one client message to have been read on the pipe handle first!
-                        let raw_handle = connected.as_raw_handle();
-                        let (read_half, mut write_half) = tokio::io::split(connected);
-                        let mut reader = BufReader::new(read_half);
-                        let mut first_buf = Vec::with_capacity(512);
+                        // N-01 + R3-01 CRITICAL WIN32 CONTRACT:
+                        // Wrap `NamedPipeServer` (`Send`) directly in `BufReader` so:
+                        // 1. We read the client's first bounded frame BEFORE calling
+                        //    `ImpersonateNamedPipeClient`, without losing any buffered bytes;
+                        // 2. ZERO `RawHandle` (`*mut c_void`, `!Send`) is ever created before or
+                        //    held across any `.await` point!
+                        let mut buffered_conn = BufReader::new(connected);
+                        let mut first_buf = Vec::new();
                         let first_limit = if svc.current_handshake_token().is_some() {
                             MAX_HANDSHAKE_FRAME_BYTES
                         } else {
@@ -1340,7 +1419,7 @@ mod windows_ipc {
                         };
                         let mut first_res = InflightByteReservation::empty(&budget);
                         let first_outcome = read_line_with_session_and_timeout(
-                            &mut reader,
+                            &mut buffered_conn,
                             &mut first_buf,
                             first_limit,
                             &budget,
@@ -1361,18 +1440,28 @@ mod windows_ipc {
                                     "IPC connection revoked due to active user session change",
                                     None,
                                 );
-                                let _ = write_json_line_timeout(&mut write_half, &resp, write_timeout).await;
+                                let _ = write_json_line_timeout(
+                                    &mut buffered_conn,
+                                    &resp,
+                                    write_timeout,
+                                )
+                                .await;
                                 return;
                             }
                             _ => return,
                         }
 
-                        // Synchronous post-read impersonation & same-handle PID/SID/TokenSessionId
-                        // verification (ZERO `.await` between ImpersonateNamedPipeClient & RevertToSelf!).
-                        let peer = match windows_pipe_peer_identity(raw_handle).and_then(|peer| {
-                            verify_peer_identity(&peer, &svc.config().peer_auth)?;
-                            Ok(peer)
-                        }) {
+                        // Synchronous post-read impersonation & same-handle PID/SID/Session/AuthId
+                        // verification (ZERO `.await` inside this block; `raw_handle` drops before
+                        // the block ends so the enclosing future remains strictly `Send`!).
+                        let peer_res = {
+                            let raw_handle = buffered_conn.get_ref().as_raw_handle();
+                            windows_pipe_peer_identity(raw_handle).and_then(|peer| {
+                                verify_peer_identity(&peer, &svc.config().peer_auth)?;
+                                Ok(peer)
+                            })
+                        };
+                        let peer = match peer_res {
                             Ok(peer) => peer,
                             Err(err) => {
                                 let resp = RpcResponse::failure(
@@ -1381,14 +1470,18 @@ mod windows_ipc {
                                     err.to_string(),
                                     None,
                                 );
-                                let _ = write_json_line_timeout(&mut write_half, &resp, write_timeout).await;
+                                let _ = write_json_line_timeout(
+                                    &mut buffered_conn,
+                                    &resp,
+                                    write_timeout,
+                                )
+                                .await;
                                 return;
                             }
                         };
 
-                        serve_rpc_connection_parts(
-                            reader,
-                            write_half,
+                        serve_rpc_connection_stream(
+                            buffered_conn,
                             peer,
                             svc,
                             budget,
@@ -1397,7 +1490,7 @@ mod windows_ipc {
                             Some(first_buf),
                         )
                         .await;
-                    });
+                    }));
                 }
             }
         }
@@ -1408,19 +1501,82 @@ mod windows_ipc {
     }
 }
 
-/// Shared client-side v2 mutual-authentication handshake + single JSON-RPC 2.0 exchange (N-01, N-03).
-///
-/// Protocol sequence:
-/// 1. Client sends `{"type":"hello","v":2,"client_nonce":"..."}`.
-/// 2. Client reads server `{"type":"challenge","v":2,"server_nonce":"...","server_proof":"..."}`
-///    (or an immediate `UNAUTHORIZED_PEER` RPC error if kernel peer auth rejected the client).
-/// 3. Client constant-time verifies `server_proof` BEFORE sending `auth` or ANY RPC!
-/// 4. Client sends `{"type":"auth","v":2,"client_proof":"..."}` followed by the JSON-RPC request.
+/// Bounded, timeout-enforced client line reader (R3-09) so a malicious/stuck local server can
+/// NEVER cause unbounded memory allocation or an infinite client hang.
+async fn read_client_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    io_timeout: Duration,
+    endpoint_label: &str,
+) -> Result<String, ServiceError> {
+    let budget = InflightByteBudget::new(max_bytes);
+    let mut reservation = InflightByteReservation::empty(&budget);
+    let mut buf = Vec::new();
+    let res = tokio::time::timeout(
+        io_timeout,
+        read_bounded_line(reader, &mut buf, max_bytes, &budget, &mut reservation),
+    )
+    .await
+    .map_err(|_| ServiceError::Io {
+        path: endpoint_label.into(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "IPC client read timed out waiting for server frame",
+        ),
+    })?
+    .map_err(|source| ServiceError::Io {
+        path: endpoint_label.into(),
+        source,
+    })?;
+
+    match res {
+        BoundedLine::Line => String::from_utf8(buf).map_err(|_| {
+            ServiceError::Internal("IPC server sent non-UTF-8 response frame".into())
+        }),
+        BoundedLine::Eof => Err(ServiceError::Io {
+            path: endpoint_label.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "IPC server closed connection before sending a response frame",
+            ),
+        }),
+        BoundedLine::TooLarge => Err(ServiceError::UnauthorizedPeer(format!(
+            "IPC server frame exceeded client maximum allowed size ({max_bytes} bytes)"
+        ))),
+    }
+}
+
+/// Shared client-side v2 mutual-authentication handshake + single JSON-RPC 2.0 exchange
+/// (N-01, N-03, R3-09):
+/// - Propagates ALL write/flush errors (never ignores with `let _ =`)
+/// - Uses bounded line reads + strict per-step timeout (never unbounded `read_line`)
+/// - Before `server_proof` passes, maps error `RpcResponse` to handshake rejection AND rejects
+///   any unauthenticated success `RpcResponse` (`error.is_none()`) as a protocol violation!
 async fn client_exchange_over_stream<S>(
     stream: S,
     endpoint_label: &str,
     handshake_token: Option<&str>,
     request: &RpcRequest,
+) -> Result<RpcResponse, ServiceError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    client_exchange_over_stream_with_timeout(
+        stream,
+        endpoint_label,
+        handshake_token,
+        request,
+        CLIENT_IPC_IO_TIMEOUT,
+    )
+    .await
+}
+
+async fn client_exchange_over_stream_with_timeout<S>(
+    stream: S,
+    endpoint_label: &str,
+    handshake_token: Option<&str>,
+    request: &RpcRequest,
+    io_timeout: Duration,
 ) -> Result<RpcResponse, ServiceError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1438,20 +1594,70 @@ where
         let mut hello_bytes = serde_json::to_vec(&hello)
             .map_err(|_| ServiceError::Internal("failed serializing handshake hello".into()))?;
         hello_bytes.push(b'\n');
-        let _ = write_half.write_all(&hello_bytes).await;
-        let _ = write_half.flush().await;
 
-        let mut challenge_line = String::new();
-        reader
-            .read_line(&mut challenge_line)
-            .await
-            .map_err(|source| ServiceError::Io {
+        let write_hello_res = tokio::time::timeout(io_timeout, async {
+            write_half.write_all(&hello_bytes).await?;
+            write_half.flush().await
+        })
+        .await
+        .map_err(|_| ServiceError::Io {
+            path: endpoint_label.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC client timed out writing handshake hello",
+            ),
+        })?;
+
+        if let Err(write_err) = write_hello_res {
+            // If server rejected peer credentials immediately and closed after sending an error
+            // frame, surface that server rejection if readable; otherwise propagate the write error.
+            if matches!(
+                write_err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) {
+                if let Ok(line) = read_client_bounded_line(
+                    &mut reader,
+                    MAX_HANDSHAKE_FRAME_BYTES,
+                    Duration::from_millis(500),
+                    endpoint_label,
+                )
+                .await
+                {
+                    if let Ok(rpc_resp) = serde_json::from_str::<RpcResponse>(line.trim()) {
+                        if let Some(err) = rpc_resp.error() {
+                            return Err(ServiceError::UnauthorizedPeer(format!(
+                                "IPC handshake rejected by server ({}): {}",
+                                err.code, err.message
+                            )));
+                        }
+                    }
+                }
+            }
+            return Err(ServiceError::Io {
                 path: endpoint_label.into(),
-                source,
-            })?;
+                source: write_err,
+            });
+        }
+
+        let challenge_line = read_client_bounded_line(
+            &mut reader,
+            MAX_HANDSHAKE_FRAME_BYTES,
+            io_timeout,
+            endpoint_label,
+        )
+        .await?;
         let trimmed = challenge_line.trim();
-        if let Ok(rpc_err) = serde_json::from_str::<RpcResponse>(trimmed) {
-            return Ok(rpc_err);
+        if let Ok(rpc_resp) = serde_json::from_str::<RpcResponse>(trimmed) {
+            // R3-09: BEFORE `server_proof` passes, NEVER accept a success RpcResponse!
+            if let Some(err) = rpc_resp.error() {
+                return Err(ServiceError::UnauthorizedPeer(format!(
+                    "IPC handshake rejected by server ({}): {}",
+                    err.code, err.message
+                )));
+            }
+            return Err(ServiceError::UnauthorizedPeer(
+                "IPC v2 handshake protocol violation: server sent unauthenticated success RpcResponse before server_proof".into(),
+            ));
         }
         let challenge: HandshakeChallengeFrame = serde_json::from_str(trimmed).map_err(|_| {
             ServiceError::UnauthorizedPeer(
@@ -1484,24 +1690,76 @@ where
         let mut auth_bytes = serde_json::to_vec(&auth)
             .map_err(|_| ServiceError::Internal("failed serializing handshake auth".into()))?;
         auth_bytes.push(b'\n');
-        let _ = write_half.write_all(&auth_bytes).await;
-        let _ = write_half.flush().await;
+        tokio::time::timeout(io_timeout, async {
+            write_half.write_all(&auth_bytes).await?;
+            write_half.flush().await
+        })
+        .await
+        .map_err(|_| ServiceError::Io {
+            path: endpoint_label.into(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "IPC client timed out writing handshake auth",
+            ),
+        })?
+        .map_err(|source| ServiceError::Io {
+            path: endpoint_label.into(),
+            source,
+        })?;
     }
 
     let mut payload = serde_json::to_vec(request)
         .map_err(|_| ServiceError::Internal("failed serializing RPC request".into()))?;
     payload.push(b'\n');
-    let _ = write_half.write_all(&payload).await;
-    let _ = write_half.flush().await;
-
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|source| ServiceError::Io {
+    let write_req_res = tokio::time::timeout(io_timeout, async {
+        write_half.write_all(&payload).await?;
+        write_half.flush().await
+    })
+    .await
+    .map_err(|_| ServiceError::Io {
+        path: endpoint_label.into(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "IPC client timed out writing RPC request",
+        ),
+    })?;
+    if let Err(write_err) = write_req_res {
+        // When `handshake_token` is None and server immediately rejected peer credentials before
+        // reading our RPC frame, return the server's error response if readable.
+        if handshake_token.is_none()
+            && matches!(
+                write_err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            if let Ok(line) = read_client_bounded_line(
+                &mut reader,
+                DEFAULT_MAX_IPC_FRAME_BYTES,
+                Duration::from_millis(500),
+                endpoint_label,
+            )
+            .await
+            {
+                if let Ok(rpc_resp) = serde_json::from_str::<RpcResponse>(line.trim()) {
+                    if rpc_resp.error().is_some() {
+                        return Ok(rpc_resp);
+                    }
+                }
+            }
+        }
+        return Err(ServiceError::Io {
             path: endpoint_label.into(),
-            source,
-        })?;
+            source: write_err,
+        });
+    }
+
+    let line = read_client_bounded_line(
+        &mut reader,
+        DEFAULT_MAX_IPC_FRAME_BYTES,
+        io_timeout,
+        endpoint_label,
+    )
+    .await?;
 
     serde_json::from_str::<RpcResponse>(line.trim())
         .map_err(|_| ServiceError::Internal("invalid JSON-RPC 2.0 response from IPC server".into()))
@@ -1536,7 +1794,9 @@ pub async fn send_unix_rpc_with_handshake(
 
 /// Official Windows Named Pipe JSON-RPC 2.0 client opening `pipe_name` with the explicit minimal
 /// client access mask `WINDOWS_PIPE_CLIENT_ACCESS_MASK` (`0x0012_019b`, excluding `GENERIC_WRITE`
-/// and `FILE_CREATE_PIPE_INSTANCE`) and running full v2 mutual-auth HMAC-SHA256 handshake (N-01, N-03).
+/// and `FILE_CREATE_PIPE_INSTANCE`) AND explicit `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
+/// impersonation cap (`WINDOWS_PIPE_CLIENT_OPEN_FLAGS`), then running full v2 mutual-auth
+/// HMAC-SHA256 handshake (N-01, N-03, R3-08).
 #[cfg(windows)]
 pub async fn send_windows_pipe_rpc_with_handshake(
     pipe_name: &str,
@@ -1547,12 +1807,11 @@ pub async fn send_windows_pipe_rpc_with_handshake(
     use std::os::windows::io::IntoRawHandle;
     use tokio::net::windows::named_pipe::NamedPipeClient;
 
-    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-
-    // Open with exact client-only mask `0x0012019b` (matches server pipe SDDL, NEVER GENERIC_WRITE).
+    // Open with exact client-only mask `0x0012019b` AND `SECURITY_SQOS_PRESENT |
+    // SECURITY_IDENTIFICATION` (R3-08: server can inspect identity, NEVER impersonate/delegate!).
     let file = std::fs::OpenOptions::new()
         .access_mode(crate::peer_auth::WINDOWS_PIPE_CLIENT_ACCESS_MASK)
-        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .custom_flags(crate::peer_auth::WINDOWS_PIPE_CLIENT_OPEN_FLAGS)
         .open(pipe_name)
         .map_err(|source| ServiceError::Io {
             path: pipe_name.into(),
@@ -1590,12 +1849,136 @@ mod tests {
         }
         assert_eq!(Arc::strong_count(&budget.used), 1);
 
-        // Oversized per-connection buffer (> 64 KiB) is shrunk back to initial capacity.
+        // R3-13: Idle per-connection buffer is released completely back to 0 capacity.
         let mut buf = Vec::with_capacity(256 * 1024);
         buf.extend_from_slice(&[b'x'; 128 * 1024]);
-        shrink_frame_buf_if_oversized(&mut buf);
+        release_frame_buf(&mut buf);
         assert!(buf.is_empty());
-        assert!(buf.capacity() <= INITIAL_FRAME_BUF_CAPACITY * 2);
+        assert_eq!(buf.capacity(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout() {
+        use tempfile::TempDir;
+        use tokio::net::UnixListener;
+
+        let req = RpcRequest::new(
+            shared_types::ipc::RpcId::Number(7),
+            shared_types::ipc::methods::SERVICE_STATUS,
+            None,
+        );
+
+        // Case 1: Malicious server skips `challenge` and sends a fake SUCCESS `RpcResponse`!
+        // Client MUST reject it as a protocol violation rather than returning Ok(fake_success)!
+        {
+            let dir = TempDir::new().unwrap();
+            let sock = dir.path().join("fake-success.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let srv = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    let forged = RpcResponse::success(
+                        shared_types::ipc::RpcId::Number(7),
+                        serde_json::json!({ "state": "Ready", "spoofed": true }),
+                    );
+                    let mut msg = serde_json::to_vec(&forged).unwrap();
+                    msg.push(b'\n');
+                    let _ = w.write_all(&msg).await;
+                    let _ = w.flush().await;
+                }
+            });
+
+            let err = send_unix_rpc_with_handshake(&sock, Some("real-secret-token"), &req)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains("protocol violation")),
+                "client MUST reject unauthenticated success RpcResponse before server_proof, got {err:?}"
+            );
+            let _ = srv.await;
+        }
+
+        // Case 2: Server sends an error `RpcResponse` during challenge phase -> mapped to UnauthorizedPeer.
+        {
+            let dir = TempDir::new().unwrap();
+            let sock = dir.path().join("err-reject.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let srv = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    let rejected = RpcResponse::failure(
+                        None,
+                        error_codes::UNAUTHORIZED_PEER,
+                        "peer rejected",
+                        None,
+                    );
+                    let mut msg = serde_json::to_vec(&rejected).unwrap();
+                    msg.push(b'\n');
+                    let _ = w.write_all(&msg).await;
+                    let _ = w.flush().await;
+                }
+            });
+
+            let err = send_unix_rpc_with_handshake(&sock, Some("real-secret-token"), &req)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains("peer rejected")),
+                "error RpcResponse during handshake must map to UnauthorizedPeer, got {err:?}"
+            );
+            let _ = srv.await;
+        }
+
+        // Case 3: Malicious server floods oversized challenge frame (> MAX_HANDSHAKE_FRAME_BYTES) -> bounded rejection.
+        {
+            let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+            let srv = tokio::spawn(async move {
+                let mut junk = vec![b'A'; MAX_HANDSHAKE_FRAME_BYTES + 256];
+                junk.push(b'\n');
+                let _ = server_stream.write_all(&junk).await;
+                let _ = server_stream.flush().await;
+            });
+
+            let err = client_exchange_over_stream_with_timeout(
+                client_stream,
+                "duplex-oversized",
+                Some("real-secret-token"),
+                &req,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains("maximum allowed size")),
+                "oversized challenge frame must be rejected by bounded reader, got {err:?}"
+            );
+            let _ = srv.await;
+        }
+
+        // Case 4: Stuck server never replies -> client times out promptly within `io_timeout`.
+        {
+            let (client_stream, _server_stream) = tokio::io::duplex(4096);
+            let err = client_exchange_over_stream_with_timeout(
+                client_stream,
+                "duplex-timeout",
+                Some("real-secret-token"),
+                &req,
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::TimedOut),
+                "stuck server must fail with TimedOut, got {err:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

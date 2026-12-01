@@ -5,9 +5,11 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::compiler::MAX_RUNTIME_YAML_BYTES;
 use crate::error::CompileError;
 use crate::fs_trust::{
     apply_protected_dir_acl, verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile,
@@ -77,7 +79,8 @@ pub fn validate_yaml_with_mihomo(
     )
 }
 
-/// Validate a YAML configuration file using `mihomo -t` with an explicit execution timeout.
+/// Validate a YAML configuration file using `mihomo -t` with a single unified absolute deadline
+/// covering child execution, process-group teardown, and pipe draining (R3-11).
 pub fn validate_yaml_with_mihomo_timeout(
     mihomo_bin: &Path,
     data_dir: &Path,
@@ -86,51 +89,66 @@ pub fn validate_yaml_with_mihomo_timeout(
 ) -> Result<MihomoValidationResult, CompileError> {
     verify_directory_trust_boundary(data_dir, "mihomo data_dir")?;
 
-    let mut child = Command::new(mihomo_bin)
-        .arg("-t")
+    let mut cmd = Command::new(mihomo_bin);
+    cmd.arg("-t")
         .arg("-d")
         .arg(data_dir)
         .arg("-f")
         .arg(yaml_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| CompileError::MihomoSpawn {
-            binary: mihomo_bin.to_path_buf(),
-            source,
-        })?;
+        .stderr(Stdio::piped());
+
+    // R3-11: Place validation subprocess in its own process group (Unix) so any descendant
+    // inheriting stdout/stderr pipes is terminated together with the validator on exit/timeout!
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| CompileError::MihomoSpawn {
+        binary: mihomo_bin.to_path_buf(),
+        source,
+    })?;
+    let child_pid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle =
-        thread::spawn(move || read_bounded_stream_and_drain(stdout_pipe, MAX_CAPTURED_STREAM_BYTES));
-    let stderr_handle =
-        thread::spawn(move || read_bounded_stream_and_drain(stderr_pipe, MAX_CAPTURED_STREAM_BYTES));
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<String>(1);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<String>(1);
+    let _stdout_thread = thread::spawn(move || {
+        let _ = stdout_tx.send(read_bounded_stream_and_drain(
+            stdout_pipe,
+            MAX_CAPTURED_STREAM_BYTES,
+        ));
+    });
+    let _stderr_thread = thread::spawn(move || {
+        let _ = stderr_tx.send(read_bounded_stream_and_drain(
+            stderr_pipe,
+            MAX_CAPTURED_STREAM_BYTES,
+        ));
+    });
 
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    // N-08: Bounded reap after kill so a wedged child/grandchild holding inherited
-                    // pipes can NEVER block the caller indefinitely.
-                    let reap_deadline = Instant::now() + Duration::from_secs(2);
-                    let mut reaped = false;
-                    while Instant::now() < reap_deadline {
-                        if matches!(child.try_wait(), Ok(Some(_))) {
-                            reaped = true;
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    if reaped {
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
-                    }
+                if Instant::now() >= deadline {
+                    terminate_validator_process_tree(&mut child, child_pid);
                     return Err(CompileError::MihomoTimeout {
                         timeout_secs: timeout.as_secs().max(1),
                     });
@@ -138,20 +156,7 @@ pub fn validate_yaml_with_mihomo_timeout(
                 thread::sleep(Duration::from_millis(10));
             }
             Err(source) => {
-                let _ = child.kill();
-                let reap_deadline = Instant::now() + Duration::from_secs(2);
-                let mut reaped = false;
-                while Instant::now() < reap_deadline {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        reaped = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                if reaped {
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                }
+                terminate_validator_process_tree(&mut child, child_pid);
                 return Err(CompileError::MihomoSpawn {
                     binary: mihomo_bin.to_path_buf(),
                     source,
@@ -160,8 +165,17 @@ pub fn validate_yaml_with_mihomo_timeout(
         }
     };
 
-    let raw_stdout = stdout_handle.join().unwrap_or_default();
-    let raw_stderr = stderr_handle.join().unwrap_or_default();
+    // R3-11: Terminate any lingering descendants in the validator's process group so an orphaned
+    // grandchild holding stdout/stderr pipes NEVER blocks draining, and bound channel recv to the
+    // remaining deadline (at most 500ms after child exit).
+    kill_validator_process_group(child_pid);
+    let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+    let raw_stdout = stdout_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let raw_stderr = stderr_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
 
     let sanitized_stdout = sanitize_subprocess_text(&raw_stdout);
     let sanitized_stderr = sanitize_subprocess_text(&raw_stderr);
@@ -178,6 +192,31 @@ pub fn validate_yaml_with_mihomo_timeout(
         stdout: sanitized_stdout,
         stderr: sanitized_stderr,
     })
+}
+
+fn kill_validator_process_group(child_pid: u32) {
+    #[cfg(unix)]
+    {
+        if child_pid > 0 {
+            let _ = unsafe { libc::kill(-(child_pid as libc::pid_t), libc::SIGKILL) };
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_pid;
+    }
+}
+
+fn terminate_validator_process_tree(child: &mut std::process::Child, child_pid: u32) {
+    kill_validator_process_group(child_pid);
+    let _ = child.kill();
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < reap_deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Write `runtime_yaml` to a restricted temporary file in `target_path`'s directory,
@@ -200,6 +239,15 @@ pub fn validate_and_atomic_write(
     target_path: &Path,
     runtime_yaml: &str,
 ) -> Result<MihomoValidationResult, CompileError> {
+    if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
+        return Err(CompileError::SecurityBoundary {
+            path: target_path.to_path_buf(),
+            reason: format!(
+                "runtime.yaml exceeds maximum allowed size ({MAX_RUNTIME_YAML_BYTES} bytes)"
+            ),
+        });
+    }
+
     let abs_target = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
@@ -220,14 +268,16 @@ pub fn validate_and_atomic_write(
 
     ensure_secure_runtime_dir_and_target(parent, data_dir, &abs_target)?;
 
-    // N-02: Unified protected temporary file creation (requests WRITE_DAC | DELETE on Windows so
-    // handle-anchored SetSecurityInfo succeeds BEFORE writing any credential-bearing YAML).
+    // N-02 + R3-02: Unified protected temporary file creation (requests WRITE_DAC without DELETE
+    // on Windows and closes the write handle BEFORE invoking external `mihomo -t` so Go's
+    // `os.ReadFile` never hits a sharing violation!).
     let mut tmp = ProtectedTempFile::create_in(
         parent,
         "runtime.yaml.tmp.",
         ProtectedFileAclPolicy::ServiceOnly,
     )?;
     tmp.write_all_and_sync(runtime_yaml.as_bytes())?;
+    tmp.close_handle()?;
 
     // Validate before replacing target_path; if validation fails, `tmp` is dropped & deleted.
     let validation = validate_yaml_with_mihomo(mihomo_bin, data_dir, tmp.path())?;
@@ -841,4 +891,46 @@ fn looks_like_uuid(s: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn r3_11_validator_with_grandchild_holding_stdout_pipe_completes_within_deadline() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let yaml_path = dir.path().join("runtime.yaml");
+        fs::write(&yaml_path, "mixed-port: 0\n").unwrap();
+
+        // Validator spawns a background grandchild that holds stdout open for 30s, then exits 0.
+        let fake_mihomo = dir.path().join("grandchild-mihomo");
+        fs::write(
+            &fake_mihomo,
+            "#!/bin/sh\nsleep 30 &\necho \"configuration test is successful\"\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_mihomo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        let res = validate_yaml_with_mihomo_timeout(
+            &fake_mihomo,
+            &data_dir,
+            &yaml_path,
+            Duration::from_secs(3),
+        )
+        .expect("validator must succeed promptly without blocking on grandchild pipe");
+        assert!(res.stdout.contains("configuration test is successful"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "process-group kill + bounded recv must return promptly, elapsed={:?}",
+            started.elapsed()
+        );
+    }
 }
