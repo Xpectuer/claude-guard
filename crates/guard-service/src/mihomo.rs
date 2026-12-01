@@ -285,52 +285,119 @@ impl RunningMihomo {
         }
 
         #[cfg(unix)]
-        if !force {
-            // Send SIGTERM for graceful TUN & routing teardown.
-            let rc = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
-            if rc == 0 {
-                match tokio::time::timeout(grace_period, self.child.wait()).await {
-                    Ok(Ok(_exit_status)) => return Ok(StopOutcome::TerminatedByService),
-                    Ok(Err(wait_err)) => {
-                        return Err(ServiceError::MihomoOperation(format!(
-                            "failed waiting for graceful mihomo exit after SIGTERM: {}",
-                            wait_err.kind()
-                        )));
+        {
+            let mut sent_sigterm = false;
+            if !force {
+                // Send SIGTERM for graceful TUN & routing teardown.
+                let rc = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
+                if rc == 0 {
+                    sent_sigterm = true;
+                    match tokio::time::timeout(grace_period, self.child.wait()).await {
+                        Ok(Ok(_exit_status)) => return Ok(StopOutcome::TerminatedByService),
+                        Ok(Err(wait_err)) => {
+                            return Err(ServiceError::MihomoOperation(format!(
+                                "failed waiting for graceful mihomo exit after SIGTERM: {}",
+                                wait_err.kind()
+                            )));
+                        }
+                        Err(_elapsed) => {
+                            // Grace period expired; fall through to SIGKILL + confirmed wait.
+                        }
                     }
-                    Err(_elapsed) => {
-                        // Grace period expired; fall through to SIGKILL + confirmed wait.
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    if let Some(status) = self.try_check_exited()? {
+                        return Ok(StopOutcome::AlreadyExited(status.code()));
                     }
-                }
-            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                if let Some(status) = self.try_check_exited()? {
-                    return Ok(StopOutcome::AlreadyExited(status.code()));
                 }
             }
+
+            // N-07 + P0-D: Propagate exact `StopOutcome` directly from the low-level kill helper
+            // instead of folding pre-signal exits into `TerminatedByService`.
+            force_kill_and_confirm_exit_unix(
+                &mut self.child,
+                self.pid,
+                Duration::from_secs(3),
+                sent_sigterm,
+            )
+            .await
         }
 
         #[cfg(not(unix))]
-        let _ = (force, grace_period);
-
-        // N-07: Non-blocking termination signal followed by strictly bounded exit confirmation.
-        force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await?;
-        Ok(StopOutcome::TerminatedByService)
+        {
+            let _ = (force, grace_period);
+            // N-07 + P0-D: Propagate exact `StopOutcome` directly from Windows child stop helper!
+            force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await
+        }
     }
 }
 
-/// Immediately signal forceful termination and await exit strictly within `wait_timeout` (N-07).
+/// Immediately signal forceful termination and await exit strictly within `wait_timeout` (N-07, P0-D).
 #[cfg(unix)]
 async fn force_kill_and_confirm_exit(
     child: &mut Child,
     pid: u32,
     wait_timeout: Duration,
-) -> Result<(), ServiceError> {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return Ok(());
+) -> Result<StopOutcome, ServiceError> {
+    force_kill_and_confirm_exit_unix(child, pid, wait_timeout, false).await
+}
+
+#[cfg(unix)]
+async fn force_kill_and_confirm_exit_unix(
+    child: &mut Child,
+    pid: u32,
+    wait_timeout: Duration,
+    sent_sigterm: bool,
+) -> Result<StopOutcome, ServiceError> {
+    use std::os::unix::process::ExitStatusExt;
+
+    if let Some(status) = child.try_wait().map_err(|e| {
+        ServiceError::MihomoOperation(format!(
+            "failed polling mihomo child PID {pid} before SIGKILL: {}",
+            e.kind()
+        ))
+    })? {
+        return Ok(if sent_sigterm {
+            StopOutcome::TerminatedByService
+        } else {
+            StopOutcome::AlreadyExited(status.code())
+        });
     }
 
-    if let Err(kill_err) = child.start_kill() {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return Ok(());
+    if pid > 0 {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                if let Some(status) = child.try_wait().map_err(|e| {
+                    ServiceError::MihomoOperation(format!(
+                        "failed polling mihomo child PID {pid} after ESRCH: {}",
+                        e.kind()
+                    ))
+                })? {
+                    return Ok(if sent_sigterm {
+                        StopOutcome::TerminatedByService
+                    } else {
+                        StopOutcome::AlreadyExited(status.code())
+                    });
+                }
+            }
+            return Err(ServiceError::MihomoOperation(format!(
+                "failed signaling SIGKILL to mihomo child PID {pid}: {}",
+                err.kind()
+            )));
+        }
+    } else if let Err(kill_err) = child.start_kill() {
+        if let Some(status) = child.try_wait().map_err(|e| {
+            ServiceError::MihomoOperation(format!(
+                "failed polling mihomo child before kill: {}",
+                e.kind()
+            ))
+        })? {
+            return Ok(if sent_sigterm {
+                StopOutcome::TerminatedByService
+            } else {
+                StopOutcome::AlreadyExited(status.code())
+            });
         }
         return Err(ServiceError::MihomoOperation(format!(
             "failed signaling termination to mihomo child PID {pid}: {}",
@@ -339,7 +406,15 @@ async fn force_kill_and_confirm_exit(
     }
 
     match tokio::time::timeout(wait_timeout, child.wait()).await {
-        Ok(Ok(_exit_status)) => Ok(()),
+        Ok(Ok(exit_status)) => {
+            if !sent_sigterm && exit_status.signal() != Some(libc::SIGKILL) {
+                // Child exited on its own (e.g. normal exit code or another fatal signal) right
+                // before our SIGKILL took effect -> classify as AlreadyExited, NOT service-stopped!
+                Ok(StopOutcome::AlreadyExited(exit_status.code()))
+            } else {
+                Ok(StopOutcome::TerminatedByService)
+            }
+        }
         Ok(Err(wait_err)) => Err(ServiceError::MihomoOperation(format!(
             "failed confirming mihomo child PID {pid} exit: {}",
             wait_err.kind()
@@ -356,7 +431,7 @@ async fn force_kill_and_confirm_exit(
     child: &mut windows_proc::WindowsManagedChild,
     pid: u32,
     wait_timeout: Duration,
-) -> Result<(), ServiceError> {
+) -> Result<StopOutcome, ServiceError> {
     child.force_kill_and_confirm_exit(pid, wait_timeout).await
 }
 
@@ -461,7 +536,7 @@ pub async fn spawn_mihomo(
             let kill_res =
                 force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(3)).await;
             let suffix = match kill_res {
-                Ok(()) => String::new(),
+                Ok(_) => String::new(),
                 Err(e) => format!("; cleanup kill confirmation failed: {e}"),
             };
             return Err(ServiceError::MihomoOperation(format!(
@@ -1328,13 +1403,30 @@ mod windows_proc {
             &mut self,
             pid: u32,
             wait_timeout: Duration,
-        ) -> Result<(), ServiceError> {
-            if matches!(self.try_wait(), Ok(Some(_))) {
-                return Ok(());
+        ) -> Result<super::StopOutcome, ServiceError> {
+            // P0-D: Distinguish already-exited child BEFORE `TerminateProcess` is called!
+            if let Some(status) = self.try_wait().map_err(|e| {
+                ServiceError::MihomoOperation(format!(
+                    "failed polling mihomo child PID {pid} before TerminateProcess: {}",
+                    e.kind()
+                ))
+            })? {
+                return Ok(super::StopOutcome::AlreadyExited(status.code()));
             }
 
             let term_ok = unsafe { TerminateProcess(self.proc_handle.as_raw(), 1) };
-            if term_ok == 0 && !matches!(self.try_wait(), Ok(Some(_))) {
+            if term_ok == 0 {
+                // P0-D: If `TerminateProcess` returned 0 because the process had ALREADY exited
+                // right between `try_wait` and `TerminateProcess`, classify as `AlreadyExited`
+                // instead of folding to `TerminatedByService`!
+                if let Some(status) = self.try_wait().map_err(|e| {
+                    ServiceError::MihomoOperation(format!(
+                        "failed polling mihomo child PID {pid} after TerminateProcess error: {}",
+                        e.kind()
+                    ))
+                })? {
+                    return Ok(super::StopOutcome::AlreadyExited(status.code()));
+                }
                 let err = std::io::Error::last_os_error();
                 return Err(ServiceError::MihomoOperation(format!(
                     "failed terminating mihomo child PID {pid}: {}",
@@ -1377,7 +1469,7 @@ mod windows_proc {
             match wait_res {
                 Ok(status) => {
                     self.exited = Some(status);
-                    Ok(())
+                    Ok(super::StopOutcome::TerminatedByService)
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
                     Err(ServiceError::MihomoOperation(format!(
@@ -1948,5 +2040,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome_live, StopOutcome::TerminatedByService);
+
+        // 3. r4 P0-D: Direct low-level `force_kill_and_confirm_exit` helper MUST return
+        // `StopOutcome::AlreadyExited` (never fold to `TerminatedByService`) when a child has
+        // already exited before SIGKILL is sent, AND `RunningMihomo::stop(force=true)` must
+        // propagate `AlreadyExited` directly!
+        let mut pre_exited = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 17")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pre_pid = pre_exited.id().unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let helper_outcome =
+            force_kill_and_confirm_exit(&mut pre_exited, pre_pid, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert_eq!(helper_outcome, StopOutcome::AlreadyExited(Some(17)));
+
+        let force_exited = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 23")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_force_exited = force_exited.id().unwrap();
+        let mut force_handle = RunningMihomo {
+            pid: pid_force_exited,
+            controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
+            child: force_exited,
+            stderr_buffer: StderrRingBuffer::new(4, 256),
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let force_outcome = force_handle
+            .stop(true, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(force_outcome, StopOutcome::AlreadyExited(Some(23)));
     }
 }

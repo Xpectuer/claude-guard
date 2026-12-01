@@ -6157,3 +6157,378 @@ async fn r3_p1_a_pre_spawn_baseline_failure_blocks_tunnel_start_fail_closed() {
     assert!(!st.tun_interface_confirmed);
     assert!(!st.process_alive);
 }
+
+/// r4 P0-B: `lock_config_desync_and_stop` MUST execute `ManagedProcessTerminator` STRICTLY BEFORE
+/// stopping the old `mihomo` TUN process (verified by observing `libc::kill(old_pid, 0) == 0`
+/// INSIDE the terminator callback!). When the terminator returns `Err`, it MUST FIRST attempt
+/// in-place Kill-Switch `PUT /configs` + `DELETE /connections` on the still-alive old kernel, and
+/// THEN force-stop the old kernel to close indeterminate `PUT` tail work with an explicit warning!
+#[cfg(unix)]
+#[tokio::test]
+async fn r4_p0_b_desync_teardown_runs_terminator_strictly_before_stopping_old_tun_and_attempts_inplace_ks_on_term_err()
+{
+    use std::sync::atomic::AtomicU32;
+
+    struct OrderingCheckTerminator {
+        watched_pid: AtomicU32,
+        fail_next: AtomicBool,
+        calls: AtomicUsize,
+        pid_alive_during_term: AtomicBool,
+    }
+
+    impl guard_service::ManagedProcessTerminator for OrderingCheckTerminator {
+        fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let pid = self.watched_pid.load(Ordering::SeqCst);
+            if pid > 0 {
+                let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+                self.pid_alive_during_term.store(alive, Ordering::SeqCst);
+            }
+            if self.fail_next.load(Ordering::SeqCst) {
+                return Err(ServiceError::Internal(
+                    "simulated terminator failure".into(),
+                ));
+            }
+            Ok(vec![99001])
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let conn_log_path = PathBuf::from(format!("{}.connections.log", runtime_yaml_path.display()));
+    let terminator = Arc::new(OrderingCheckTerminator {
+        watched_pid: AtomicU32::new(0),
+        fail_next: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+        pid_alive_during_term: AtomicBool::new(false),
+    });
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let drop_yaml = r#"
+proxies:
+  - name: TriggerDropAfterApply
+    type: socks5
+    server: 198.51.100.76
+    port: 1080
+proxy-groups:
+  - name: Daily
+    type: select
+    proxies:
+      - TriggerDropAfterApply
+rules:
+  - MATCH,Daily
+"#;
+
+    // --- Part 1: Terminator returns Ok -> old PID MUST still be ALIVE during terminator, then dead ---
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid_1 = svc.service_status().await.mihomo_pid.unwrap();
+    terminator.watched_pid.store(old_pid_1, Ordering::SeqCst);
+    terminator
+        .pid_alive_during_term
+        .store(false, Ordering::SeqCst);
+
+    assert!(
+        svc.subscription_apply(SubscriptionApplyParams {
+            personal_yaml: drop_yaml.into(),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        terminator.pid_alive_during_term.load(Ordering::SeqCst),
+        "r4 P0-B ORDERING: ManagedProcessTerminator MUST run strictly BEFORE old mihomo PID {old_pid_1} is stopped!"
+    );
+    let st1 = svc.service_status().await;
+    assert_eq!(st1.state, ServiceState::Alert);
+    assert!(st1.killswitch_active);
+    assert!(!st1.process_alive);
+    assert_ne!(
+        unsafe { libc::kill(old_pid_1 as libc::pid_t, 0) },
+        0,
+        "old mihomo PID {old_pid_1} must be confirmed dead after terminator"
+    );
+
+    // --- Part 2: Terminator returns Err -> old PID alive during terminator, in-place Kill-Switch PUT + DELETE /connections attempted BEFORE force-stop ---
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    let _ = fs::remove_file(&conn_log_path);
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid_2 = svc.service_status().await.mihomo_pid.unwrap();
+    terminator.watched_pid.store(old_pid_2, Ordering::SeqCst);
+    terminator.fail_next.store(true, Ordering::SeqCst);
+    terminator
+        .pid_alive_during_term
+        .store(false, Ordering::SeqCst);
+
+    assert!(
+        svc.subscription_apply(SubscriptionApplyParams {
+            personal_yaml: drop_yaml.into(),
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        terminator.pid_alive_during_term.load(Ordering::SeqCst),
+        "r4 P0-B ORDERING (Err path): ManagedProcessTerminator MUST run strictly BEFORE stopping old mihomo PID {old_pid_2}!"
+    );
+    let conn_log = fs::read_to_string(&conn_log_path).unwrap_or_default();
+    assert!(
+        conn_log.contains("DELETE /connections"),
+        "r4 P0-B: when terminator fails, in-place Kill-Switch PUT + DELETE /connections must run BEFORE tearing down old TUN; log={conn_log:?}"
+    );
+    let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+    assert!(
+        ks_yaml.contains("proxies: []") && ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"),
+        "r4 P0-B: in-place Kill-Switch runtime.yaml must be written before force-stop"
+    );
+    let st2 = svc.service_status().await;
+    assert_eq!(st2.state, ServiceState::Alert);
+    assert!(st2.killswitch_active);
+    assert!(!st2.process_alive);
+    assert_ne!(
+        unsafe { libc::kill(old_pid_2 as libc::pid_t, 0) },
+        0,
+        "old mihomo PID {old_pid_2} must STILL be confirmed dead to close indeterminate PUT tail work"
+    );
+    assert!(
+        st2.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("未确认受管应用阻断"),
+        "last_error must record explicit unconfirmed-protection warning: {:?}",
+        st2.last_error
+    );
+}
+
+/// r4 P0-C: When handover `ManagedProcessTerminator` returns `Err` during Kill-Switch:
+/// 1. NEVER blindly tear down the old TUN! Apply in-place Kill-Switch `PUT /configs` +
+///    `DELETE /connections` on the live old PID and preserve it in `Alert` mode.
+/// 2. Only if in-place blocking ALSO fails (e.g. `DELETE /connections` returns 500), force-stop
+///    the old kernel and remain in `Alert` with an explicit unconfirmed-protection warning
+///    (never falsely claiming clean replacement succeeded!).
+#[cfg(unix)]
+#[tokio::test]
+async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on_inplace_failure() {
+    use std::sync::atomic::AtomicU32;
+
+    struct FailingOrderingTerminator {
+        watched_pid: AtomicU32,
+        calls: AtomicUsize,
+        pid_alive_during_term: AtomicBool,
+    }
+
+    impl guard_service::ManagedProcessTerminator for FailingOrderingTerminator {
+        fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let pid = self.watched_pid.load(Ordering::SeqCst);
+            if pid > 0 {
+                let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+                self.pid_alive_during_term.store(alive, Ordering::SeqCst);
+            }
+            Err(ServiceError::Internal(
+                "simulated handover terminator failure".into(),
+            ))
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let conn_log_path = PathBuf::from(format!("{}.connections.log", runtime_yaml_path.display()));
+    let fail_close_marker = PathBuf::from(format!(
+        "{}.fail_close_connections",
+        runtime_yaml_path.display()
+    ));
+    let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+        // Part 1 start + IpMismatch
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.71".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        // Part 2 start + IpMismatch
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.72".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+    ]));
+    let terminator = Arc::new(FailingOrderingTerminator {
+        watched_pid: AtomicU32::new(0),
+        calls: AtomicUsize::new(0),
+        pid_alive_during_term: AtomicBool::new(false),
+    });
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        probe,
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    // --- Part 1: Handover terminator returns Err, old kernel responds to in-place Kill-Switch ---
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid_1 = svc.service_status().await.mihomo_pid.unwrap();
+    terminator.watched_pid.store(old_pid_1, Ordering::SeqCst);
+    terminator
+        .pid_alive_during_term
+        .store(false, Ordering::SeqCst);
+
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+    assert!(
+        terminator.pid_alive_during_term.load(Ordering::SeqCst),
+        "r4 P0-C ORDERING: handover terminator must run while old PID {old_pid_1} is alive"
+    );
+    let st1 = svc.service_status().await;
+    assert_eq!(st1.state, ServiceState::Alert);
+    assert!(st1.killswitch_active);
+    assert!(
+        st1.process_alive && st1.mihomo_pid == Some(old_pid_1),
+        "r4 P0-C: when handover terminator fails and in-place Kill-Switch succeeds, old TUN PID {old_pid_1} MUST be preserved instead of blindly torn down! status={st1:?}"
+    );
+    assert_eq!(
+        unsafe { libc::kill(old_pid_1 as libc::pid_t, 0) },
+        0,
+        "preserved in-place Kill-Switch PID {old_pid_1} must remain alive"
+    );
+    let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+    assert!(ks_yaml.contains("proxies: []"));
+    assert!(ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
+    let conn_log_1 = fs::read_to_string(&conn_log_path).unwrap_or_default();
+    assert!(
+        conn_log_1.contains("DELETE /connections"),
+        "in-place Kill-Switch must flush existing connections via DELETE /connections"
+    );
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("拒绝盲目撤旧 TUN"),
+        "last_error should explain in-place Kill-Switch preservation: {:?}",
+        st1.last_error
+    );
+
+    // --- Part 2: Handover terminator returns Err AND in-place DELETE /connections fails -> force-stop ---
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    let _ = fs::remove_file(&conn_log_path);
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid_2 = svc.service_status().await.mihomo_pid.unwrap();
+    terminator.watched_pid.store(old_pid_2, Ordering::SeqCst);
+    terminator
+        .pid_alive_during_term
+        .store(false, Ordering::SeqCst);
+    fs::write(&fail_close_marker, b"fail").unwrap();
+
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+    assert!(
+        terminator.pid_alive_during_term.load(Ordering::SeqCst),
+        "r4 P0-C ORDERING (in-place failure): handover terminator must run while old PID {old_pid_2} is alive"
+    );
+    let conn_log_2 = fs::read_to_string(&conn_log_path).unwrap_or_default();
+    assert!(
+        conn_log_2.contains("DELETE /connections"),
+        "in-place Kill-Switch must be attempted BEFORE stopping old kernel"
+    );
+    let st2 = svc.service_status().await;
+    assert_eq!(st2.state, ServiceState::Alert);
+    assert!(st2.killswitch_active);
+    assert!(
+        !st2.process_alive && !st2.tun_up && !st2.tun_interface_confirmed,
+        "when BOTH handover terminator AND in-place Kill-Switch fail, old kernel must be force-stopped with no clean replacement claimed: {st2:?}"
+    );
+    assert_ne!(
+        unsafe { libc::kill(old_pid_2 as libc::pid_t, 0) },
+        0,
+        "uncontrollable old PID {old_pid_2} must be confirmed dead"
+    );
+    assert!(
+        st2.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("未确认保护告警"),
+        "last_error must record explicit unconfirmed protection alert: {:?}",
+        st2.last_error
+    );
+}
