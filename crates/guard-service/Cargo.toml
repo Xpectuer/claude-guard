@@ -9,6 +9,14 @@ publish.workspace = true
 name = "claude-guard-service"
 path = "src/main.rs"
 
+[features]
+default = []
+release-trust-root = []
+
+[build-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true

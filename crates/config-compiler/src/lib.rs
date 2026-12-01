@@ -18,7 +18,8 @@ pub use fs_trust::{
 #[cfg(unix)]
 pub use fs_trust::verify_unix_ancestor_meta;
 pub use validate::{
-    find_mihomo_binary, sanitize_subprocess_text, truncate_utf8_safe, validate_and_atomic_write,
+    copy_test_geo_assets_from_dir, find_mihomo_binary, find_test_geo_dir, sanitize_subprocess_text,
+    stage_test_geo_assets, truncate_utf8_safe, validate_and_atomic_write,
     validate_yaml_with_mihomo, validate_yaml_with_mihomo_timeout, MihomoValidationResult,
 };
 pub use yaml_guard::{parse_safe_yaml, precheck_yaml_safety, YamlGuardError, YamlSafetyLimits};
@@ -689,10 +690,9 @@ rules:
 
         // 7d. Live `mihomo -t` validation (empty subscription + complex hardened personal subscription
         //     including stripped HTTP providers, rejected private proxies, dropped `relay` group,
-        //     `default` collision rename, and `PROCESS-*-WILDCARD` rules).
+        //     `default` collision rename, `PROCESS-*-WILDCARD` rules, offline Geo DBs, and Kill-Switch).
         if let Some(mihomo_bin) = find_mihomo_binary() {
             let dir = TempDir::new().unwrap();
-            let target = dir.path().join("runtime.yaml");
             let data_dir = dir.path().join("data");
             fs::create_dir_all(&data_dir).unwrap();
             #[cfg(unix)]
@@ -701,6 +701,11 @@ rules:
                 fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
             }
 
+            let geo_staged = stage_test_geo_assets(&data_dir, Some(&mihomo_bin))
+                .expect("staging offline Geo DB assets must succeed when configured");
+
+            // Keep runtime.yaml inside `data_dir` matching production `IsSafePath` layout.
+            let target = data_dir.join("runtime.yaml");
             let res =
                 validate_and_atomic_write(&mihomo_bin, &data_dir, &target, &report.runtime_yaml);
             assert!(
@@ -709,7 +714,18 @@ rules:
                 res.err()
             );
 
-            let complex_personal = r#"
+            let mut tk_cn = sample_teamkey(DnsProfile::Cn);
+            tk_cn.constraints.probe_urls = vec![
+                "https://icanhazip.com".into(),
+                "https://api.ipify.org".into(),
+            ];
+            let geo_rules = if geo_staged {
+                "  - 'GEOSITE,cn,DIRECT'\n  - 'GEOIP,CN,Daily,no-resolve'\n"
+            } else {
+                ""
+            };
+            let complex_personal = format!(
+                r#"
 proxies:
   - name: "Node-Safe"
     type: ss
@@ -773,26 +789,44 @@ rules:
   - 'PROCESS-PATH-WILDCARD,/opt/tools/*,Daily'
   - 'DOMAIN-SUFFIX,legacy.example.com,DeprecatedRelay'
   - 'DOMAIN-SUFFIX,local.example.com,Bad-Local-Node'
-  - 'DOMAIN-REGEX,^foo{1,3}\.example\.com$,Daily'
-  - 'DOMAIN-REGEX,^evil{1,3}\.example\.com$,TEAM-CLAUDE-EXIT'
-  - 'PROCESS-NAME-REGEX,app{1,2},Daily'
-  - 'AND,((DOMAIN-REGEX,^bar{1,2}\.example\.org$),(DST-PORT,443)),Daily'
+  - 'DOMAIN-REGEX,^foo{{1,3}}\.example\.com$,Daily'
+  - 'DOMAIN-REGEX,^evil{{1,3}}\.example\.com$,TEAM-CLAUDE-EXIT'
+  - 'PROCESS-NAME-REGEX,app{{1,2}},Daily'
+  - 'AND,((DOMAIN-REGEX,^bar{{1,2}}\.example\.org$),(DST-PORT,443)),Daily'
   - 'IP-CIDR,198.51.100.0/24,Daily,no-resolve'
-  - 'MATCH,Daily'
-"#;
+{geo_rules}  - 'MATCH,Daily'
+"#
+            );
             let complex_report =
-                compile_runtime_config(&tk, Some(complex_personal), &sample_options()).unwrap();
-            let target2 = dir.path().join("runtime-complex.yaml");
+                compile_runtime_config(&tk_cn, Some(&complex_personal), &sample_options()).unwrap();
+            let target2 = data_dir.join("runtime-complex.yaml");
             let res2 = validate_and_atomic_write(
                 &mihomo_bin,
                 &data_dir,
                 &target2,
                 &complex_report.runtime_yaml,
+            )
+            .expect("real mihomo -t validation failed on complex sanitized subscription");
+            if geo_staged {
+                let merged_log = format!("{}\n{}", res2.stdout, res2.stderr).to_ascii_lowercase();
+                assert!(
+                    !merged_log.contains("start download"),
+                    "mihomo -t attempted online Geo DB download despite staged offline assets: {merged_log}"
+                );
+            }
+
+            let ks_report = compile_killswitch_config(&tk_cn, &sample_options()).unwrap();
+            let target_ks = data_dir.join("runtime-killswitch.yaml");
+            let res_ks = validate_and_atomic_write(
+                &mihomo_bin,
+                &data_dir,
+                &target_ks,
+                &ks_report.runtime_yaml,
             );
             assert!(
-                res2.is_ok(),
-                "real mihomo -t validation failed on complex sanitized subscription: {:?}",
-                res2.err()
+                res_ks.is_ok(),
+                "real mihomo -t validation failed on Kill-Switch runtime.yaml: {:?}",
+                res_ks.err()
             );
         } else {
             eprintln!("INFO: mihomo binary not installed on host; skipped live `mihomo -t` check");

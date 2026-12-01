@@ -3,12 +3,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
-use shared_types::{decode_verifying_key, ValidationPolicy};
+use shared_types::ValidationPolicy;
 use zeroize::Zeroizing;
 
 use crate::error::ServiceError;
 use crate::fetcher::FetcherPolicy;
 use crate::platform_user;
+pub use crate::trust_root_validation::{
+    validate_ed25519_verifying_key_b64, validate_release_trust_root_env,
+    DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64, ED25519_CANONICAL_BASEPOINT_BYTES,
+};
 
 /// Default Unix Domain Socket path per SPEC Section 3.1.
 pub const DEFAULT_UNIX_SOCKET_PATH: &str = "/var/run/claude-guard.sock";
@@ -53,44 +57,16 @@ pub const DEFAULT_MACOS_RUNTIME_YAML_PATH: &str =
 pub const DEFAULT_MACOS_TEAMKEY_PATH: &str =
     "/Library/Application Support/ClaudeGuard/teamkey.bin";
 
-/// Canonical Ed25519 basepoint B (compressed y = 4/5 mod p).
-///
-/// Because `B = 1 * B` has trivial discrete logarithm 1, it MUST NEVER be accepted as an
-/// administrator verifying key (F-10).
-const ED25519_CANONICAL_BASEPOINT_BYTES: [u8; 32] = [
-    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-];
-
-/// Compile-time injectable administrator Ed25519 verifying key (base64, 32 bytes).
-///
-/// Release builds MUST set `CLAUDE_GUARD_ADMIN_PUBKEY_B64` at compile time or pass
-/// `--verifying-key-b64` / `--verifying-key-file` at service startup.
-/// The default placeholder is a non-basepoint synthetic curve point; if overridden with an
-/// invalid, empty, weak, or basepoint value, startup fails closed (F-10).
-pub const BUILTIN_ADMIN_VERIFYING_KEY_B64: &str =
-    match option_env!("CLAUDE_GUARD_ADMIN_PUBKEY_B64") {
-        Some(v) => v,
-        None => "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=",
-    };
+include!(concat!(env!("OUT_DIR"), "/release_trust_root.rs"));
 
 /// Decode and validate an Ed25519 administrator verifying key strictly fail-closed (F-10).
 ///
 /// Rejects empty strings, malformed base64/curve encodings, small-order weak points,
-/// and the canonical Ed25519 basepoint `B` (whose discrete log is 1).
+/// the canonical Ed25519 basepoint `B` (whose discrete log is 1), and (in
+/// `release-trust-root` builds) `DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64`.
 pub fn parse_verifying_key_b64(raw: &str) -> Result<VerifyingKey, ServiceError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ServiceError::InvalidParams(
-            "Ed25519 verifying key must be non-empty".into(),
-        ));
-    }
-    let vk = decode_verifying_key(trimmed)?;
-    if vk.is_weak() || vk.to_bytes() == ED25519_CANONICAL_BASEPOINT_BYTES {
-        return Err(ServiceError::InvalidParams(
-            "Ed25519 verifying key is a forbidden weak point or canonical basepoint".into(),
-        ));
-    }
+    let (vk, _) = validate_ed25519_verifying_key_b64(raw, cfg!(feature = "release-trust-root"))
+        .map_err(ServiceError::InvalidParams)?;
     Ok(vk)
 }
 

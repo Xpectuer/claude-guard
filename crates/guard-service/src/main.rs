@@ -5,16 +5,17 @@ use std::time::Duration;
 
 use clap::Parser;
 use shared_types::ValidationPolicy;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{error, info};
 
 use guard_service::{
     default_builtin_verifying_key, default_protected_handshake_token_path,
     default_protected_teamkey_path, handshake_token_acl_policy_for_session,
-    parse_verifying_key_b64, rotate_handshake_token_file, run_ipc_server_with_initial_session,
+    parse_verifying_key_b64, rotate_handshake_token_file, run_ipc_server_with_options,
     validate_production_asset_pins, FetcherPolicy, GuardService, IntegrityManifest, IpcConfig,
-    PeerAuthConfig, ProbeConfig, ServiceConfig, SessionEpochState, DEFAULT_LEGACY_SINGBOX_PORT,
-    DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
+    PeerAuthConfig, ProbeConfig, ServiceConfig, ServiceError, SessionEpochState,
+    SessionRefreshSignal, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
+    DEFAULT_WINDOWS_PIPE_NAME,
 };
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
@@ -113,13 +114,14 @@ struct Cli {
     /// Exit-IP probe request timeout in seconds (default 8).
     #[arg(long, default_value_t = 8)]
     probe_timeout_secs: u64,
+
+    /// Run under Windows Service Control Manager (`StartServiceCtrlDispatcherW`).
+    /// Not supported on non-Windows hosts (LaunchDaemon / systemd run in the foreground).
+    #[arg(long, default_value_t = false)]
+    service: bool,
 }
 
 /// Wait for OS termination signals (`SIGTERM` or `SIGINT` on Unix; `Ctrl+C` on Windows).
-///
-/// NOTE (Step 5 boundary): Full Windows Service Control Manager (`ServiceMain` /
-/// `RegisterServiceCtrlHandlerExW`) dispatcher integration is deferred to Step 5 packaging;
-/// `mihomo.exe` is additionally protected by a mandatory `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -161,17 +163,10 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    let cli = Cli::parse();
-
+fn build_service_config(
+    cli: Cli,
+    initial_session: &SessionEpochState,
+) -> Result<ServiceConfig, (i32, String)> {
     // P1-E: Fail closed at startup if mandatory offline Geo / Windows Wintun SHA-256 pins are omitted.
     if let Err(e) = validate_production_asset_pins(
         cli.geosite_sha256.as_deref(),
@@ -179,38 +174,24 @@ async fn main() {
         cfg!(windows),
         cli.allow_dev_unpinned_assets,
     ) {
-        error!("integrity manifest pin requirement failed (fail-closed): {e}");
-        std::process::exit(2);
+        return Err((
+            2,
+            format!("integrity manifest pin requirement failed (fail-closed): {e}"),
+        ));
     }
 
     // F-10: Strictly fail-closed verifying key loading (zero silent fallback).
     let verifying_key = if let Some(ref b64) = cli.verifying_key_b64 {
-        match parse_verifying_key_b64(b64) {
-            Ok(vk) => vk,
-            Err(e) => {
-                error!("invalid --verifying-key-b64: {e}");
-                std::process::exit(2);
-            }
-        }
+        parse_verifying_key_b64(b64)
+            .map_err(|e| (2, format!("invalid --verifying-key-b64: {e}")))?
     } else if let Some(ref path) = cli.verifying_key_file {
-        match fs::read_to_string(path)
+        fs::read_to_string(path)
             .map_err(|e| format!("failed reading key file: {}", e.kind()))
             .and_then(|s| parse_verifying_key_b64(&s).map_err(|e| e.to_string()))
-        {
-            Ok(vk) => vk,
-            Err(e) => {
-                error!("failed loading --verifying-key-file: {e}");
-                std::process::exit(2);
-            }
-        }
+            .map_err(|e| (2, format!("failed loading --verifying-key-file: {e}")))?
     } else {
-        match default_builtin_verifying_key() {
-            Ok(vk) => vk,
-            Err(e) => {
-                error!("invalid built-in Ed25519 verifying key (fail-closed): {e}");
-                std::process::exit(2);
-            }
-        }
+        default_builtin_verifying_key()
+            .map_err(|e| (2, format!("invalid built-in Ed25519 verifying key (fail-closed): {e}")))?
     };
 
     let endpoint = cli.endpoint.unwrap_or_else(|| {
@@ -244,7 +225,6 @@ async fn main() {
     // R-02, N-01, N-03, N-05, R4-01: Capture ONE single startup `SessionEpochState` snapshot and
     // derive the initial handshake token ACL, fresh 256-bit secret (unconditionally replacing any
     // stale token from a prior boot/session), initial epoch, and Windows Named Pipe SDDL from it!
-    let initial_session = SessionEpochState::snapshot_live(0);
     let handshake_token_path = cli.handshake_token_file.unwrap_or_else(|| {
         teamkey_path
             .parent()
@@ -252,15 +232,14 @@ async fn main() {
             .unwrap_or_else(default_protected_handshake_token_path)
     });
     let token_acl_policy =
-        handshake_token_acl_policy_for_session(cli.socket_group.as_deref(), &initial_session);
-    let handshake_token =
-        match rotate_handshake_token_file(&handshake_token_path, &token_acl_policy) {
-            Ok(tok) => tok,
-            Err(e) => {
-                error!("failed initializing IPC handshake secret (fail-closed): {e}");
-                std::process::exit(2);
-            }
-        };
+        handshake_token_acl_policy_for_session(cli.socket_group.as_deref(), initial_session);
+    let handshake_token = rotate_handshake_token_file(&handshake_token_path, &token_acl_policy)
+        .map_err(|e| {
+            (
+                2,
+                format!("failed initializing IPC handshake secret (fail-closed): {e}"),
+            )
+        })?;
 
     let mut peer_auth = if cli.allow_peer_exe.is_empty() {
         PeerAuthConfig::default()
@@ -277,7 +256,7 @@ async fn main() {
         peer_auth.allowed_uids = Some(cli.allow_peer_uid);
     }
 
-    let config = ServiceConfig {
+    Ok(ServiceConfig {
         ipc: IpcConfig {
             endpoint,
             unix_socket_mode,
@@ -317,48 +296,214 @@ async fn main() {
         shell_profile_paths: Vec::new(),
         resolve_console_user_profiles: true,
         enforce_precheck_conflicts: true,
-    };
+    })
+}
 
-    let service = match GuardService::new(config) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            error!("failed to initialize claude-guard-service: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    // R-05: On SIGTERM/SIGINT, immediately latch `service.begin_shutdown()` (rejecting new
-    // mutating RPCs even on already-open connections) and stop accepting new connections, then
-    // drain active IPC tasks cleanly before executing final `tunnel_stop`.
-    let signal_service = Arc::clone(&service);
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        signal_service.begin_shutdown();
-        let _ = shutdown_tx.send(true);
-    });
-
+async fn run_daemon_lifecycle(
+    service: Arc<GuardService>,
+    initial_session: SessionEpochState,
+    shutdown_rx: watch::Receiver<bool>,
+    session_refresh: Option<SessionRefreshSignal>,
+    ready_tx: Option<oneshot::Sender<()>>,
+) -> (Result<(), ServiceError>, Result<(), ServiceError>) {
     info!(
         endpoint = %service.config().ipc.endpoint,
         "starting claude-guard-service IPC server"
     );
-    let server_res =
-        run_ipc_server_with_initial_session(Arc::clone(&service), shutdown_rx, initial_session)
-            .await;
+    let server_res = run_ipc_server_with_options(
+        Arc::clone(&service),
+        shutdown_rx,
+        initial_session,
+        session_refresh,
+        ready_tx,
+    )
+    .await;
 
     info!("stopping managed mihomo tunnel before process exit");
     let stop_res = service.force_shutdown_stop().await;
     if let Err(ref e) = stop_res {
         error!("error stopping managed tunnel during shutdown: {e}");
     }
-
     if let Err(ref e) = server_res {
         error!("IPC server terminated with error: {e}");
     }
 
-    // N-07: Propagate unconfirmed tunnel stop or IPC server failure to a non-zero exit code!
-    if server_res.is_err() || stop_res.is_err() {
-        std::process::exit(1);
+    (server_res, stop_res)
+}
+
+fn run_foreground_mode(cli: Cli) {
+    let initial_session = SessionEpochState::snapshot_live(0);
+    let config = match build_service_config(cli, &initial_session) {
+        Ok(cfg) => cfg,
+        Err((code, msg)) => {
+            error!("{msg}");
+            std::process::exit(code);
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            error!("failed starting Tokio runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let exit_code = rt.block_on(async move {
+        let service = match GuardService::new(config) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                error!("failed to initialize claude-guard-service: {e}");
+                return 1;
+            }
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // R-05: On SIGTERM/SIGINT, immediately latch `service.begin_shutdown()` (rejecting new
+        // mutating RPCs even on already-open connections) and stop accepting new connections, then
+        // drain active IPC tasks cleanly before executing final `tunnel_stop`.
+        let signal_service = Arc::clone(&service);
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            signal_service.begin_shutdown();
+            let _ = shutdown_tx.send(true);
+        });
+
+        let (server_res, stop_res) =
+            run_daemon_lifecycle(service, initial_session, shutdown_rx, None, None).await;
+
+        // N-07: Propagate unconfirmed tunnel stop or IPC server failure to a non-zero exit code!
+        if server_res.is_err() || stop_res.is_err() {
+            1
+        } else {
+            0
+        }
+    });
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
+}
+
+#[cfg(windows)]
+fn run_windows_scm_mode(cli: Cli) {
+    use guard_service::windows_scm::{
+        compute_stopped_exit_codes, run_windows_service, DEFAULT_SCM_WAIT_HINT_MS,
+        ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR, SERVICE_EXIT_CODE_INIT_FAILED,
+    };
+
+    let dispatch_res = run_windows_service(move |bridge, shutdown_rx| {
+        let initial_session = SessionEpochState::snapshot_live(0);
+        let config = match build_service_config(cli, &initial_session) {
+            Ok(cfg) => cfg,
+            Err((_code, msg)) => {
+                error!("{msg}");
+                return (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
+            }
+        };
+
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                error!("failed starting Tokio runtime under Windows SCM: {e}");
+                return (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
+            }
+        };
+
+        rt.block_on(async move {
+            let service = match GuardService::new(config) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    error!("failed to initialize claude-guard-service under SCM: {e}");
+                    return compute_stopped_exit_codes(false, true, true);
+                }
+            };
+
+            bridge.attach_service(Arc::clone(&service));
+            if bridge.is_stop_requested() {
+                service.begin_shutdown();
+            }
+
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let lifecycle_fut = run_daemon_lifecycle(
+                Arc::clone(&service),
+                initial_session,
+                shutdown_rx,
+                Some(bridge.session_refresh_signal()),
+                Some(ready_tx),
+            );
+            tokio::pin!(lifecycle_fut);
+
+            let (server_res, stop_res) = tokio::select! {
+                ready_res = ready_rx => {
+                    if ready_res.is_ok() && !bridge.is_stop_requested() {
+                        if let Err(err) = bridge.report_running() {
+                            error!("failed transitioning Windows SCM state to SERVICE_RUNNING: {err}");
+                            service.begin_shutdown();
+                        }
+                    }
+                    lifecycle_fut.await
+                }
+                early_outcome = &mut lifecycle_fut => {
+                    early_outcome
+                }
+            };
+
+            let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+            compute_stopped_exit_codes(true, server_res.is_ok(), stop_res.is_ok())
+        })
+    });
+
+    match dispatch_res {
+        Ok((win32_code, specific_code)) => {
+            if win32_code != NO_ERROR || specific_code != 0 {
+                error!(
+                    win32_code,
+                    specific_code,
+                    "Windows SCM service terminated with non-zero exit code"
+                );
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            error!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+
+    tracing_subscriber::fmt()
+        .with_ansi(!cli.service)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    if cli.service {
+        #[cfg(windows)]
+        {
+            run_windows_scm_mode(cli);
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            error!(
+                "`--service` is only supported on Windows (Windows Service Control Manager); on macOS/Unix run claude-guard-service in the foreground under LaunchDaemon/systemd"
+            );
+            std::process::exit(2);
+        }
+    }
+
+    run_foreground_mode(cli);
 }

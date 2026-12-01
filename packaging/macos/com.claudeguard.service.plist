@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.claudeguard.service</string>
+
+	<key>UserName</key>
+	<string>root</string>
+	<key>GroupName</key>
+	<string>wheel</string>
+
+	<!-- build-pkg.sh injects the verified arch-specific SHA-256 digests from packaging/assets-manifest.json. -->
+	<!-- Note (IsSafePath / SPEC §2 & §5.4): runtime.yaml resides inside data_dir (/Library/Application Support/ClaudeGuard/data/runtime.yaml). -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Application Support/ClaudeGuard/bin/claude-guard-service</string>
+		<string>--endpoint</string>
+		<string>/var/run/claude-guard.sock</string>
+		<string>--mihomo-bin</string>
+		<string>/Library/Application Support/ClaudeGuard/bin/mihomo</string>
+		<string>--mihomo-sha256</string>
+		<string>__MIHOMO_SHA256__</string>
+		<string>--data-dir</string>
+		<string>/Library/Application Support/ClaudeGuard/data</string>
+		<string>--geoip-sha256</string>
+		<string>5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0</string>
+		<string>--geosite-sha256</string>
+		<string>914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4</string>
+		<string>--runtime-yaml</string>
+		<string>/Library/Application Support/ClaudeGuard/data/runtime.yaml</string>
+		<string>--teamkey-path</string>
+		<string>/Library/Application Support/ClaudeGuard/teamkey.bin</string>
+		<string>--handshake-token-file</string>
+		<string>/Library/Application Support/ClaudeGuard/ipc-handshake.token</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>/Library/Application Support/ClaudeGuard</string>
+
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ExitTimeOut</key>
+	<integer>15</integer>
+
+	<key>StandardOutPath</key>
+	<string>/Library/Logs/ClaudeGuard/service.stdout.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Logs/ClaudeGuard/service.stderr.log</string>
+</dict>
+</plist>

@@ -64,6 +64,71 @@ pub fn find_mihomo_binary() -> Option<PathBuf> {
     None
 }
 
+/// Locate a directory containing offline `geoip.metadb` and `geosite.dat` for test validation.
+///
+/// Checks `CLAUDE_GUARD_TEST_GEO_DIR` first (failing loudly if explicitly configured to an
+/// incomplete directory), then falls back to `mihomo_bin.parent()` if both Geo assets exist there.
+///
+/// NOTE: Privileged callers (`guard-service`) MUST NOT use this helper; they enforce pinned
+/// SHA-256 verification on their own locked `data_dir` via `integrity::verify_integrity_manifest`.
+pub fn find_test_geo_dir(mihomo_bin: Option<&Path>) -> Result<Option<PathBuf>, CompileError> {
+    if let Some(raw) = env::var_os("CLAUDE_GUARD_TEST_GEO_DIR") {
+        let trimmed = raw.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            let dir = PathBuf::from(raw);
+            if !dir.join("geoip.metadb").is_file() || !dir.join("geosite.dat").is_file() {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir,
+                    reason: "CLAUDE_GUARD_TEST_GEO_DIR must contain both geoip.metadb and geosite.dat"
+                        .into(),
+                });
+            }
+            return Ok(Some(dir));
+        }
+    }
+
+    if let Some(parent) = mihomo_bin.and_then(Path::parent) {
+        if parent.join("geoip.metadb").is_file() && parent.join("geosite.dat").is_file() {
+            return Ok(Some(parent.to_path_buf()));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Copy `geoip.metadb` and `geosite.dat` from `geo_dir` into `data_dir` for offline `mihomo -t`
+/// test runs so `mihomo` does not attempt network downloads when validating Geo rules.
+pub fn copy_test_geo_assets_from_dir(
+    geo_dir: &Path,
+    data_dir: &Path,
+) -> Result<(), CompileError> {
+    for asset in ["geoip.metadb", "geosite.dat"] {
+        let src = geo_dir.join(asset);
+        let dst = data_dir.join(asset);
+        fs::copy(&src, &dst).map_err(|source| CompileError::Io { path: dst.clone(), source })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
+                .map_err(|source| CompileError::Io { path: dst, source })?;
+        }
+    }
+    Ok(())
+}
+
+/// Discover and stage offline `geoip.metadb` / `geosite.dat` into `data_dir` for `case7` tests.
+/// Returns `Ok(true)` when offline Geo databases were staged, or `Ok(false)` if none were found.
+pub fn stage_test_geo_assets(
+    data_dir: &Path,
+    mihomo_bin: Option<&Path>,
+) -> Result<bool, CompileError> {
+    if let Some(geo_dir) = find_test_geo_dir(mihomo_bin)? {
+        copy_test_geo_assets_from_dir(&geo_dir, data_dir)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Validate a YAML configuration file using `mihomo -t -d <data_dir> -f <yaml_path>`
 /// with bounded execution timeout and merged, sanitized stdout/stderr diagnostics.
 pub fn validate_yaml_with_mihomo(
@@ -953,6 +1018,27 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "process-group kill + bounded recv must return promptly, elapsed={:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_geo_asset_staging_copies_both_geo_databases() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("geo-src");
+        let dst_dir = dir.path().join("data");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("geoip.metadb"), b"synthetic-geoip").unwrap();
+        fs::write(src_dir.join("geosite.dat"), b"synthetic-geosite").unwrap();
+
+        copy_test_geo_assets_from_dir(&src_dir, &dst_dir).unwrap();
+        assert_eq!(
+            fs::read(dst_dir.join("geoip.metadb")).unwrap(),
+            b"synthetic-geoip"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("geosite.dat")).unwrap(),
+            b"synthetic-geosite"
         );
     }
 }

@@ -244,17 +244,22 @@ impl GuardService {
     }
 
     /// Rotate the IPC handshake token file (with updated interactive user ACL) and active in-memory
-    /// secret whenever the active console session switches (N-03, N-04, R3-03).
+    /// secret from an explicit `SessionEpochState` snapshot so pipe DACL, epoch, and token ACL
+    /// share one consistent view (N-03, N-04, R3-03, R4-01).
     ///
     /// Returns `true` when rotation succeeded (or no token file is configured).
     /// On failure, IMMEDIATELY invalidates the in-memory secret and latches `handshake_suspended`
     /// so stale secrets are NEVER accepted while retries remain pending!
-    pub fn rotate_handshake_token_on_session_change(&self) -> bool {
+    pub fn rotate_handshake_token_for_session(
+        &self,
+        session: &crate::peer_auth::SessionEpochState,
+    ) -> bool {
         let Some(ref path) = self.config.peer_auth.handshake_token_path else {
             return true;
         };
-        let policy = crate::peer_auth::handshake_token_acl_policy(
+        let policy = crate::peer_auth::handshake_token_acl_policy_for_session(
             self.config.ipc.unix_socket_group.as_deref(),
+            session,
         );
         match crate::peer_auth::rotate_handshake_token_file(path, &policy) {
             Ok(fresh) => {
@@ -278,6 +283,12 @@ impl GuardService {
                 false
             }
         }
+    }
+
+    /// Rotate the IPC handshake token file using a live session snapshot (N-03, N-04, R3-03).
+    pub fn rotate_handshake_token_on_session_change(&self) -> bool {
+        let live = crate::peer_auth::SessionEpochState::snapshot_live(0);
+        self.rotate_handshake_token_for_session(&live)
     }
 
     /// Latch shutdown mode so no in-flight connection task can start or mutate the tunnel

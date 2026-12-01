@@ -6976,3 +6976,134 @@ async fn r7_p0_d_implicit_tunnel_start_sigkill_escalation_conservatively_invokes
         .await
         .unwrap();
 }
+
+/// Step 5 SCM integration: `SERVICE_CONTROL_SESSIONCHANGE` (`WTS_SESSION_LOGOFF`) delivered to
+/// `ScmRuntimeBridge` MUST immediately wake the IPC server via `SessionRefreshSignal`, rotate
+/// the handshake token, advance `SessionEpochState`, and revoke open epoch-0 IPC connections in
+/// <400ms (without waiting for the 2s fallback poll), and `SERVICE_CONTROL_SHUTDOWN` MUST
+/// immediately latch `GuardService::begin_shutdown()` and exit the IPC server cleanly.
+#[cfg(unix)]
+#[tokio::test]
+async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
+    use guard_service::windows_scm::{
+        ScmLifecycleState, ScmRuntimeBridge, ScmStatusReport, DEFAULT_SCM_WAIT_HINT_MS, NO_ERROR,
+        SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, WTS_SESSION_LOGOFF,
+    };
+    use guard_service::{serve_unix_listener_with_session_and_refresh, SessionRefreshSignal};
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = TempDir::new().unwrap();
+    let (_, vk) = generate_keypair().unwrap();
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let token_path = dir.path().join("ipc-handshake.token");
+    let initial_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fs::write(&token_path, initial_tok).unwrap();
+    cfg.peer_auth.handshake_token = Some(Zeroizing::new(initial_tok.to_string()));
+    cfg.peer_auth.handshake_token_path = Some(token_path.clone());
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let session_refresh = SessionRefreshSignal::new();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<ScmStatusReport>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let bridge = Arc::new(ScmRuntimeBridge::new(
+        shutdown_tx,
+        session_refresh.clone(),
+        Box::new(move |st| {
+            recorded_clone.lock().unwrap().push(st);
+        }),
+    ));
+    bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+    bridge.attach_service(Arc::clone(&svc));
+    bridge.report_running().unwrap();
+
+    let initial_session = SessionEpochState::snapshot_live(0);
+    let (session_tx, session_rx) = watch::channel(initial_session);
+    let srv = tokio::spawn(serve_unix_listener_with_session_and_refresh(
+        listener,
+        Arc::clone(&svc),
+        shutdown_rx,
+        session_tx,
+        session_rx,
+        session_refresh,
+    ));
+
+    // Open persistent epoch-0 connection and complete v2 mutual handshake + one RPC.
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(r);
+
+    let c_nonce = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hello = format!("{{\"type\":\"hello\",\"v\":2,\"client_nonce\":\"{c_nonce}\"}}\n");
+    w.write_all(hello.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut challenge_line = String::new();
+    reader.read_line(&mut challenge_line).await.unwrap();
+    let challenge: serde_json::Value = serde_json::from_str(challenge_line.trim()).unwrap();
+    let s_nonce = challenge["server_nonce"].as_str().unwrap();
+    let s_proof = challenge["server_proof"].as_str().unwrap();
+    assert!(guard_service::verify_server_handshake_proof(
+        initial_tok,
+        c_nonce,
+        s_nonce,
+        s_proof
+    ));
+    let proof =
+        guard_service::compute_client_handshake_proof(initial_tok, s_nonce, c_nonce).unwrap();
+    let auth = format!("{{\"type\":\"auth\",\"v\":2,\"client_proof\":\"{proof}\"}}\n");
+    w.write_all(auth.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+
+    let req1 = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+    let mut p1 = serde_json::to_vec(&req1).unwrap();
+    p1.push(b'\n');
+    w.write_all(&p1).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).await.unwrap();
+    let r1: shared_types::ipc::RpcResponse = serde_json::from_str(line1.trim()).unwrap();
+    assert!(r1.is_success());
+
+    // Deliver WTS_SESSION_LOGOFF via ScmRuntimeBridge -> MUST revoke epoch-0 connection immediately!
+    let rc = bridge.handle_control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_LOGOFF);
+    assert_eq!(rc, NO_ERROR);
+
+    let mut rev_line = String::new();
+    let rev_n = tokio::time::timeout(Duration::from_millis(400), reader.read_line(&mut rev_line))
+        .await
+        .expect("WTS_SESSION_LOGOFF must immediately revoke open connection without 2s poll")
+        .unwrap();
+    assert!(rev_n > 0);
+    let rev_resp: shared_types::ipc::RpcResponse = serde_json::from_str(rev_line.trim()).unwrap();
+    assert_eq!(
+        rev_resp.error().unwrap().code,
+        error_codes::UNAUTHORIZED_PEER
+    );
+
+    // Handshake token on disk MUST also have rotated immediately.
+    let rotated_tok = fs::read_to_string(&token_path).unwrap();
+    assert_ne!(rotated_tok.trim(), initial_tok);
+
+    // Deliver SERVICE_CONTROL_SHUTDOWN -> latches shutting_down & terminates IPC server promptly.
+    assert_eq!(bridge.handle_control(SERVICE_CONTROL_SHUTDOWN, 0), NO_ERROR);
+    assert!(svc.is_shutting_down());
+    assert_eq!(bridge.current_state(), ScmLifecycleState::StopPending);
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("IPC server must exit promptly on SERVICE_CONTROL_SHUTDOWN")
+        .unwrap();
+    bridge.report_stopped(NO_ERROR, 0);
+    assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
+}
