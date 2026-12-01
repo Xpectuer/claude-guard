@@ -715,7 +715,7 @@ restore_owned_system_proxies() {
             if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port}" = "${w_port}" ]; then
                 is_written=1
             fi
-            if [ "${cur_srv}" = "${p_srv}" ] && [ "${cur_port}" = "${p_port}" ] && [ "${cur_en}" = "${w_en}" ]; then
+            if [ "${p_en}" = "true" ] && [ "${cur_srv}" = "${p_srv}" ] && [ "${cur_port}" = "${p_port}" ] && [ "${cur_en}" = "${w_en}" ]; then
                 is_half_done=1
             fi
             if [ "${cur_en}" = "${p_en}" ] && [ "${cur_srv}" = "${p_srv}" ] && [ "${cur_port}" = "${p_port}" ]; then
@@ -751,7 +751,7 @@ restore_owned_system_proxies() {
             if [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; then
                 is_written=1
             fi
-            if [ "${cur_url}" = "${p_url}" ] && [ "${cur_en}" = "${w_en}" ]; then
+            if [ "${p_en}" = "true" ] && [ "${cur_url}" = "${p_url}" ] && [ "${cur_en}" = "${w_en}" ]; then
                 is_half_done=1
             fi
             if [ "${cur_en}" = "${p_en}" ] && [ "${cur_url}" = "${p_url}" ]; then
