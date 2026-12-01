@@ -202,6 +202,18 @@ type ManagedChild = Child;
 #[cfg(windows)]
 type ManagedChild = windows_proc::WindowsManagedChild;
 
+/// Distinguishes whether a managed `mihomo` child had ALREADY exited before the service issued
+/// any stop signal (unexpected crash) or exited in response to service-initiated termination (P0-D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// No managed child process was running.
+    NotRunning,
+    /// The managed child had ALREADY exited before any termination signal was sent by the service.
+    AlreadyExited(Option<i32>),
+    /// The managed child was alive and exited after service-initiated termination.
+    TerminatedByService,
+}
+
 /// Handle to a running managed `mihomo` child process.
 pub struct RunningMihomo {
     pid: u32,
@@ -266,9 +278,10 @@ impl RunningMihomo {
         &mut self,
         force: bool,
         grace_period: Duration,
-    ) -> Result<(), ServiceError> {
-        if self.try_check_exited()?.is_some() {
-            return Ok(());
+    ) -> Result<StopOutcome, ServiceError> {
+        // P0-D: Check if the child had ALREADY exited abnormally BEFORE sending any stop signal!
+        if let Some(status) = self.try_check_exited()? {
+            return Ok(StopOutcome::AlreadyExited(status.code()));
         }
 
         #[cfg(unix)]
@@ -277,7 +290,7 @@ impl RunningMihomo {
             let rc = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
             if rc == 0 {
                 match tokio::time::timeout(grace_period, self.child.wait()).await {
-                    Ok(Ok(_exit_status)) => return Ok(()),
+                    Ok(Ok(_exit_status)) => return Ok(StopOutcome::TerminatedByService),
                     Ok(Err(wait_err)) => {
                         return Err(ServiceError::MihomoOperation(format!(
                             "failed waiting for graceful mihomo exit after SIGTERM: {}",
@@ -288,6 +301,10 @@ impl RunningMihomo {
                         // Grace period expired; fall through to SIGKILL + confirmed wait.
                     }
                 }
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                if let Some(status) = self.try_check_exited()? {
+                    return Ok(StopOutcome::AlreadyExited(status.code()));
+                }
             }
         }
 
@@ -295,7 +312,8 @@ impl RunningMihomo {
         let _ = (force, grace_period);
 
         // N-07: Non-blocking termination signal followed by strictly bounded exit confirmation.
-        force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await
+        force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await?;
+        Ok(StopOutcome::TerminatedByService)
     }
 }
 
@@ -1881,5 +1899,54 @@ mod tests {
         assert!(!state_path.exists());
         // Reap zombie in parent.
         let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p0_d_running_mihomo_stop_distinguishes_already_exited_from_service_termination() {
+        // 1. Child already exited before stop -> `StopOutcome::AlreadyExited(Some(42))`.
+        let exited_child = Command::new("/bin/sh")
+            .args(["-c", "exit 42"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_exited = exited_child.id().unwrap();
+        let mut exited_handle = RunningMihomo {
+            pid: pid_exited,
+            controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
+            child: exited_child,
+            stderr_buffer: StderrRingBuffer::new(4, 256),
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let outcome = exited_handle
+            .stop(false, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(outcome, StopOutcome::AlreadyExited(Some(42)));
+
+        // 2. Child still alive when stop is called -> `StopOutcome::TerminatedByService`.
+        let live_child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_live = live_child.id().unwrap();
+        let mut live_handle = RunningMihomo {
+            pid: pid_live,
+            controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
+            child: live_child,
+            stderr_buffer: StderrRingBuffer::new(4, 256),
+        };
+        let outcome_live = live_handle
+            .stop(true, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(outcome_live, StopOutcome::TerminatedByService);
     }
 }

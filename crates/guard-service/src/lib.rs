@@ -29,13 +29,15 @@ pub use env_inspect::{
     check_legacy_port_listening, cmdline_matches_legacy_rollout,
     detect_conflict_processes_with_command, evaluate_windows_proxy_registry_values,
     inspect_shell_profile_for_legacy_rollout, parse_ifconfig_managed_tun_interfaces,
-    parse_ifconfig_tun_interfaces, parse_linux_managed_tun_and_dual_stack_routes,
-    parse_linux_managed_tun_and_dual_stack_routes_with_baseline,
+    parse_ifconfig_tun_interfaces, parse_linux_ip_link_names,
+    parse_linux_managed_tun_and_dual_stack_routes,
+    parse_linux_managed_tun_and_dual_stack_routes_with_baseline, parse_macos_ifconfig_list,
     parse_macos_netstat_ipv4_full_tun_routes_for_iface,
     parse_macos_netstat_ipv6_tun_routes_for_iface, parse_macos_netstat_tun_routes,
     parse_managed_claude_app_candidates, parse_networksetup_services, parse_ps_conflicts,
     parse_scutil_proxy_output, parse_stale_windows_wintun_routes,
-    parse_unix_legacy_singbox_candidates, parse_windows_managed_tun_and_dual_stack_routes,
+    parse_unix_legacy_singbox_candidates, parse_windows_all_adapter_ids_json,
+    parse_windows_managed_tun_and_dual_stack_routes,
     parse_windows_managed_tun_and_dual_stack_routes_strict, parse_windows_managed_tun_interfaces,
     parse_windows_netadapter_json, parse_windows_netsh_tun_interfaces,
     parse_windows_tasklist_conflicts, parse_windows_tun_route_evidence,
@@ -67,7 +69,7 @@ pub use ipc::send_windows_pipe_rpc_with_handshake;
 pub use mihomo::{
     atomic_write_protected_file, clear_mihomo_state, mihomo_state_file_path,
     query_process_start_time_raw, reclaim_orphaned_mihomo_state, save_mihomo_state,
-    PersistedMihomoState, StderrRingBuffer, MIHOMO_STATE_SCHEMA_VERSION,
+    PersistedMihomoState, StderrRingBuffer, StopOutcome, MIHOMO_STATE_SCHEMA_VERSION,
 };
 pub use peer_auth::{
     build_windows_pipe_sddl, build_windows_pipe_sddl_for_session, compute_client_handshake_proof,

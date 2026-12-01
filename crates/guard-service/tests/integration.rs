@@ -155,6 +155,8 @@ struct MockEnvOps {
     conflict_detection_unknown: bool,
     tun_interfaces: Vec<String>,
     tun_route_confirmed: bool,
+    tun_route_confirmed_override: AtomicBool,
+    fail_pre_spawn_snapshot: AtomicBool,
     dns_flush_calls: AtomicUsize,
 }
 
@@ -169,6 +171,8 @@ impl MockEnvOps {
             conflict_detection_unknown: false,
             tun_interfaces: vec!["utun9".into()],
             tun_route_confirmed: true,
+            tun_route_confirmed_override: AtomicBool::new(true),
+            fail_pre_spawn_snapshot: AtomicBool::new(false),
             dns_flush_calls: AtomicUsize::new(0),
         }
     }
@@ -248,12 +252,25 @@ impl EnvOperations for MockEnvOps {
         Ok(())
     }
 
+    fn snapshot_pre_spawn_interfaces(
+        &self,
+    ) -> Result<std::collections::BTreeSet<String>, ServiceError> {
+        if self.fail_pre_spawn_snapshot.load(Ordering::SeqCst) {
+            return Err(ServiceError::Internal(
+                "simulated pre-spawn baseline command failure".into(),
+            ));
+        }
+        Ok(std::collections::BTreeSet::new())
+    }
+
     fn verify_tun_and_route_evidence(
         &self,
         _managed_mihomo_pid: Option<u32>,
         _legacy_port: u16,
     ) -> bool {
-        !self.tun_interfaces.is_empty() && self.tun_route_confirmed
+        !self.tun_interfaces.is_empty()
+            && self.tun_route_confirmed
+            && self.tun_route_confirmed_override.load(Ordering::SeqCst)
     }
 }
 
@@ -414,11 +431,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log_path = new_path + ".reloads.log"
                 with open(log_path, "a", encoding="utf-8") as lfh:
                     marker = "unknown"
-                    for tag in ["TriggerDropAfterApply", "TriggerRollbackFailure", "TriggerReloadFailure", "JP-01", "HK-01"]:
+                    for tag in ["TriggerSlowDropPut", "TriggerDropAfterApply", "TriggerRollbackFailure", "TriggerReloadFailure", "JP-01", "HK-01"]:
                         if tag in new_cfg:
                             marker = tag
                             break
                     lfh.write(marker + "\n")
+                if "TriggerSlowDropPut" in new_cfg:
+                    # Simulate a slow in-flight PUT /configs that drops TCP mid-flight (allows concurrent patrol to latch killswitch_active).
+                    time.sleep(0.18)
+                    self.connection.close()
+                    return
                 if "TriggerDropAfterApply" in new_cfg:
                     # Simulate indeterminate commit: config applied internally, then TCP dropped before HTTP reply!
                     self.connection.close()
@@ -3974,7 +3996,14 @@ async fn p0_1_killswitch_triggers_on_ip_mismatch_all_failed_sysproxy_and_mihomo_
             ks_yaml.contains("sniffer:"),
             "kill-switch runtime.yaml must keep sniffer active"
         );
-        assert_eq!(terminator.call_count(), 0);
+        assert!(
+            st1.tun_interface_confirmed,
+            "Kill-Switch replacement kernel must have confirmed TUN/route evidence"
+        );
+        assert!(
+            terminator.call_count() >= 1,
+            "P0-C: Kill-Switch handover must immediately terminate managed Claude apps before stopping old mihomo"
+        );
 
         // Subsequent healthy probe MUST NOT clear kill-switch!
         let d2 = svc.run_probe_patrol_once().await.unwrap();
@@ -5070,7 +5099,15 @@ async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_
     assert!(ks_yaml.contains("proxies: []"));
     assert!(ks_yaml.contains("SRC-IP-CIDR,::/0,REJECT"));
     assert!(ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
-    assert_eq!(terminator.call_count(), 0);
+    assert!(
+        st1.tun_interface_confirmed,
+        "Kill-Switch replacement kernel must have confirmed TUN/route evidence"
+    );
+    let calls_after_part1 = terminator.call_count();
+    assert!(
+        calls_after_part1 >= 1,
+        "P0-C: Kill-Switch handover must immediately terminate managed Claude apps before stopping old mihomo"
+    );
 
     // Part 2: Restart cleanly, inject Kill-Switch spawn failure -> old PID exits & ManagedProcessTerminator fires!
     svc.tunnel_stop(TunnelStopParams { force: true })
@@ -5105,8 +5142,8 @@ async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_
         "old mihomo PID {old_pid_2} must be dead before fallback"
     );
     assert!(
-        terminator.call_count() >= 1,
-        "failed clean Kill-Switch spawn must invoke ManagedProcessTerminator fallback"
+        terminator.call_count() > calls_after_part1,
+        "failed clean Kill-Switch spawn must invoke ManagedProcessTerminator fallback again"
     );
 }
 
@@ -5648,4 +5685,475 @@ async fn p1_b_concurrent_tunnel_stop_and_proxies_select_serialized_by_operation_
     svc.tunnel_stop(TunnelStopParams { force: true })
         .await
         .unwrap();
+}
+
+/// r3 P0-B: Indeterminate `PUT /configs` commit + Kill-Switch arbitration MUST NEVER drop
+/// `ManagedProcessTerminator` under ANY lock interleaving:
+/// 1. Direct `lock_config_desync_and_stop` path (even if a concurrent patrol latched right after
+///    the initial check and later exits on stale `session_generation`): force-stops `old_pid`,
+///    latches `Alert` + `killswitch_active`, and synchronously runs `ManagedProcessTerminator`.
+/// 2. Concurrent slow indeterminate `PUT /configs` + patrol `IpMismatch` latching while waiting on
+///    `operation_lock`: `old_pid` is confirmed dead, `state == Alert`, `killswitch_active == true`,
+///    `ManagedProcessTerminator` runs, and any surviving process is ONLY a brand-new Kill-Switch
+///    replacement PID (`proxies: []`), never `old_pid`.
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_p0_b_indeterminate_put_with_concurrent_killswitch_latch_always_runs_terminator() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+        // Part 1 tunnel.start
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        // Part 2 tunnel.start
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        // Part 2 concurrent patrol triggers IpMismatch -> latches killswitch_active and waits on operation_lock
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.99".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+    ]));
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = Arc::new(
+        GuardService::with_hooks_and_terminator(
+            cfg,
+            probe,
+            Arc::new(MockEnvOps::clean()),
+            Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+        )
+        .unwrap(),
+    );
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    // --- Part 1: Direct `lock_config_desync_and_stop` teardown on indeterminate PUT drop ---
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid_1 = svc.service_status().await.mihomo_pid.unwrap();
+    let drop_yaml = r#"
+proxies:
+  - name: TriggerDropAfterApply
+    type: socks5
+    server: 198.51.100.76
+    port: 1080
+proxy-groups:
+  - name: Daily
+    type: select
+    proxies:
+      - TriggerDropAfterApply
+rules:
+  - MATCH,Daily
+"#;
+    assert!(
+        svc.subscription_apply(SubscriptionApplyParams {
+            personal_yaml: drop_yaml.into(),
+        })
+        .await
+        .is_err(),
+        "indeterminate PUT /configs drop must fail closed"
+    );
+    let st1 = svc.service_status().await;
+    assert_eq!(st1.state, ServiceState::Alert);
+    assert!(st1.killswitch_active);
+    assert!(!st1.process_alive);
+    assert_ne!(
+        unsafe { libc::kill(old_pid_1 as libc::pid_t, 0) },
+        0,
+        "old mihomo PID {old_pid_1} must be dead after lock_config_desync_and_stop"
+    );
+    let calls_after_part1 = terminator.call_count();
+    assert!(
+        calls_after_part1 >= 1,
+        "r3 P0-B: lock_config_desync_and_stop must synchronously invoke ManagedProcessTerminator when tearing down active TUN"
+    );
+
+    // --- Part 2: Concurrent slow indeterminate PUT + patrol IpMismatch race ---
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid_2 = svc.service_status().await.mihomo_pid.unwrap();
+
+    let slow_drop_yaml = r#"
+proxies:
+  - name: TriggerSlowDropPut
+    type: socks5
+    server: 198.51.100.77
+    port: 1080
+proxy-groups:
+  - name: Daily
+    type: select
+    proxies:
+      - TriggerSlowDropPut
+rules:
+  - MATCH,Daily
+"#;
+    let svc_apply = Arc::clone(&svc);
+    let apply_handle = tokio::spawn(async move {
+        svc_apply
+            .subscription_apply(SubscriptionApplyParams {
+                personal_yaml: slow_drop_yaml.into(),
+            })
+            .await
+    });
+
+    // Wait until PUT /configs is in-flight, then trigger concurrent patrol IpMismatch.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let svc_patrol = Arc::clone(&svc);
+    let patrol_handle = tokio::spawn(async move { svc_patrol.run_probe_patrol_once().await });
+
+    let apply_res = apply_handle.await.unwrap();
+    assert!(
+        apply_res.is_err(),
+        "concurrent indeterminate PUT /configs drop must fail closed"
+    );
+    let _patrol_res = patrol_handle.await.unwrap().unwrap();
+
+    let st2 = svc.service_status().await;
+    assert_eq!(st2.state, ServiceState::Alert);
+    assert!(st2.killswitch_active);
+    assert_ne!(
+        unsafe { libc::kill(old_pid_2 as libc::pid_t, 0) },
+        0,
+        "old mihomo PID {old_pid_2} must be dead under concurrent PUT + Kill-Switch arbitration"
+    );
+    assert!(
+        terminator.call_count() > calls_after_part1,
+        "r3 P0-B: concurrent PUT + Kill-Switch arbitration must ALWAYS invoke ManagedProcessTerminator"
+    );
+    if st2.process_alive {
+        // Patrol cleanly handed over to a brand-new Kill-Switch replacement kernel.
+        assert_ne!(
+            st2.mihomo_pid,
+            Some(old_pid_2),
+            "surviving process MUST be a brand-new Kill-Switch PID, never old_pid"
+        );
+        let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+        assert!(ks_yaml.contains("proxies: []"));
+        assert!(ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
+    }
+
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+}
+
+/// r3 P0-C: Kill-Switch clean replacement MUST:
+/// 1. Invoke `ManagedProcessTerminator` before stopping old `mihomo` (handover protection).
+/// 2. Verify OS TUN/route evidence for the replacement kernel; if unconfirmed, immediately
+///    force-stop the replacement kernel and keep `tun_up = false, tun_interface_confirmed = false`.
+/// 3. Attach a background crash watcher to the confirmed Kill-Switch replacement so a later
+///    `SIGKILL` with ZERO incoming RPCs auto-reaps and runs `ManagedProcessTerminator` within <1s!
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_p0_c_killswitch_replacement_tun_failure_stops_new_kernel_and_replacement_crash_auto_reaps_within_1s()
+{
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+        // Part 1 tunnel.start
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        // Part 1 patrol -> IpMismatch (replacement TUN verification fails)
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.55".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        // Part 2 tunnel.start
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        // Part 2 patrol -> IpMismatch (replacement TUN verification succeeds, then SIGKILL)
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.56".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+    ]));
+    let env_ops = Arc::new(MockEnvOps::clean());
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        probe,
+        Arc::clone(&env_ops) as Arc<dyn EnvOperations>,
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    // --- Part 1: Replacement kernel `/version` responds, but TUN/route evidence FAILS ---
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    env_ops
+        .tun_route_confirmed_override
+        .store(false, Ordering::SeqCst);
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+    let st1 = svc.service_status().await;
+    assert_eq!(st1.state, ServiceState::Alert);
+    assert!(st1.killswitch_active);
+    assert!(
+        !st1.process_alive,
+        "r3 P0-C: replacement Kill-Switch kernel without confirmed TUN/route MUST be force-stopped"
+    );
+    assert!(!st1.tun_up);
+    assert!(!st1.tun_interface_confirmed);
+    assert!(
+        terminator.call_count() >= 2,
+        "expected handover terminator + TUN-failure fallback terminator, got {}",
+        terminator.call_count()
+    );
+
+    // --- Part 2: Replacement kernel succeeds, then SIGKILL with zero RPCs -> auto-reap < 1s ---
+    env_ops
+        .tun_route_confirmed_override
+        .store(true, Ordering::SeqCst);
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid = svc.service_status().await.mihomo_pid.unwrap();
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+    let st2 = svc.service_status().await;
+    assert_eq!(st2.state, ServiceState::Alert);
+    assert!(st2.killswitch_active);
+    assert!(st2.process_alive);
+    assert!(st2.tun_up);
+    assert!(st2.tun_interface_confirmed);
+    let ks_pid = st2.mihomo_pid.unwrap();
+    assert_ne!(ks_pid, old_pid);
+
+    let calls_before_crash = terminator.call_count();
+    let rc = unsafe { libc::kill(ks_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(rc, 0, "SIGKILL to Kill-Switch replacement kernel failed");
+
+    // Do NOT send any RPC! Wait up to 900ms for the background crash watcher to detect the crash
+    // and execute ManagedProcessTerminator automatically.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    while tokio::time::Instant::now() < deadline {
+        if terminator.call_count() > calls_before_crash {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        terminator.call_count() > calls_before_crash,
+        "r3 P0-C: background crash watcher must detect Kill-Switch replacement crash without any RPC and invoke ManagedProcessTerminator within <1s"
+    );
+
+    let st3 = svc.service_status().await;
+    assert_eq!(st3.state, ServiceState::Alert);
+    assert!(st3.killswitch_active);
+    assert!(!st3.process_alive);
+    assert!(!st3.tun_up);
+    assert!(!st3.tun_interface_confirmed);
+}
+
+/// r3 P0-D: Calling `tunnel.start` implicitly while a previous `mihomo` is still ALIVE must NOT
+/// misclassify the intentional stop as a crash (`terminator.call_count() == 0`), whereas if the
+/// previous `mihomo` had ALREADY crashed before `tunnel.start` entered, the implicit stop MUST
+/// detect `StopOutcome::AlreadyExited` and synchronously invoke `ManagedProcessTerminator`!
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_p0_d_implicit_restart_live_vs_already_exited_mihomo_distinguishes_crash_fallback() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    // Long patrol interval so background patrol won't consume the crash before implicit tunnel.start!
+    cfg.probe.patrol_interval = Duration::from_secs(3600);
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    // Case 1: Live mihomo -> implicit tunnel.start stops it intentionally (TerminatedByService) -> 0 terminator calls.
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert_eq!(
+        terminator.call_count(),
+        0,
+        "clean implicit restart of a live mihomo must NOT fire crash terminator"
+    );
+
+    // Case 2: Kill mihomo with SIGKILL so it is AlreadyExited BEFORE implicit tunnel.start runs!
+    let doomed_pid = svc.service_status().await.mihomo_pid.unwrap();
+    let rc = unsafe { libc::kill(doomed_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(rc, 0, "SIGKILL to mihomo failed");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Immediately call implicit `tunnel.start` WITHOUT calling `service.status` or patrol first!
+    let restarted = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restarted.state, ServiceState::Ready);
+    assert_eq!(
+        terminator.call_count(),
+        1,
+        "r3 P0-D: implicit tunnel.start observing AlreadyExited mihomo MUST synchronously run ManagedProcessTerminator!"
+    );
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+}
+
+/// r3 P1-A: If pre-spawn host interface baseline collection fails (`Err`), `tunnel.start` MUST
+/// fail closed (`Alert`, `!tun_up`, `!process_alive`) and NEVER silently fall back to an empty set!
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_p1_a_pre_spawn_baseline_failure_blocks_tunnel_start_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let env_ops = Arc::new(MockEnvOps::clean());
+    env_ops
+        .fail_pre_spawn_snapshot
+        .store(true, Ordering::SeqCst);
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::clone(&env_ops) as Arc<dyn EnvOperations>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let res = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !res.ok,
+        "tunnel.start must fail closed when pre-spawn interface baseline snapshot fails"
+    );
+    assert_eq!(res.state, ServiceState::Alert);
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("基线") || w.contains("pre-spawn")),
+        "warnings should mention pre-spawn baseline failure: {:?}",
+        res.warnings
+    );
+
+    let st = svc.service_status().await;
+    assert_eq!(st.state, ServiceState::Alert);
+    assert!(!st.tun_up);
+    assert!(!st.tun_interface_confirmed);
+    assert!(!st.process_alive);
 }
