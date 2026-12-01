@@ -25,7 +25,20 @@ if (!$nsis) {
         Join-Path $_ "bin/makensis.exe"
     } | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
 }
-if (!$nsis) { throw "No local NSIS compiler found in PATH, Program Files or Chocolatey" }
+if (!$nsis) {
+    $localTools = @(
+        "$env:LOCALAPPDATA\tauri\NSIS",
+        "$env:LOCALAPPDATA\electron-builder\Cache\nsis",
+        "$env:ProgramFiles\WinGet\Packages\NSIS*",
+        "$env:ChocolateyInstall\lib\nsis*",
+        "$env:RUNNER_TOOL_CACHE\nsis*",
+        "$env:SystemDrive\msys64\mingw64\bin",
+        "$env:SystemDrive\msys64\ucrt64\bin"
+    )
+    $nsis = Get-ChildItem -Path $localTools -Filter makensis.exe -File -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if (!$nsis) { throw "No local makensis in PATH, Program Files, WinGet, MSYS2 or tool caches; no approved portable archive supplied" }
 
 & $nsis /VERSION
 if ($LASTEXITCODE -ne 0) { throw "makensis version check exit=$LASTEXITCODE" }

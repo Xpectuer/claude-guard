@@ -8,6 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import redirect_stdout
+from io import StringIO
+
+# runas can start with a fresh process environment. Restore only build inputs
+# for the restricted child. The parent writes no credentials into this file.
+if len(sys.argv) == 4 and sys.argv[2] == "--standard-child":
+    env_path = Path(sys.argv[3]).with_name("build-env.json")
+    os.environ.update(json.loads(env_path.read_text(encoding="utf-8")))
 
 TEMP = Path(os.environ["RUNNER_TEMP"])
 STAGE = TEMP / "cg-pinned-assets"
@@ -42,6 +51,12 @@ def tests(label, options, filters=(), env=None, expected=None):
             print("panic location:", match[1])
         elif match := re.search(r"(?:os error |code: )(-?\d+)", line):
             print("system error code:", match[1])
+        elif match := re.search(r"\b(ProfileBoundary|SecurityBoundary|InvalidUtf8|PayloadTooLarge)\b", line):
+            print("product error class:", match[1])
+            for marker in ("diverged from verified target", "GetFinalPathNameByHandleW failed",
+                           "GetFileInformationByHandle failed", "reparse point", "must be absolute"):
+                if marker in line:
+                    print("product diagnostic:", marker)
         elif line.startswith("error: could not compile"):
             print(line.split(" due to ")[0])
     count = len(re.findall(r"^test [\w:]+ \.\.\. ok$", log, re.M))
@@ -104,6 +119,66 @@ def config_test():
         return 0 if code == 0 and success and offline else 1
 
 
+def standard_user_probe(action):
+    """The hosted Windows account can have an administrative token by default."""
+    import ctypes
+
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        print("Kernel probe administrative_token=False", flush=True)
+        return main(action)
+    # Use the built-in Normal User trust level. runas returns after launching
+    # the child, so wait for its own exit record before publishing the outcome.
+    with tempfile.TemporaryDirectory(dir=TEMP) as scratch:
+        result = Path(scratch) / "result.json"
+        env_keys = ("RUNNER_TEMP", "PATH", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
+                    "CARGO_BUILD_TARGET", "CARGO_TERM_COLOR", "CARGO_INCREMENTAL",
+                    "CARGO_PROFILE_TEST_DEBUG", "CARGO_PROFILE_DEV_DEBUG")
+        result.with_name("build-env.json").write_text(
+            json.dumps({k: os.environ[k] for k in env_keys if k in os.environ}), encoding="utf-8"
+        )
+        command = subprocess.list2cmdline(
+            [sys.executable, str(Path(__file__).resolve()), action, "--standard-child", str(result)]
+        )
+        launched = subprocess.run(
+            ["runas.exe", "/trustlevel:0x20000", command],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=45,
+        )
+        print(f"Normal User launch exit={launched.returncode}", flush=True)
+        if launched.returncode:
+            return launched.returncode
+        deadline = time.monotonic() + 240
+        while not result.exists() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if not result.exists():
+            print("Normal User child supplied no completion record")
+            return 1
+        code, log = json.loads(result.read_text(encoding="utf-8"))
+        print(log, end="")
+        return code
+
+
+def standard_child(action, result):
+    import ctypes
+
+    log = StringIO()
+    with redirect_stdout(log):
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            print("Administrative token still active; kernel probe skipped")
+            code = 1
+        else:
+            print("Kernel probe administrative_token=False")
+            try:
+                os.chdir(Path(__file__).resolve().parents[2])
+                code = main(action)
+            except Exception as exc:
+                print("Standard-user probe failed:", type(exc).__name__)
+                code = 1
+    pending = result.with_suffix(".pending")
+    pending.write_text(json.dumps([code, log.getvalue()]), encoding="utf-8")
+    pending.replace(result)
+    return code
+
+
 def main(action):
     if action == "inputs":
         return make_inputs()
@@ -141,6 +216,12 @@ def main(action):
 
 
 if __name__ == "__main__":
-    status = main(sys.argv[1])
+    action = sys.argv[1]
+    if os.name == "nt" and action in ("kernel-log", "case7"):
+        if len(sys.argv) == 4 and sys.argv[2] == "--standard-child":
+            sys.exit(standard_child(action, Path(sys.argv[3])))
+        status = standard_user_probe(action)
+    else:
+        status = main(action)
     print(f"gate={sys.argv[1]} exit={status}", flush=True)
     sys.exit(status)
