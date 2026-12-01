@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tempfile::Builder;
 
 use crate::error::CompileError;
+use crate::fs_trust::verify_protected_dir_chain;
 
 const DEFAULT_MIHOMO_VALIDATE_TIMEOUT_SECS: u64 = 30;
 const MAX_DIAGNOSTIC_LINES: usize = 12;
@@ -276,13 +277,13 @@ fn find_deepest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Verify that a directory (if present) is NOT a symlink/reparse point, is a real directory,
-/// and on Unix is owned by the current user or root with no group/world write bits (`(mode & 0o022) == 0`).
-///
-/// NOTE: Checks the target directory itself rather than walking system root symlinks (such as
-/// macOS `/var` -> `/private/var` or `/tmp` -> `/private/tmp`), keeping `TempDir` under `/var/folders`
-/// compatible while strictly rejecting untrusted world/group-writable or symlinked target directories.
+/// Verify that a directory (and its full existing ancestor chain from root, R-03) is NOT a
+/// symlink/reparse point, is a real directory, and satisfies strict ownership/permission bounds.
 fn verify_directory_trust_boundary(dir: &Path, label: &str) -> Result<(), CompileError> {
+    if dir.is_absolute() {
+        return verify_protected_dir_chain(dir, label);
+    }
+
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -454,6 +455,7 @@ mod windows_acl {
     use std::ptr;
 
     use crate::error::CompileError;
+use crate::fs_trust::verify_protected_dir_chain;
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
@@ -565,24 +567,27 @@ mod windows_acl {
         unsafe {
             GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
         }
-        if needed == 0 {
+        if (needed as usize) < std::mem::size_of::<TokenUser>() {
             return Err(CompileError::SecurityBoundary {
                 path: path.to_path_buf(),
                 reason: "failed to query Windows TokenUser buffer size".into(),
             });
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        // Aligned `Vec<usize>` avoids alignment UB when reading `TokenUser` (R-02).
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut returned: u32 = 0;
         let ok = unsafe {
             GetTokenInformation(
                 token,
                 TOKEN_USER_CLASS,
                 buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
+                (buf.len() * std::mem::size_of::<usize>()) as u32,
+                &mut returned,
             )
         };
-        if ok == 0 {
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenUser>() {
             return Err(CompileError::SecurityBoundary {
                 path: path.to_path_buf(),
                 reason: "failed to read Windows TokenUser SID".into(),

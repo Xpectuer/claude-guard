@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
 use crate::error::ServiceError;
 
 /// Build standard shell profile paths for a resolved user home directory (SPEC §6.2 #3).
@@ -15,23 +14,34 @@ pub fn shell_profile_paths_for_home(home: &Path) -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
-        paths.push(
-            home.join("Documents")
-                .join("PowerShell")
-                .join("Microsoft.PowerShell_profile.ps1"),
-        );
-        paths.push(
-            home.join("Documents")
-                .join("WindowsPowerShell")
-                .join("Microsoft.PowerShell_profile.ps1"),
-        );
+        paths.extend(shell_profile_paths_for_documents_dir(&home.join("Documents")));
     }
     paths
+}
+
+/// Build PowerShell profile paths under a Windows `Documents` directory (supports redirected
+/// Documents folders via `SHGetKnownFolderPath(FOLDERID_Documents)`, R-09).
+#[cfg(windows)]
+pub fn shell_profile_paths_for_documents_dir(docs_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        docs_dir
+            .join("PowerShell")
+            .join("Microsoft.PowerShell_profile.ps1"),
+        docs_dir
+            .join("WindowsPowerShell")
+            .join("Microsoft.PowerShell_profile.ps1"),
+    ]
 }
 
 /// Resolve the shell profile paths for the target interactive user (never `/var/root` or
 /// Windows `systemprofile` when running as a privileged daemon).
 pub fn resolve_default_shell_profile_paths() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(docs) = windows_user::resolve_target_user_documents_dir() {
+            return shell_profile_paths_for_documents_dir(&docs);
+        }
+    }
     match resolve_target_user_home_dir() {
         Some(home) => shell_profile_paths_for_home(&home),
         None => Vec::new(),
@@ -94,6 +104,64 @@ pub fn resolve_interactive_console_uid() -> Option<u32> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn resolve_interactive_console_uid() -> Option<u32> {
     None
+}
+
+/// Resolve the true OS executable path of a Unix PID (`proc_pidpath` on macOS, `/proc/<pid>/exe`
+/// on Linux) rather than trusting mutable argv text (R-10).
+#[cfg(target_os = "macos")]
+pub fn resolve_unix_pid_executable_path(pid: u32) -> Result<PathBuf, ServiceError> {
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+    extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    if pid == 0 {
+        return Err(ServiceError::UnauthorizedPeer(
+            "invalid PID 0 for executable lookup".into(),
+        ));
+    }
+
+    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+    let path_len = unsafe {
+        proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len() as u32,
+        )
+    };
+    if path_len <= 0 || (path_len as usize) >= buf.len() {
+        return Err(ServiceError::UnauthorizedPeer(format!(
+            "proc_pidpath failed for pid {pid}"
+        )));
+    }
+
+    let path_str = std::str::from_utf8(&buf[..(path_len as usize)]).map_err(|_| {
+        ServiceError::UnauthorizedPeer("executable path is not valid UTF-8".into())
+    })?;
+    Ok(PathBuf::from(path_str))
+}
+
+#[cfg(target_os = "linux")]
+pub fn resolve_unix_pid_executable_path(pid: u32) -> Result<PathBuf, ServiceError> {
+    if pid == 0 {
+        return Err(ServiceError::UnauthorizedPeer(
+            "invalid PID 0 for executable lookup".into(),
+        ));
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map_err(|_| ServiceError::UnauthorizedPeer(format!("failed to read /proc/{pid}/exe")))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+pub fn resolve_unix_pid_executable_path(_pid: u32) -> Result<PathBuf, ServiceError> {
+    Err(ServiceError::UnsupportedOnPlatform(
+        "PID executable lookup not supported on this Unix platform".into(),
+    ))
 }
 
 /// Look up a Unix user's home directory from the system passwd database via thread-safe `getpwuid_r`,
@@ -209,12 +277,14 @@ pub fn resolve_target_user_home_dir() -> Option<PathBuf> {
 #[cfg(windows)]
 pub use windows_user::{
     is_local_system_sid, resolve_current_process_user_sid, resolve_interactive_console_user_sid,
-    resolve_process_user_sid, resolve_target_user_home_dir,
+    resolve_process_user_sid_from_handle, resolve_target_user_home_dir,
+    token_user_sid_from_token_handle,
 };
 
 #[cfg(windows)]
 mod windows_user {
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::ptr;
 
@@ -222,8 +292,23 @@ mod windows_user {
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
+
+    // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const FOLDERID_DOCUMENTS: Guid = Guid {
+        data1: 0xFDD3_9AD0,
+        data2: 0x238F,
+        data3: 0x46AF,
+        data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+    };
 
     #[repr(C)]
     struct SidAndAttributes {
@@ -239,7 +324,6 @@ mod windows_user {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn WTSGetActiveConsoleSessionId() -> u32;
@@ -276,6 +360,21 @@ mod windows_user {
         ) -> i32;
     }
 
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
     struct HandleGuard(*mut c_void);
     impl Drop for HandleGuard {
         fn drop(&mut self) {
@@ -298,29 +397,44 @@ mod windows_user {
         }
     }
 
+    struct CoTaskMemGuard(*mut c_void);
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CoTaskMemFree(self.0);
+                }
+            }
+        }
+    }
+
     pub fn is_local_system_sid(sid: &str) -> bool {
         sid.eq_ignore_ascii_case("S-1-5-18")
     }
 
-    fn token_user_sid(token: *mut c_void) -> Option<String> {
+    /// Extract the `TokenUser` SID string from an open Windows access token using a properly
+    /// pointer-aligned buffer (`Vec<usize>`) and explicit returned-length check (R-02).
+    pub fn token_user_sid_from_token_handle(token: *mut c_void) -> Option<String> {
         let mut needed: u32 = 0;
         unsafe {
             GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
         }
-        if needed == 0 {
+        if (needed as usize) < std::mem::size_of::<TokenUser>() {
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut returned: u32 = 0;
         let ok = unsafe {
             GetTokenInformation(
                 token,
                 TOKEN_USER_CLASS,
                 buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
+                (buf.len() * std::mem::size_of::<usize>()) as u32,
+                &mut returned,
             )
         };
-        if ok == 0 {
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenUser>() {
             return None;
         }
         let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
@@ -354,11 +468,31 @@ mod windows_user {
             return None;
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let dir = String::from_utf16_lossy(&buf[..end]);
-        if dir.is_empty() {
+        if end == 0 {
             None
         } else {
-            Some(PathBuf::from(dir))
+            Some(PathBuf::from(OsString::from_wide(&buf[..end])))
+        }
+    }
+
+    fn known_documents_dir_for_token(token: *mut c_void) -> Option<PathBuf> {
+        let mut wide_path: *mut u16 = ptr::null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, token, &mut wide_path) };
+        if hr < 0 || wide_path.is_null() {
+            return None;
+        }
+        let _guard = CoTaskMemGuard(wide_path.cast::<c_void>());
+        let mut len = 0usize;
+        unsafe {
+            while *wide_path.add(len) != 0 {
+                len += 1;
+            }
+            if len == 0 {
+                return None;
+            }
+            Some(PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
+                wide_path, len,
+            ))))
         }
     }
 
@@ -382,12 +516,12 @@ mod windows_user {
             return None;
         }
         let _guard = HandleGuard(token);
-        token_user_sid(token)
+        token_user_sid_from_token_handle(token)
     }
 
     pub fn resolve_interactive_console_user_sid() -> Option<String> {
         let token = open_active_console_user_token()?;
-        let sid = token_user_sid(token.0)?;
+        let sid = token_user_sid_from_token_handle(token.0)?;
         if is_local_system_sid(&sid) {
             None
         } else {
@@ -395,15 +529,12 @@ mod windows_user {
         }
     }
 
-    pub fn resolve_process_user_sid(pid: u32) -> Result<String, ServiceError> {
-        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if proc_handle.is_null() {
-            return Err(ServiceError::UnauthorizedPeer(format!(
-                "OpenProcess failed while querying user SID for peer pid {pid}"
-            )));
-        }
-        let _proc_guard = HandleGuard(proc_handle);
-
+    /// Query the user SID from an ALREADY-OPEN Windows process handle (R-02: eliminates
+    /// close-then-reopen PID TOCTOU between executable path and token SID lookups).
+    pub fn resolve_process_user_sid_from_handle(
+        proc_handle: *mut c_void,
+        pid: u32,
+    ) -> Result<String, ServiceError> {
         let mut token: *mut c_void = ptr::null_mut();
         let ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) };
         if ok == 0 || token.is_null() {
@@ -413,9 +544,25 @@ mod windows_user {
         }
         let _tok_guard = HandleGuard(token);
 
-        token_user_sid(token).ok_or_else(|| {
+        token_user_sid_from_token_handle(token).ok_or_else(|| {
             ServiceError::UnauthorizedPeer(format!("failed extracting user SID for peer pid {pid}"))
         })
+    }
+
+    /// Resolve the interactive user's `Documents` folder via `SHGetKnownFolderPath(FOLDERID_Documents)`
+    /// so redirected OneDrive / custom Documents profiles are scanned accurately (R-09).
+    pub(super) fn resolve_target_user_documents_dir() -> Option<PathBuf> {
+        if let Some(console_token) = open_active_console_user_token() {
+            if let Some(docs) = known_documents_dir_for_token(console_token.0) {
+                return Some(docs);
+            }
+        }
+        // Fail closed when LocalSystem or process SID is unknown (R-02).
+        let current_sid = resolve_current_process_user_sid()?;
+        if is_local_system_sid(&current_sid) {
+            return None;
+        }
+        known_documents_dir_for_token(ptr::null_mut())
     }
 
     pub fn resolve_target_user_home_dir() -> Option<PathBuf> {
@@ -425,12 +572,10 @@ mod windows_user {
             }
         }
 
-        // Non-LocalSystem dev/test fallback: never use systemprofile.
-        let current_sid = resolve_current_process_user_sid();
-        if current_sid
-            .as_deref()
-            .is_some_and(is_local_system_sid)
-        {
+        // R-02: Fail closed when running as LocalSystem OR when current process SID cannot be
+        // determined; NEVER fall back to ambient `USERPROFILE` in privileged/unknown contexts.
+        let current_sid = resolve_current_process_user_sid()?;
+        if is_local_system_sid(&current_sid) {
             return None;
         }
 
@@ -464,7 +609,6 @@ mod tests {
         );
         assert_eq!(resolved, Some(PathBuf::from("/Users/alice")));
 
-        // No logged-in console user -> None (never falls back to /var/root!).
         let none_when_no_console = resolve_unix_target_home_with(
             0,
             None,
@@ -473,7 +617,6 @@ mod tests {
         );
         assert_eq!(none_when_no_console, None);
 
-        // Console uid 0 (loginwindow) -> None.
         let none_when_root_console = resolve_unix_target_home_with(
             0,
             Some(0),
@@ -491,7 +634,6 @@ mod tests {
         assert!(passwd_home.is_absolute());
         assert!(passwd_home.is_dir());
 
-        // Even if env fallback is poisoned to /nonexistent, passwd lookup takes precedence.
         let chosen = resolve_unix_target_home_with(
             euid.max(1),
             None,
@@ -499,5 +641,15 @@ mod tests {
             Some(PathBuf::from("/poisoned/home")),
         );
         assert_eq!(chosen, Some(passwd_home));
+    }
+
+    #[test]
+    fn r10_unix_pid_executable_path_matches_current_exe() {
+        let self_path = resolve_unix_pid_executable_path(std::process::id()).unwrap();
+        let expected = std::env::current_exe().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&self_path).unwrap(),
+            std::fs::canonicalize(&expected).unwrap()
+        );
     }
 }

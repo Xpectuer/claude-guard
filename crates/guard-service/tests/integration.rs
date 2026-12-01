@@ -35,11 +35,12 @@ use guard_service::{
     ExitProbeRunner, FetcherPolicy, GuardService, HttpExitProbeRunner, IntegrityManifest,
     IpcConfig, MihomoControllerClient, PeerAuthConfig, ProbeConfig, ProbeDecision,
     ProbeRoundOutcome, ProbeTracker, ServiceConfig, ServiceError, DEFAULT_MAX_IPC_FRAME_BYTES,
+    DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };
 
 #[cfg(unix)]
 use guard_service::{
-    bind_unix_listener, bind_unix_listener_with_options, send_unix_rpc,
+    bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
     send_unix_rpc_with_handshake, serve_unix_listener,
 };
 
@@ -307,6 +308,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if new_path and os.path.exists(new_path):
                 with open(new_path, "r", encoding="utf-8") as fh:
                     new_cfg = fh.read()
+                log_path = new_path + ".reloads.log"
+                with open(log_path, "a", encoding="utf-8") as lfh:
+                    marker = "unknown"
+                    for tag in ["TriggerDropAfterApply", "TriggerRollbackFailure", "TriggerReloadFailure", "JP-01", "HK-01"]:
+                        if tag in new_cfg:
+                            marker = tag
+                            break
+                    lfh.write(marker + "\n")
+                if "TriggerDropAfterApply" in new_cfg:
+                    # Simulate indeterminate commit: config applied internally, then TCP dropped before HTTP reply!
+                    self.connection.close()
+                    return
                 if "TriggerRollbackFailure" in new_cfg:
                     # Replace runtime.yaml with a symlink so atomic rollback fails with SecurityBoundary!
                     decoy = new_path + ".decoy"
@@ -391,6 +404,8 @@ fn build_test_service_config(
             max_frame_bytes: DEFAULT_MAX_IPC_FRAME_BYTES,
             max_concurrent_connections: 32,
             read_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(10),
+            max_total_inflight_bytes: DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
         },
         peer_auth: PeerAuthConfig {
             allowed_executables,
@@ -1751,13 +1766,46 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
     let sock_mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o666, "default daemon socket mode should be 0666");
 
-    let status_resp = send_unix_rpc(
+    // R-02: Production daemon auto-generates a 0600 session handshake token and enforces
+    // challenge-response HMAC-SHA256 fail-closed (requests without handshake MUST be rejected!).
+    let hs_token_path = cfg
+        .runtime_yaml_path
+        .parent()
+        .unwrap()
+        .join("ipc-handshake.token");
+    assert!(
+        hs_token_path.exists(),
+        "daemon must create protected ipc-handshake.token"
+    );
+    let hs_mode = fs::metadata(&hs_token_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(hs_mode, 0o600, "handshake token file must be 0600");
+    let hs_token = fs::read_to_string(&hs_token_path).unwrap();
+
+    // Missing handshake -> rejected fail-closed with UNAUTHORIZED_PEER!
+    let unauth_resp = send_unix_rpc(
         &sock_path,
         &RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None),
     )
     .await
     .unwrap();
-    assert!(status_resp.is_success());
+    assert_eq!(
+        unauth_resp.error().unwrap().code,
+        error_codes::UNAUTHORIZED_PEER,
+        "production daemon must fail closed when client omits challenge-response handshake"
+    );
+
+    // Valid challenge-response HMAC-SHA256 handshake -> succeeds!
+    let status_resp = send_unix_rpc_with_handshake(
+        &sock_path,
+        Some(hs_token.trim()),
+        &RpcRequest::new(RpcId::Number(2), methods::SERVICE_STATUS, None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        status_resp.is_success(),
+        "valid HMAC handshake should succeed: {status_resp:?}"
+    );
 
     let daemon_pid = child.id().expect("daemon PID must exist");
     let rc = unsafe { libc::kill(daemon_pid as libc::pid_t, libc::SIGTERM) };
@@ -2093,16 +2141,27 @@ async fn f7_hot_reload_snapshot_failure_and_rollback_failure_fault_injection() {
         !runtime_yaml_path.exists(),
         "failed snapshot must abort before touching runtime.yaml"
     );
+    assert_eq!(
+        svc.service_status().await.state,
+        ServiceState::Alert,
+        "R-04: missing snapshot during hot-reload must lock service into Alert"
+    );
 
-    // Restore runtime.yaml for rollback-failure test.
-    fs::write(&runtime_yaml_path, &saved_runtime).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runtime_yaml_path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    // Reset the R-04 config-desync fault lock cleanly via tunnel.stop + tunnel.start before Part 2.
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+    let restarted = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restarted.state, ServiceState::Ready);
+    let _ = saved_runtime;
 
     // 2. TriggerRollbackFailure: mock mihomo turns runtime.yaml into a symlink and returns HTTP 500.
-    //    Rollback write MUST fail visibly and transition service from READY -> ALERT!
+    //    Rollback write MUST fail visibly, stop mihomo (R-04), and transition service from READY -> ALERT!
     let rollback_fail_yaml = r#"
 proxies:
   - name: "TriggerRollbackFailure"
@@ -2134,6 +2193,10 @@ rules:
         status.state,
         ServiceState::Alert,
         "rollback failure must exit READY into ALERT"
+    );
+    assert_eq!(
+        status.mihomo_pid, None,
+        "R-04: unrecoverable rollback failure must stop mihomo rather than leave desynced process running"
     );
     assert!(
         status
@@ -2556,4 +2619,479 @@ sys.exit(2)
             "startup error leaked secret `{secret}`: {err_str}"
         );
     }
+}
+
+/// R-03: Startup `load_persisted_teamkey` rejects permissive file modes (`0644`),
+/// oversized files (> `MAX_TEAMKEY_FILE_BYTES`), and group/world-writable intermediate ancestors.
+#[cfg(unix)]
+#[test]
+fn r03_startup_persisted_teamkey_rejects_bad_mode_oversized_and_writable_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    // 1. Permissive 0644 persisted teamkey MUST be rejected at startup.
+    {
+        let dir = TempDir::new().unwrap();
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        fs::write(&cfg.teamkey_path, sealed.as_bytes()).unwrap();
+        fs::set_permissions(&cfg.teamkey_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .err()
+        .expect("0644 persisted teamkey must be rejected at startup");
+        assert!(
+            matches!(err, ServiceError::SecurityBoundary { .. }),
+            "expected SecurityBoundary, got {err:?}"
+        );
+    }
+
+    // 2. Oversized (> MAX_TEAMKEY_FILE_BYTES) persisted teamkey MUST be rejected fail-closed.
+    {
+        let dir = TempDir::new().unwrap();
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let big = vec![b'A'; MAX_TEAMKEY_FILE_BYTES + 128];
+        fs::write(&cfg.teamkey_path, &big).unwrap();
+        fs::set_permissions(&cfg.teamkey_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .err()
+        .expect("oversized persisted teamkey must be rejected");
+        assert!(
+            matches!(err, ServiceError::SecurityBoundary { .. }),
+            "expected SecurityBoundary for oversized teamkey, got {err:?}"
+        );
+    }
+
+    // 3. Group/world-writable intermediate ancestor above teamkey_path MUST be rejected.
+    {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let bad_mid = dir.path().join("mid_writable");
+        let leaf = bad_mid.join("tight_leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        let tk_file = leaf.join("teamkey.bin");
+        fs::write(&tk_file, sealed.as_bytes()).unwrap();
+        fs::set_permissions(&tk_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&bad_mid, fs::Permissions::from_mode(0o777)).unwrap();
+        cfg.teamkey_path = tk_file;
+
+        let err = GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .err()
+        .expect("writable intermediate ancestor must be rejected");
+        // Restore mode for TempDir cleanup.
+        fs::set_permissions(&bad_mid, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(err, ServiceError::SecurityBoundary { .. }),
+            "expected SecurityBoundary, got {err:?}"
+        );
+    }
+}
+
+/// R-04: Indeterminate hot-reload (TCP drop after apply) restores disk AND re-applies old config
+/// to running `mihomo`; rollback failure locks `config_desync_locked` so healthy probes CANNOT
+/// silently clear `Alert` back to `Ready`.
+#[cfg(unix)]
+#[tokio::test]
+async fn r04_hot_reload_indeterminate_commit_reapplies_old_config_and_desync_lock_survives_healthy_probe()
+{
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let reload_log_path = PathBuf::from(format!("{}.reloads.log", runtime_yaml_path.display()));
+
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(
+            "198.51.100.95".parse().unwrap(),
+        )),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let personal_good = r#"
+proxies:
+  - name: "HK-01"
+    type: ss
+    server: 198.51.100.21
+    port: 8388
+    cipher: aes-256-gcm
+    password: pass
+proxy-groups:
+  - name: "Daily"
+    type: select
+    proxies:
+      - HK-01
+rules:
+  - MATCH,Daily
+"#;
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: Some(personal_good.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    let good_before = fs::read_to_string(&runtime_yaml_path).unwrap();
+
+    // 1. Indeterminate commit: mock mihomo receives `TriggerDropAfterApply` and closes TCP before reply.
+    //    `subscription.apply` MUST write back `good_before` AND issue a second `PUT /configs` with HK-01!
+    let drop_yaml = r#"
+proxies:
+  - name: "TriggerDropAfterApply"
+    type: ss
+    server: 198.51.100.22
+    port: 8388
+    cipher: aes-256-gcm
+    password: pass
+proxy-groups:
+  - name: "Daily"
+    type: select
+    proxies:
+      - TriggerDropAfterApply
+rules:
+  - MATCH,Daily
+"#;
+    let drop_err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: drop_yaml.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(drop_err, ServiceError::MihomoOperation(_)));
+    assert_eq!(fs::read_to_string(&runtime_yaml_path).unwrap(), good_before);
+
+    let reload_log = fs::read_to_string(&reload_log_path).unwrap();
+    let reload_lines: Vec<&str> = reload_log.lines().collect();
+    assert_eq!(
+        reload_lines,
+        vec!["TriggerDropAfterApply", "HK-01"],
+        "service must re-apply previous good config to mihomo after indeterminate reload failure"
+    );
+    assert_eq!(svc.service_status().await.state, ServiceState::Ready);
+
+    // 2. Snapshot-missing fault lock: remove runtime.yaml while tunnel is running ->
+    //    subscription.apply locks `config_desync_locked` and enters Alert.
+    //    Subsequent healthy exit-IP patrol MUST NOT clear Alert back to Ready!
+    fs::remove_file(&runtime_yaml_path).unwrap();
+    let snap_err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: personal_good.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(snap_err, ServiceError::Io { .. }));
+    assert_eq!(svc.service_status().await.state, ServiceState::Alert);
+
+    // Run a healthy exit-IP patrol round while mihomo is still running -> MUST stay Alert!
+    let patrol_dec = svc.run_probe_patrol_once().await.unwrap();
+    assert_eq!(patrol_dec, ProbeDecision::Healthy);
+    assert_eq!(
+        svc.service_status().await.state,
+        ServiceState::Alert,
+        "healthy exit-IP probe MUST NOT clear config_desync_locked Alert back to Ready"
+    );
+
+    // Explicitly stopping resets the fault lock cleanly.
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+    assert_eq!(svc.service_status().await.state, ServiceState::Stopped);
+}
+
+/// R-05: Once shutdown is latched (`begin_shutdown`), mutating RPCs (`tunnel.start`,
+/// `subscription.apply`, `teamkey.import`) are immediately rejected and spawn no orphan mihomo.
+#[cfg(unix)]
+#[tokio::test]
+async fn r05_shutdown_latch_rejects_inflight_tunnel_start_and_prevents_orphan_mihomo() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(
+            "198.51.100.95".parse().unwrap(),
+        )),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    svc.begin_shutdown();
+
+    let start_err = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(start_err.to_string().contains("shutting down"));
+
+    let sub_err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(sub_err.to_string().contains("shutting down"));
+
+    let import_err = svc
+        .teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap_err();
+    assert!(import_err.to_string().contains("shutting down"));
+
+    let status = svc.service_status().await;
+    assert_eq!(status.mihomo_pid, None);
+    assert_eq!(status.state, ServiceState::Stopped);
+}
+
+/// R-06: If managed `mihomo` crashes during `tunnel.start`'s initial probe and is concurrently
+/// reaped by `service.status`, `tunnel.start` MUST discard the stale `Matched` probe result,
+/// preserve `Alert` + crash reason, and NEVER report `Ready`.
+#[cfg(unix)]
+#[tokio::test]
+async fn r06_initial_probe_reaps_crashed_mihomo_and_never_commits_ready() {
+    struct BlockingInitialProbe {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        expected: Ipv4Addr,
+    }
+
+    impl ExitProbeRunner for BlockingInitialProbe {
+        fn run_round<'a>(
+            &'a self,
+            _probe_urls: &'a [String],
+            _expected_exit_ip: Ipv4Addr,
+        ) -> Pin<Box<dyn Future<Output = ProbeRoundOutcome> + Send + 'a>> {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let expected = self.expected;
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                ProbeRoundOutcome::Matched {
+                    observed_ip: expected,
+                    host: "probe-primary.example.test".into(),
+                }
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let probe = Arc::new(BlockingInitialProbe {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        expected: "198.51.100.95".parse().unwrap(),
+    });
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let svc = Arc::new(GuardService::with_hooks(cfg, probe, Arc::new(MockEnvOps::clean())).unwrap());
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let svc_start = Arc::clone(&svc);
+    let start_task = tokio::spawn(async move {
+        svc_start
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+    });
+
+    // Wait until mihomo is spawned and initial probe is in-flight.
+    entered.notified().await;
+    let st_during = svc.service_status().await;
+    assert_eq!(st_during.state, ServiceState::Verifying);
+    let pid = st_during
+        .mihomo_pid
+        .expect("mihomo must be running during VERIFYING");
+
+    // Kill mihomo mid-probe and concurrently reap via `service.status`!
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let st_reaped = svc.service_status().await;
+    assert_eq!(st_reaped.state, ServiceState::Alert);
+    assert_eq!(st_reaped.mihomo_pid, None);
+
+    // Release initial probe returning `Matched` -> tunnel.start MUST NOT overwrite Alert with Ready!
+    release.notify_one();
+    let start_res = start_task.await.unwrap().unwrap();
+    assert!(!start_res.ok, "crashed start must not return ok=true");
+    assert_eq!(start_res.state, ServiceState::Alert);
+
+    let st_after = svc.service_status().await;
+    assert_eq!(st_after.state, ServiceState::Alert);
+    assert_eq!(st_after.mihomo_pid, None);
+    assert!(!st_after.tun_up);
+    assert!(
+        st_after
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("异常退出")),
+        "crash reason must be preserved: {:?}",
+        st_after.last_error
+    );
+}
+
+/// R-08: Guarded Unix socket bind prevents a second daemon instance from clobbering an active
+/// socket, and inode-verified cleanup never removes a different socket inode.
+#[cfg(unix)]
+#[tokio::test]
+async fn r08_guarded_unix_socket_prevents_second_instance_and_verifies_inode_on_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let sock_dir = dir.path().join("guarded_sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = sock_dir.join("claude-guard.sock");
+
+    let bound1 = bind_unix_socket_guarded(&sock_path, 0o600, None, None).unwrap();
+    assert!(sock_path.exists());
+
+    // Second instance targeting the same socket path MUST fail with ConflictDetected.
+    let err2 = bind_unix_socket_guarded(&sock_path, 0o600, None, None)
+        .err()
+        .expect("second daemon instance must not overwrite active socket");
+    assert!(
+        matches!(err2, ServiceError::ConflictDetected(_)),
+        "expected ConflictDetected, got {err2:?}"
+    );
+    assert!(sock_path.exists());
+
+    // Cleanup removes its own socket cleanly.
+    bound1.cleanup_if_owned();
+    assert!(!sock_path.exists());
+}
+
+/// R-11: Global aggregate in-flight frame byte budget rejects oversized requests cleanly and
+/// releases reservation afterward so subsequent requests succeed.
+#[cfg(unix)]
+#[tokio::test]
+async fn r11_ipc_global_inflight_byte_budget_enforced_and_released() {
+    let dir = TempDir::new().unwrap();
+    let (_, vk) = generate_keypair().unwrap();
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.ipc.max_frame_bytes = 2048;
+    cfg.ipc.max_total_inflight_bytes = 2048;
+    cfg.ipc.write_timeout = Duration::from_secs(2);
+
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_unix_listener(listener, svc, rx));
+
+    // Request larger than budget is rejected cleanly with INVALID_REQUEST.
+    let big_req = RpcRequest::with_typed_params(
+        RpcId::Number(1),
+        methods::SUBSCRIPTION_APPLY,
+        &SubscriptionApplyParams {
+            personal_yaml: "a".repeat(4096),
+        },
+    )
+    .unwrap();
+    let err_resp = send_unix_rpc(&sock, &big_req).await.unwrap();
+    assert_eq!(err_resp.error().unwrap().code, error_codes::INVALID_REQUEST);
+
+    // Budget was released; normal request immediately succeeds.
+    let ok_resp = send_unix_rpc(
+        &sock,
+        &RpcRequest::new(RpcId::Number(2), methods::SERVICE_STATUS, None),
+    )
+    .await
+    .unwrap();
+    assert!(ok_resp.is_success());
+
+    let _ = tx.send(true);
+    let _ = srv.await;
+}
+
+/// R-14: `fetcher.expand_personal_subscription` rejects scalar-byte amplification bombs immediately
+/// with `ServiceError::Fetch` rather than falling back to a second parse in `config-compiler`.
+#[tokio::test]
+async fn r14_fetcher_rejects_yaml_scalar_amplification_without_fallback() {
+    let fetcher = ConstrainedFetcher::new(FetcherPolicy::strict());
+    // 1 MiB scalar anchor aliased 10 times -> 11 MiB > 8 MiB decoded scalar budget.
+    let big = "X".repeat(1024 * 1024);
+    let bomb = format!(
+        "a: &a \"{big}\"\nitems:\n{}",
+        "  - *a\n".repeat(10)
+    );
+    let err = fetcher
+        .expand_personal_subscription(&bomb)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ServiceError::Fetch(ref msg) if msg.contains("unsafe personal subscription YAML")),
+        "expected immediate Fetch budget rejection without fallback, got {err:?}"
+    );
 }

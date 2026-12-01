@@ -1,20 +1,26 @@
+use std::collections::HashMap;
+use std::fmt;
+
+use saphyr_parser::{Event, Parser};
 use serde_yaml::Value;
 
-/// Safety limits enforced before and after parsing untrusted YAML inputs
-/// (personal subscriptions and remote provider payloads) to prevent
-/// billion-laughs alias expansion bombs, stack overflows, and OOM DoS.
+/// Safety limits enforced at the YAML streaming-event layer BEFORE materializing `serde_yaml::Value`
+/// (R-14) to prevent billion-laughs alias expansion bombs, single-anchor scalar byte amplification,
+/// stack overflows, and OOM DoS without misclassifying valid Clash YAML constructs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YamlSafetyLimits {
     /// Maximum raw input size in bytes.
     pub max_bytes: usize,
-    /// Maximum combined block + flow nesting depth.
+    /// Maximum YAML container nesting depth (sequences + mappings).
     pub max_nesting_depth: usize,
     /// Maximum number of YAML anchor definitions (`&name`).
     pub max_anchors: usize,
     /// Maximum number of YAML alias references (`*name`).
     pub max_aliases: usize,
-    /// Maximum total YAML nodes (mappings + sequences + scalars) after parsing.
+    /// Maximum total YAML nodes (including expanded alias copies).
     pub max_nodes: usize,
+    /// Maximum cumulative decoded scalar bytes (including expanded alias copies).
+    pub max_decoded_scalar_bytes: usize,
 }
 
 impl Default for YamlSafetyLimits {
@@ -25,317 +31,226 @@ impl Default for YamlSafetyLimits {
             max_anchors: 16,
             max_aliases: 32,
             max_nodes: 250_000,
+            max_decoded_scalar_bytes: 8 * 1024 * 1024,
         }
     }
 }
 
-/// Validate raw untrusted YAML text against alias bombs and excessive nesting,
-/// parse it with `serde_yaml`, and verify post-parse depth and node-count bounds
-/// iteratively (without recursion).
-pub fn parse_safe_yaml(raw: &str, limits: YamlSafetyLimits) -> Result<Value, String> {
+/// Structured error separating hard security budget rejections from ordinary YAML syntax errors
+/// so callers (such as `fetcher.rs`) NEVER fall back to re-parsing a budget-rejected document (R-14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YamlGuardError {
+    /// Input exceeded a resource/amplification/nesting safety bound and MUST be rejected immediately.
+    BudgetExceeded(String),
+    /// Input is syntactically malformed YAML.
+    SyntaxError(String),
+}
+
+impl fmt::Display for YamlGuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            YamlGuardError::BudgetExceeded(msg) => write!(f, "{msg}"),
+            YamlGuardError::SyntaxError(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for YamlGuardError {}
+
+/// Active anchor frame tracked while streaming a container decorated with `&anchor`.
+struct ActiveAnchorFrame {
+    anchor_id: usize,
+    start_depth: usize,
+    nodes: usize,
+    scalar_bytes: usize,
+}
+
+/// Validate untrusted YAML text at the true YAML 1.2 streaming-event level (`saphyr-parser`)
+/// BEFORE `serde_yaml::Value` allocates anything, enforcing nesting depth, total nodes,
+/// total decoded scalar bytes (including alias expansion), anchor/alias caps, and forbidding
+/// nested/chained aliases (R-14).
+pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), YamlGuardError> {
+    if raw.len() > limits.max_bytes {
+        return Err(YamlGuardError::BudgetExceeded(format!(
+            "YAML input exceeds maximum allowed size ({} bytes)",
+            limits.max_bytes
+        )));
+    }
+
+    let mut parser = Parser::new_from_str(raw);
+    let mut depth: usize = 0;
+    let mut anchor_count: usize = 0;
+    let mut alias_count: usize = 0;
+    let mut total_nodes: usize = 0;
+    let mut total_scalar_bytes: usize = 0;
+
+    // Anchor ID -> (node_count, decoded_scalar_bytes) of the anchored subtree.
+    let mut anchor_stats: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut active_anchors: Vec<ActiveAnchorFrame> = Vec::new();
+
+    for item in &mut parser {
+        let (event, _span) = item.map_err(|err| {
+            let loc = err.marker();
+            YamlGuardError::SyntaxError(format!(
+                "YAML parse error at line {}, column {}",
+                loc.line(),
+                loc.col() + 1
+            ))
+        })?;
+
+        match event {
+            Event::SequenceStart(anchor_id, _tag) | Event::MappingStart(anchor_id, _tag) => {
+                depth = depth.saturating_add(1);
+                if depth > limits.max_nesting_depth {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "YAML nesting depth exceeds maximum limit ({})",
+                        limits.max_nesting_depth
+                    )));
+                }
+
+                total_nodes = total_nodes.saturating_add(1);
+                if total_nodes > limits.max_nodes {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "YAML node count exceeds maximum limit ({})",
+                        limits.max_nodes
+                    )));
+                }
+
+                for frame in &mut active_anchors {
+                    frame.nodes = frame.nodes.saturating_add(1);
+                }
+
+                if anchor_id != 0 {
+                    anchor_count = anchor_count.saturating_add(1);
+                    if anchor_count > limits.max_anchors {
+                        return Err(YamlGuardError::BudgetExceeded(format!(
+                            "YAML anchor count exceeds maximum limit ({})",
+                            limits.max_anchors
+                        )));
+                    }
+                    active_anchors.push(ActiveAnchorFrame {
+                        anchor_id,
+                        start_depth: depth,
+                        nodes: 1,
+                        scalar_bytes: 0,
+                    });
+                }
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                if let Some(top) = active_anchors.last() {
+                    if top.start_depth == depth {
+                        let finished = active_anchors.pop().expect("checked last");
+                        anchor_stats
+                            .insert(finished.anchor_id, (finished.nodes, finished.scalar_bytes));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Scalar(val, _style, anchor_id, _tag) => {
+                let scalar_len = val.len();
+                total_nodes = total_nodes.saturating_add(1);
+                total_scalar_bytes = total_scalar_bytes.saturating_add(scalar_len);
+
+                if total_nodes > limits.max_nodes {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "YAML node count exceeds maximum limit ({})",
+                        limits.max_nodes
+                    )));
+                }
+                if total_scalar_bytes > limits.max_decoded_scalar_bytes {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "YAML decoded scalar bytes exceed maximum limit ({} bytes)",
+                        limits.max_decoded_scalar_bytes
+                    )));
+                }
+
+                for frame in &mut active_anchors {
+                    frame.nodes = frame.nodes.saturating_add(1);
+                    frame.scalar_bytes = frame.scalar_bytes.saturating_add(scalar_len);
+                }
+
+                if anchor_id != 0 {
+                    anchor_count = anchor_count.saturating_add(1);
+                    if anchor_count > limits.max_anchors {
+                        return Err(YamlGuardError::BudgetExceeded(format!(
+                            "YAML anchor count exceeds maximum limit ({})",
+                            limits.max_anchors
+                        )));
+                    }
+                    anchor_stats.insert(anchor_id, (1, scalar_len));
+                }
+            }
+            Event::Alias(target_id) => {
+                // Forbid aliases inside any anchored value to make chained billion-laughs
+                // amplification structurally impossible.
+                if !active_anchors.is_empty() {
+                    return Err(YamlGuardError::BudgetExceeded(
+                        "nested or chained YAML aliases inside anchored values are forbidden"
+                            .to_string(),
+                    ));
+                }
+
+                alias_count = alias_count.saturating_add(1);
+                if alias_count > limits.max_aliases {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "YAML alias count exceeds maximum limit ({})",
+                        limits.max_aliases
+                    )));
+                }
+
+                // Account for the FULL expanded nodes and decoded scalar bytes of the referenced
+                // anchor BEFORE `serde_yaml` materializes the alias copy!
+                let (exp_nodes, exp_bytes) = anchor_stats.get(&target_id).copied().ok_or_else(
+                    || {
+                        YamlGuardError::SyntaxError(
+                            "YAML alias references an unknown or forward anchor".to_string(),
+                        )
+                    },
+                )?;
+
+                total_nodes = total_nodes.saturating_add(exp_nodes);
+                total_scalar_bytes = total_scalar_bytes.saturating_add(exp_bytes);
+
+                if total_nodes > limits.max_nodes {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "expanded YAML node count exceeds maximum limit ({})",
+                        limits.max_nodes
+                    )));
+                }
+                if total_scalar_bytes > limits.max_decoded_scalar_bytes {
+                    return Err(YamlGuardError::BudgetExceeded(format!(
+                        "expanded YAML decoded scalar bytes exceed maximum limit ({} bytes)",
+                        limits.max_decoded_scalar_bytes
+                    )));
+                }
+            }
+            Event::StreamStart
+            | Event::StreamEnd
+            | Event::DocumentStart(_)
+            | Event::DocumentEnd
+            | Event::Nothing => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Stream-validate raw untrusted YAML against depth, node, scalar-byte, and alias amplification
+/// budgets BEFORE materializing `serde_yaml::Value` (R-14).
+pub fn parse_safe_yaml(raw: &str, limits: YamlSafetyLimits) -> Result<Value, YamlGuardError> {
     precheck_yaml_safety(raw, limits)?;
 
-    let parsed: Value = serde_yaml::from_str(raw).map_err(|e| {
+    serde_yaml::from_str(raw).map_err(|e| {
         if let Some(loc) = e.location() {
-            format!(
+            YamlGuardError::SyntaxError(format!(
                 "YAML parse error at line {}, column {}",
                 loc.line(),
                 loc.column()
-            )
+            ))
         } else {
-            "YAML parse error".to_string()
+            YamlGuardError::SyntaxError("YAML parse error".to_string())
         }
-    })?;
-
-    verify_parsed_value_bounds(&parsed, limits)?;
-    Ok(parsed)
-}
-
-/// Fast O(n) pre-parse scanner rejecting oversized inputs, excessive flow/block nesting,
-/// excessive anchor/alias counts, and chained/nested aliases (billion-laughs amplification).
-pub fn precheck_yaml_safety(raw: &str, limits: YamlSafetyLimits) -> Result<(), String> {
-    if raw.len() > limits.max_bytes {
-        return Err(format!(
-            "YAML input exceeds maximum allowed size ({} bytes)",
-            limits.max_bytes
-        ));
-    }
-
-    let mut flow_depth: usize = 0;
-    let mut indent_stack: Vec<usize> = Vec::new();
-    let mut anchor_count: usize = 0;
-    let mut alias_count: usize = 0;
-
-    // Active anchor scope: (block_indent, flow_depth_at_anchor).
-    // Any alias appearing within an active anchor's scope is rejected to prevent
-    // exponential chained-alias ("billion laughs") expansion.
-    let mut active_anchor_scope: Option<(usize, usize)> = None;
-
-    // If inside a YAML block scalar (`|` or `>`), store the parent line indentation.
-    let mut block_scalar_parent_indent: Option<usize> = None;
-
-    for raw_line in raw.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        let trimmed = &line[indent..];
-
-        // Skip blank lines and comment-only lines.
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        // Skip lines belonging to a block scalar (`|` / `>`).
-        if let Some(parent_indent) = block_scalar_parent_indent {
-            if indent > parent_indent {
-                continue;
-            }
-            block_scalar_parent_indent = None;
-        }
-
-        // Update block indentation stack when outside flow collections.
-        if flow_depth == 0 {
-            while let Some(&top) = indent_stack.last() {
-                if indent <= top {
-                    indent_stack.pop();
-                } else {
-                    break;
-                }
-            }
-            indent_stack.push(indent);
-
-            if indent_stack.len() > limits.max_nesting_depth {
-                return Err(format!(
-                    "YAML block nesting depth exceeds maximum limit ({})",
-                    limits.max_nesting_depth
-                ));
-            }
-
-            // Close active anchor scope once indentation returns to or left of anchor's block indent.
-            if let Some((anchor_indent, anchor_flow_depth)) = active_anchor_scope {
-                if anchor_flow_depth == 0 && indent <= anchor_indent {
-                    active_anchor_scope = None;
-                }
-            }
-        }
-
-        let bytes = trimmed.as_bytes();
-        let mut i = 0usize;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        let mut last_non_ws_byte: Option<u8> = None;
-
-        while i < bytes.len() {
-            let b = bytes[i];
-
-            if in_single {
-                if b == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            if in_double {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_double = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            // Comment outside quotes: `#` at start of token (beginning of line or after whitespace).
-            if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-                break;
-            }
-
-            if b == b'\'' {
-                in_single = true;
-                last_non_ws_byte = Some(b);
-                i += 1;
-                continue;
-            }
-
-            if b == b'"' {
-                in_double = true;
-                escaped = false;
-                last_non_ws_byte = Some(b);
-                i += 1;
-                continue;
-            }
-
-            if b == b'[' || b == b'{' {
-                flow_depth += 1;
-                let effective_depth = indent_stack.len().saturating_add(flow_depth);
-                if effective_depth > limits.max_nesting_depth {
-                    return Err(format!(
-                        "YAML nesting depth exceeds maximum limit ({})",
-                        limits.max_nesting_depth
-                    ));
-                }
-                last_non_ws_byte = Some(b);
-                i += 1;
-                continue;
-            }
-
-            if b == b']' || b == b'}' {
-                flow_depth = flow_depth.saturating_sub(1);
-                if let Some((_, anchor_flow_depth)) = active_anchor_scope {
-                    if anchor_flow_depth > 0 && flow_depth < anchor_flow_depth {
-                        active_anchor_scope = None;
-                    }
-                }
-                last_non_ws_byte = Some(b);
-                i += 1;
-                continue;
-            }
-
-            // Detect YAML anchors (`&name`) and aliases (`*name`) at valid YAML token boundaries.
-            if (b == b'&' || b == b'*')
-                && is_yaml_node_start(bytes, i, flow_depth)
-                && i + 1 < bytes.len()
-                && is_yaml_anchor_char(bytes[i + 1])
-            {
-                if b == b'&' {
-                    anchor_count += 1;
-                    if anchor_count > limits.max_anchors {
-                        return Err(format!(
-                            "YAML anchor count exceeds maximum limit ({})",
-                            limits.max_anchors
-                        ));
-                    }
-                    active_anchor_scope = Some((indent, flow_depth));
-                } else {
-                    if active_anchor_scope.is_some() {
-                        return Err(
-                            "nested or chained YAML aliases inside anchored values are forbidden"
-                                .to_string(),
-                        );
-                    }
-                    alias_count += 1;
-                    if alias_count > limits.max_aliases {
-                        return Err(format!(
-                            "YAML alias count exceeds maximum limit ({})",
-                            limits.max_aliases
-                        ));
-                    }
-                }
-                // Consume anchor/alias name token.
-                i += 1;
-                while i < bytes.len() && is_yaml_anchor_char(bytes[i]) {
-                    i += 1;
-                }
-                last_non_ws_byte = Some(b'a');
-                continue;
-            }
-
-            if !b.is_ascii_whitespace() {
-                last_non_ws_byte = Some(b);
-            }
-            i += 1;
-        }
-
-        // Detect block scalar indicator (`|` or `>`, optionally with chomping/indent modifiers)
-        // at the end of a non-flow mapping/sequence entry line.
-        if flow_depth == 0 && ends_with_block_scalar_header(trimmed, last_non_ws_byte) {
-            block_scalar_parent_indent = Some(indent);
-        }
-    }
-
-    Ok(())
-}
-
-fn is_yaml_node_start(bytes: &[u8], idx: usize, flow_depth: usize) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    let prev = bytes[idx - 1];
-    if prev.is_ascii_whitespace() {
-        return true;
-    }
-    if flow_depth > 0 && matches!(prev, b'[' | b'{' | b',' | b':') {
-        return true;
-    }
-    false
-}
-
-fn is_yaml_anchor_char(b: u8) -> bool {
-    !b.is_ascii_whitespace() && !matches!(b, b',' | b'[' | b']' | b'{' | b'}')
-}
-
-fn ends_with_block_scalar_header(trimmed: &str, last_non_ws: Option<u8>) -> bool {
-    let Some(last) = last_non_ws else {
-        return false;
-    };
-    if !matches!(last, b'|' | b'>' | b'+' | b'-' | b'1'..=b'9') {
-        return false;
-    }
-    // Strip trailing comment if preceded by whitespace.
-    let without_comment = trimmed
-        .split(" #")
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end();
-    let Some(last_token) = without_comment.split_whitespace().last() else {
-        return false;
-    };
-    let mut chars = last_token.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first != '|' && first != '>' {
-        return false;
-    }
-    chars.all(|c| matches!(c, '+' | '-' | '1'..='9'))
-}
-
-fn verify_parsed_value_bounds(root: &Value, limits: YamlSafetyLimits) -> Result<(), String> {
-    let mut stack: Vec<(&Value, usize)> = vec![(root, 1)];
-    let mut nodes: usize = 0;
-
-    while let Some((val, depth)) = stack.pop() {
-        if depth > limits.max_nesting_depth {
-            return Err(format!(
-                "parsed YAML nesting depth exceeds maximum limit ({})",
-                limits.max_nesting_depth
-            ));
-        }
-        nodes += 1;
-        if nodes > limits.max_nodes {
-            return Err(format!(
-                "parsed YAML node count exceeds maximum limit ({})",
-                limits.max_nodes
-            ));
-        }
-
-        match val {
-            Value::Sequence(seq) => {
-                for item in seq {
-                    stack.push((item, depth + 1));
-                }
-            }
-            Value::Mapping(map) => {
-                for (k, v) in map {
-                    stack.push((k, depth + 1));
-                    stack.push((v, depth + 1));
-                }
-            }
-            Value::Tagged(tagged) => {
-                stack.push((&tagged.value, depth + 1));
-            }
-            _ => {}
-        }
-    }
-
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -354,8 +269,8 @@ proxies: *e
 "#;
         let err = parse_safe_yaml(bomb, YamlSafetyLimits::default()).unwrap_err();
         assert!(
-            err.contains("nested or chained YAML aliases"),
-            "unexpected error: {err}"
+            matches!(err, YamlGuardError::BudgetExceeded(ref m) if m.contains("nested or chained YAML aliases")),
+            "unexpected error: {err:?}"
         );
     }
 
@@ -372,8 +287,27 @@ proxies: *b
 "#;
         let err = parse_safe_yaml(bomb, YamlSafetyLimits::default()).unwrap_err();
         assert!(
-            err.contains("nested or chained YAML aliases"),
-            "unexpected error: {err}"
+            matches!(err, YamlGuardError::BudgetExceeded(ref m) if m.contains("nested or chained YAML aliases")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_single_large_anchor_scalar_byte_amplification() {
+        // One 256 KiB scalar anchor referenced only 5 times (well under max_aliases=32)
+        // expands to 1.5 MiB > custom 512 KiB decoded-scalar-bytes budget -> MUST be rejected!
+        let big_scalar = "A".repeat(256 * 1024);
+        let yaml = format!(
+            "big: &big \"{big_scalar}\"\nitems:\n  - *big\n  - *big\n  - *big\n  - *big\n  - *big\n"
+        );
+        let limits = YamlSafetyLimits {
+            max_decoded_scalar_bytes: 512 * 1024,
+            ..YamlSafetyLimits::default()
+        };
+        let err = parse_safe_yaml(&yaml, limits).unwrap_err();
+        assert!(
+            matches!(err, YamlGuardError::BudgetExceeded(ref m) if m.contains("scalar bytes")),
+            "expected scalar-byte amplification rejection, got {err:?}"
         );
     }
 
@@ -384,14 +318,20 @@ proxies: *b
             yaml.push_str("  - *base\n");
         }
         let err = parse_safe_yaml(&yaml, YamlSafetyLimits::default()).unwrap_err();
-        assert!(err.contains("alias count"), "unexpected error: {err}");
+        assert!(
+            matches!(err, YamlGuardError::BudgetExceeded(ref m) if m.contains("alias count")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
     fn rejects_deep_flow_and_block_nesting() {
         let deep_flow = format!("{}{}", "[".repeat(120), "]".repeat(120));
         let err1 = parse_safe_yaml(&deep_flow, YamlSafetyLimits::default()).unwrap_err();
-        assert!(err1.contains("nesting depth"), "unexpected error: {err1}");
+        assert!(
+            matches!(err1, YamlGuardError::BudgetExceeded(ref m) if m.contains("nesting depth")),
+            "unexpected error: {err1:?}"
+        );
 
         let mut deep_block = String::new();
         for i in 0..80 {
@@ -399,32 +339,48 @@ proxies: *b
         }
         deep_block.push_str(&format!("{}leaf: 1\n", "  ".repeat(80)));
         let err2 = parse_safe_yaml(&deep_block, YamlSafetyLimits::default()).unwrap_err();
-        assert!(err2.contains("nesting depth"), "unexpected error: {err2}");
+        assert!(
+            matches!(err2, YamlGuardError::BudgetExceeded(ref m) if m.contains("nesting depth")),
+            "unexpected error: {err2:?}"
+        );
     }
 
     #[test]
-    fn allows_legitimate_clash_subscription_with_urls_wildcards_and_simple_anchor() {
+    fn allows_complex_legitimate_clash_yaml_with_multiline_quotes_brackets_and_sibling_flow() {
         let legit = r#"
-_tmpl: &tmpl
-  udp: true
+_tmpl: &tmpl { udp: true }
+sibling_flow: [ *tmpl, { name: "ok" } ]
 proxies:
-  - name: "HK *Fast* & Stable"
+  - name: "HK [Fast] {Pro}
+      multiline double-quoted &not_anchor *not_alias"
     type: ss
     server: 198.51.100.10
     port: 8388
     cipher: aes-256-gcm
-    password: "pass&word*123"
+    password: 'single-quoted
+      with &amp and *star and [[[[[brackets]]]]]'
     <<: *tmpl
 proxy-providers:
   sub:
     type: http
     url: https://sub.example.test/download?a=1&b=2&c=*
 rules:
+  - DOMAIN-KEYWORD,foo[bar]{baz},DIRECT
   - DOMAIN-WILDCARD,*.example.com,DIRECT
   - PROCESS-NAME-WILDCARD,curl*,DIRECT
   - MATCH,DIRECT
 "#;
         let parsed = parse_safe_yaml(legit, YamlSafetyLimits::default()).unwrap();
         assert!(parsed.is_mapping());
+    }
+
+    #[test]
+    fn distinguishes_syntax_error_from_budget_exceeded() {
+        let bad_syntax = "proxies:\n  - [unclosed\n";
+        let err = parse_safe_yaml(bad_syntax, YamlSafetyLimits::default()).unwrap_err();
+        assert!(
+            matches!(err, YamlGuardError::SyntaxError(_)),
+            "expected SyntaxError, got {err:?}"
+        );
     }
 }

@@ -1,12 +1,16 @@
 use std::fs;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use config_compiler::{compile_runtime_config, validate_and_atomic_write, CompileOptions};
+use config_compiler::{
+    compile_runtime_config, validate_and_atomic_write, verify_protected_dir_chain, CompileOptions,
+};
 use shared_types::ipc::{
     DiagnosticCheck, DiagnosticsBundleResult, EnvInspectResult, OkResult, ProxiesListResult,
     ProxiesSelectParams, RpcRequest, RpcResponse, ServiceState, ServiceStatusResult,
@@ -33,6 +37,8 @@ use crate::probe::{
 };
 
 const MAX_TEAMKEY_IMPORT_B64_BYTES: usize = 64 * 1024;
+/// Maximum persisted `.teamkey` file size read at startup (R-03: prevents unbounded `fs::read`).
+pub const MAX_TEAMKEY_FILE_BYTES: usize = 64 * 1024;
 /// Maximum decoded `personal_yaml` byte size (8 MiB).
 /// Note (F-19): `IpcConfig::default().max_frame_bytes` is 16 MiB + 64 KiB so JSON string
 /// escaping + JSON-RPC envelope overhead never blocks a valid <= 8 MiB YAML payload.
@@ -41,8 +47,12 @@ pub const MAX_PERSONAL_YAML_BYTES: usize = 8 * 1024 * 1024;
 struct RuntimeState {
     state: ServiceState,
     tun_up: bool,
-    /// Monotonic session generation incremented on every tunnel start, stop, or crash reap (F-6).
+    /// Monotonic session generation incremented on every tunnel start, stop, or crash reap (F-6, R-06).
     session_generation: u64,
+    /// Fault lock engaged when hot-reload snapshot/rollback/re-apply cannot confirm disk+runtime
+    /// consistency (R-04). While true, healthy exit probes MUST NOT clear `Alert` back to `Ready`;
+    /// cleared only by `tunnel.stop` or a clean `tunnel.start`.
+    config_desync_locked: bool,
     active_teamkey: Option<TeamKey>,
     /// Personal subscription stored in `Zeroizing<String>` to minimize lingering proxy secrets (F-20).
     personal_yaml: Option<Zeroizing<String>>,
@@ -57,6 +67,9 @@ struct RuntimeState {
 /// Core privileged Claude Guard daemon service implementing all SPEC Section 3.2 IPC methods.
 pub struct GuardService {
     config: ServiceConfig,
+    /// Shutdown latch set immediately on `SIGTERM`/`SIGINT` to block all new mutating RPCs
+    /// before draining active connections and running final `tunnel.stop` (R-05).
+    shutting_down: AtomicBool,
     /// Global serial lock protecting mutating lifecycle operations (`teamkey.import`,
     /// `tunnel.start`, `tunnel.stop`, `subscription.apply`) from concurrent compilation/reload races.
     operation_lock: Mutex<()>,
@@ -89,11 +102,13 @@ impl GuardService {
 
         Ok(Self {
             config,
+            shutting_down: AtomicBool::new(false),
             operation_lock: Mutex::new(()),
             runtime: Arc::new(Mutex::new(RuntimeState {
                 state: ServiceState::Stopped,
                 tun_up: false,
                 session_generation: 0,
+                config_desync_locked: false,
                 active_teamkey,
                 personal_yaml: None,
                 running: None,
@@ -110,6 +125,25 @@ impl GuardService {
 
     pub fn config(&self) -> &ServiceConfig {
         &self.config
+    }
+
+    /// Latch shutdown mode so no in-flight connection task can start or mutate the tunnel
+    /// while the daemon is stopping (R-05).
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    fn reject_if_shutting_down(&self) -> Result<(), ServiceError> {
+        if self.is_shutting_down() {
+            return Err(ServiceError::Internal(
+                "guard-service is shutting down; mutating RPC rejected".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Dispatch a validated JSON-RPC 2.0 request to the corresponding service handler.
@@ -186,7 +220,9 @@ impl GuardService {
         &self,
         params: TeamKeyImportParams,
     ) -> Result<TeamKeyImportResult, ServiceError> {
+        self.reject_if_shutting_down()?;
         let _op_guard = self.operation_lock.lock().await;
+        self.reject_if_shutting_down()?;
 
         {
             let mut rt = self.runtime.lock().await;
@@ -202,7 +238,7 @@ impl GuardService {
                 )
             {
                 return Err(ServiceError::ConflictDetected(
-                    "专线正在运行中，禁止热替换 .teamkey；请先调用 tunnel.stop 停止专线后再导入新凭证"
+                    "专线处于活跃或告警状态，禁止热替换 .teamkey；请先调用 tunnel.stop 停止专线后再导入新凭证"
                         .into(),
                 ));
             }
@@ -246,7 +282,9 @@ impl GuardService {
         &self,
         params: TunnelStartParams,
     ) -> Result<TunnelStartResult, ServiceError> {
+        self.reject_if_shutting_down()?;
         let _op_guard = self.operation_lock.lock().await;
+        self.reject_if_shutting_down()?;
 
         if let Some(ref yaml) = params.personal_yaml_opt {
             if yaml.len() > MAX_PERSONAL_YAML_BYTES {
@@ -266,6 +304,7 @@ impl GuardService {
             // Stop any previously running instance cleanly and advance session generation
             // so any in-flight patrol from the previous session is invalidated (F-6).
             stop_running_locked(&mut rt, false, self.config.mihomo_stop_grace_period).await?;
+            rt.config_desync_locked = false;
 
             if let Some(ref yaml) = params.personal_yaml_opt {
                 if yaml.trim().is_empty() {
@@ -306,6 +345,8 @@ impl GuardService {
                 return Err(ServiceError::ConflictDetected(msg));
             }
         }
+
+        self.reject_if_shutting_down()?;
 
         {
             let mut rt = self.runtime.lock().await;
@@ -348,6 +389,8 @@ impl GuardService {
                 None
             };
 
+        self.reject_if_shutting_down()?;
+
         // 4. Generate ephemeral loopback controller port + high-entropy Zeroizing secret.
         let controller_port = allocate_random_loopback_port()?;
         let controller_secret = generate_controller_secret()?;
@@ -389,7 +432,10 @@ impl GuardService {
             return Err(svc_err);
         }
 
-        // 6. Spawn mihomo child and wait for loopback controller readiness.
+        // Final shutdown check right before spawning external process (R-05).
+        self.reject_if_shutting_down()?;
+
+        // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
         let running = match spawn_mihomo(
             &self.config.mihomo_bin,
             &self.config.data_dir,
@@ -410,10 +456,11 @@ impl GuardService {
             }
         };
 
-        // F-6: Allocate a fresh monotonic session generation for this new mihomo instance.
+        // F-6 / R-06: Allocate a fresh monotonic session generation for this new mihomo instance.
         let session_gen = {
             let mut rt = self.runtime.lock().await;
             rt.session_generation = rt.session_generation.wrapping_add(1);
+            rt.config_desync_locked = false;
             rt.running = Some(running);
             rt.tun_up = true;
             rt.state = ServiceState::Verifying;
@@ -422,7 +469,9 @@ impl GuardService {
         };
 
         // 7. Initial exit-IP probe verification (SPEC Section 6.1: VERIFYING -> READY or ALERT).
-        let final_state = if self.config.probe.enabled {
+        // R-06: Before committing initial probe result, ALWAYS reap any exited child and verify
+        // `rt.session_generation == session_gen && rt.running.is_some()` under lock!
+        let (final_state, still_active) = if self.config.probe.enabled {
             let expected_ip: Ipv4Addr = teamkey
                 .constraints
                 .expected_exit_ip
@@ -434,37 +483,57 @@ impl GuardService {
                 .await;
 
             let mut rt = self.runtime.lock().await;
-            match rt.probe_tracker.record_outcome(&outcome) {
-                ProbeDecision::Healthy => {
-                    rt.state = ServiceState::Ready;
-                    rt.last_error = None;
-                    ServiceState::Ready
-                }
-                ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
-                    // Initial startup verification fails closed: never report READY without verified exit IP.
-                    rt.state = ServiceState::Alert;
-                    rt.last_error = Some(msg);
-                    ServiceState::Alert
+            reap_crashed_mihomo_locked(&mut rt);
+            if rt.session_generation != session_gen
+                || rt.running.is_none()
+                || self.is_shutting_down()
+            {
+                // Managed mihomo exited (or was stopped/reaped concurrently) during initial probe.
+                // Discard stale probe outcome and preserve crash/stop state (R-06).
+                (rt.state, false)
+            } else {
+                match rt.probe_tracker.record_outcome(&outcome) {
+                    ProbeDecision::Healthy => {
+                        rt.state = ServiceState::Ready;
+                        rt.last_error = None;
+                        (ServiceState::Ready, true)
+                    }
+                    ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
+                        // Initial startup verification fails closed: never report READY without verified exit IP.
+                        rt.state = ServiceState::Alert;
+                        rt.last_error = Some(msg);
+                        (ServiceState::Alert, true)
+                    }
                 }
             }
         } else {
             let mut rt = self.runtime.lock().await;
-            rt.state = ServiceState::Ready;
-            rt.last_error = None;
-            ServiceState::Ready
+            reap_crashed_mihomo_locked(&mut rt);
+            if rt.session_generation != session_gen
+                || rt.running.is_none()
+                || self.is_shutting_down()
+            {
+                (rt.state, false)
+            } else {
+                rt.state = ServiceState::Ready;
+                rt.last_error = None;
+                (ServiceState::Ready, true)
+            }
         };
 
-        // 8. Spawn background crash-watcher & periodic exit-IP patrol task bound to `session_gen` (F-6).
-        self.spawn_patrol_task(session_gen).await;
+        // 8. Spawn background crash-watcher & periodic exit-IP patrol task only if still active.
+        if still_active {
+            self.spawn_patrol_task(session_gen).await;
+        }
 
         Ok(TunnelStartResult {
-            ok: final_state == ServiceState::Ready,
+            ok: still_active && final_state == ServiceState::Ready,
             state: final_state,
             warnings,
         })
     }
 
-    /// `tunnel.stop` (SPEC Section 3.2): gracefully terminate mihomo, release TUN, clear secrets.
+    /// `tunnel.stop` (SPEC Section 3.2): terminate mihomo with confirmed exit, release TUN, clear locks/secrets.
     pub async fn tunnel_stop(
         &self,
         params: TunnelStopParams,
@@ -474,6 +543,7 @@ impl GuardService {
         stop_running_locked(&mut rt, params.force, self.config.mihomo_stop_grace_period).await?;
         rt.state = ServiceState::Stopped;
         rt.tun_up = false;
+        rt.config_desync_locked = false;
         rt.last_error = None;
         rt.probe_tracker.reset();
 
@@ -484,12 +554,14 @@ impl GuardService {
     }
 
     /// `subscription.apply` (SPEC Section 3.2): pre-fetch remote providers -> compile -> `-t` validate ->
-    /// hot-reload running mihomo (with strict snapshot requirement and fail-closed rollback handling, F-7).
+    /// hot-reload running mihomo with full indeterminate-commit recovery & desync fault-lock (F-7, R-04).
     pub async fn subscription_apply(
         &self,
         params: SubscriptionApplyParams,
     ) -> Result<SubscriptionApplyResult, ServiceError> {
+        self.reject_if_shutting_down()?;
         let _op_guard = self.operation_lock.lock().await;
+        self.reject_if_shutting_down()?;
 
         if params.personal_yaml.len() > MAX_PERSONAL_YAML_BYTES {
             return Err(ServiceError::InvalidParams(
@@ -502,6 +574,12 @@ impl GuardService {
         let (teamkey, controller_info) = {
             let mut rt = self.runtime.lock().await;
             reap_crashed_mihomo_locked(&mut rt);
+            if rt.config_desync_locked {
+                return Err(ServiceError::ConflictDetected(
+                    "服务处于配置一致性故障锁定状态（Alert），请先调用 tunnel.stop 重置后再重新启动"
+                        .into(),
+                ));
+            }
             let tk = rt
                 .active_teamkey
                 .clone()
@@ -552,33 +630,82 @@ impl GuardService {
         )?;
 
         if let Some(controller) = controller_opt {
-            // F-7: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
-            let previous_backup = read_protected_snapshot(&self.config.runtime_yaml_path)?;
+            // F-7 + R-04: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
+            // If runtime.yaml is missing/unreadable while mihomo is running, enter config-desync fault lock!
+            let previous_backup = match read_protected_snapshot(&self.config.runtime_yaml_path) {
+                Ok(snap) => snap,
+                Err(snap_err) => {
+                    let mut rt = self.runtime.lock().await;
+                    rt.config_desync_locked = true;
+                    rt.state = ServiceState::Alert;
+                    rt.last_error = Some(
+                        "热重载前无法读取上一版本 runtime.yaml 快照，磁盘与运行中内核一致性已不可确认，已锁定告警状态".into(),
+                    );
+                    return Err(snap_err);
+                }
+            };
 
-            // `validate_and_atomic_write` preserves the previous runtime.yaml untouched if `-t` fails.
-            validate_and_atomic_write(
+            // `validate_and_atomic_write` validates with `mihomo -t` before replacing `runtime.yaml`.
+            if let Err(write_err) = validate_and_atomic_write(
                 &self.config.mihomo_bin,
                 &self.config.data_dir,
                 &self.config.runtime_yaml_path,
                 &report.runtime_yaml,
-            )?;
+            ) {
+                // R-04: If post-persist verification failed after replacing target, restore backup!
+                let current_on_disk = fs::read(&self.config.runtime_yaml_path).ok();
+                if current_on_disk.as_deref() != Some(previous_backup.as_slice())
+                    && atomic_write_protected_file(
+                        &self.config.runtime_yaml_path,
+                        previous_backup.as_slice(),
+                    )
+                    .is_err()
+                {
+                    self.lock_config_desync_and_stop(
+                        "runtime.yaml 写入后权限校验失败且无法恢复上一版本快照，已停止受管内核并锁定告警",
+                    )
+                    .await;
+                }
+                return Err(ServiceError::ConfigCompile(write_err));
+            }
 
-            // Trigger hot-reload via local loopback controller API.
+            // Trigger hot-reload via PID-verified local loopback controller API.
             if let Err(reload_err) = controller.reload_config(&self.config.runtime_yaml_path).await
             {
-                // F-7: Explicitly check rollback write result; NEVER silently discard rollback errors!
+                // R-04: Indeterminate commit recovery!
+                // Even if the HTTP reply failed/timed out, `mihomo` may have already applied the
+                // new config. We MUST:
+                // 1) Atomically write the previous snapshot back to disk, AND
+                // 2) Re-invoke `controller.reload_config` so running `mihomo` is confirmed back on
+                //    the exact previous config!
+                // If EITHER step fails, stop managed `mihomo` and lock `config_desync_locked` so
+                // subsequent healthy probes CANNOT silently clear `Alert` back to `Ready`!
                 if let Err(rollback_err) = atomic_write_protected_file(
                     &self.config.runtime_yaml_path,
                     previous_backup.as_slice(),
                 ) {
-                    let alert_msg = "mihomo 热重载失败且回滚上一版本 runtime.yaml 失败，磁盘配置与运行中内核已不一致，已退出 READY 并进入告警".to_string();
-                    let mut rt = self.runtime.lock().await;
-                    rt.state = ServiceState::Alert;
-                    rt.last_error = Some(alert_msg);
+                    self.lock_config_desync_and_stop(
+                        "mihomo 热重载失败且回滚上一版本 runtime.yaml 写盘失败，已停止受管内核并锁定告警（巡检不可自动解除）",
+                    )
+                    .await;
                     return Err(ServiceError::MihomoOperation(format!(
                         "{reload_err}; rollback of previous runtime.yaml failed: {rollback_err}"
                     )));
                 }
+
+                if let Err(reapply_err) = controller
+                    .reload_config(&self.config.runtime_yaml_path)
+                    .await
+                {
+                    self.lock_config_desync_and_stop(
+                        "mihomo 热重载失败且无法向运行中内核重新加载旧版 runtime.yaml（磁盘与运行态一致性无法确认），已停止受管内核并锁定告警",
+                    )
+                    .await;
+                    return Err(ServiceError::MihomoOperation(format!(
+                        "{reload_err}; rollback recovery reload failed: {reapply_err}"
+                    )));
+                }
+
                 return Err(reload_err);
             }
         } else {
@@ -608,6 +735,15 @@ impl GuardService {
         })
     }
 
+    async fn lock_config_desync_and_stop(&self, reason: &str) {
+        let mut rt = self.runtime.lock().await;
+        let _ = stop_running_locked(&mut rt, false, self.config.mihomo_stop_grace_period).await;
+        rt.config_desync_locked = true;
+        rt.state = ServiceState::Alert;
+        rt.tun_up = false;
+        rt.last_error = Some(reason.to_string());
+    }
+
     /// `proxies.list` (SPEC Section 3.2): query local mihomo controller with server-side hard filtering.
     pub async fn proxies_list(&self) -> Result<ProxiesListResult, ServiceError> {
         let controller = self.active_controller().await?;
@@ -619,6 +755,7 @@ impl GuardService {
         &self,
         params: ProxiesSelectParams,
     ) -> Result<OkResult, ServiceError> {
+        self.reject_if_shutting_down()?;
         let controller = self.active_controller().await?;
         controller.select_proxy(&params.group, &params.proxy).await?;
         Ok(OkResult { ok: true })
@@ -641,12 +778,14 @@ impl GuardService {
 
     /// `env.disable_system_proxy` (SPEC Section 3.2).
     pub async fn env_disable_system_proxy(&self) -> Result<OkResult, ServiceError> {
+        self.reject_if_shutting_down()?;
         self.env_ops.disable_system_proxy()?;
         Ok(OkResult { ok: true })
     }
 
     /// `env.stop_legacy_singbox` (SPEC Section 3.2).
     pub async fn env_stop_legacy_singbox(&self) -> Result<StopLegacySingboxResult, ServiceError> {
+        self.reject_if_shutting_down()?;
         let stopped_pids = self
             .env_ops
             .stop_legacy_singbox(self.config.legacy_singbox_port)?;
@@ -879,19 +1018,7 @@ impl GuardService {
         }
 
         let decision = rt.probe_tracker.record_outcome(&outcome);
-        match &decision {
-            ProbeDecision::Healthy => {
-                rt.state = ServiceState::Ready;
-                rt.last_error = None;
-            }
-            ProbeDecision::DegradedWarning(msg) => {
-                rt.last_error = Some(msg.clone());
-            }
-            ProbeDecision::Alert(msg) => {
-                rt.state = ServiceState::Alert;
-                rt.last_error = Some(msg.clone());
-            }
-        }
+        apply_probe_decision_locked(&mut rt, &decision);
         Ok(decision)
     }
 
@@ -977,26 +1104,38 @@ impl GuardService {
                         };
 
                         let mut rt = runtime.lock().await;
+                        reap_crashed_mihomo_locked(&mut rt);
                         if rt.session_generation != expected_gen || rt.running.is_none() {
                             break;
                         }
-                        match rt.probe_tracker.record_outcome(&outcome) {
-                            ProbeDecision::Healthy => {
-                                rt.state = ServiceState::Ready;
-                                rt.last_error = None;
-                            }
-                            ProbeDecision::DegradedWarning(msg) => {
-                                rt.last_error = Some(msg);
-                            }
-                            ProbeDecision::Alert(msg) => {
-                                rt.state = ServiceState::Alert;
-                                rt.last_error = Some(msg);
-                            }
-                        }
+                        let decision = rt.probe_tracker.record_outcome(&outcome);
+                        apply_probe_decision_locked(&mut rt, &decision);
                     }
                 }
             }
         });
+    }
+}
+
+/// Apply a patrol probe decision while respecting `config_desync_locked` (R-04):
+/// a healthy exit IP MUST NEVER clear a latched configuration-desync Alert back to `Ready`!
+fn apply_probe_decision_locked(rt: &mut RuntimeState, decision: &ProbeDecision) {
+    if rt.config_desync_locked {
+        rt.state = ServiceState::Alert;
+        return;
+    }
+    match decision {
+        ProbeDecision::Healthy => {
+            rt.state = ServiceState::Ready;
+            rt.last_error = None;
+        }
+        ProbeDecision::DegradedWarning(msg) => {
+            rt.last_error = Some(msg.clone());
+        }
+        ProbeDecision::Alert(msg) => {
+            rt.state = ServiceState::Alert;
+            rt.last_error = Some(msg.clone());
+        }
     }
 }
 
@@ -1027,6 +1166,10 @@ pub fn build_system_proxy_diagnostic_check(
 }
 
 fn read_protected_snapshot(path: &Path) -> Result<Zeroizing<Vec<u8>>, ServiceError> {
+    if let Some(parent) = path.parent() {
+        verify_protected_dir_chain(parent, "runtime.yaml parent directory")
+            .map_err(ServiceError::ConfigCompile)?;
+    }
     let meta = fs::symlink_metadata(path).map_err(|source| ServiceError::Io {
         path: path.to_path_buf(),
         source,
@@ -1049,11 +1192,43 @@ fn to_json_val<T: serde::Serialize>(val: T) -> Result<serde_json::Value, Service
         .map_err(|_| ServiceError::Internal("failed to serialize RPC response".into()))
 }
 
+/// Safely load a persisted `.teamkey` at daemon startup (R-03):
+/// - Verifies full parent ancestor chain (Unix & Windows) before opening;
+/// - Uses `O_NOFOLLOW` on Unix and `fstat`s the open handle to enforce regular file, owner
+///   (`euid` or `root`), and strict `0600`/`0400` permissions (zero group/other bits);
+/// - Enforces hard `MAX_TEAMKEY_FILE_BYTES` read cap (never unbounded `fs::read`).
 fn load_persisted_teamkey_if_present(
     config: &ServiceConfig,
 ) -> Result<Option<TeamKey>, ServiceError> {
-    let meta = match fs::symlink_metadata(&config.teamkey_path) {
-        Ok(m) => m,
+    let parent = config
+        .teamkey_path
+        .parent()
+        .ok_or_else(|| ServiceError::SecurityBoundary {
+            path: config.teamkey_path.clone(),
+            reason: "persisted teamkey path has no parent directory".into(),
+        })?;
+
+    // Check existence cleanly without following symlinks; if parent doesn't exist yet, no teamkey yet.
+    match fs::symlink_metadata(&config.teamkey_path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return Err(ServiceError::SecurityBoundary {
+                    path: config.teamkey_path.clone(),
+                    reason: "persisted teamkey path must be a regular file (not a symlink)".into(),
+                });
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(ServiceError::SecurityBoundary {
+                        path: config.teamkey_path.clone(),
+                        reason: "persisted teamkey path must not be a Windows reparse point".into(),
+                    });
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(ServiceError::Io {
@@ -1061,34 +1236,94 @@ fn load_persisted_teamkey_if_present(
                 source,
             })
         }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(ServiceError::SecurityBoundary {
-            path: config.teamkey_path.clone(),
-            reason: "persisted teamkey path must be a regular file (not a symlink)".into(),
-        });
     }
+
+    // R-03: Verify the ENTIRE parent ancestor chain before opening persisted credentials.
+    verify_protected_dir_chain(parent, "persisted teamkey parent directory")
+        .map_err(ServiceError::from_dir_trust_error)?;
+
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o022) != 0 {
+    let mut file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&config.teamkey_path)
+            .map_err(|source| ServiceError::Io {
+                path: config.teamkey_path.clone(),
+                source,
+            })?;
+        let fd_meta = f.metadata().map_err(|source| ServiceError::Io {
+            path: config.teamkey_path.clone(),
+            source,
+        })?;
+        if !fd_meta.is_file() {
+            return Err(ServiceError::SecurityBoundary {
+                path: config.teamkey_path.clone(),
+                reason: "opened persisted teamkey descriptor is not a regular file".into(),
+            });
+        }
+        let mode = fd_meta.permissions().mode() & 0o7777;
+        if (mode & 0o077) != 0 {
             return Err(ServiceError::SecurityBoundary {
                 path: config.teamkey_path.clone(),
                 reason: format!(
-                    "persisted teamkey file must not be group- or world-writable (mode {mode:04o})"
+                    "persisted teamkey file must not grant group or other permissions (got mode {mode:04o}, expected 0600)"
                 ),
             });
         }
-    }
-    let bytes = Zeroizing::new(fs::read(&config.teamkey_path).map_err(|source| {
-        ServiceError::Io {
+        let euid = unsafe { libc::geteuid() };
+        let owner = fd_meta.uid();
+        if owner != euid && owner != 0 {
+            return Err(ServiceError::SecurityBoundary {
+                path: config.teamkey_path.clone(),
+                reason: format!(
+                    "persisted teamkey file owned by untrusted uid {owner} (expected {euid} or root)"
+                ),
+            });
+        }
+        f
+    };
+
+    #[cfg(not(unix))]
+    let mut file = {
+        let f = fs::File::open(&config.teamkey_path).map_err(|source| ServiceError::Io {
             path: config.teamkey_path.clone(),
             source,
+        })?;
+        let fd_meta = f.metadata().map_err(|source| ServiceError::Io {
+            path: config.teamkey_path.clone(),
+            source,
+        })?;
+        if !fd_meta.is_file() {
+            return Err(ServiceError::SecurityBoundary {
+                path: config.teamkey_path.clone(),
+                reason: "opened persisted teamkey descriptor is not a regular file".into(),
+            });
         }
-    })?);
+        f
+    };
+
+    // R-03: Bounded read preventing startup OOM on corrupted/oversized persisted file.
+    let mut raw = Zeroizing::new(Vec::new());
+    file.by_ref()
+        .take((MAX_TEAMKEY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|source| ServiceError::Io {
+            path: config.teamkey_path.clone(),
+            source,
+        })?;
+    if raw.len() > MAX_TEAMKEY_FILE_BYTES {
+        return Err(ServiceError::SecurityBoundary {
+            path: config.teamkey_path.clone(),
+            reason: format!(
+                "persisted teamkey file exceeds maximum allowed size ({MAX_TEAMKEY_FILE_BYTES} bytes)"
+            ),
+        });
+    }
+
     let tk = open_teamkey_from_bytes_with_policy(
-        bytes.as_slice(),
+        raw.as_slice(),
         &config.verifying_key,
         config.validation_policy,
     )?;
@@ -1137,7 +1372,11 @@ async fn stop_running_locked(
         let _ = cancel.send(true);
     }
     if let Some(mut running) = rt.running.take() {
-        running.stop(force, grace_period).await?;
+        if let Err(stop_err) = running.stop(force, grace_period).await {
+            // Keep tracking handle if process exit was NOT confirmed so callers know it is still alive!
+            rt.running = Some(running);
+            return Err(stop_err);
+        }
     }
     rt.tun_up = false;
     Ok(())

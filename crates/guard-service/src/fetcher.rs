@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use config_compiler::{parse_safe_yaml, precheck_yaml_safety, YamlSafetyLimits};
+use config_compiler::{parse_safe_yaml, YamlGuardError, YamlSafetyLimits};
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::StatusCode;
 use serde_yaml::{Mapping, Value};
 use shared_types::{is_documentation_ipv4, is_public_ipv4};
 use tokio::net::lookup_host;
+use tokio::time::Instant;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
@@ -141,6 +142,18 @@ impl ConstrainedFetcher {
         let deadline = Instant::now() + timeout;
 
         for hop in 0..=self.policy.max_redirects {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return Err(ServiceError::Fetch(format!(
+                    "request timed out after {}s",
+                    timeout.as_secs().max(1)
+                )));
+            }
+
+            // R-13: Cover DNS `lookup_host` under the SAME absolute `deadline`, then recompute
+            // remaining budget before dialing HTTP so DNS + HTTP never exceed total budget.
+            let (host_str, validated_addrs, is_domain) =
+                self.resolve_and_validate_target(&current_url, deadline).await?;
+
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(ServiceError::Fetch(format!(
@@ -148,9 +161,6 @@ impl ConstrainedFetcher {
                     timeout.as_secs().max(1)
                 )));
             }
-
-            let (host_str, validated_addrs, is_domain) =
-                self.resolve_and_validate_target(&current_url).await?;
 
             let mut builder = reqwest::Client::builder()
                 .no_proxy()
@@ -181,10 +191,14 @@ impl ConstrainedFetcher {
                 .build()
                 .map_err(|_| ServiceError::Fetch("failed to initialize HTTP client".into()))?;
 
-            let mut response = client
-                .get(current_url.as_str())
-                .send()
+            let mut response = tokio::time::timeout_at(deadline, client.get(current_url.as_str()).send())
                 .await
+                .map_err(|_| {
+                    ServiceError::Fetch(format!(
+                        "request timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ))
+                })?
                 .map_err(|err| {
                     if err.is_timeout() {
                         ServiceError::Fetch(format!(
@@ -234,9 +248,14 @@ impl ConstrainedFetcher {
             }
 
             let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
+            while let Some(chunk) = tokio::time::timeout_at(deadline, response.chunk())
                 .await
+                .map_err(|_| {
+                    ServiceError::Fetch(format!(
+                        "request timed out after {}s",
+                        timeout.as_secs().max(1)
+                    ))
+                })?
                 .map_err(|_| ServiceError::Fetch("failed reading remote response stream".into()))?
             {
                 if body.len().saturating_add(chunk.len()) > max_bytes {
@@ -271,15 +290,18 @@ impl ConstrainedFetcher {
         &self,
         raw_yaml: &str,
     ) -> Result<ExpandedSubscription, ServiceError> {
-        // Pre-parse safety guard against YAML alias bombs and excessive nesting BEFORE serde_yaml.
-        precheck_yaml_safety(raw_yaml, YamlSafetyLimits::default()).map_err(|reason| {
-            ServiceError::Fetch(format!("unsafe personal subscription YAML rejected: {reason}"))
-        })?;
-
+        // R-14: Streaming event-level safety guard BEFORE materializing `serde_yaml::Value`.
+        // Strictly distinguish `BudgetExceeded` (immediate rejection, NEVER delegated to a second
+        // parse in config-compiler) from ordinary `SyntaxError`.
         let mut root: Value = match parse_safe_yaml(raw_yaml, YamlSafetyLimits::default()) {
             Ok(v) => v,
-            Err(_) => {
-                // Delegate syntax-malformed YAML reporting to config-compiler directly.
+            Err(YamlGuardError::BudgetExceeded(reason)) => {
+                return Err(ServiceError::Fetch(format!(
+                    "unsafe personal subscription YAML rejected: {reason}"
+                )));
+            }
+            Err(YamlGuardError::SyntaxError(_)) => {
+                // Delegate ordinary syntax-malformed YAML reporting to config-compiler.
                 return Ok(ExpandedSubscription {
                     yaml: Zeroizing::new(raw_yaml.to_string()),
                     expanded_proxy_providers: 0,
@@ -653,6 +675,7 @@ impl ConstrainedFetcher {
     async fn resolve_and_validate_target(
         &self,
         url: &Url,
+        deadline: Instant,
     ) -> Result<(String, Vec<SocketAddr>, bool), ServiceError> {
         let port = url
             .port_or_known_default()
@@ -688,12 +711,17 @@ impl ConstrainedFetcher {
                     ));
                 }
 
-                let resolved: Vec<SocketAddr> = lookup_host((normalized.as_str(), port))
-                    .await
-                    .map_err(|_| {
-                        ServiceError::Fetch("DNS resolution failed for remote URL host".into())
-                    })?
-                    .collect();
+                // R-13: Enforce the shared absolute deadline on DNS resolution itself.
+                let resolved: Vec<SocketAddr> =
+                    tokio::time::timeout_at(deadline, lookup_host((normalized.as_str(), port)))
+                        .await
+                        .map_err(|_| {
+                            ServiceError::Fetch("DNS resolution timed out within fetch budget".into())
+                        })?
+                        .map_err(|_| {
+                            ServiceError::Fetch("DNS resolution failed for remote URL host".into())
+                        })?
+                        .collect();
 
                 if resolved.is_empty() {
                     return Err(ServiceError::Fetch(
@@ -1460,7 +1488,7 @@ rules:
         // Verify exact DNS pinning contract: returned override key == url.host_str().
         let local_url = parse_and_validate_url("http://LOCALHOST:8080/sub.yaml").unwrap();
         let (pin_host, addrs, is_domain) = test_fetcher
-            .resolve_and_validate_target(&local_url)
+            .resolve_and_validate_target(&local_url, Instant::now() + Duration::from_secs(5))
             .await
             .unwrap();
         assert!(is_domain);
@@ -1617,5 +1645,45 @@ proxy-providers:
         assert!(err.to_string().contains("unsafe YAML"), "got {err}");
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn r13_unified_deadline_bounds_stalled_streaming_body_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                // Send headers + partial body immediately, then stall before finishing Content-Length.
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\nproxies:\n")
+                    .await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let mut policy = FetcherPolicy::allow_loopback_for_tests();
+        policy.request_timeout = Duration::from_millis(150);
+        policy.total_timeout = Duration::from_secs(5);
+        let fetcher = ConstrainedFetcher::new(policy);
+
+        let started = tokio::time::Instant::now();
+        let err = fetcher
+            .fetch_bytes(&format!("http://{addr}/drip.yaml"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "stalled chunk stream must fail with unified deadline timeout, got {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "unified deadline should abort promptly, elapsed={:?}",
+            started.elapsed()
+        );
+
+        srv.abort();
     }
 }

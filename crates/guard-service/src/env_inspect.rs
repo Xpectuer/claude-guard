@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use serde::Deserialize;
 use shared_types::ipc::{ConflictProcess, EnvInspectResult, LegacyRolloutFinding};
 
 use crate::error::ServiceError;
-#[cfg(unix)]
 use crate::platform_user;
 
 const MAX_SHELL_PROFILE_BYTES: usize = 512 * 1024;
@@ -499,20 +499,68 @@ fn is_localized_connected_state(state_lower: &str) -> bool {
         || state_lower == "подключено"
 }
 
+#[derive(Debug, Deserialize)]
+struct WindowsNetAdapterRecord {
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "InterfaceDescription", default)]
+    interface_description: String,
+    #[serde(rename = "Status", default)]
+    status: String,
+}
+
+/// Locale-independent parser for Windows PowerShell `Get-NetAdapter` JSON output (R-12).
+///
+/// Accepts either a single JSON object or a JSON array, filters to `Status == "Up"` (invariant
+/// CIM enum value regardless of Windows UI language), and preserves exact interface names
+/// containing arbitrary whitespace or Unicode characters.
+pub fn parse_windows_netadapter_json(json_str: &str) -> Vec<String> {
+    let trimmed = json_str.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let records: Vec<WindowsNetAdapterRecord> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).unwrap_or_default()
+    } else if trimmed.starts_with('{') {
+        serde_json::from_str::<WindowsNetAdapterRecord>(trimmed)
+            .map(|r| vec![r])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    records
+        .into_iter()
+        .filter(|r| {
+            // `Status` is optional when already pre-filtered by `Where-Object { $_.Status -eq 'Up' }`.
+            let status_ok = r.status.trim().is_empty() || r.status.eq_ignore_ascii_case("up");
+            let combined = format!(
+                "{} {}",
+                r.name.to_ascii_lowercase(),
+                r.interface_description.to_ascii_lowercase()
+            );
+            let is_tun = combined.contains("wintun")
+                || combined.contains("tun")
+                || combined.contains("utun");
+            status_ok && is_tun && !r.name.trim().is_empty()
+        })
+        .map(|r| r.name)
+        .collect()
+}
+
 /// Inspect a user shell profile (e.g. `~/.zshrc`, PowerShell `$PROFILE`) for legacy `team-rollout`
 /// proxy wrappers (`127.0.0.1:17890` / `HTTP_PROXY` wrapper around `claude`).
 ///
-/// Never echoes raw file contents into findings to prevent leaking unrelated shell secrets.
+/// Security (R-09):
+/// - On Unix, opens directly with `O_NOFOLLOW | O_NONBLOCK` and validates `fstat` (`is_file()` and
+///   owner) on that SAME file descriptor before reading up to `MAX_SHELL_PROFILE_BYTES`, closing
+///   stat-then-open symlink TOCTOU and blocking-FIFO DoS.
+/// - Never echoes raw file contents into findings to prevent leaking unrelated shell secrets.
 pub fn inspect_shell_profile_for_legacy_rollout(
     path: &Path,
     legacy_port: u16,
 ) -> Option<LegacyRolloutFinding> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = open_shell_profile_safely(path)?;
     let mut buf = Vec::new();
     let mut limited = file.by_ref().take(MAX_SHELL_PROFILE_BYTES as u64);
     limited.read_to_end(&mut buf).ok()?;
@@ -554,6 +602,52 @@ pub fn inspect_shell_profile_for_legacy_rollout(
     }
 
     None
+}
+
+/// Safely open a shell profile file without following symlinks or blocking on FIFOs (R-09).
+fn open_shell_profile_safely(path: &Path) -> Option<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let fd_meta = file.metadata().ok()?;
+        if !fd_meta.is_file() {
+            return None;
+        }
+        // When running as root, only read profiles owned by the active interactive console user
+        // or root; when non-root, only read profiles owned by current euid or root.
+        let euid = platform_user::current_euid();
+        let owner = fd_meta.uid();
+        let allowed_owner = if euid == 0 {
+            platform_user::resolve_interactive_console_uid().is_some_and(|u| owner == u)
+        } else {
+            owner == euid || owner == 0
+        };
+        if !allowed_owner {
+            return None;
+        }
+        Some(file)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let sym_meta = fs::symlink_metadata(path).ok()?;
+        if (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !sym_meta.is_file() {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let fd_meta = file.metadata().ok()?;
+        if !fd_meta.is_file() {
+            return None;
+        }
+        Some(file)
+    }
 }
 
 /// Check whether a local TCP service is currently listening on `127.0.0.1:<port>`.
@@ -678,6 +772,22 @@ fn detect_active_tun_interfaces() -> Vec<String> {
 
     #[cfg(windows)]
     {
+        // R-12: Prefer locale-independent `Get-NetAdapter` JSON (UTF-8 encoded) over localized `netsh` text.
+        let ps_script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+                         Get-NetAdapter -ErrorAction SilentlyContinue | \
+                         Where-Object { $_.Status -eq 'Up' } | \
+                         Select-Object Name, InterfaceDescription, Status | \
+                         ConvertTo-Json -Compress";
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return parse_windows_netadapter_json(&text);
+            }
+        }
+
         match Command::new("netsh")
             .args(["interface", "show", "interface"])
             .output()
@@ -772,8 +882,20 @@ fn verify_unix_pid_still_legacy_singbox(
     pid: u32,
     allowed_uid: Option<u32>,
     legacy_port: u16,
-    port_listener_pids: &[u32],
 ) -> bool {
+    // R-10: Verify true OS executable path (`proc_pidpath` / `/proc/<pid>/exe`) rather than
+    // trusting mutable argv substrings, AND refresh live port-listener evidence right before signal!
+    let Ok(exe_path) = platform_user::resolve_unix_pid_executable_path(pid) else {
+        return false;
+    };
+    let exe_base = exe_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !is_singbox_process_name(exe_base) {
+        return false;
+    }
+
     let Ok(out) = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "pid=,uid=,args="])
         .output()
@@ -783,12 +905,13 @@ fn verify_unix_pid_still_legacy_singbox(
     if !out.status.success() {
         return false;
     }
+    let fresh_port_listeners = find_unix_port_listener_pids(legacy_port);
     let text = String::from_utf8_lossy(&out.stdout);
     let matches = parse_unix_legacy_singbox_candidates(
         &text,
         allowed_uid,
         legacy_port,
-        port_listener_pids,
+        &fresh_port_listeners,
         std::process::id(),
     );
     matches.contains(&pid)
@@ -808,7 +931,10 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
             .args(["-axo", "pid=,uid=,args="])
             .output()
             .map_err(|e| {
-                ServiceError::Internal(format!("failed executing ps for legacy sing-box scan: {}", e.kind()))
+                ServiceError::Internal(format!(
+                    "failed executing ps for legacy sing-box scan: {}",
+                    e.kind()
+                ))
             })?;
         if !out.status.success() {
             return Err(ServiceError::Internal(format!(
@@ -833,8 +959,9 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
 
         let mut stopped = Vec::new();
         for pid in singbox_pids {
-            // F-16: Re-verify target PID identity right before signaling (guards against PID reuse).
-            if !verify_unix_pid_still_legacy_singbox(pid, allowed_uid, legacy_port, &port_listener_pids) {
+            // F-16 + R-10: Re-verify true OS executable path, UID, and fresh port-listener evidence
+            // immediately before signaling.
+            if !verify_unix_pid_still_legacy_singbox(pid, allowed_uid, legacy_port) {
                 continue;
             }
             let pid_t = pid as libc::pid_t;
@@ -851,14 +978,7 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
                     break;
                 }
             }
-            if !exited
-                && verify_unix_pid_still_legacy_singbox(
-                    pid,
-                    allowed_uid,
-                    legacy_port,
-                    &port_listener_pids,
-                )
-            {
+            if !exited && verify_unix_pid_still_legacy_singbox(pid, allowed_uid, legacy_port) {
                 let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
             }
             stopped.push(pid);
@@ -868,15 +988,41 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
 
     #[cfg(windows)]
     {
-        // F-16: Restrict Windows termination to `sing-box.exe` processes matching legacy markers
-        // or listening on `legacy_port` (never blindly killing unrelated user sing-box processes).
+        // F-16 + R-10: Restrict Windows termination strictly to the active interactive console user
+        // SID (or current non-SYSTEM user SID), matching verified `sing-box.exe` ExecutablePath AND
+        // legacy markers or active listening port (fail-closed if no target SID).
+        let current_sid = platform_user::resolve_current_process_user_sid();
+        let target_sid = if current_sid
+            .as_deref()
+            .is_none_or(platform_user::is_local_system_sid)
+        {
+            platform_user::resolve_interactive_console_user_sid()
+        } else {
+            current_sid
+        };
+        let Some(owner_sid) = target_sid else {
+            return Ok(Vec::new());
+        };
+        if !owner_sid.starts_with("S-1-")
+            || !owner_sid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+        {
+            return Ok(Vec::new());
+        }
+
         let ps_script = format!(
-            "$p = {legacy_port}; \
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+             $p = {legacy_port}; \
+             $targetSid = '{owner_sid}'; \
              $listeners = @(Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess); \
              Get-CimInstance Win32_Process -Filter \"Name = 'sing-box.exe'\" | ForEach-Object {{ \
+               $exe = [string]$_.ExecutablePath; \
                $cl = [string]$_.CommandLine; \
-               if (($listeners -contains $_.ProcessId) -or ($cl -match 'team-rollout|claude-team|claude-relay|claude-guard|sing-box-claude|:{legacy_port}')) {{ \
-                 $_.ProcessId \
+               $sidRes = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue; \
+               $procSid = if ($sidRes -and $sidRes.Sid) {{ [string]$sidRes.Sid }} else {{ '' }}; \
+               if (($procSid -ieq $targetSid) -and ($exe -match '(?i)\\\\sing-box\\.exe$') -and (($listeners -contains $_.ProcessId) -or ($cl -match 'team-rollout|claude-team|claude-relay|claude-guard|sing-box-claude|:{legacy_port}'))) {{ \
+                 try {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $_.ProcessId }} catch {{ }} \
                }} \
              }}"
         );
@@ -885,31 +1031,21 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
             .output()
             .map_err(|e| {
                 ServiceError::Internal(format!(
-                    "failed inspecting legacy sing-box processes on Windows: {}",
+                    "failed inspecting/stopping legacy sing-box processes on Windows: {}",
                     e.kind()
                 ))
             })?;
         if !out.status.success() {
             return Err(ServiceError::Internal(format!(
-                "legacy sing-box inspection exited with status {:?}",
+                "legacy sing-box remediation exited with status {:?}",
                 out.status.code()
             )));
         }
-        let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+        let stopped: Vec<u32> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| l.trim().parse::<u32>().ok())
             .filter(|&pid| pid != std::process::id())
             .collect();
-
-        let mut stopped = Vec::new();
-        for pid in pids {
-            let status = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .status();
-            if matches!(status, Ok(st) if st.success()) {
-                stopped.push(pid);
-            }
-        }
         Ok(stopped)
     }
 }
@@ -1001,6 +1137,56 @@ Thunderbolt Bridge
         assert_eq!(
             parse_networksetup_services(networksetup_zh),
             vec!["Wi-Fi", "USB 10/100/1000 LAN", "Thunderbolt Bridge"]
+        );
+    }
+
+    #[test]
+    fn r12_windows_netadapter_json_parser_is_locale_independent_and_preserves_exact_names() {
+        let single_json = r#"{"Name":"Claude Guard  Wintun","InterfaceDescription":"Wintun Userspace Tunnel","Status":"Up"}"#;
+        assert_eq!(
+            parse_windows_netadapter_json(single_json),
+            vec!["Claude Guard  Wintun"]
+        );
+
+        let array_json = r#"[
+            {"Name":"以太网 2","InterfaceDescription":"Intel Ethernet","Status":"Up"},
+            {"Name":"Mihomo TUN Adapter","InterfaceDescription":"Wintun Userspace Tunnel","Status":"Up"},
+            {"Name":"Old TUN","InterfaceDescription":"Wintun Userspace Tunnel","Status":"Disconnected"}
+        ]"#;
+        assert_eq!(
+            parse_windows_netadapter_json(array_json),
+            vec!["Mihomo TUN Adapter"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r09_shell_profile_inspector_rejects_symlinks_and_nonblocking_fifos() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real.zshrc");
+        fs::write(&real, "export HTTP_PROXY=http://127.0.0.1:17890\n").unwrap();
+
+        // Symlinked profile MUST be rejected (O_NOFOLLOW).
+        let link = dir.path().join("link.zshrc");
+        symlink(&real, &link).unwrap();
+        assert!(
+            inspect_shell_profile_for_legacy_rollout(&link, 17890).is_none(),
+            "symlinked shell profile must not be followed"
+        );
+
+        // Named pipe (FIFO) MUST NOT block and MUST be ignored (`O_NONBLOCK` + `fstat` is_file).
+        let fifo = dir.path().join("trap.zshrc");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert!(
+            inspect_shell_profile_for_legacy_rollout(&fifo, 17890).is_none(),
+            "FIFO trap must return None immediately without blocking"
         );
     }
 }

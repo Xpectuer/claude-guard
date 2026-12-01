@@ -32,6 +32,12 @@ pub const DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS: usize = 32;
 /// Default idle read timeout per IPC request frame (F-17).
 pub const DEFAULT_IPC_READ_TIMEOUT_SECS: u64 = 30;
 
+/// Default write timeout per IPC response frame (R-11).
+pub const DEFAULT_IPC_WRITE_TIMEOUT_SECS: u64 = 15;
+
+/// Default aggregate in-flight IPC frame buffer budget across all concurrent connections (R-11).
+pub const DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES: usize = 32 * 1024 * 1024;
+
 /// Default privileged service state directory on macOS (SPEC Section 2).
 ///
 /// The service's protected verified `.teamkey` copy and `runtime.yaml` live here (root-owned),
@@ -119,6 +125,11 @@ pub fn default_protected_teamkey_path() -> PathBuf {
     default_service_state_dir().join("teamkey.bin")
 }
 
+/// Platform default protected session handshake token path inside the service state directory (R-02).
+pub fn default_protected_handshake_token_path() -> PathBuf {
+    default_service_state_dir().join("ipc-handshake.token")
+}
+
 /// SHA-256 integrity manifest for the embedded `mihomo` binary and offline Geo databases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityManifest {
@@ -151,6 +162,10 @@ pub struct IpcConfig {
     pub max_concurrent_connections: usize,
     /// Per-frame idle read timeout (prevents slowloris connection pinning).
     pub read_timeout: Duration,
+    /// Per-frame response write timeout (R-11: prevents blocked clients pinning connection slots).
+    pub write_timeout: Duration,
+    /// Aggregate in-flight frame byte budget across all active IPC connections (R-11).
+    pub max_total_inflight_bytes: usize,
 }
 
 impl Default for IpcConfig {
@@ -171,6 +186,8 @@ impl Default for IpcConfig {
             max_frame_bytes: DEFAULT_MAX_IPC_FRAME_BYTES,
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS,
             read_timeout: Duration::from_secs(DEFAULT_IPC_READ_TIMEOUT_SECS),
+            write_timeout: Duration::from_secs(DEFAULT_IPC_WRITE_TIMEOUT_SECS),
+            max_total_inflight_bytes: DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
         }
     }
 }
@@ -441,6 +458,16 @@ impl ServiceConfig {
         if self.ipc.read_timeout.is_zero() {
             return Err(ServiceError::InvalidParams(
                 "IPC read_timeout must be > 0".into(),
+            ));
+        }
+        if self.ipc.write_timeout.is_zero() {
+            return Err(ServiceError::InvalidParams(
+                "IPC write_timeout must be > 0".into(),
+            ));
+        }
+        if self.ipc.max_total_inflight_bytes < self.ipc.max_frame_bytes {
+            return Err(ServiceError::InvalidParams(
+                "IPC max_total_inflight_bytes must be >= max_frame_bytes".into(),
             ));
         }
 

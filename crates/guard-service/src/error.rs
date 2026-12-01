@@ -62,6 +62,19 @@ pub enum ServiceError {
 }
 
 impl ServiceError {
+    /// Map directory trust-chain verification errors from `config-compiler` directly onto
+    /// `ServiceError::SecurityBoundary` / `ServiceError::Io` instead of wrapping them as generic
+    /// config compilation errors.
+    pub fn from_dir_trust_error(err: CompileError) -> Self {
+        match err {
+            CompileError::SecurityBoundary { path, reason } => {
+                ServiceError::SecurityBoundary { path, reason }
+            }
+            CompileError::Io { path, source } => ServiceError::Io { path, source },
+            other => ServiceError::ConfigCompile(other),
+        }
+    }
+
     /// Convert a `ServiceError` into a sanitized JSON-RPC 2.0 `RpcError`.
     pub fn to_rpc_error(&self) -> RpcError {
         let code = match self {

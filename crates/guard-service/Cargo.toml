@@ -16,6 +16,7 @@ clap.workspace = true
 config-compiler = { path = "../config-compiler" }
 ed25519-dalek.workspace = true
 hex.workspace = true
+hmac.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

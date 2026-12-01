@@ -1,19 +1,26 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use config_compiler::verify_protected_dir_chain;
 use shared_types::ValidationPolicy;
 use tokio::sync::watch;
 use tracing::{error, info};
+use zeroize::Zeroizing;
 
 use guard_service::{
-    default_builtin_verifying_key, default_protected_runtime_yaml_path,
-    default_protected_teamkey_path, parse_verifying_key_b64, run_ipc_server, FetcherPolicy,
-    GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
-    DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
+    atomic_write_protected_file, default_builtin_verifying_key,
+    default_protected_handshake_token_path, default_protected_runtime_yaml_path,
+    default_protected_teamkey_path, generate_handshake_nonce, parse_verifying_key_b64,
+    run_ipc_server, FetcherPolicy, GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig,
+    ProbeConfig, ServiceConfig, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
+    DEFAULT_WINDOWS_PIPE_NAME,
 };
+
+const MAX_HANDSHAKE_TOKEN_FILE_BYTES: usize = 4096;
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
@@ -39,6 +46,12 @@ struct Cli {
     /// Optional Unix group name applied to the IPC socket via `chown` before relaxing mode.
     #[arg(long)]
     socket_group: Option<String>,
+
+    /// Protected path for the per-session HMAC-SHA256 IPC handshake secret (R-02).
+    /// Always enabled in production (fail-closed): loads an existing 0600 secret or generates a
+    /// fresh 256-bit CSPRNG secret at startup and writes it atomically with restricted permissions.
+    #[arg(long)]
+    handshake_token_file: Option<PathBuf>,
 
     /// Absolute path to the embedded, SHA-256 verified `mihomo` binary.
     #[arg(long)]
@@ -94,11 +107,94 @@ struct Cli {
     probe_timeout_secs: u64,
 }
 
+/// Load or initialize the protected per-session HMAC-SHA256 IPC handshake secret (R-02).
+///
+/// Strictly fail-closed: validates parent ancestor chain, rejects symlinks/oversized/permissive
+/// files, and generates a fresh 256-bit CSPRNG secret when the file does not exist yet.
+fn load_or_create_handshake_token(path: &Path) -> Result<Zeroizing<String>, String> {
+    if !path.is_absolute() {
+        return Err("handshake token path must be absolute".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "handshake token path has no parent directory".to_string())?;
+    verify_protected_dir_chain(parent, "IPC handshake token parent directory")
+        .map_err(|e| e.to_string())?;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("handshake token path must be a regular file (not a symlink)".into());
+            }
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                let f = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+                    .map_err(|e| format!("failed opening handshake token file: {}", e.kind()))?;
+                let fd_meta = f
+                    .metadata()
+                    .map_err(|e| format!("failed stat on handshake token fd: {}", e.kind()))?;
+                if !fd_meta.is_file() {
+                    return Err("handshake token fd is not a regular file".into());
+                }
+                let mode = fd_meta.permissions().mode() & 0o7777;
+                if (mode & 0o027) != 0 {
+                    return Err(format!(
+                        "handshake token file permissions too permissive (mode {mode:04o})"
+                    ));
+                }
+                let euid = unsafe { libc::geteuid() };
+                if fd_meta.uid() != euid && fd_meta.uid() != 0 {
+                    return Err(format!(
+                        "handshake token file owned by untrusted uid {}",
+                        fd_meta.uid()
+                    ));
+                }
+                f
+            };
+            #[cfg(not(unix))]
+            let mut file = fs::File::open(path)
+                .map_err(|e| format!("failed opening handshake token file: {}", e.kind()))?;
+
+            let mut buf = Zeroizing::new(Vec::new());
+            file.by_ref()
+                .take((MAX_HANDSHAKE_TOKEN_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed reading handshake token file: {}", e.kind()))?;
+            if buf.len() > MAX_HANDSHAKE_TOKEN_FILE_BYTES {
+                return Err("handshake token file exceeds maximum allowed size".into());
+            }
+            let text = String::from_utf8(buf.to_vec())
+                .map_err(|_| "handshake token file is not valid UTF-8".to_string())?;
+            let trimmed = text.trim();
+            if trimmed.len() < 32 {
+                return Err(
+                    "handshake token must be at least 32 characters of high-entropy secret".into(),
+                );
+            }
+            Ok(Zeroizing::new(trimmed.to_string()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let fresh = Zeroizing::new(
+                generate_handshake_nonce()
+                    .map_err(|err| format!("failed generating handshake secret: {err}"))?,
+            );
+            atomic_write_protected_file(path, fresh.as_bytes())
+                .map_err(|err| format!("failed persisting handshake secret: {err}"))?;
+            Ok(fresh)
+        }
+        Err(e) => Err(format!("failed stat on handshake token file: {}", e.kind())),
+    }
+}
+
 /// Wait for OS termination signals (`SIGTERM` or `SIGINT` on Unix; `Ctrl+C` on Windows).
 ///
 /// NOTE (Step 5 boundary): Full Windows Service Control Manager (`ServiceMain` /
 /// `RegisterServiceCtrlHandlerExW`) dispatcher integration is deferred to Step 5 packaging;
-/// `mihomo.exe` is additionally protected by a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
+/// `mihomo.exe` is additionally protected by a mandatory `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -200,6 +296,28 @@ async fn main() {
         }
     });
 
+    let runtime_yaml_path = cli
+        .runtime_yaml
+        .unwrap_or_else(default_protected_runtime_yaml_path);
+    let teamkey_path = cli
+        .teamkey_path
+        .unwrap_or_else(default_protected_teamkey_path);
+
+    // R-02: Production daemon ALWAYS enforces per-connection HMAC-SHA256 challenge-response handshake.
+    let handshake_token_path = cli.handshake_token_file.unwrap_or_else(|| {
+        runtime_yaml_path
+            .parent()
+            .map(|p| p.join("ipc-handshake.token"))
+            .unwrap_or_else(default_protected_handshake_token_path)
+    });
+    let handshake_token = match load_or_create_handshake_token(&handshake_token_path) {
+        Ok(tok) => tok,
+        Err(e) => {
+            error!("failed initializing IPC handshake secret (fail-closed): {e}");
+            std::process::exit(2);
+        }
+    };
+
     let mut peer_auth = if cli.allow_peer_exe.is_empty() {
         PeerAuthConfig::default()
     } else {
@@ -208,17 +326,11 @@ async fn main() {
             ..PeerAuthConfig::default()
         }
     };
+    peer_auth.handshake_token = Some(handshake_token);
     #[cfg(unix)]
     if !cli.allow_peer_uid.is_empty() {
         peer_auth.allowed_uids = Some(cli.allow_peer_uid);
     }
-
-    let runtime_yaml_path = cli
-        .runtime_yaml
-        .unwrap_or_else(default_protected_runtime_yaml_path);
-    let teamkey_path = cli
-        .teamkey_path
-        .unwrap_or_else(default_protected_teamkey_path);
 
     let config = ServiceConfig {
         ipc: IpcConfig {
@@ -267,10 +379,13 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // F-5: Stop accepting new IPC connections first on SIGTERM/SIGINT, then cleanly stop mihomo
-    // after the IPC server loop exits so no concurrent RPC can race a fresh tunnel.start.
+    // R-05: On SIGTERM/SIGINT, immediately latch `service.begin_shutdown()` (rejecting new
+    // mutating RPCs even on already-open connections) and stop accepting new connections, then
+    // drain active IPC tasks cleanly before executing final `tunnel_stop`.
+    let signal_service = Arc::clone(&service);
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
+        signal_service.begin_shutdown();
         let _ = shutdown_tx.send(true);
     });
 

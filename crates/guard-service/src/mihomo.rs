@@ -3,12 +3,12 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use config_compiler::sanitize_subprocess_text;
+use config_compiler::{sanitize_subprocess_text, verify_protected_dir_chain};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use tempfile::Builder;
@@ -144,10 +144,11 @@ pub struct RunningMihomo {
     controller: MihomoControllerClient,
     child: Child,
     stderr_buffer: StderrRingBuffer,
-    /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (F-5) so an
+    /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (F-5, R-05) so an
     /// unexpected daemon crash cannot leave an orphaned `mihomo.exe` holding Wintun/routes.
+    /// Mandatory on Windows: spawn fails closed if Job Object binding fails.
     #[cfg(windows)]
-    _job_object: Option<windows_job::JobObjectGuard>,
+    _job_object: windows_job::JobObjectGuard,
 }
 
 impl fmt::Debug for RunningMihomo {
@@ -191,17 +192,21 @@ impl RunningMihomo {
         })
     }
 
-    /// Gracefully stop the managed `mihomo` child:
-    /// - Unix: `SIGTERM` -> wait `grace_period` -> `SIGKILL` fallback.
-    /// - Windows (F-9): when `!force`, send `CTRL_BREAK_EVENT` to the child's dedicated process
-    ///   group (`CREATE_NEW_PROCESS_GROUP`) and wait `grace_period` before falling back to
-    ///   forceful termination. Real Windows Wintun/route teardown still requires hardware verification.
+    /// Stop the managed `mihomo` child and affirmatively confirm process exit (R-05):
+    /// - Unix: when `!force`, sends `SIGTERM` and awaits exit up to `grace_period`, then escalates
+    ///   to `SIGKILL` + confirmed `wait`. Never swallows `kill`/`wait` errors: only returns `Ok(())`
+    ///   when exit is confirmed.
+    /// - Windows: because `mihomo.exe` is spawned headless (`CREATE_NO_WINDOW`) without a shared
+    ///   service console, `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` cannot reliably reach it;
+    ///   Windows performs explicit bounded termination (`child.kill()` + confirmed `child.wait()`)
+    ///   backed by the mandatory `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object. Real Windows
+    ///   Wintun/route teardown requires Step 5 hardware verification.
     pub async fn stop(
         &mut self,
         force: bool,
         grace_period: Duration,
     ) -> Result<(), ServiceError> {
-        if let Ok(Some(_)) = self.child.try_wait() {
+        if self.try_check_exited()?.is_some() {
             return Ok(());
         }
 
@@ -209,31 +214,50 @@ impl RunningMihomo {
         if !force {
             // Send SIGTERM for graceful TUN & routing teardown.
             let rc = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
-            if rc == 0
-                && tokio::time::timeout(grace_period, self.child.wait())
-                    .await
-                    .is_ok()
-            {
-                return Ok(());
+            if rc == 0 {
+                match tokio::time::timeout(grace_period, self.child.wait()).await {
+                    Ok(Ok(_exit_status)) => return Ok(()),
+                    Ok(Err(wait_err)) => {
+                        return Err(ServiceError::MihomoOperation(format!(
+                            "failed waiting for graceful mihomo exit after SIGTERM: {}",
+                            wait_err.kind()
+                        )));
+                    }
+                    Err(_elapsed) => {
+                        // Grace period expired; fall through to SIGKILL + confirmed wait.
+                    }
+                }
             }
         }
 
-        #[cfg(windows)]
-        if !force {
-            // Attempt graceful shutdown via CTRL_BREAK_EVENT to mihomo's process group before kill.
-            if windows_job::send_ctrl_break_to_process_group(self.pid)
-                && tokio::time::timeout(grace_period, self.child.wait())
-                    .await
-                    .is_ok()
-            {
+        #[cfg(not(unix))]
+        let _ = (force, grace_period);
+
+        // Forceful termination fallback with mandatory exit confirmation (never swallow errors).
+        if let Err(kill_err) = self.child.kill().await {
+            // If the process already exited just before `kill`, `try_wait` will confirm it.
+            if self.try_check_exited()?.is_some() {
                 return Ok(());
             }
+            return Err(ServiceError::MihomoOperation(format!(
+                "failed terminating mihomo child PID {}: {}",
+                self.pid,
+                kill_err.kind()
+            )));
         }
 
-        // Fallback or force kill.
-        let _ = self.child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
-        Ok(())
+        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+            Ok(Ok(_exit_status)) => Ok(()),
+            Ok(Err(wait_err)) => Err(ServiceError::MihomoOperation(format!(
+                "failed confirming mihomo child PID {} exit: {}",
+                self.pid,
+                wait_err.kind()
+            ))),
+            Err(_) => Err(ServiceError::MihomoOperation(format!(
+                "mihomo child PID {} did not exit within 3s kill confirmation timeout",
+                self.pid
+            ))),
+        }
     }
 }
 
@@ -247,8 +271,6 @@ pub async fn spawn_mihomo(
     controller_secret: Zeroizing<String>,
     startup_timeout: Duration,
 ) -> Result<RunningMihomo, ServiceError> {
-    let controller = MihomoControllerClient::new(controller_port, controller_secret)?;
-
     let mut cmd = Command::new(mihomo_bin);
     cmd.arg("-d")
         .arg(data_dir)
@@ -261,27 +283,51 @@ pub async fn spawn_mihomo(
 
     #[cfg(windows)]
     {
-        // F-9: Put mihomo in its own process group so CTRL_BREAK_EVENT can target it cleanly
-        // without signaling guard-service itself; suppress console window creation.
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        // Suppress console window creation for headless Windows service child processes.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
     let mut child = cmd.spawn().map_err(|e| {
         ServiceError::MihomoOperation(format!("failed to spawn mihomo process: {}", e.kind()))
     })?;
 
-    let pid = child.id().ok_or_else(|| {
-        ServiceError::MihomoOperation(
-            "spawned mihomo process exited immediately without PID".into(),
-        )
-    })?;
+    let pid = match child.id() {
+        Some(p) => p,
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ServiceError::MihomoOperation(
+                "spawned mihomo process exited immediately without PID".into(),
+            ));
+        }
+    };
 
+    // R-05: Windows Job Object binding is MANDATORY (fail-closed); if attachment fails,
+    // immediately terminate the child so an unguarded process can never continue running.
     #[cfg(windows)]
-    let job_object = child
+    let job_object = match child
         .raw_handle()
-        .and_then(|h| windows_job::JobObjectGuard::attach_to_process(h).ok());
+        .ok_or(())
+        .and_then(windows_job::JobObjectGuard::attach_to_process)
+    {
+        Ok(job) => job,
+        Err(()) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            return Err(ServiceError::MihomoOperation(
+                "failed binding managed mihomo child to Windows Job Object (fail-closed)".into(),
+            ));
+        }
+    };
+
+    // R-07: Bind controller client to the exact spawned child PID so ZERO Bearer secrets are
+    // ever transmitted unless OS kernel socket tables confirm this PID listens on `controller_port`.
+    let controller = MihomoControllerClient::new_for_pid(
+        controller_port,
+        controller_secret,
+        Some(pid),
+    )?;
 
     let stderr_buffer = StderrRingBuffer::default();
 
@@ -409,21 +455,9 @@ pub fn verify_unix_protected_parent_meta(
     Ok(())
 }
 
-fn find_deepest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut cur = path;
-    loop {
-        if fs::symlink_metadata(cur).is_ok() {
-            return Some(cur.to_path_buf());
-        }
-        cur = cur.parent()?;
-        if cur.as_os_str().is_empty() {
-            return None;
-        }
-    }
-}
-
 /// Atomically write sensitive bytes (`runtime.yaml` rollback or persisted `.teamkey`)
-/// with strict Unix `0o600` permissions (or Windows protected DACL) and symlink defense.
+/// with full ancestor-chain verification (R-03), strict Unix `0o600` permissions (or Windows
+/// protected DACL), and symlink/reparse-point defense.
 pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
     if !path.is_absolute() {
         return Err(ServiceError::SecurityBoundary {
@@ -436,33 +470,12 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
         reason: "protected file path has no parent directory".into(),
     })?;
 
-    if fs::symlink_metadata(parent).is_err() {
-        // F-3: Validate deepest existing ancestor before creating missing parent subdirectories,
-        // preventing root from creating a root-owned 0700 directory inside a user-owned tree.
-        if let Some(ancestor) = find_deepest_existing_ancestor(parent) {
-            let anc_meta = fs::symlink_metadata(&ancestor).map_err(|source| ServiceError::Io {
-                path: ancestor.clone(),
-                source,
-            })?;
-            if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
-                return Err(ServiceError::SecurityBoundary {
-                    path: ancestor,
-                    reason: "ancestor directory must be a real directory (not a symlink)".into(),
-                });
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let euid = unsafe { libc::geteuid() };
-                verify_unix_protected_parent_meta(
-                    &ancestor,
-                    euid,
-                    anc_meta.uid(),
-                    anc_meta.permissions().mode(),
-                )?;
-            }
-        }
+    // R-03: Verify the ENTIRE existing ancestor directory chain from root before creating
+    // missing subdirectories or writing files (Unix ownership/mode/symlinks & Windows reparse/owner/DACL).
+    verify_protected_dir_chain(parent, "protected file parent directory")
+        .map_err(ServiceError::from_dir_trust_error)?;
 
+    if fs::symlink_metadata(parent).is_err() {
         fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
             path: parent.to_path_buf(),
             source,
@@ -477,30 +490,15 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
                 }
             })?;
         }
+        #[cfg(windows)]
+        {
+            windows_dacl::apply_protected_dacl_to_path(parent, true)?;
+        }
     }
 
-    let parent_meta = fs::symlink_metadata(parent).map_err(|source| ServiceError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(ServiceError::SecurityBoundary {
-            path: parent.to_path_buf(),
-            reason: "parent directory must be a real directory (not a symlink)".into(),
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let euid = unsafe { libc::geteuid() };
-        verify_unix_protected_parent_meta(
-            parent,
-            euid,
-            parent_meta.uid(),
-            parent_meta.permissions().mode(),
-        )?;
-    }
+    // Re-verify full ancestor chain now that `parent` is guaranteed to exist.
+    verify_protected_dir_chain(parent, "protected file parent directory")
+        .map_err(ServiceError::from_dir_trust_error)?;
 
     if let Ok(target_meta) = fs::symlink_metadata(path) {
         if target_meta.file_type().is_symlink() {
@@ -543,7 +541,7 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
 
     #[cfg(windows)]
     {
-        windows_dacl::apply_file_protected_dacl(tmp.path())?;
+        windows_dacl::apply_protected_dacl_to_handle(tmp.as_file(), tmp.path())?;
     }
 
     tmp.write_all(bytes).map_err(|source| ServiceError::Io {
@@ -560,9 +558,33 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
         source: e.error,
     })?;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let persisted_meta = fs::symlink_metadata(path).map_err(|source| ServiceError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !persisted_meta.file_type().is_file() {
+            return Err(ServiceError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: "persisted protected file is no longer a regular file".into(),
+            });
+        }
+        let persisted_mode = persisted_meta.permissions().mode() & 0o7777;
+        if (persisted_mode & 0o077) != 0 {
+            return Err(ServiceError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "persisted protected file has overly permissive mode {persisted_mode:04o} (expected 0600)"
+                ),
+            });
+        }
+    }
+
     #[cfg(windows)]
     {
-        windows_dacl::apply_file_protected_dacl(path)?;
+        windows_dacl::apply_protected_dacl_to_path(path, false)?;
     }
 
     Ok(())
@@ -575,7 +597,6 @@ mod windows_job {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const CTRL_BREAK_EVENT: u32 = 1;
 
     #[repr(C)]
     #[derive(Default)]
@@ -626,7 +647,6 @@ mod windows_job {
             cb_job_object_information_length: u32,
         ) -> i32;
         fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
-        fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
@@ -673,23 +693,19 @@ mod windows_job {
             Ok(guard)
         }
     }
-
-    pub(super) fn send_ctrl_break_to_process_group(process_group_id: u32) -> bool {
-        if process_group_id == 0 {
-            return false;
-        }
-        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group_id) != 0 }
-    }
 }
 
 #[cfg(windows)]
 mod windows_dacl {
     use std::ffi::c_void;
+    use std::fs::File;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::ptr;
 
     use crate::error::ServiceError;
+    use crate::platform_user;
 
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
@@ -716,6 +732,15 @@ mod windows_dacl {
             p_dacl: *mut *mut c_void,
             lpb_dacl_defaulted: *mut i32,
         ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
         fn SetNamedSecurityInfoW(
             p_object_name: *mut u16,
             object_type: u32,
@@ -727,8 +752,25 @@ mod windows_dacl {
         ) -> u32;
     }
 
-    pub(super) fn apply_file_protected_dacl(path: &Path) -> Result<(), ServiceError> {
-        let sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    fn build_protected_sddl(is_dir: bool) -> String {
+        let flags = if is_dir { "OICI" } else { "" };
+        let mut sddl = format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
+        // Include current non-SYSTEM user SID in dev/test runs so tests can read their own TempDir files.
+        if let Some(cur) = platform_user::resolve_current_process_user_sid() {
+            if !platform_user::is_local_system_sid(&cur)
+                && !cur.eq_ignore_ascii_case("S-1-5-32-544")
+            {
+                sddl.push_str(&format!("(A;{flags};FA;;;{cur})"));
+            }
+        }
+        sddl
+    }
+
+    fn with_protected_dacl<F>(path: &Path, is_dir: bool, apply: F) -> Result<(), ServiceError>
+    where
+        F: FnOnce(*mut c_void) -> u32,
+    {
+        let sddl = build_protected_sddl(is_dir);
         let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut sd: *mut c_void = ptr::null_mut();
         let ok = unsafe {
@@ -762,22 +804,7 @@ mod windows_dacl {
             });
         }
 
-        let mut wide_path: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let rc = unsafe {
-            SetNamedSecurityInfoW(
-                wide_path.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        };
+        let rc = apply(dacl);
         unsafe {
             LocalFree(sd);
         }
@@ -789,6 +816,47 @@ mod windows_dacl {
             });
         }
         Ok(())
+    }
+
+    /// Apply protected DACL directly on the open file handle (R-03 handle-anchored ACL).
+    pub(super) fn apply_protected_dacl_to_handle(
+        file: &File,
+        path: &Path,
+    ) -> Result<(), ServiceError> {
+        let handle = file.as_raw_handle();
+        with_protected_dacl(path, false, |dacl| unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        })
+    }
+
+    pub(super) fn apply_protected_dacl_to_path(
+        path: &Path,
+        is_dir: bool,
+    ) -> Result<(), ServiceError> {
+        let mut wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        with_protected_dacl(path, is_dir, |dacl| unsafe {
+            SetNamedSecurityInfoW(
+                wide_path.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        })
     }
 }
 

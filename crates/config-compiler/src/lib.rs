@@ -1,15 +1,19 @@
 pub mod compiler;
 pub mod error;
+pub mod fs_trust;
 pub mod validate;
 pub mod yaml_guard;
 
 pub use compiler::{compile_runtime_config, CompileOptions, CompileReport};
 pub use error::CompileError;
+pub use fs_trust::verify_protected_dir_chain;
+#[cfg(unix)]
+pub use fs_trust::verify_unix_ancestor_meta;
 pub use validate::{
     find_mihomo_binary, sanitize_subprocess_text, validate_and_atomic_write,
     validate_yaml_with_mihomo, validate_yaml_with_mihomo_timeout, MihomoValidationResult,
 };
-pub use yaml_guard::{parse_safe_yaml, precheck_yaml_safety, YamlSafetyLimits};
+pub use yaml_guard::{parse_safe_yaml, precheck_yaml_safety, YamlGuardError, YamlSafetyLimits};
 
 #[cfg(test)]
 mod tests {

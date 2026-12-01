@@ -642,7 +642,7 @@ fn sanitize_personal_subscription(
     allow_documentation_ips: bool,
 ) -> Result<SanitizedPersonal, CompileError> {
     let parsed: Value = parse_safe_yaml(raw_yaml, YamlSafetyLimits::default())
-        .map_err(CompileError::InvalidPersonalYaml)?;
+        .map_err(|e| CompileError::InvalidPersonalYaml(e.to_string()))?;
 
     let top_map = match parsed {
         Value::Null => return Ok(SanitizedPersonal::default()),
