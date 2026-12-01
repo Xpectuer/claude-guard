@@ -36,7 +36,7 @@ use crate::mihomo::{
     allocate_random_loopback_port, atomic_write_protected_file, clear_mihomo_state,
     generate_controller_secret, mihomo_state_file_path, query_process_start_time_raw,
     reclaim_orphaned_mihomo_state, save_mihomo_state, spawn_mihomo, PersistedMihomoState,
-    RunningMihomo,
+    RunningMihomo, MIHOMO_STATE_SCHEMA_VERSION,
 };
 use crate::peer_auth::RpcSessionContext;
 use crate::probe::{
@@ -569,6 +569,22 @@ impl GuardService {
         }
 
         let state_path = mihomo_state_file_path(&self.config.data_dir);
+        // P0-D: Before stopping any prior session inside `tunnel.start`, FIRST reap any already-crashed
+        // `mihomo` child and dispatch + await `ManagedProcessTerminator` so an implicit restart can
+        // NEVER silently swallow a prior crash without terminating managed Claude apps!
+        let pre_start_crash_handle = {
+            let mut rt = self.runtime.lock().await;
+            reap_crashed_mihomo_and_dispatch_fallback_locked(
+                &mut rt,
+                &state_path,
+                &self.runtime,
+                &self.process_terminator,
+            )
+        };
+        if let Some(handle) = pre_start_crash_handle {
+            let _ = handle.await;
+        }
+
         let (teamkey, effective_personal_yaml, personal_yaml_override_provided) = {
             let mut rt = self.runtime.lock().await;
             // DEF-NP-02: Refuse starting a new tunnel while a prior stop has not confirmed exit.
@@ -795,6 +811,15 @@ impl GuardService {
             return Err(rev_err);
         }
 
+        // P1-A: Snapshot active TUN interfaces BEFORE spawning `mihomo` so post-spawn verification
+        // strictly rejects pre-existing/stale TUN adapters!
+        let pre_existing_tuns: Vec<String> = {
+            let env_ops_snap = Arc::clone(&self.env_ops);
+            tokio::task::spawn_blocking(move || env_ops_snap.snapshot_tun_interfaces())
+                .await
+                .unwrap_or_default()
+        };
+
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
         let running = match spawn_mihomo(
             &self.config.mihomo_bin,
@@ -817,11 +842,14 @@ impl GuardService {
             }
         };
 
-        // P1-2 + P1-C: Persist `mihomo.state.json` atomically with full-precision OS creation timestamp.
+        // P1-2 + P1-C: Persist `mihomo.state.json` atomically with schema v2 & full-precision OS
+        // creation timestamp (`None` if unreadable — NEVER persisted as `0`!).
         let spawned_pid = running.pid();
         let persisted_state = PersistedMihomoState {
+            schema_version: MIHOMO_STATE_SCHEMA_VERSION,
             pid: spawned_pid,
-            process_start_time_raw: query_process_start_time_raw(spawned_pid).unwrap_or(0),
+            process_start_time_raw: query_process_start_time_raw(spawned_pid).filter(|&v| v > 0),
+            process_start_time_secs: None,
             runtime_yaml_path: self.config.runtime_yaml_path.clone(),
             exe_path: self.config.mihomo_bin.clone(),
         };
@@ -831,15 +859,19 @@ impl GuardService {
             ));
         }
 
-        // DEF-NP-01: Verify REAL OS TUN interface AND route takeover evidence after `mihomo`
-        // controller responds on `/version`. Bare `/version` 200 without TUN + route evidence
-        // MUST NEVER set `tun_up = true` or promote the tunnel to `READY`!
+        // DEF-NP-01 + P1-A: Verify REAL OS managed TUN interface (excluding pre-existing adapters)
+        // AND strict dual-stack IPv4+IPv6 route takeover evidence after `mihomo` responds on `/version`.
         let mut tun_confirmed = false;
         for attempt in 0..5 {
             let env_ops_tun = Arc::clone(&self.env_ops);
             let legacy_port = self.config.legacy_singbox_port;
+            let baseline = pre_existing_tuns.clone();
             let ok = tokio::task::spawn_blocking(move || {
-                env_ops_tun.verify_tun_and_route_evidence(Some(spawned_pid), legacy_port)
+                env_ops_tun.verify_tun_and_route_evidence_with_baseline(
+                    Some(spawned_pid),
+                    legacy_port,
+                    &baseline,
+                )
             })
             .await
             .unwrap_or(false);
@@ -1068,7 +1100,8 @@ impl GuardService {
 
         // 8. Spawn background crash-watcher & periodic exit-IP patrol task only if still active.
         if still_active {
-            self.spawn_patrol_task(session_gen).await;
+            let active_gen = self.runtime.lock().await.session_generation;
+            self.spawn_patrol_task(active_gen).await;
         }
 
         Ok(TunnelStartResult {
@@ -1458,7 +1491,8 @@ impl GuardService {
                 if ks_latched {
                     return Err(reload_err);
                 }
-                // R-04 + N-06: Indeterminate commit recovery!
+
+                // Always attempt to restore `previous_backup` on disk first.
                 if let Err(rollback_err) = atomic_write_protected_file(
                     &self.config.runtime_yaml_path,
                     previous_backup.as_slice(),
@@ -1477,6 +1511,30 @@ impl GuardService {
                     )));
                 }
 
+                // P0-B: Distinguish synchronous HTTP 4xx/5xx rejection (handler finished cleanly)
+                // from indeterminate client timeout / TCP drop (where `mihomo` may still be
+                // executing `ApplyConfig` in the background!). On indeterminate commit, NEVER keep
+                // the same kernel instance in `Ready` — lock desync & force-stop the old kernel!
+                let is_sync_http_rejection = reload_err
+                    .to_string()
+                    .contains("mihomo hot-reload rejected with HTTP ");
+                if !is_sync_http_rejection {
+                    let stop_res = self
+                        .lock_config_desync_and_stop(
+                            "mihomo 热重载发生超时或连接中断（不确定提交，旧内核可能仍在后台 ApplyConfig），已锁定告警并停止旧内核以杜绝越界配置共存",
+                        )
+                        .await;
+                    let stop_note = match stop_res {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("; stop unconfirmed: {e}"),
+                    };
+                    return Err(ServiceError::MihomoOperation(format!(
+                        "{reload_err}; indeterminate hot-reload commit locked desync and stopped old mihomo{stop_note}"
+                    )));
+                }
+
+                // Synchronous HTTP rejection: re-apply `previous_backup` to keep disk and memory aligned;
+                // if rollback reload fails or times out, lock desync and stop the old kernel.
                 if let Err(reapply_err) = controller
                     .reload_config(&self.config.runtime_yaml_path)
                     .await
@@ -1621,15 +1679,42 @@ impl GuardService {
     ) -> Result<OkResult, ServiceError> {
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
-        {
-            let rt = self.runtime.lock().await;
-            if rt.stop_unconfirmed || rt.orphan_unconfirmed || rt.killswitch_active {
-                return Err(ServiceError::ConflictDetected(
+        // P1-B: Hold `operation_lock` across gate verification, controller acquisition, and
+        // `select_proxy` submission (strict lock order: `operation_lock` -> brief `runtime` lock)
+        // so `tunnel.stop` / Kill-Switch cannot interleave between the gate check and the HTTP call!
+        let _op_guard = self.operation_lock.lock().await;
+        self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
+
+        let state_path = mihomo_state_file_path(&self.config.data_dir);
+        let (crash_handle, ctrl_res) = {
+            let mut rt = self.runtime.lock().await;
+            let handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
+                &mut rt,
+                &state_path,
+                &self.runtime,
+                &self.process_terminator,
+            );
+            let res = if rt.stop_unconfirmed || rt.orphan_unconfirmed || rt.killswitch_active {
+                Err(ServiceError::ConflictDetected(
                     "服务处于 Kill-Switch 或未确认停止/孤儿恢复锁定状态，禁止切换代理节点".into(),
-                ));
-            }
+                ))
+            } else {
+                rt.running
+                    .as_ref()
+                    .map(|r| r.controller().clone())
+                    .ok_or_else(|| {
+                        ServiceError::MihomoOperation(
+                            "mihomo tunnel is not currently running".into(),
+                        )
+                    })
+            };
+            (handle, res)
+        };
+        if let Some(handle) = crash_handle {
+            let _ = handle.await;
         }
-        let controller = self.active_controller().await?;
+        let controller = ctrl_res?;
         Self::check_session_revocation(session)?;
         controller.select_proxy(&params.group, &params.proxy).await?;
         Ok(OkResult { ok: true })
@@ -2297,20 +2382,27 @@ impl GuardService {
     }
 }
 
-/// P0-1 + P0-B + P0-C: Service-side fail-closed Kill-Switch engine.
+/// P0-1 + P0-B + P0-C: Service-side fail-closed Kill-Switch engine ("confirm old kernel exit ->
+/// spawn brand-new clean Kill-Switch kernel").
 ///
 /// 1. Immediately latches `killswitch_active = true` and `ServiceState::Alert` BEFORE waiting for
-///    `operation_lock`, so any in-flight `subscription.apply` observes the latch at its secondary
-///    checkpoints and aborts without overwriting `runtime.yaml` (P0-B).
-/// 2. Acquires `operation_lock` (when not already held by caller) to serialize `runtime.yaml`
-///    write + reload against `subscription.apply` / `tunnel.start` / `tunnel.stop` (P0-B).
-/// 3. If `mihomo` is alive, compiles a minimal kill-switch config (`proxies: []`, every Claude +
-///    probe host -> `REJECT`, `SRC-IP-CIDR,::/0,REJECT` + `IP-CIDR6,::/0,REJECT,no-resolve`, sniffer
-///    active), atomically writes `runtime.yaml`, hot-reloads `mihomo` (`PUT /configs?force=true`),
-///    AND affirmatively severs all pre-existing connections via `DELETE /connections` (P0-C).
-/// 4. If compile, write, `PUT /configs`, OR `DELETE /connections` fails (or `mihomo` is already dead),
-///    force-stops `mihomo` and invokes `process_terminator.terminate_managed_claude_apps()` (managed
-///    Claude Desktop + isolated `chrome-profile` only).
+///    `operation_lock`, so any in-flight `subscription.apply` observes the latch at its checkpoints
+///    and aborts without overwriting `runtime.yaml` (P0-B).
+/// 2. Acquires `operation_lock` (when not already held by caller) to serialize Kill-Switch against
+///    `subscription.apply` / `tunnel.start` / `tunnel.stop` / `proxies.select`.
+/// 3. Compiles a minimal Kill-Switch config (`proxies: []`, `SRC-IP-CIDR,::/0,REJECT` +
+///    `IP-CIDR6,::/0,REJECT,no-resolve`, every Claude domain + standalone probe host -> `REJECT`,
+///    sniffer active, `MATCH,DIRECT`) bound to a brand-new loopback port + controller secret and
+///    atomically writes `runtime.yaml`.
+/// 4. Force-stops the old `mihomo` instance via `stop_running_locked(force=true)` and affirmatively
+///    confirms OS process exit — guaranteeing 100% termination of any queued `PUT /configs`
+///    (`ApplyConfig`) AND 100% termination of any in-flight unregistered TCP/UDP dials using old
+///    rules (closing both P0-B and P0-C at the OS process boundary!).
+/// 5. If old `mihomo` was running and exit is confirmed, spawns a brand-new clean `mihomo` instance
+///    loading the Kill-Switch `runtime.yaml` while keeping `state = Alert` + `killswitch_active = true`.
+/// 6. If old `mihomo` was already dead, stop confirmation fails (`stop_unconfirmed = true`), or
+///    spawning the clean Kill-Switch `mihomo` fails, invokes `ManagedProcessTerminator` to terminate
+///    managed Claude Desktop / isolated `chrome-profile` processes immediately!
 async fn engage_killswitch_inner(
     runtime: Arc<Mutex<RuntimeState>>,
     operation_lock: Option<Arc<Mutex<()>>>,
@@ -2335,14 +2427,14 @@ async fn engage_killswitch_inner(
         rt.last_error = Some(reason.clone());
     }
 
-    // P0-B Step 2: Serialize Kill-Switch disk write + controller reload + `DELETE /connections`
-    // against `subscription.apply` / `tunnel.start` / `tunnel.stop` via shared `operation_lock`.
+    // P0-B Step 2: Serialize Kill-Switch disk write + old-kernel termination + clean Kill-Switch
+    // spawn against `subscription.apply` / `tunnel.start` / `tunnel.stop` / `proxies.select`.
     let _op_guard = match operation_lock {
         Some(ref lock) => Some(lock.lock().await),
         None => None,
     };
 
-    let reload_target = {
+    let (active_tk, had_running) = {
         let mut rt = runtime.lock().await;
         if let Some(gen) = expected_gen {
             if rt.session_generation != gen {
@@ -2353,82 +2445,53 @@ async fn engage_killswitch_inner(
         rt.killswitch_active = true;
         rt.state = ServiceState::Alert;
         rt.last_error = Some(reason.clone());
-        match (rt.running.as_ref(), rt.active_teamkey.as_ref()) {
-            (Some(r), Some(tk)) => Some((
-                tk.clone(),
-                r.controller_port(),
-                r.controller_secret_clone(),
-                r.controller().clone(),
-                rt.session_generation,
-            )),
-            _ => None,
-        }
+        (rt.active_teamkey.clone(), rt.running.is_some())
     };
 
-    let mut reload_succeeded = false;
-    let mut reload_failure_note = None;
-
-    if let Some((tk, port, secret, controller, gen)) = reload_target {
-        let opts = CompileOptions {
-            controller_port: port,
-            controller_secret: secret.as_str().to_string(),
-            log_level: None,
-            allow_documentation_ips: config.allow_documentation_ips_in_compiler,
-        };
-        match compile_killswitch_config(&tk, &opts) {
-            Ok(report) => {
-                let write_res = atomic_write_protected_file(
-                    &config.runtime_yaml_path,
-                    report.runtime_yaml.as_bytes(),
-                );
-                match write_res {
-                    Ok(()) => match controller.reload_config(&config.runtime_yaml_path).await {
-                        Ok(()) => {
-                            // P0-C: `mihomo` `PUT /configs` (`OnReload`) does NOT sever existing
-                            // long-lived TCP/TLS connections. MUST affirmatively confirm
-                            // `DELETE /connections` before treating Kill-Switch reload as complete!
-                            match controller.close_all_connections().await {
-                                Ok(()) => {
-                                    reload_succeeded = true;
-                                    let mut rt = runtime.lock().await;
-                                    if rt.session_generation == gen {
-                                        rt.killswitch_active = true;
-                                        rt.state = ServiceState::Alert;
-                                        rt.last_error = Some(format!(
-                                            "{reason}（已触发服务端 fail-closed Kill-Switch，所有 Claude/探针域名已阻断为 REJECT 并已通过 DELETE /connections 切断存量连接，需显式 tunnel.stop / 重新 tunnel.start 解除）"
-                                        ));
-                                    }
-                                }
-                                Err(err) => {
-                                    reload_failure_note = Some(format!(
-                                        "Kill-Switch 关闭既有连接(DELETE /connections)失败：{err}"
-                                    ));
-                                }
+    // Step 3: Compile & atomically write minimal Kill-Switch `runtime.yaml` with a brand-new
+    // ephemeral loopback controller port & secret.
+    let mut failure_note: Option<String> = None;
+    let ks_spawn_creds = if let Some(ref tk) = active_tk {
+        match (allocate_random_loopback_port(), generate_controller_secret()) {
+            (Ok(port), Ok(secret)) => {
+                let opts = CompileOptions {
+                    controller_port: port,
+                    controller_secret: secret.as_str().to_string(),
+                    log_level: None,
+                    allow_documentation_ips: config.allow_documentation_ips_in_compiler,
+                };
+                match compile_killswitch_config(tk, &opts) {
+                    Ok(report) => {
+                        match atomic_write_protected_file(
+                            &config.runtime_yaml_path,
+                            report.runtime_yaml.as_bytes(),
+                        ) {
+                            Ok(()) => Some((port, secret)),
+                            Err(err) => {
+                                failure_note =
+                                    Some(format!("Kill-Switch runtime.yaml 写盘失败：{err}"));
+                                None
                             }
                         }
-                        Err(err) => {
-                            reload_failure_note = Some(format!("Kill-Switch 热重载失败：{err}"));
-                        }
-                    },
+                    }
                     Err(err) => {
-                        reload_failure_note =
-                            Some(format!("Kill-Switch runtime.yaml 写盘失败：{err}"));
+                        failure_note = Some(format!("Kill-Switch 配置编译失败：{err}"));
+                        None
                     }
                 }
             }
-            Err(err) => {
-                reload_failure_note = Some(format!("Kill-Switch 配置编译失败：{err}"));
+            (Err(err), _) | (_, Err(err)) => {
+                failure_note = Some(format!("Kill-Switch 控制器凭证分配失败：{err}"));
+                None
             }
         }
-    }
+    } else {
+        None
+    };
 
-    if reload_succeeded {
-        return;
-    }
-
-    // Fallback: mihomo crashed or kill-switch reload / `DELETE /connections` failed -> force-stop
-    // mihomo and terminate managed Claude Desktop / isolated Chrome processes!
-    let stop_note = {
+    // Step 4: Force-stop the old `mihomo` process and affirmatively confirm its OS exit so ZERO
+    // queued `PUT /configs` (`ApplyConfig`) and ZERO in-flight unregistered TCP/UDP dials survive!
+    let (stop_ok, stop_note) = {
         let mut rt = runtime.lock().await;
         if let Some(gen) = expected_gen {
             if rt.session_generation != gen && rt.running.is_some() {
@@ -2440,14 +2503,62 @@ async fn engage_killswitch_inner(
         rt.killswitch_active = true;
         rt.state = ServiceState::Alert;
         match stop_res {
-            Ok(()) => String::new(),
+            Ok(()) => (true, String::new()),
             Err(e) => {
                 rt.stop_unconfirmed = true;
-                format!("；强制停止 mihomo 未确认：{e}")
+                (false, format!("；强制停止旧 mihomo 未确认：{e}"))
             }
         }
     };
 
+    // Step 5: If old `mihomo` was alive, exit is confirmed, and Kill-Switch `runtime.yaml` is ready,
+    // spawn a brand-new clean `mihomo` process serving ONLY the Kill-Switch config!
+    if had_running && stop_ok {
+        if let Some((ks_port, ks_secret)) = ks_spawn_creds {
+            match spawn_mihomo(
+                &config.mihomo_bin,
+                &config.data_dir,
+                &config.runtime_yaml_path,
+                ks_port,
+                ks_secret,
+                config.mihomo_startup_timeout,
+            )
+            .await
+            {
+                Ok(ks_running) => {
+                    let ks_pid = ks_running.pid();
+                    let persisted = PersistedMihomoState {
+                        schema_version: MIHOMO_STATE_SCHEMA_VERSION,
+                        pid: ks_pid,
+                        process_start_time_raw: query_process_start_time_raw(ks_pid)
+                            .filter(|&v| v > 0),
+                        process_start_time_secs: None,
+                        runtime_yaml_path: config.runtime_yaml_path.clone(),
+                        exe_path: config.mihomo_bin.clone(),
+                    };
+                    let _ = save_mihomo_state(&state_path, &persisted);
+
+                    let mut rt = runtime.lock().await;
+                    rt.running = Some(ks_running);
+                    rt.killswitch_active = true;
+                    rt.state = ServiceState::Alert;
+                    rt.tun_up = true;
+                    rt.tun_interface_confirmed = false;
+                    rt.crash_fallback_dispatched = false;
+                    rt.last_error = Some(format!(
+                        "{reason}（已触发服务端 fail-closed Kill-Switch：已确认终止旧 mihomo 内核并拉起干净 Kill-Switch 新内核 pid={ks_pid}，所有 Claude/探针/IPv6 流量已阻断为 REJECT，需显式 tunnel.stop / 重新 tunnel.start 解除）"
+                    ));
+                    return;
+                }
+                Err(err) => {
+                    failure_note = Some(format!("拉起干净 Kill-Switch mihomo 新内核失败：{err}"));
+                }
+            }
+        }
+    }
+
+    // Step 6 (Fallback): Old `mihomo` was already dead, stop confirmation failed, or clean
+    // Kill-Switch `mihomo` spawn failed -> terminate managed Claude Desktop / isolated Chrome!
     let term_res =
         tokio::task::spawn_blocking(move || process_terminator.terminate_managed_claude_apps())
             .await;
@@ -2456,7 +2567,7 @@ async fn engage_killswitch_inner(
         Ok(Err(err)) => format!("；终止受管 Claude 进程失败：{err}"),
         Err(_) => "；终止受管 Claude 进程任务异常".into(),
     };
-    let reload_note = reload_failure_note
+    let fail_note = failure_note
         .map(|n| format!("；{n}"))
         .unwrap_or_default();
 
@@ -2464,13 +2575,14 @@ async fn engage_killswitch_inner(
     rt.killswitch_active = true;
     rt.state = ServiceState::Alert;
     rt.last_error = Some(format!(
-        "{reason}{reload_note}{stop_note}{term_note}（Kill-Switch 已锁定告警，需显式 tunnel.stop 后重启）"
+        "{reason}{fail_note}{stop_note}{term_note}（Kill-Switch 已锁定告警，需显式 tunnel.stop 后重启）"
     ));
 }
 
 async fn run_crash_killswitch_fallback_inner(
     runtime: Arc<Mutex<RuntimeState>>,
     process_terminator: Arc<dyn ManagedProcessTerminator>,
+    crash_generation: u64,
 ) {
     let term_res =
         tokio::task::spawn_blocking(move || process_terminator.terminate_managed_claude_apps())
@@ -2481,6 +2593,12 @@ async fn run_crash_killswitch_fallback_inner(
         Err(_) => "；崩溃 Kill-Switch 终止受管 Claude 进程任务异常".into(),
     };
     let mut rt = runtime.lock().await;
+    // P0-D: Guard late-arriving crash fallback writeback against session generation advancement
+    // (explicit confirmed `tunnel.stop` or clean `tunnel.start`), so a slow terminator can NEVER
+    // re-latch Kill-Switch or overwrite a newer session's state!
+    if rt.session_generation != crash_generation || rt.state == ServiceState::Stopped {
+        return;
+    }
     rt.killswitch_active = true;
     rt.state = ServiceState::Alert;
     let base = rt
@@ -2680,10 +2798,11 @@ fn reap_crashed_mihomo_and_dispatch_fallback_locked(
     let crashed = reap_crashed_mihomo_locked(rt, state_path);
     if crashed && !rt.crash_fallback_dispatched {
         rt.crash_fallback_dispatched = true;
+        let crash_generation = rt.session_generation;
         let rt_clone = Arc::clone(runtime);
         let term_clone = Arc::clone(process_terminator);
         return Some(tokio::spawn(async move {
-            run_crash_killswitch_fallback_inner(rt_clone, term_clone).await;
+            run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_generation).await;
         }));
     }
     None

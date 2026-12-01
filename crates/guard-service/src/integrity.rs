@@ -217,28 +217,34 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
 }
 
 /// Production startup CLI pin validator (P1-E): unless `allow_dev_unpinned_assets` is explicitly
-/// enabled for local development, `geosite.dat` (all platforms) and `wintun.dll` (Windows) MUST
-/// carry valid 64-char SHA-256 digests and NEVER downgrade to existence-only checks.
+/// enabled for local development, `geosite.dat` MUST carry a valid 64-char SHA-256 digest and
+/// NEVER downgrade to existence-only checks.
+///
+/// Note on Windows Wintun (`mihomo v1.19.34` + `sing-tun v0.4.29`): Windows x64 embeds `wintun.dll`
+/// inside `mihomo.exe` via `go:embed` and loads it from memory via `memmod.LoadLibrary`, so pinning
+/// `mihomo.exe`'s SHA-256 already cryptographically locks the embedded Wintun payload. `--wintun-sha256`
+/// is therefore optional (only for custom non-embedded builds), but if supplied MUST be valid 64-hex.
 pub fn validate_production_asset_pins(
     geosite_sha256: Option<&str>,
     wintun_sha256: Option<&str>,
-    is_windows: bool,
+    _is_windows: bool,
     allow_dev_unpinned_assets: bool,
 ) -> Result<(), ServiceError> {
+    if let Some(w) = wintun_sha256 {
+        if !is_valid_sha256_hex(w) {
+            return Err(ServiceError::Integrity {
+                artifact: "wintun.dll",
+                reason: "provided --wintun-sha256 digest is malformed (expected 64 hex chars)".into(),
+            });
+        }
+    }
+
     if allow_dev_unpinned_assets {
         if let Some(g) = geosite_sha256 {
             if !is_valid_sha256_hex(g) {
                 return Err(ServiceError::Integrity {
                     artifact: "geosite.dat",
                     reason: "provided --geosite-sha256 digest is malformed".into(),
-                });
-            }
-        }
-        if let Some(w) = wintun_sha256 {
-            if !is_valid_sha256_hex(w) {
-                return Err(ServiceError::Integrity {
-                    artifact: "wintun.dll",
-                    reason: "provided --wintun-sha256 digest is malformed".into(),
                 });
             }
         }
@@ -261,30 +267,13 @@ pub fn validate_production_asset_pins(
         }
     }
 
-    if is_windows {
-        match wintun_sha256 {
-            Some(w) if is_valid_sha256_hex(w) => {}
-            Some(_) => {
-                return Err(ServiceError::Integrity {
-                    artifact: "wintun.dll",
-                    reason: "provided --wintun-sha256 digest is malformed (expected 64 hex chars)".into(),
-                });
-            }
-            None => {
-                return Err(ServiceError::Integrity {
-                    artifact: "wintun.dll",
-                    reason: "Windows production startup requires --wintun-sha256 (pass --allow-dev-unpinned-assets only for local dev)".into(),
-                });
-            }
-        }
-    }
-
     Ok(())
 }
 
-/// Resolve the exact `wintun.dll` path that Windows `LoadLibrary` will load for `mihomo.exe`:
-/// checks `mihomo_bin.parent()/wintun.dll` first (Windows DLL search order alongside the binary),
-/// then falls back to `data_dir/wintun.dll`.
+/// Resolve an optional external `wintun.dll` path for custom non-embedded builds:
+/// checks `mihomo_bin.parent()/wintun.dll` first, then falls back to `data_dir/wintun.dll`.
+/// Note: pinned `mihomo v1.19.34` embeds Wintun inside `mihomo.exe` via `sing-tun` `go:embed`
+/// and does not load an external `wintun.dll` from disk.
 pub fn resolve_wintun_dll_path(mihomo_bin: &Path, data_dir: &Path) -> std::path::PathBuf {
     if let Some(parent) = mihomo_bin.parent() {
         let alongside = parent.join("wintun.dll");
@@ -369,16 +358,22 @@ mod tests {
     #[test]
     fn p1_e_strict_manifest_and_cli_pins_reject_missing_geosite_and_windows_wintun_hashes() {
         let valid_sha = "a".repeat(64);
-        // 1. CLI pin validation fails closed in production when geosite or Windows wintun hash is omitted.
+        // 1. CLI pin validation fails closed in production when geosite hash is omitted;
+        //    Windows does NOT require an external `--wintun-sha256` because pinned `mihomo v1.19.34`
+        //    embeds Wintun via `sing-tun` `go:embed` (covered by `--mihomo-sha256`), while any
+        //    explicitly provided `--wintun-sha256` must still be valid 64-hex!
         assert!(validate_production_asset_pins(None, None, false, false).is_err());
+        assert!(validate_production_asset_pins(None, None, true, false).is_err());
         assert!(validate_production_asset_pins(Some(&valid_sha), None, false, false).is_ok());
-        assert!(validate_production_asset_pins(Some(&valid_sha), None, true, false).is_err());
+        assert!(validate_production_asset_pins(Some(&valid_sha), None, true, false).is_ok());
+        assert!(validate_production_asset_pins(Some(&valid_sha), Some("bad-hex"), true, false).is_err());
         assert!(
             validate_production_asset_pins(Some(&valid_sha), Some(&valid_sha), true, false).is_ok()
         );
         // Dev flag explicitly permits omitted hashes (but still rejects malformed ones).
         assert!(validate_production_asset_pins(None, None, true, true).is_ok());
         assert!(validate_production_asset_pins(Some("not-hex"), None, false, true).is_err());
+        assert!(validate_production_asset_pins(None, Some("not-hex"), true, true).is_err());
 
         // 2. IntegrityManifest fails closed when require_geosite_dat / require_wintun_dll is true without hash.
         let dir = TempDir::new().unwrap();

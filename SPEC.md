@@ -55,7 +55,7 @@
 ### 1.2 核心约束（不可妥协）
 - **单出口、不负载均衡**：Claude 相关流量只直指单个节点 `TEAM-CLAUDE-EXIT`（`VLESS + Reality` → 中转机 → WireGuard `Table=100` → 新加坡固定落地 IPv4），禁止加入测速/自动故障切换组。
 - **三层 Fail-Closed 与诚实安全边界**：
-  1. **客户端服务端侧 Kill-Switch（P0-1 / P0-A..D）**：规则无 fallback；当发生出口 IP 不匹配（`IpMismatch`）、连续 2 轮全部探针失败（2×`AllFailed`）、隧道运行期系统代理被开启、或 `mihomo` 异常崩溃时，`guard-service` 立即锁定 `killswitch_active = true` 与 `ALERT` 状态并通过全局 `operation_lock` 与 `subscription.apply`/`tunnel.start` 事务串行化——若 `mihomo` 存活则热重载最小 Kill-Switch 配置（`proxies: []`，全量 Claude 域名及独立 `probe_urls` 主机直指 `REJECT`、保持 `SRC-IP-CIDR,::/0,REJECT` + `IP-CIDR6,::/0,REJECT,no-resolve` 与 `sniffer`）并调用确认 `DELETE /connections` 切断既有长连接；若热重载或 `DELETE /connections` 失败或 `mihomo` 已崩溃则强制终止 `mihomo` 并回退终止受管 `Claude Desktop` 与隔离 `chrome-profile` 进程。Kill-Switch 锁永不被后续健康探针自动解除，仅在显式确认 `tunnel.stop` 或全新 `tunnel.start` 后清除。
+  1. **客户端服务端侧 Kill-Switch（P0-1 / P0-A..D）**：规则无 fallback；当发生出口 IP 不匹配（`IpMismatch`）、连续 2 轮全部探针失败（2×`AllFailed`）、隧道运行期系统代理被开启、或 `mihomo` 异常崩溃时，`guard-service` 立即锁定 `killswitch_active = true` 与 `ALERT` 状态并通过全局 `operation_lock` 与 `subscription.apply`/`tunnel.start`/`proxies.select` 事务串行化——写出最小 Kill-Switch 配置（`proxies: []`，全量 Claude 域名及独立 `probe_urls` 主机直指 `REJECT`、保持 `SRC-IP-CIDR,::/0,REJECT` + `IP-CIDR6,::/0,REJECT,no-resolve` 与 `sniffer`），**强停并确认旧 `mihomo` 进程退出**（从进程边界彻底终止一切在途 `PUT /configs` 与未注册旧规则 TCP/UDP 拨号），确认退出后拉起全新干净的 Kill-Switch `mihomo` 实例接管日常 `MATCH,DIRECT`；若旧进程停止未确认、旧内核已崩溃或新 Kill-Switch 实例拉起失败，则立即回退调用 `ManagedProcessTerminator` 终止受管 `Claude Desktop` 与隔离 `chrome-profile` 进程。Kill-Switch 锁永不被后续健康探针自动解除，仅在显式确认 `tunnel.stop` 或全新 `tunnel.start` 后清除。
   2. **诚实声明一期能力边界**：一期不自研内核态防火墙/驱动（无 Windows WFP / macOS `NETransparentProxyProvider`），若操作系统强制杀死 `guard-service` 本身或用户在终端手动运行不受管 `claude` CLI，只能依靠中转机/落地机与状态告警兜底，不宣称具备“内核态防绕过防火墙”。
   3. **中转机与落地机边界**：中转机 `Table=100` + `blackhole` + 域名白名单末尾 `reject`；落地机防火墙仅对中转机开放 UDP `51820`。
 - **0 代理环境变量 / 0 系统代理**：客户端绝不开启 OS 系统代理，也不向 Chrome / Claude Desktop / Claude Code CLI 注入任何代理环境变量或 `--proxy-server` 参数。
@@ -86,7 +86,7 @@
 ┌───────────────────────────────▼────────────────────────────────────┐
 │ 进程 2：claude-guard-service（独立 Rust 提权守护服务）               │
 │ - macOS: LaunchDaemon (root)                                       │
-│ - Windows: Windows Service (LocalSystem, 同目录自带 wintun.dll)     │
+│ - Windows: Windows Service (LocalSystem; mihomo 内嵌 go:embed Wintun) │
 │ - 执行 Config Compiler，生成只读 runtime.yaml                       │
 │ - 校验内嵌 mihomo 二进制及离线 Geo 数据库 SHA-256 后托管子进程       │
 │ - 独占 mihomo external-controller secret，代理并过滤节点切换请求     │
@@ -105,9 +105,9 @@
 
 | 用途 | macOS 路径 | Windows 路径 | 权限要求 |
 | :--- | :--- | :--- | :--- |
-| 服务、内嵌 `mihomo` 与离线 Geo 库 | `/Library/Application Support/ClaudeGuard/bin/` 与 `data/` | `%ProgramData%\ClaudeGuard\bin\` 与 `data\` | 仅 `root` / `Administrators` 可写，普通用户只读执行；`data/` 强制内置离线 `geoip.metadb` + `geosite.dat`（Windows 另随目录内置 `wintun.dll`）并校验 SHA-256 清单 |
+| 服务、内嵌 `mihomo` 与离线 Geo 库 | `/Library/Application Support/ClaudeGuard/bin/` 与 `data/` | `%ProgramData%\ClaudeGuard\bin\` 与 `data\` | 仅 `root` / `Administrators` 可写，普通用户只读执行；生产强制校验 `mihomo`、`geoip.metadb`、`geosite.dat` 三项 SHA-256（固定版 `mihomo v1.19.34` 在 Windows x64 通过 `sing-tun v0.4.29` `go:embed` 将 Wintun 内嵌于 `mihomo.exe` 并以 `memmod.LoadLibrary` 从内存加载，不依赖外置 `wintun.dll`，由 `mihomo.exe` SHA-256 一并锁定） |
 | 编译后 `runtime.yaml`（`IsSafePath` 对齐） | `/Library/Application Support/ClaudeGuard/data/runtime.yaml` | `%ProgramData%\ClaudeGuard\data\runtime.yaml` | **必须位于 `mihomo -d <data_dir>` 目录内**（对齐 `mihomo v1.19.34` `IsSafePath` 热重载安全校验），仅服务可写（`0600`/受保护 DACL），防篡改 |
-| 孤儿恢复状态 `mihomo.state.json` | `/Library/Application Support/ClaudeGuard/data/mihomo.state.json` | `%ProgramData%\ClaudeGuard\data\mihomo.state.json` | `ServiceOnly` 权限；记录 `{ pid, process_start_time_secs, runtime_yaml_path, exe_path }`，服务重启时核验进程路径与启动时间防 PID 复用误杀后回收孤儿内核 |
+| 孤儿恢复状态 `mihomo.state.json` | `/Library/Application Support/ClaudeGuard/data/mihomo.state.json` | `%ProgramData%\ClaudeGuard\data\mihomo.state.json` | `ServiceOnly` 权限；schema v2 记录 `{ schema_version, pid, process_start_time_raw, runtime_yaml_path, exe_path }`（全精度 OS 启动时刻，未知不写 0），服务重启时核验进程路径与启动时间防 PID 复用误杀；旧版/未知/读取失败且 PID 仍存活时保留文件并阻断启动 |
 | 团队凭证 `.teamkey` 与 IPC 握手密钥 | `/Library/Application Support/ClaudeGuard/teamkey.bin` 与 `ipc-handshake.token` | `%ProgramData%\ClaudeGuard\teamkey.bin` 与 `ipc-handshake.token` | `.teamkey` 仅 `ServiceOnly`；`ipc-handshake.token` 每次启动基于单次会话快照强制轮换，仅对当前交互控制台用户只读 |
 | 个人订阅缓存 | `~/Library/Application Support/ClaudeGuard/personal.yaml` | `%LOCALAPPDATA%\ClaudeGuard\personal.yaml` | 普通用户区，仅存未合并的原始订阅 |
 | 隔离 Chrome 数据目录 | `~/Library/Application Support/ClaudeGuard/chrome-profile` | `%LOCALAPPDATA%\ClaudeGuard\chrome-profile` | 普通用户读写，确保 Chrome 以普通权限运行 |
@@ -455,7 +455,7 @@ rules:
 ### 8.2 Windows 分发（NSIS `.exe` 安装包）
 - 安装包请求一次 UAC 管理员权限，完成：
   1. 安装 Tauri UI 至 `%ProgramFiles%\ClaudeGuard\`；
-  2. 安装 `claude-guard-service.exe`、`mihomo.exe`、`wintun.dll`、以及离线 `geoip.metadb`（及必要时 `geosite.dat`）至 `%ProgramData%\ClaudeGuard\bin\`；
+  2. 安装 `claude-guard-service.exe`、锁定 SHA-256 的 `mihomo.exe`（经 `sing-tun` `go:embed` 内嵌 Wintun，无需外置 `wintun.dll`）至 `%ProgramData%\ClaudeGuard\bin\`，并安装离线 `geoip.metadb` 与 `geosite.dat` 至 `%ProgramData%\ClaudeGuard\data\`；
   3. 通过 `sc.exe create ClaudeGuardService` 注册为 `auto` 或 `demand`（配合非管理员可交互 IPC 控制）Windows 服务；
   4. 创建桌面快捷方式，并提示移除原版 Claude 快捷方式与旧版 `team-rollout` 遗留。
 - **SmartScreen 提示处理**：内部未签名阶段首次运行安装器点「更多信息 → 仍要运行」。
@@ -478,7 +478,7 @@ claude-guard/
 │   └── desktop/                     # Tauri v2 前端（React/TypeScript 或纯轻量 HTML/TS）+ src-tauri
 └── packaging/
     ├── macos/                       # LaunchDaemon plist 与 pkgbuild 脚本（含离线 Geo 库）
-    └── windows/                     # NSIS 服务注册、wintun.dll 与离线 Geo 库打包脚本
+    └── windows/                     # NSIS 服务注册、内嵌 Wintun 的 mihomo.exe 与离线 Geo 库打包脚本
 ```
 
 ### 仓库安全卫生与工作区保留约定
@@ -491,9 +491,9 @@ claude-guard/
 | :--- | :--- | :--- |
 | **Step 1** | `.gitignore` + Workspace + `crates/shared-types` + `crates/teamkey-gen` | `cargo test` 覆盖：正常签发/解包（含 `dns_profile`、`probe_urls`）、篡改密文验签失败、错误公钥验签失败、缺字段反序列化失败。 |
 | **Step 2** | `crates/config-compiler` | `cargo test` 至少覆盖 7 个核心场景及安全回归：① 大陆正常静态订阅合并与 `cn` DNS，同时确认绝不向 `mihomo` 透传任何 `proxy-providers`/`rule-providers`（自动剥离 `use`/`RULE-SET` 并安全兜底空组）；② 日本空订阅退化 `MATCH,DIRECT` 与 `global` DNS；③ 含恶意 `claude.ai,PROXY` 规则剥离与全量 QUIC 拦截；④ 含 `ipv6: true` / `mixed-port: 7890` / 自定义 `tun` / 内网静态节点 `server` / 非法健康检查 URL / 废弃 `relay` 组覆写防御；⑤ 同名 `TEAM-CLAUDE-EXIT` / `GLOBAL` / `default` 碰撞与大小写重名确定性处理；⑥ `TEAM-CLAUDE-EXIT` VLESS+Reality 字段精确映射与 `nameserver-policy` 动态生成；⑦ 生成的 `runtime.yaml` 经真实 `mihomo -t` 校验通过（含 `PROCESS-*-WILDCARD`、权限边界与脱敏诊断）。 |
-| **Step 3** | `crates/guard-service` | 本地 IPC 通信与双向鉴权、对端进程鉴权、`mihomo` 子进程拉起/停止/崩溃与孤儿回收（`mihomo.state.json` 全精度启动时间戳 + 未确认孤儿保留阻断 + Windows 残余 Wintun 路由清理）、受管 TUN IPv4/IPv6 双栈路由证据核验、服务端 fail-closed Kill-Switch（4 触发源 + 全局事务串行化 + REJECT 热重载含独立 `probe_urls` 主机 + `DELETE /connections` 存量连接切断 + 受管应用回退终止）、OS DNS 缓存冲刷、生产强制离线 `geoip.metadb`/`geosite.dat` 与 Windows `wintun.dll` SHA-256 校验、`runtime.yaml` 置于 `data_dir`（`IsSafePath`）、受约束远程 HTTP/`inline` provider 展开与 `include-all`/`filter` 线性 NFA 物化（预去重与扫描预算限制、拒 `file`/`mrs`、支持 Fake-IP 直连 DoH）、三态 `env.inspect`（含 Windows 交互用户注册表只读代理检测）与诚实 `service.status`；Windows Named Pipe CI 烟测已在代码中实现并通过跨平台类型与 Clippy 检查，待原生 `windows-2025` CI 实测确认。 |
+| **Step 3** | `crates/guard-service` | 本地 IPC 通信与双向鉴权、对端进程鉴权、`mihomo` 子进程拉起/停止/崩溃与孤儿回收（`mihomo.state.json` schema v2 全精度启动时间戳 + 旧版/未知/非 `NotFound` 保留阻断 + Windows 残余 Wintun 路由清理）、受管 TUN 严格双栈 IPv4/IPv6 完整路由与 `Up`/`Preferred`/新接口归属核验、服务端 fail-closed Kill-Switch（4 触发源 + 全局事务串行化 + 强停确认旧内核退出后拉起干净 Kill-Switch 新内核含独立 `probe_urls` 主机阻断 + 失败回退终止受管应用）、OS DNS 缓存冲刷、生产强制 `mihomo` + `geoip.metadb` + `geosite.dat` SHA-256 校验（Windows 固定版 `mihomo v1.19.34` 内嵌 `go:embed` Wintun 已由 `mihomo.exe` SHA-256 锁定）、`runtime.yaml` 置于 `data_dir`（`IsSafePath`）、受约束远程 HTTP/`inline` provider 展开与 `include-all`/`filter` 线性 NFA 物化（预去重、扫描预算与末批截止时间检查、拒 `file`/`mrs`、支持 Fake-IP 直连 DoH）、三态 `env.inspect`（含 Win64 符号扩展根句柄只读代理检测）与诚实 `service.status`；基线提交 `8f673b2` 已在原生 `windows-2025` CI 通过 85/85（含 Named Pipe smoke），本轮增量修复已完成跨平台 check/Clippy，待新提交在原生 `windows-2025` CI 复跑确认。 |
 | **Step 4** | `apps/desktop`（Tauri v2） | 状态机、红绿灯展示（文案统一使用「新加坡固定出口」；明确区分 `killswitch_active`/`stop_unconfirmed`）、**OS 级服务端身份校验**（Windows `GetNamedPipeServerProcessId` + `LocalSystem` + 路径/签名哈希；macOS `LOCAL_PEERPID` + `proc_pidpath` + 签名/哈希，叠加 v2 HMAC 双向握手防 `T7`）、导入 `.teamkey`、同步个人订阅、通过 IPC 节点下拉切换、Windows UI 侧 `HKCU` 关闭系统代理、隔离 Chrome（`--disable-quic` + `Preferences` DoH off）/Claude Desktop 零代理启动、托盘精准退出联动（不误杀日常 Chrome + 提醒 CLI）。 |
-| **Step 5** | `packaging/` + 真机验收 | Windows Service SCM（`ServiceMain`/`RegisterServiceCtrlHandlerExW`）正式服务化集成、出 macOS `.pkg` 与 Windows NSIS 包（含锁定 SHA-256 的 `mihomo`、离线 `geoip.metadb` + `geosite.dat` 与 Windows `wintun.dll`），并交由人工在真机完成全部 10 项真机验收。 |
+| **Step 5** | `packaging/` + 真机验收 | Windows Service SCM（`ServiceMain`/`RegisterServiceCtrlHandlerExW`）正式服务化集成、出 macOS `.pkg` 与 Windows NSIS 包（含锁定 SHA-256 的 `mihomo`（Windows 内嵌 `go:embed` Wintun）及离线 `geoip.metadb` + `geosite.dat`），并交由人工在真机完成全部 10 项真机验收。 |
 
 ### 接手 Agent 必须遵守的纪律
 1. **不臆测 `mihomo` 版本语法**：先锁定具体 `mihomo` Release 版本号与各架构 SHA-256，实测 `mihomo -t -d <data_dir> -f runtime.yaml` 确认 `nameserver-policy`、`tun` 与离线 Geo 库完全兼容。

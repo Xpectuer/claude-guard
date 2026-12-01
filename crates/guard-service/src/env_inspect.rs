@@ -195,6 +195,12 @@ pub trait EnvOperations: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Snapshot currently active TUN interfaces BEFORE spawning `mihomo` so post-spawn verification
+    /// can reject pre-existing stale/unrelated TUN adapters (P1-A).
+    fn snapshot_tun_interfaces(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Verify OS-level active TUN interface AND route takeover evidence after `mihomo` starts (DEF-NP-01).
     ///
     /// Returns `true` ONLY when both an active TUN interface and routing evidence exist so a
@@ -208,6 +214,17 @@ pub trait EnvOperations: Send + Sync {
             .inspect(managed_mihomo_pid, legacy_port, &[])
             .tun_interfaces
             .is_empty()
+    }
+
+    /// Verify OS-level active managed TUN interface AND dual-stack IPv4+IPv6 route takeover evidence
+    /// while rejecting interfaces that already existed prior to spawning `mihomo` (P1-A).
+    fn verify_tun_and_route_evidence_with_baseline(
+        &self,
+        managed_mihomo_pid: Option<u32>,
+        legacy_port: u16,
+        _pre_existing_tuns: &[String],
+    ) -> bool {
+        self.verify_tun_and_route_evidence(managed_mihomo_pid, legacy_port)
     }
 }
 
@@ -339,12 +356,25 @@ impl EnvOperations for SystemEnvOperations {
         cleanup_stale_tun_routes_os()
     }
 
+    fn snapshot_tun_interfaces(&self) -> Vec<String> {
+        detect_active_tun_interfaces()
+    }
+
     fn verify_tun_and_route_evidence(
         &self,
         _managed_mihomo_pid: Option<u32>,
         _legacy_port: u16,
     ) -> bool {
-        verify_managed_tun_and_dual_stack_routes_os()
+        verify_managed_tun_and_dual_stack_routes_os(&[])
+    }
+
+    fn verify_tun_and_route_evidence_with_baseline(
+        &self,
+        _managed_mihomo_pid: Option<u32>,
+        _legacy_port: u16,
+        pre_existing_tuns: &[String],
+    ) -> bool {
+        verify_managed_tun_and_dual_stack_routes_os(pre_existing_tuns)
     }
 }
 
@@ -1104,6 +1134,14 @@ pub fn check_legacy_port_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
+/// Sign-extended Win32/Win64 predefined `HKEY_CURRENT_USER` (`(HKEY)(ULONG_PTR)(LONG)0x80000001`).
+/// On Win64 this sign-extends to `0xFFFF_FFFF_8000_0001` (matching Windows SDK / `windows-sys`, P0-D).
+pub const WINDOWS_HKEY_CURRENT_USER_RAW: usize = (-2_147_483_647_i32) as isize as usize;
+
+/// Sign-extended Win32/Win64 predefined `HKEY_USERS` (`(HKEY)(ULONG_PTR)(LONG)0x80000003`).
+/// On Win64 this sign-extends to `0xFFFF_FFFF_8000_0003` (matching Windows SDK / `windows-sys`, P0-D).
+pub const WINDOWS_HKEY_USERS_RAW: usize = (-2_147_483_645_i32) as isize as usize;
+
 /// Pure cross-platform evaluator for Windows `Internet Settings` registry values (P0-D).
 ///
 /// Returns `DetectionState::Enabled` if either `ProxyEnable != 0` or `AutoConfigURL` is non-empty,
@@ -1122,12 +1160,12 @@ pub fn evaluate_windows_proxy_registry_values(
 }
 
 #[cfg(windows)]
-fn detect_windows_system_proxy_state_os() -> DetectionState {
+pub fn detect_windows_system_proxy_state_os() -> DetectionState {
     use std::ffi::c_void;
     use std::ptr;
 
-    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
-    const HKEY_USERS: *mut c_void = 0x8000_0003usize as *mut c_void;
+    const HKEY_CURRENT_USER: *mut c_void = WINDOWS_HKEY_CURRENT_USER_RAW as *mut c_void;
+    const HKEY_USERS: *mut c_void = WINDOWS_HKEY_USERS_RAW as *mut c_void;
     const KEY_READ: u32 = 0x0002_0019;
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
@@ -1558,6 +1596,34 @@ pub fn parse_macos_netstat_tun_routes(output: &str, active_tun_ifaces: &[String]
     false
 }
 
+/// Cross-platform parser checking macOS `netstat -rn -f inet` output for FULL IPv4 TUN route
+/// takeover (`default` / `0.0.0.0/0` OR BOTH `0/1` AND `128.0/1`) bound to `iface` (P1-A).
+///
+/// Strictly rejects partial Fake-IP-only (`198.18.*`) or one-sided half-default (`0/1` alone) routes!
+pub fn parse_macos_netstat_ipv4_full_tun_routes_for_iface(output: &str, iface: &str) -> bool {
+    let mut has_default = false;
+    let mut has_lower_half = false;
+    let mut has_upper_half = false;
+
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        if !cols.iter().skip(1).any(|col| *col == iface) {
+            continue;
+        }
+        match cols[0] {
+            "default" | "0.0.0.0/0" => has_default = true,
+            "0/1" | "0.0.0.0/1" => has_lower_half = true,
+            "128.0/1" | "128/1" | "128.0.0.0/1" => has_upper_half = true,
+            _ => {}
+        }
+    }
+
+    has_default || (has_lower_half && has_upper_half)
+}
+
 /// Cross-platform parser checking macOS `netstat -rn -f inet6` output for IPv6 TUN route takeover
 /// (`default` / `::/0` OR BOTH `::/1` AND `8000::/1`) bound to `iface` (P1-A).
 pub fn parse_macos_netstat_ipv6_tun_routes_for_iface(output: &str, iface: &str) -> bool {
@@ -1584,9 +1650,30 @@ pub fn parse_macos_netstat_ipv6_tun_routes_for_iface(output: &str, iface: &str) 
     has_default || (has_lower_half && has_upper_half)
 }
 
-/// Verify macOS managed TUN dual-stack evidence (P1-A):
-/// requires a single `UP`+`RUNNING` `utun*`/`tun*` interface carrying BOTH `expected_ipv4` and
-/// `expected_ipv6` AND bound to BOTH IPv4 takeover route(s) AND IPv6 takeover route(s).
+/// Verify macOS managed TUN dual-stack evidence with pre-existing TUN baseline exclusion (P1-A):
+/// requires a single newly created `UP`+`RUNNING` `utun*`/`tun*` interface (NOT in `pre_existing_tuns`)
+/// carrying BOTH `expected_ipv4` and `expected_ipv6` AND bound to BOTH FULL IPv4 takeover routes
+/// (`default` / `0.0.0.0/0` or BOTH `0/1` and `128.0/1`) AND FULL IPv6 takeover routes
+/// (`default` / `::/0` or BOTH `::/1` and `8000::/1`).
+pub fn verify_macos_managed_tun_dual_stack_evidence_with_baseline(
+    ifconfig_out: &str,
+    netstat_v4_out: &str,
+    netstat_v6_out: &str,
+    pre_existing_tuns: &[String],
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> bool {
+    let managed = parse_ifconfig_managed_tun_interfaces(ifconfig_out, expected_ipv4, expected_ipv6);
+    managed.iter().any(|iface| {
+        if pre_existing_tuns.iter().any(|old| old == iface) {
+            return false;
+        }
+        parse_macos_netstat_ipv4_full_tun_routes_for_iface(netstat_v4_out, iface)
+            && parse_macos_netstat_ipv6_tun_routes_for_iface(netstat_v6_out, iface)
+    })
+}
+
+/// Verify macOS managed TUN dual-stack evidence (P1-A, empty baseline convenience wrapper).
 pub fn verify_macos_managed_tun_dual_stack_evidence(
     ifconfig_out: &str,
     netstat_v4_out: &str,
@@ -1594,19 +1681,25 @@ pub fn verify_macos_managed_tun_dual_stack_evidence(
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> bool {
-    let managed = parse_ifconfig_managed_tun_interfaces(ifconfig_out, expected_ipv4, expected_ipv6);
-    managed.iter().any(|iface| {
-        let single = std::slice::from_ref(iface);
-        parse_macos_netstat_tun_routes(netstat_v4_out, single)
-            && parse_macos_netstat_ipv6_tun_routes_for_iface(netstat_v6_out, iface)
-    })
+    verify_macos_managed_tun_dual_stack_evidence_with_baseline(
+        ifconfig_out,
+        netstat_v4_out,
+        netstat_v6_out,
+        &[],
+        expected_ipv4,
+        expected_ipv6,
+    )
 }
 
-/// Verify Linux managed TUN dual-stack evidence (`ip -o addr show`, `ip -4 route show`, `ip -6 route show`) (P1-A).
-pub fn parse_linux_managed_tun_and_dual_stack_routes(
+/// Verify Linux managed TUN dual-stack evidence with pre-existing baseline exclusion (P1-A).
+/// Strictly requires FULL IPv4 takeover (`default`/`0.0.0.0/0` OR BOTH `0.0.0.0/1` & `128.0.0.0/1`)
+/// AND FULL IPv6 takeover (`default`/`::/0` OR BOTH `::/1` & `8000::/1`) on a single newly created
+/// interface carrying BOTH managed IPv4 & IPv6 addresses.
+pub fn parse_linux_managed_tun_and_dual_stack_routes_with_baseline(
     ip_addr_out: &str,
     routes_v4_out: &str,
     routes_v6_out: &str,
+    pre_existing_tuns: &[String],
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> bool {
@@ -1622,7 +1715,7 @@ pub fn parse_linux_managed_tun_and_dual_stack_routes(
         let iface = cols[1].trim_end_matches(':');
         let lower = iface.to_ascii_lowercase();
         let is_tun = lower.starts_with("tun") || lower.starts_with("utun") || lower.contains("meta");
-        if !is_tun {
+        if !is_tun || pre_existing_tuns.iter().any(|old| old == iface) {
             continue;
         }
         if cols[2] == "inet" && ip_token_matches(cols[3], expected_ipv4) {
@@ -1639,14 +1732,22 @@ pub fn parse_linux_managed_tun_and_dual_stack_routes(
 
     managed.iter().any(|iface| {
         let dev_marker = format!("dev {iface}");
-        let has_v4 = routes_v4_out.lines().any(|line| {
+        let mut v4_default = false;
+        let mut v4_lo = false;
+        let mut v4_hi = false;
+        for line in routes_v4_out.lines() {
+            if !line.contains(&dev_marker) {
+                continue;
+            }
             let trimmed = line.trim();
-            line.contains(&dev_marker)
-                && (trimmed.starts_with("default ")
-                    || trimmed.starts_with("0.0.0.0/1 ")
-                    || trimmed.starts_with("128.0.0.0/1 ")
-                    || trimmed.starts_with("198.18."))
-        });
+            if trimmed.starts_with("default ") || trimmed.starts_with("0.0.0.0/0 ") {
+                v4_default = true;
+            } else if trimmed.starts_with("0.0.0.0/1 ") {
+                v4_lo = true;
+            } else if trimmed.starts_with("128.0.0.0/1 ") {
+                v4_hi = true;
+            }
+        }
         let mut v6_default = false;
         let mut v6_lo = false;
         let mut v6_hi = false;
@@ -1663,8 +1764,26 @@ pub fn parse_linux_managed_tun_and_dual_stack_routes(
                 v6_hi = true;
             }
         }
-        has_v4 && (v6_default || (v6_lo && v6_hi))
+        (v4_default || (v4_lo && v4_hi)) && (v6_default || (v6_lo && v6_hi))
     })
+}
+
+/// Verify Linux managed TUN dual-stack evidence (empty baseline convenience wrapper, P1-A).
+pub fn parse_linux_managed_tun_and_dual_stack_routes(
+    ip_addr_out: &str,
+    routes_v4_out: &str,
+    routes_v6_out: &str,
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> bool {
+    parse_linux_managed_tun_and_dual_stack_routes_with_baseline(
+        ip_addr_out,
+        routes_v4_out,
+        routes_v6_out,
+        &[],
+        expected_ipv4,
+        expected_ipv6,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1673,6 +1792,25 @@ struct WindowsNetIpAddressRecord {
     interface_alias: String,
     #[serde(rename = "IPAddress", default)]
     ip_address: String,
+    #[serde(rename = "AddressState", default)]
+    address_state: serde_json::Value,
+}
+
+fn is_windows_address_state_preferred(val: &serde_json::Value, require_explicit: bool) -> bool {
+    match val {
+        serde_json::Value::Null => !require_explicit,
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                !require_explicit
+            } else {
+                t.eq_ignore_ascii_case("preferred") || t == "4"
+            }
+        }
+        // Windows CIM `MSFT_NetIPAddress.AddressState`: `4 == Preferred`.
+        serde_json::Value::Number(n) => n.as_u64() == Some(4),
+        _ => false,
+    }
 }
 
 /// Cross-platform parser identifying Windows interfaces carrying BOTH Claude Guard's managed IPv4
@@ -1682,6 +1820,42 @@ pub fn parse_windows_managed_tun_interfaces(
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> Vec<String> {
+    parse_windows_managed_tun_interfaces_internal(
+        None,
+        ip_json,
+        &[],
+        expected_ipv4,
+        expected_ipv6,
+        false,
+    )
+}
+
+fn parse_windows_managed_tun_interfaces_internal(
+    adapters_json: Option<&str>,
+    ip_json: &str,
+    pre_existing_tuns: &[String],
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+    require_explicit_preferred: bool,
+) -> Vec<String> {
+    let up_adapters: Option<Vec<String>> = adapters_json.map(|raw| {
+        let trimmed = raw.trim();
+        let records: Vec<WindowsNetAdapterRecord> = if trimmed.starts_with('[') {
+            serde_json::from_str(trimmed).unwrap_or_default()
+        } else if trimmed.starts_with('{') {
+            serde_json::from_str::<WindowsNetAdapterRecord>(trimmed)
+                .map(|r| vec![r])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        records
+            .into_iter()
+            .filter(|r| r.status.trim().eq_ignore_ascii_case("up") && !r.name.trim().is_empty())
+            .map(|r| r.name.trim().to_string())
+            .collect()
+    });
+
     let trimmed = ip_json.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1700,6 +1874,20 @@ pub fn parse_windows_managed_tun_interfaces(
     for rec in records {
         let alias = rec.interface_alias.trim();
         if alias.is_empty() {
+            continue;
+        }
+        if pre_existing_tuns
+            .iter()
+            .any(|old| old.eq_ignore_ascii_case(alias))
+        {
+            continue;
+        }
+        if let Some(ref up_list) = up_adapters {
+            if !up_list.iter().any(|u| u.eq_ignore_ascii_case(alias)) {
+                continue;
+            }
+        }
+        if !is_windows_address_state_preferred(&rec.address_state, require_explicit_preferred) {
             continue;
         }
         let is_v4 = ip_token_matches(&rec.ip_address, expected_ipv4);
@@ -1755,11 +1943,38 @@ pub fn parse_windows_tun_route_evidence(json_str: &str, active_tun_ifaces: &[Str
     })
 }
 
-/// Verify Windows managed TUN dual-stack evidence (`Get-NetIPAddress` JSON + `Get-NetRoute` JSON) (P1-A).
+/// Strict Windows managed TUN dual-stack verifier (`Get-NetAdapter` + `Get-NetIPAddress` +
+/// `Get-NetRoute` JSON + pre-existing TUN baseline exclusion, P1-A).
 ///
-/// Requires a single interface carrying BOTH `expected_ipv4` (`198.18.0.1`) AND `expected_ipv6`
-/// (`fdfe:dcba:9876::1`), AND bound to BOTH an IPv4 takeover route (`0.0.0.0/0` OR (`0.0.0.0/1`
-/// && `128.0.0.0/1`) OR `198.18.0.0/15`) AND an IPv6 takeover route (`::/0` OR (`::/1` && `8000::/1`)).
+/// Requires a single newly created adapter with `Status == "Up"`, NOT in `pre_existing_tuns`,
+/// carrying BOTH `expected_ipv4` and `expected_ipv6` with `AddressState == "Preferred"`, AND bound
+/// to BOTH FULL IPv4 takeover (`0.0.0.0/0` OR BOTH `0.0.0.0/1` and `128.0.0.0/1`) AND FULL IPv6
+/// takeover (`::/0` OR BOTH `::/1` and `8000::/1`). Rejects Fake-IP-only (`198.18.0.0/15`) and
+/// single-sided half-default routes!
+pub fn parse_windows_managed_tun_and_dual_stack_routes_strict(
+    adapters_json: &str,
+    ip_json: &str,
+    routes_json: &str,
+    pre_existing_tuns: &[String],
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> bool {
+    let managed = parse_windows_managed_tun_interfaces_internal(
+        Some(adapters_json),
+        ip_json,
+        pre_existing_tuns,
+        expected_ipv4,
+        expected_ipv6,
+        true,
+    );
+    check_windows_full_dual_stack_routes_for_ifaces(&managed, routes_json)
+}
+
+/// Verify Windows managed TUN dual-stack routes (`Get-NetIPAddress` JSON + `Get-NetRoute` JSON) (P1-A).
+///
+/// Strictly requires FULL IPv4 takeover (`0.0.0.0/0` OR BOTH `0.0.0.0/1` and `128.0.0.0/1`) AND
+/// FULL IPv6 takeover (`::/0` OR BOTH `::/1` and `8000::/1`); rejects Fake-IP-only (`198.18.0.0/15`)
+/// and one-sided half-default routes!
 pub fn parse_windows_managed_tun_and_dual_stack_routes(
     ip_json: &str,
     routes_json: &str,
@@ -1767,6 +1982,13 @@ pub fn parse_windows_managed_tun_and_dual_stack_routes(
     expected_ipv6: &str,
 ) -> bool {
     let managed = parse_windows_managed_tun_interfaces(ip_json, expected_ipv4, expected_ipv6);
+    check_windows_full_dual_stack_routes_for_ifaces(&managed, routes_json)
+}
+
+fn check_windows_full_dual_stack_routes_for_ifaces(
+    managed: &[String],
+    routes_json: &str,
+) -> bool {
     if managed.is_empty() {
         return false;
     }
@@ -1788,7 +2010,6 @@ pub fn parse_windows_managed_tun_and_dual_stack_routes(
         let mut has_v4_default = false;
         let mut has_v4_lo = false;
         let mut has_v4_hi = false;
-        let mut has_v4_fakeip = false;
         let mut has_v6_default = false;
         let mut has_v6_lo = false;
         let mut has_v6_hi = false;
@@ -1801,20 +2022,19 @@ pub fn parse_windows_managed_tun_and_dual_stack_routes(
                 "0.0.0.0/0" => has_v4_default = true,
                 "0.0.0.0/1" => has_v4_lo = true,
                 "128.0.0.0/1" => has_v4_hi = true,
-                "198.18.0.0/15" => has_v4_fakeip = true,
                 "::/0" => has_v6_default = true,
                 "::/1" => has_v6_lo = true,
                 "8000::/1" => has_v6_hi = true,
                 _ => {}
             }
         }
-        let v4_ok = has_v4_default || (has_v4_lo && has_v4_hi) || has_v4_fakeip;
+        let v4_ok = has_v4_default || (has_v4_lo && has_v4_hi);
         let v6_ok = has_v6_default || (has_v6_lo && has_v6_hi);
         v4_ok && v6_ok
     })
 }
 
-fn verify_managed_tun_and_dual_stack_routes_os() -> bool {
+fn verify_managed_tun_and_dual_stack_routes_os(pre_existing_tuns: &[String]) -> bool {
     #[cfg(target_os = "macos")]
     {
         let Ok(if_out) = run_command_with_timeout(
@@ -1850,10 +2070,11 @@ fn verify_managed_tun_and_dual_stack_routes_os() -> bool {
         if !v6_out.status.success() {
             return false;
         }
-        verify_macos_managed_tun_dual_stack_evidence(
+        verify_macos_managed_tun_dual_stack_evidence_with_baseline(
             &String::from_utf8_lossy(&if_out.stdout),
             &String::from_utf8_lossy(&v4_out.stdout),
             &String::from_utf8_lossy(&v6_out.stdout),
+            pre_existing_tuns,
             EXPECTED_MANAGED_TUN_IPV4,
             EXPECTED_MANAGED_TUN_IPV6,
         )
@@ -1888,10 +2109,11 @@ fn verify_managed_tun_and_dual_stack_routes_os() -> bool {
         if !addr_out.status.success() || !v4_out.status.success() || !v6_out.status.success() {
             return false;
         }
-        parse_linux_managed_tun_and_dual_stack_routes(
+        parse_linux_managed_tun_and_dual_stack_routes_with_baseline(
             &String::from_utf8_lossy(&addr_out.stdout),
             &String::from_utf8_lossy(&v4_out.stdout),
             &String::from_utf8_lossy(&v6_out.stdout),
+            pre_existing_tuns,
             EXPECTED_MANAGED_TUN_IPV4,
             EXPECTED_MANAGED_TUN_IPV6,
         )
@@ -1899,15 +2121,27 @@ fn verify_managed_tun_and_dual_stack_routes_os() -> bool {
 
     #[cfg(windows)]
     {
+        let adapter_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+            Get-NetAdapter -ErrorAction SilentlyContinue | \
+            ForEach-Object { [PSCustomObject]@{ Name = [string]$_.Name; InterfaceDescription = [string]$_.InterfaceDescription; Status = [string]$_.Status } } | \
+            ConvertTo-Json -Compress";
         let ip_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
             Get-NetIPAddress -ErrorAction SilentlyContinue | \
-            Select-Object InterfaceAlias, IPAddress | \
+            ForEach-Object { [PSCustomObject]@{ InterfaceAlias = [string]$_.InterfaceAlias; IPAddress = [string]$_.IPAddress; AddressState = [string]$_.AddressState } } | \
             ConvertTo-Json -Compress";
         let route_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
             Get-NetRoute -ErrorAction SilentlyContinue | \
-            Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','198.18.0.0/15','::/0','::/1','8000::/1') } | \
+            Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1') } | \
             Select-Object InterfaceAlias, DestinationPrefix | \
             ConvertTo-Json -Compress";
+        let Ok(adapter_out) = run_command_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", adapter_ps],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) else {
+            return false;
+        };
         let Ok(ip_out) = run_command_with_timeout(
             "powershell",
             &["-NoProfile", "-NonInteractive", "-Command", ip_ps],
@@ -1924,12 +2158,15 @@ fn verify_managed_tun_and_dual_stack_routes_os() -> bool {
         ) else {
             return false;
         };
-        if !ip_out.status.success() || !route_out.status.success() {
+        if !adapter_out.status.success() || !ip_out.status.success() || !route_out.status.success()
+        {
             return false;
         }
-        parse_windows_managed_tun_and_dual_stack_routes(
+        parse_windows_managed_tun_and_dual_stack_routes_strict(
+            &String::from_utf8_lossy(&adapter_out.stdout),
             &String::from_utf8_lossy(&ip_out.stdout),
             &String::from_utf8_lossy(&route_out.stdout),
+            pre_existing_tuns,
             EXPECTED_MANAGED_TUN_IPV4,
             EXPECTED_MANAGED_TUN_IPV6,
         )
@@ -1937,6 +2174,7 @@ fn verify_managed_tun_and_dual_stack_routes_os() -> bool {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
+        let _ = pre_existing_tuns;
         false
     }
 }
@@ -2771,6 +3009,21 @@ default            192.168.1.1        UGScg                 en0
 
     #[test]
     fn p0_d_and_p1_a_windows_proxy_evaluator_and_managed_dual_stack_tun_route_verification() {
+        // P0-D: Verify Win64 sign-extended predefined registry root handles match Windows SDK / windows-sys.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(WINDOWS_HKEY_CURRENT_USER_RAW, 0xFFFF_FFFF_8000_0001usize);
+            assert_eq!(WINDOWS_HKEY_USERS_RAW, 0xFFFF_FFFF_8000_0003usize);
+        }
+        #[cfg(windows)]
+        {
+            let live_state = detect_windows_system_proxy_state_os();
+            assert!(
+                matches!(live_state, DetectionState::Enabled | DetectionState::Disabled),
+                "native Windows registry proxy detection must return Enabled or Disabled, got {live_state:?}"
+            );
+        }
+
         // P0-D: Windows registry proxy value evaluator.
         assert_eq!(
             evaluate_windows_proxy_registry_values(Some(1), None),
@@ -2789,9 +3042,10 @@ default            192.168.1.1        UGScg                 en0
             DetectionState::Disabled
         );
 
-        // P1-A: Unrelated Tailscale/WireGuard VPN (`utun4`) MUST NOT pass; only the managed
-        // `utun9` carrying BOTH `198.18.0.1` and `fdfe:dcba:9876::1` with BOTH IPv4 and IPv6
-        // routes bound to `utun9` may pass!
+        // P1-A: Unrelated Tailscale/WireGuard VPN (`utun4`) MUST NOT pass; only a newly created
+        // `UP`+`RUNNING` `utun9` carrying BOTH `198.18.0.1` and `fdfe:dcba:9876::1` with FULL IPv4
+        // (`default` OR BOTH `0/1` and `128.0/1`) AND FULL IPv6 (`default` OR BOTH `::/1` and `8000::/1`)
+        // may pass!
         let ifconfig_out = "\
 utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
 \tinet 100.64.0.2 --> 100.64.0.2 netmask 0xffffffff
@@ -2812,10 +3066,21 @@ utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000
         let v4_only_utun4 = "\
 default            100.64.0.1         UGScg                 utun4
 0/1                utun4              USc                   utun4
+128.0/1            utun4              USc                   utun4
 ";
-        let v4_utun9 = "\
+        let v4_fakeip_only_utun9 = "\
+default            192.168.1.1        UGScg                 en0
+198.18/15          utun9              USc                   utun9
+";
+        let v4_one_sided_half_utun9 = "\
 default            192.168.1.1        UGScg                 en0
 0/1                utun9              USc                   utun9
+198.18/15          utun9              USc                   utun9
+";
+        let v4_full_utun9 = "\
+default            192.168.1.1        UGScg                 en0
+0/1                utun9              USc                   utun9
+128.0/1            utun9              USc                   utun9
 198.18/15          utun9              USc                   utun9
 ";
         let v6_missing_upper = "\
@@ -2838,50 +3103,149 @@ default            192.168.1.1        UGScg                 en0
         assert!(
             !verify_macos_managed_tun_dual_stack_evidence(
                 ifconfig_out,
-                v4_utun9,
+                v4_fakeip_only_utun9,
+                v6_full_utun9,
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "Fake-IP-only (198.18/15) route without full IPv4 takeover MUST be rejected"
+        );
+        assert!(
+            !verify_macos_managed_tun_dual_stack_evidence(
+                ifconfig_out,
+                v4_one_sided_half_utun9,
+                v6_full_utun9,
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "one-sided IPv4 half-default (0/1 without 128.0/1) MUST be rejected"
+        );
+        assert!(
+            !verify_macos_managed_tun_dual_stack_evidence(
+                ifconfig_out,
+                v4_full_utun9,
                 v6_missing_upper,
                 EXPECTED_MANAGED_TUN_IPV4,
                 EXPECTED_MANAGED_TUN_IPV6
             ),
-            "incomplete IPv6 route table (missing 8000::/1) must NOT pass"
+            "incomplete IPv6 route table (missing 8000::/1) MUST be rejected"
         );
-        assert!(verify_macos_managed_tun_dual_stack_evidence(
+        assert!(
+            !verify_macos_managed_tun_dual_stack_evidence_with_baseline(
+                ifconfig_out,
+                v4_full_utun9,
+                v6_full_utun9,
+                &["utun9".to_string()],
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "pre-existing TUN interface present before mihomo spawn MUST be rejected"
+        );
+        assert!(verify_macos_managed_tun_dual_stack_evidence_with_baseline(
             ifconfig_out,
-            v4_utun9,
+            v4_full_utun9,
             v6_full_utun9,
+            &["utun4".to_string()],
             EXPECTED_MANAGED_TUN_IPV4,
             EXPECTED_MANAGED_TUN_IPV6
         ));
 
-        // Windows dual-stack managed TUN verification.
-        let win_ips = r#"[
-            {"InterfaceAlias":"Tailscale","IPAddress":"100.64.0.9"},
-            {"InterfaceAlias":"Tailscale","IPAddress":"fd7a:115c::9"},
-            {"InterfaceAlias":"Claude Guard Wintun","IPAddress":"198.18.0.1"},
-            {"InterfaceAlias":"Claude Guard Wintun","IPAddress":"fdfe:dcba:9876::1"}
+        // Windows strict dual-stack managed TUN verification (`Status == Up`, `AddressState == Preferred`,
+        // full IPv4 + full IPv6, and pre-existing adapter exclusion).
+        let win_adapters_up = r#"[
+            {"Name":"Tailscale","InterfaceDescription":"Tailscale Tunnel","Status":"Up"},
+            {"Name":"Claude Guard Wintun","InterfaceDescription":"Wintun Userspace Tunnel","Status":"Up"}
         ]"#;
-        let win_routes_v4_only = r#"[
-            {"InterfaceAlias":"Tailscale","DestinationPrefix":"0.0.0.0/0"},
-            {"InterfaceAlias":"Tailscale","DestinationPrefix":"::/0"},
-            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"198.18.0.0/15"}
+        let win_adapters_down = r#"[
+            {"Name":"Claude Guard Wintun","InterfaceDescription":"Wintun Userspace Tunnel","Status":"Disconnected"}
         ]"#;
-        assert!(
-            !parse_windows_managed_tun_and_dual_stack_routes(
-                win_ips,
-                win_routes_v4_only,
-                EXPECTED_MANAGED_TUN_IPV4,
-                EXPECTED_MANAGED_TUN_IPV6
-            ),
-            "missing IPv6 route on managed Wintun interface must fail closed even if Tailscale has ::/0"
-        );
-        let win_routes_dual = r#"[
+        let win_ips_preferred = r#"[
+            {"InterfaceAlias":"Tailscale","IPAddress":"100.64.0.9","AddressState":"Preferred"},
+            {"InterfaceAlias":"Tailscale","IPAddress":"fd7a:115c::9","AddressState":"Preferred"},
+            {"InterfaceAlias":"Claude Guard Wintun","IPAddress":"198.18.0.1","AddressState":"Preferred"},
+            {"InterfaceAlias":"Claude Guard Wintun","IPAddress":"fdfe:dcba:9876::1","AddressState":"Preferred"}
+        ]"#;
+        let win_ips_tentative = r#"[
+            {"InterfaceAlias":"Claude Guard Wintun","IPAddress":"198.18.0.1","AddressState":"Preferred"},
+            {"InterfaceAlias":"Claude Guard Wintun","IPAddress":"fdfe:dcba:9876::1","AddressState":"Tentative"}
+        ]"#;
+        let win_routes_fakeip_only = r#"[
             {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"198.18.0.0/15"},
             {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"::/1"},
             {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"8000::/1"}
         ]"#;
-        assert!(parse_windows_managed_tun_and_dual_stack_routes(
-            win_ips,
-            win_routes_dual,
+        let win_routes_one_sided_v4 = r#"[
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"0.0.0.0/1"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"::/1"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"8000::/1"}
+        ]"#;
+        let win_routes_full_dual = r#"[
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"0.0.0.0/1"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"128.0.0.0/1"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"::/1"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"8000::/1"}
+        ]"#;
+
+        assert!(
+            !parse_windows_managed_tun_and_dual_stack_routes_strict(
+                win_adapters_up,
+                win_ips_preferred,
+                win_routes_fakeip_only,
+                &[],
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "Windows Fake-IP-only route MUST be rejected"
+        );
+        assert!(
+            !parse_windows_managed_tun_and_dual_stack_routes_strict(
+                win_adapters_up,
+                win_ips_preferred,
+                win_routes_one_sided_v4,
+                &[],
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "Windows one-sided 0.0.0.0/1 route without 128.0.0.0/1 MUST be rejected"
+        );
+        assert!(
+            !parse_windows_managed_tun_and_dual_stack_routes_strict(
+                win_adapters_down,
+                win_ips_preferred,
+                win_routes_full_dual,
+                &[],
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "Windows adapter not in Status == Up MUST be rejected"
+        );
+        assert!(
+            !parse_windows_managed_tun_and_dual_stack_routes_strict(
+                win_adapters_up,
+                win_ips_tentative,
+                win_routes_full_dual,
+                &[],
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "Windows Tentative IPv6 address (non-Preferred) MUST be rejected"
+        );
+        assert!(
+            !parse_windows_managed_tun_and_dual_stack_routes_strict(
+                win_adapters_up,
+                win_ips_preferred,
+                win_routes_full_dual,
+                &["Claude Guard Wintun".to_string()],
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6
+            ),
+            "Windows pre-existing Wintun adapter MUST be rejected"
+        );
+        assert!(parse_windows_managed_tun_and_dual_stack_routes_strict(
+            win_adapters_up,
+            win_ips_preferred,
+            win_routes_full_dual,
+            &["Tailscale".to_string()],
             EXPECTED_MANAGED_TUN_IPV4,
             EXPECTED_MANAGED_TUN_IPV6
         ));

@@ -575,17 +575,30 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
     Ok(())
 }
 
+/// Current schema version for `mihomo.state.json` (P1-C).
+/// Version 2 stores full-precision OS creation timestamps in `process_start_time_raw`.
+pub const MIHOMO_STATE_SCHEMA_VERSION: u32 = 2;
+
 /// Persisted metadata for an active managed `mihomo` child process, enabling safe startup
 /// orphan reclamation with high-precision PID-reuse protection (P1-2, P1-C).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedMihomoState {
+    /// Schema version (`2` for full-precision `process_start_time_raw`; legacy v1 files default to `0`).
+    #[serde(default)]
+    pub schema_version: u32,
     pub pid: u32,
-    /// Full-precision OS process creation timestamp:
+    /// Full-precision OS process creation timestamp (`schema_version >= 2`):
     /// - macOS: microseconds since epoch (`pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`)
     /// - Linux: raw kernel clock ticks (`/proc/<pid>/stat` field 22)
     /// - Windows: raw 100ns `FILETIME` ticks (`GetProcessTimes` `lpCreationTime`)
-    #[serde(alias = "process_start_time_secs")]
-    pub process_start_time_raw: u64,
+    ///
+    /// `None` if the OS start timestamp could not be read at spawn time (NEVER persisted as `0`).
+    #[serde(default)]
+    pub process_start_time_raw: Option<u64>,
+    /// Legacy v1 truncated-seconds field kept strictly separate from `process_start_time_raw`
+    /// so unit-mismatched legacy records with a still-live PID are NEVER misclassified as PID reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time_secs: Option<u64>,
     pub runtime_yaml_path: PathBuf,
     pub exe_path: PathBuf,
 }
@@ -740,8 +753,17 @@ pub fn reclaim_orphaned_mihomo_state(
     state_path: &Path,
     expected_mihomo_bin: &Path,
 ) -> Result<Option<u32>, ServiceError> {
-    if fs::symlink_metadata(state_path).is_err() {
-        return Ok(None);
+    // P1-C: ONLY `ErrorKind::NotFound` proves no orphan state file exists; any other metadata
+    // error (e.g. PermissionDenied, NotADirectory, IO error) MUST fail closed!
+    match fs::symlink_metadata(state_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ServiceError::Io {
+                path: state_path.to_path_buf(),
+                source,
+            });
+        }
     }
 
     let mut file = open_and_verify_protected_file(
@@ -779,6 +801,22 @@ pub fn reclaim_orphaned_mihomo_state(
             return Ok(None);
         }
 
+        // P1-C: PID is STILL ALIVE. Reject legacy schema (< v2) or unknown/zero start timestamp
+        // fail-closed while PRESERVING `state_path` — NEVER misclassify unit-mismatched or unknown
+        // records as confirmed PID reuse!
+        if state.schema_version < MIHOMO_STATE_SCHEMA_VERSION {
+            return Err(ServiceError::MihomoOperation(format!(
+                "persisted mihomo.state.json uses legacy schema version {} while recorded PID {} is still live; preserving state file fail-closed until PID exits",
+                state.schema_version, state.pid
+            )));
+        }
+        let Some(expected_start_raw) = state.process_start_time_raw.filter(|&v| v > 0) else {
+            return Err(ServiceError::MihomoOperation(format!(
+                "persisted mihomo.state.json has unknown/zero start timestamp while recorded PID {} is still live; preserving state file fail-closed until PID exits",
+                state.pid
+            )));
+        };
+
         // Process is NOT confirmed dead -> identity MUST be positively inspected. If inspection
         // fails while the PID is alive, preserve `state_path` and fail closed (P1-C)!
         let live_exe = match platform_user::resolve_unix_pid_executable_path(state.pid) {
@@ -805,7 +843,7 @@ pub fn reclaim_orphaned_mihomo_state(
             )));
         };
 
-        if live_start != state.process_start_time_raw
+        if live_start != expected_start_raw
             || !paths_match_expected_exe(&live_exe, expected_mihomo_bin)
         {
             // Positively proved PID was reused by another process -> NEVER kill it, clear stale record.
@@ -827,7 +865,7 @@ pub fn reclaim_orphaned_mihomo_state(
 
         if !exited {
             // Re-verify full-precision identity right before SIGKILL.
-            if query_process_start_time_raw(state.pid) == Some(state.process_start_time_raw) {
+            if query_process_start_time_raw(state.pid) == Some(expected_start_raw) {
                 let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
             }
             let kill_deadline = Instant::now() + Duration::from_secs(2);
@@ -853,9 +891,15 @@ pub fn reclaim_orphaned_mihomo_state(
 
     #[cfg(windows)]
     {
+        let expected_start_raw = if state.schema_version >= MIHOMO_STATE_SCHEMA_VERSION {
+            state.process_start_time_raw.filter(|&v| v > 0)
+        } else {
+            None
+        };
         let reclaimed = windows_proc::reclaim_orphaned_mihomo_win(
             state.pid,
-            state.process_start_time_raw,
+            state.schema_version,
+            expected_start_raw,
             expected_mihomo_bin,
         )?;
         clear_mihomo_state(state_path);
@@ -1157,7 +1201,8 @@ mod windows_proc {
 
     pub(super) fn reclaim_orphaned_mihomo_win(
         pid: u32,
-        expected_start_raw: u64,
+        schema_version: u32,
+        expected_start_raw: Option<u64>,
         expected_mihomo_bin: &Path,
     ) -> Result<Option<u32>, ServiceError> {
         // Win32 `ERROR_INVALID_PARAMETER` (87) is returned by `OpenProcess` when `pid` does not exist.
@@ -1183,6 +1228,20 @@ mod windows_proc {
                     err.raw_os_error()
                 )));
             }
+        };
+        // Check if the process has already exited before rejecting legacy/unknown timestamps.
+        if unsafe { WaitForSingleObject(handle.as_raw(), 0) } == WAIT_OBJECT_0 {
+            return Ok(None);
+        }
+        if schema_version < super::MIHOMO_STATE_SCHEMA_VERSION {
+            return Err(ServiceError::MihomoOperation(format!(
+                "persisted mihomo.state.json uses legacy schema version {schema_version} while recorded PID {pid} is still live (preserving mihomo.state.json fail-closed)"
+            )));
+        }
+        let Some(expected_start_raw) = expected_start_raw else {
+            return Err(ServiceError::MihomoOperation(format!(
+                "persisted mihomo.state.json has unknown/zero start timestamp while recorded PID {pid} is still live (preserving mihomo.state.json fail-closed)"
+            )));
         };
         let Some(live_start) = query_handle_start_time_raw(&handle) else {
             return Err(ServiceError::MihomoOperation(format!(
@@ -1683,14 +1742,72 @@ mod tests {
             "malformed mihomo.state.json must be preserved fail-closed"
         );
 
-        // 0b. P1-C: Live PID whose identity cannot be read (e.g. PID 1 when running non-root)
+        // 0b. P1-C: Non-NotFound metadata error (ENOTDIR via file-as-parent) MUST return Err, NEVER Ok(None)!
+        let not_a_dir_file = dir.path().join("regular-file-not-a-dir");
+        fs::write(&not_a_dir_file, b"x").unwrap();
+        let bad_state_path = not_a_dir_file.join("mihomo.state.json");
+        assert!(
+            matches!(
+                reclaim_orphaned_mihomo_state(&bad_state_path, &actual_exe),
+                Err(ServiceError::Io { .. })
+            ),
+            "non-NotFound symlink_metadata error must fail closed instead of returning Ok(None)"
+        );
+
+        // 0c. P1-C: Legacy v1 JSON (`process_start_time_secs` without schema_version >= 2) with
+        //     a still-live PID MUST NOT be misclassified as PID reuse; MUST return Err & preserve file!
+        let legacy_json = serde_json::json!({
+            "pid": pid,
+            "process_start_time_secs": actual_start / 1_000_000,
+            "runtime_yaml_path": dir.path().join("runtime.yaml"),
+            "exe_path": actual_exe.clone(),
+        });
+        atomic_write_protected_file(&state_path, legacy_json.to_string().as_bytes()).unwrap();
+        assert!(
+            reclaim_orphaned_mihomo_state(&state_path, &actual_exe).is_err(),
+            "legacy v1 state file with live PID must fail closed instead of misclassifying as PID reuse"
+        );
+        assert!(
+            state_path.exists(),
+            "legacy v1 state file must be preserved while recorded PID is still live"
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        // 0d. P1-C: Unknown/None or zero start timestamp with a still-live PID MUST return Err & preserve file!
+        for bad_raw in [None, Some(0)] {
+            save_mihomo_state(
+                &state_path,
+                &PersistedMihomoState {
+                    schema_version: MIHOMO_STATE_SCHEMA_VERSION,
+                    pid,
+                    process_start_time_raw: bad_raw,
+                    process_start_time_secs: None,
+                    runtime_yaml_path: dir.path().join("runtime.yaml"),
+                    exe_path: actual_exe.clone(),
+                },
+            )
+            .unwrap();
+            assert!(
+                reclaim_orphaned_mihomo_state(&state_path, &actual_exe).is_err(),
+                "unknown/zero start timestamp ({bad_raw:?}) with live PID must fail closed"
+            );
+            assert!(
+                state_path.exists(),
+                "state file with unknown/zero start timestamp must be preserved while PID is live"
+            );
+            assert!(child.try_wait().unwrap().is_none());
+        }
+
+        // 0e. P1-C: Live PID whose identity cannot be read (e.g. PID 1 when running non-root)
         //     MUST return Err and PRESERVE `mihomo.state.json` fail-closed!
         if platform_user::current_euid() != 0 {
             save_mihomo_state(
                 &state_path,
                 &PersistedMihomoState {
+                    schema_version: MIHOMO_STATE_SCHEMA_VERSION,
                     pid: 1,
-                    process_start_time_raw: 12345,
+                    process_start_time_raw: Some(12345),
+                    process_start_time_secs: None,
                     runtime_yaml_path: dir.path().join("runtime.yaml"),
                     exe_path: actual_exe.clone(),
                 },
@@ -1710,8 +1827,10 @@ mod tests {
         save_mihomo_state(
             &state_path,
             &PersistedMihomoState {
+                schema_version: MIHOMO_STATE_SCHEMA_VERSION,
                 pid,
-                process_start_time_raw: actual_start.saturating_add(1),
+                process_start_time_raw: Some(actual_start.saturating_add(1)),
+                process_start_time_secs: None,
                 runtime_yaml_path: dir.path().join("runtime.yaml"),
                 exe_path: actual_exe.clone(),
             },
@@ -1729,8 +1848,10 @@ mod tests {
         save_mihomo_state(
             &state_path,
             &PersistedMihomoState {
+                schema_version: MIHOMO_STATE_SCHEMA_VERSION,
                 pid,
-                process_start_time_raw: actual_start,
+                process_start_time_raw: Some(actual_start),
+                process_start_time_secs: None,
                 runtime_yaml_path: dir.path().join("runtime.yaml"),
                 exe_path: PathBuf::from("/bin/nonexistent-mihomo"),
             },
@@ -1746,8 +1867,10 @@ mod tests {
         save_mihomo_state(
             &state_path,
             &PersistedMihomoState {
+                schema_version: MIHOMO_STATE_SCHEMA_VERSION,
                 pid,
-                process_start_time_raw: actual_start,
+                process_start_time_raw: Some(actual_start),
+                process_start_time_secs: None,
                 runtime_yaml_path: dir.path().join("runtime.yaml"),
                 exe_path: actual_exe.clone(),
             },
