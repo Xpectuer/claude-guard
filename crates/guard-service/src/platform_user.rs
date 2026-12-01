@@ -302,7 +302,8 @@ pub use windows_user::{
 };
 #[cfg(windows)]
 pub(crate) use windows_user::{
-    open_active_console_user_token_raw, resolve_process_user_sid_session_and_auth_id_from_handle,
+    open_active_console_user_token_raw, resolve_current_process_token_owner_sid,
+    resolve_process_user_sid_session_and_auth_id_from_handle,
     token_authentication_id_from_token_handle, token_session_id_from_token_handle,
     token_user_sid_from_token_handle,
 };
@@ -318,6 +319,7 @@ mod windows_user {
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_OWNER_CLASS: u32 = 4;
     const TOKEN_STATISTICS_CLASS: u32 = 10;
     const TOKEN_SESSION_ID_CLASS: u32 = 12;
     const INVALID_SESSION_ID: u32 = 0xFFFF_FFFF;
@@ -639,6 +641,62 @@ mod windows_user {
         }
         let _guard = HandleGuard(token);
         token_user_sid_from_token_handle(token)
+    }
+
+    /// Return the current process token's default `TokenOwner` SID (e.g. `S-1-5-32-544` for an
+    /// elevated administrator process, or the user's own SID for a standard token). Used only
+    /// when NOT running as `LocalSystem` so files created by an elevated non-SYSTEM process match
+    /// its own default owner SID.
+    pub(crate) fn resolve_current_process_token_owner_sid() -> Option<String> {
+        #[repr(C)]
+        struct TokenOwner {
+            owner: *mut c_void,
+        }
+
+        let mut token: *mut c_void = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token, TOKEN_OWNER_CLASS, ptr::null_mut(), 0, &mut needed);
+        }
+        if (needed as usize) < std::mem::size_of::<TokenOwner>() {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_OWNER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                (buf.len() * std::mem::size_of::<usize>()) as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenOwner>() {
+            return None;
+        }
+        let token_owner = unsafe { &*(buf.as_ptr().cast::<TokenOwner>()) };
+        let mut wide_sid: *mut u16 = ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(token_owner.owner, &mut wide_sid) };
+        if ok == 0 || wide_sid.is_null() {
+            return None;
+        }
+        let _sid_guard = LocalMemGuard(wide_sid.cast::<c_void>());
+        let mut len = 0usize;
+        unsafe {
+            while *wide_sid.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(wide_sid, len);
+            Some(String::from_utf16_lossy(slice))
+        }
     }
 
     pub fn resolve_interactive_console_user_sid() -> Option<String> {

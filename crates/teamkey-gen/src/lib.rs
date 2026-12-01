@@ -768,6 +768,14 @@ fn write_file_atomic(
             opts.mode(0o600);
         }
 
+        #[cfg(windows)]
+        if restricted {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const WRITE_DAC: u32 = 0x0004_0000;
+            opts.access_mode(GENERIC_WRITE | WRITE_DAC);
+        }
+
         let mut file = opts.open(path).map_err(|source| {
             if source.kind() == io::ErrorKind::AlreadyExists {
                 CliError::FileExists(path.to_path_buf())
@@ -782,6 +790,7 @@ fn write_file_atomic(
         #[cfg(windows)]
         if restricted {
             if let Err(err) = windows_acl::apply_protected_dacl_to_file_handle(&file, path) {
+                drop(file);
                 let _ = fs::remove_file(path);
                 return Err(err);
             }
@@ -789,6 +798,7 @@ fn write_file_atomic(
 
         let write_res = file.write_all(content).and_then(|_| file.sync_all());
         if let Err(source) = write_res {
+            drop(file);
             let _ = fs::remove_file(path);
             return Err(CliError::Io {
                 path: path.to_path_buf(),
@@ -824,7 +834,9 @@ fn write_file_atomic(
 
     #[cfg(windows)]
     if restricted {
-        windows_acl::apply_protected_dacl_to_file_handle(tmp.as_file(), tmp.path())?;
+        // `tempfile::Builder` opens handles without `WRITE_DAC`, so tighten the empty temp file's
+        // protected DACL via `SetNamedSecurityInfoW` BEFORE writing any secret bytes.
+        windows_acl::apply_protected_dacl_to_path(tmp.path(), false)?;
     }
 
     tmp.write_all(content).map_err(|source| CliError::Io {

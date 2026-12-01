@@ -346,6 +346,30 @@ impl fmt::Debug for ServiceConfig {
     }
 }
 
+/// Component-wise directory containment check that is case-insensitive on Windows
+/// (`C:\Users\Alice` matches `c:\users\alice\AppData\Local\...`, while `C:\Users\Alice2` does not).
+fn path_is_within_dir(path: &Path, dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut p_comps = path.components();
+        for d_comp in dir.components() {
+            let Some(p_comp) = p_comps.next() else {
+                return false;
+            };
+            let p_str = p_comp.as_os_str().to_string_lossy();
+            let d_str = d_comp.as_os_str().to_string_lossy();
+            if !p_str.eq_ignore_ascii_case(&d_str) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(dir)
+    }
+}
+
 /// Pure, testable boundary check ensuring a privileged daemon (`root` / `LocalSystem`)
 /// NEVER stores its protected `.teamkey` copy inside an unprivileged user's home directory
 /// (which would either fail parent-ownership checks or create a root-owned `0700` dir that
@@ -366,7 +390,7 @@ pub fn validate_protected_teamkey_path_separation(
     }
 
     if let Some(user_home) = interactive_user_home {
-        if teamkey_path.starts_with(user_home) {
+        if path_is_within_dir(teamkey_path, user_home) {
             return Err(ServiceError::SecurityBoundary {
                 path: teamkey_path.to_path_buf(),
                 reason: "privileged daemon teamkey_path must reside in the protected service state directory (e.g. /Library/Application Support/ClaudeGuard or %ProgramData%\\ClaudeGuard), not inside an interactive user home directory".into(),
@@ -375,12 +399,14 @@ pub fn validate_protected_teamkey_path_separation(
     }
 
     // Additional heuristic defense when no console user is logged in yet at boot:
-    // reject `/Users/<name>/...` on macOS or `\Users\<name>\AppData\Local\...` on Windows.
-    let path_str = teamkey_path.to_string_lossy();
-    let lower = path_str.to_ascii_lowercase();
-    if lower.starts_with("/users/")
-        || lower.contains("\\appdata\\local\\")
-        || lower.contains("/appdata/local/")
+    // reject `/Users/<name>/...` on macOS or `<drive>:\Users\<name>\...` / `\AppData\Local\...` on Windows.
+    let normalized = teamkey_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('\\', "/");
+    if normalized.starts_with("/users/")
+        || normalized.contains("/appdata/local/")
+        || (cfg!(windows) && normalized.contains(":/users/"))
     {
         return Err(ServiceError::SecurityBoundary {
             path: teamkey_path.to_path_buf(),
@@ -547,19 +573,38 @@ mod tests {
 
     #[test]
     fn f3_privileged_teamkey_path_separation_blocks_user_home_and_allows_service_dir() {
-        let user_home = Path::new("/Users/alice");
-        let bad_user_path = Path::new("/Users/alice/Library/Application Support/ClaudeGuard/teamkey.bin");
-        let good_service_path = Path::new("/Library/Application Support/ClaudeGuard/teamkey.bin");
+        #[cfg(windows)]
+        let (user_home, bad_user_path, good_service_path) = (
+            Path::new(r"C:\Users\Alice"),
+            Path::new(r"C:\Users\Alice\AppData\Local\ClaudeGuard\teamkey.bin"),
+            Path::new(r"C:\ProgramData\ClaudeGuard\teamkey.bin"),
+        );
+        #[cfg(not(windows))]
+        let (user_home, bad_user_path, good_service_path) = (
+            Path::new("/Users/alice"),
+            Path::new("/Users/alice/Library/Application Support/ClaudeGuard/teamkey.bin"),
+            Path::new("/Library/Application Support/ClaudeGuard/teamkey.bin"),
+        );
 
         assert!(matches!(
             validate_protected_teamkey_path_separation(bad_user_path, true, Some(user_home)),
             Err(ServiceError::SecurityBoundary { .. })
         ));
+        #[cfg(windows)]
+        {
+            // Windows case-insensitive + mixed-separator containment must also be blocked.
+            let bad_case_variant =
+                Path::new(r"c:/users/alice/AppData/Local/ClaudeGuard/teamkey.bin");
+            assert!(matches!(
+                validate_protected_teamkey_path_separation(bad_case_variant, true, Some(user_home)),
+                Err(ServiceError::SecurityBoundary { .. })
+            ));
+        }
         assert!(
             validate_protected_teamkey_path_separation(good_service_path, true, Some(user_home))
                 .is_ok()
         );
-        // Heuristic catches /Users/... even when console user is not yet logged in at boot.
+        // Heuristic catches per-user directories even when console user is not yet logged in at boot.
         assert!(matches!(
             validate_protected_teamkey_path_separation(bad_user_path, true, None),
             Err(ServiceError::SecurityBoundary { .. })

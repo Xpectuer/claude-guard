@@ -990,7 +990,14 @@ fn read_windows_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
         s
     };
 
-    if !is_allowed_windows_profile_owner_sid(&owner_str, Some(&target_sid)) {
+    let owner_ok = is_allowed_windows_profile_owner_sid(&owner_str, Some(&target_sid))
+        || (!running_as_system
+            && platform_user::resolve_current_process_token_owner_sid()
+                .as_deref()
+                .is_some_and(|tok_owner| {
+                    is_allowed_windows_profile_owner_sid(&owner_str, Some(tok_owner))
+                }));
+    if !owner_ok {
         return None;
     }
 
