@@ -6653,3 +6653,244 @@ async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits
         .await
         .unwrap();
 }
+
+/// r6 P0-B: If the first `ManagedProcessTerminator` call fails during `lock_config_desync_and_stop`
+/// AND the old `mihomo` kernel exits BEFORE the 200ms crash watcher can be registered, the handover
+/// lock MUST reap the crash AND immediately dispatch `run_crash_killswitch_fallback_inner` so the
+/// terminator is retried within 900ms with consistent session generation and Alert writeback!
+#[cfg(unix)]
+#[tokio::test]
+async fn r6_p0_b_desync_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms()
+{
+    use std::sync::atomic::AtomicU32;
+
+    struct KillKernelOnFirstFailureTerminator {
+        target_pid: AtomicU32,
+        calls: AtomicUsize,
+    }
+
+    impl guard_service::ManagedProcessTerminator for KillKernelOnFirstFailureTerminator {
+        fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Simulate old mihomo crashing WHILE the first failing terminator is running
+                // (strictly BEFORE lock_config_desync_and_stop registers any 200ms watcher!).
+                let pid = self.target_pid.load(Ordering::SeqCst);
+                if pid > 0 {
+                    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                return Err(ServiceError::Internal(
+                    "simulated first terminator failure".into(),
+                ));
+            }
+            Ok(vec![99011])
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let terminator = Arc::new(KillKernelOnFirstFailureTerminator {
+        target_pid: AtomicU32::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid = svc.service_status().await.mihomo_pid.unwrap();
+    terminator.target_pid.store(old_pid, Ordering::SeqCst);
+
+    let drop_yaml = r#"
+proxies:
+  - name: TriggerDropAfterApply
+    type: socks5
+    server: 198.51.100.76
+    port: 1080
+proxy-groups:
+  - name: Daily
+    type: select
+    proxies:
+      - TriggerDropAfterApply
+rules:
+  - MATCH,Daily
+"#;
+    assert!(
+        svc.subscription_apply(SubscriptionApplyParams {
+            personal_yaml: drop_yaml.into(),
+        })
+        .await
+        .is_err()
+    );
+
+    // Wait up to 900ms for the crash fallback dispatched inside the handover lock to retry terminator!
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    while tokio::time::Instant::now() < deadline {
+        if terminator.calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        terminator.calls.load(Ordering::SeqCst) >= 2,
+        "r6 P0-B: old kernel exiting during failing terminator BEFORE watcher registration MUST dispatch crash fallback retry within 900ms (calls={})",
+        terminator.calls.load(Ordering::SeqCst)
+    );
+
+    // Allow fallback writeback to settle and verify generation-consistent Alert state.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let st = svc.service_status().await;
+    assert_eq!(st.state, ServiceState::Alert);
+    assert!(st.killswitch_active);
+    assert!(!st.process_alive);
+    assert!(!st.tun_up);
+    assert!(
+        st.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("崩溃 Kill-Switch"),
+        "crash fallback writeback must match final session_generation and append to last_error: {:?}",
+        st.last_error
+    );
+}
+
+/// r6 P0-C: If handover `ManagedProcessTerminator` fails during `engage_killswitch_inner` AND the
+/// old `mihomo` kernel exits BEFORE the 200ms crash watcher can be registered, `engage_killswitch_inner`
+/// MUST reap the crash AND immediately dispatch `run_crash_killswitch_fallback_inner` inside the
+/// same `runtime` lock so the terminator is retried within 900ms!
+#[cfg(unix)]
+#[tokio::test]
+async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms()
+{
+    use std::sync::atomic::AtomicU32;
+
+    struct KillKernelOnFirstFailureTerminator {
+        target_pid: AtomicU32,
+        calls: AtomicUsize,
+    }
+
+    impl guard_service::ManagedProcessTerminator for KillKernelOnFirstFailureTerminator {
+        fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let pid = self.target_pid.load(Ordering::SeqCst);
+                if pid > 0 {
+                    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                return Err(ServiceError::Internal(
+                    "simulated handover terminator failure".into(),
+                ));
+            }
+            Ok(vec![99022])
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.83".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe-primary.example.test".into(),
+        },
+    ]));
+    let terminator = Arc::new(KillKernelOnFirstFailureTerminator {
+        target_pid: AtomicU32::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        probe,
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let old_pid = svc.service_status().await.mihomo_pid.unwrap();
+    terminator.target_pid.store(old_pid, Ordering::SeqCst);
+
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+
+    // Wait up to 900ms for the crash fallback dispatched inside the handover lock to retry terminator!
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    while tokio::time::Instant::now() < deadline {
+        if terminator.calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        terminator.calls.load(Ordering::SeqCst) >= 2,
+        "r6 P0-C: old kernel exiting during failing handover terminator BEFORE watcher registration MUST dispatch crash fallback retry within 900ms (calls={})",
+        terminator.calls.load(Ordering::SeqCst)
+    );
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let st = svc.service_status().await;
+    assert_eq!(st.state, ServiceState::Alert);
+    assert!(st.killswitch_active);
+    assert!(!st.process_alive);
+    assert!(!st.tun_up);
+    assert!(
+        st.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("崩溃 Kill-Switch"),
+        "crash fallback writeback must match final session_generation and append to last_error: {:?}",
+        st.last_error
+    );
+}
