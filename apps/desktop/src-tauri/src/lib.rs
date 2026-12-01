@@ -2955,6 +2955,126 @@ mod tests {
             assert!(res.is_err(), "expected exit blocked for pid {pid}");
             assert_eq!(stop_called.load(Ordering::SeqCst), 0);
         }
+
+        // R7 P1-1 exit-gate regression: Deno `[<FILE>]` greedy optional `--lock` cases:
+        // first 4 positive invocations must block exit (`tunnel.stop` == 0), while a Claude-named
+        // lockfile followed by an unrelated script must NOT false-positive (allowed through).
+        let r7_positive_cases: Vec<(u32, &str, Vec<String>)> = vec![
+            (
+                708,
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno".into(),
+                    "run".into(),
+                    "--cached-only".into(),
+                    "--lock".into(),
+                    "/tmp/deno.lock".into(),
+                    "--config".into(),
+                    "/tmp/deno.json".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+            (
+                709,
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno".into(),
+                    "run".into(),
+                    "--cached-only".into(),
+                    "--lock".into(),
+                    "/tmp/deno.lock".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+            (
+                710,
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno".into(),
+                    "run".into(),
+                    "--cached-only".into(),
+                    "--lock".into(),
+                    "--config".into(),
+                    "/tmp/deno.json".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+            (
+                711,
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno".into(),
+                    "run".into(),
+                    "--cached-only".into(),
+                    "--lock".into(),
+                    "--".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+        ];
+        for (pid, exe, argv) in r7_positive_cases {
+            let detected = claude_launcher::classify_unix_claude_cli_exe_and_argv(exe, &argv);
+            assert!(detected, "expected Claude CLI detection for {exe} {argv:?}");
+            let stop_c = Arc::clone(&stop_called);
+            let res = execute_confirmed_exit_with(
+                false,
+                || async { Ok(ready.clone()) },
+                || async move { Ok(if detected { vec![pid] } else { vec![] }) },
+                || async { Ok((vec![], vec![])) },
+                || async { Ok(()) },
+                move |_| {
+                    let c = Arc::clone(&stop_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(TunnelStopResult {
+                            ok: true,
+                            state: ServiceState::Stopped,
+                        })
+                    }
+                },
+            )
+            .await;
+            assert!(res.is_err(), "expected exit blocked for pid {pid}");
+            assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+        }
+
+        // Negative control: lockfile path containing `@anthropic-ai/claude-code` consumed as
+        // `--lock`'s `[<FILE>]`, true entrypoint `/tmp/unrelated.js`, trailing CLI arg ignored ->
+        // exit succeeds and calls `tunnel.stop` once.
+        let r7_negative_detected = claude_launcher::classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/deno",
+            &[
+                "deno".into(),
+                "run".into(),
+                "--cached-only".into(),
+                "--lock".into(),
+                "/tmp/@anthropic-ai/claude-code/deno.lock".into(),
+                "/tmp/unrelated.js".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ],
+        );
+        assert!(!r7_negative_detected);
+        let stop_c_neg = Arc::clone(&stop_called);
+        let res_r7_neg = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async move { Ok(if r7_negative_detected { vec![712] } else { vec![] }) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c_neg);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_r7_neg.is_ok(), "unrelated script with Claude-named lockfile must allow exit");
+        assert_eq!(stop_called.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

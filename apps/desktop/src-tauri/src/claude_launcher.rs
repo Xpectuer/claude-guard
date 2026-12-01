@@ -976,7 +976,9 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
 
         if tok.starts_with('-') {
             if !tok.contains('=') {
-                if matches!(tok, "--inspect" | "--inspect-brk" | "--inspect-wait") {
+                if (is_bun || is_node)
+                    && matches!(tok, "--inspect" | "--inspect-brk" | "--inspect-wait")
+                {
                     if let Some(next_tok) = argv.get(idx + 1) {
                         if !next_tok.starts_with('-') && looks_like_inspect_endpoint(next_tok) {
                             idx += 2;
@@ -987,10 +989,25 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
                     continue;
                 }
 
-                // Only include options that ALWAYS consume the following separate argv token
-                // when written without `=`. Optional-value (`--opt[=val]`) flags like Deno's
-                // `--lock` / `--env-file` / `--v8-flags` or `--inspect*` must never swallow a
-                // following flag or script path when `=` is omitted.
+                // Greedy optional-value (`[<VALUE>]`, e.g. Deno `--lock [<FILE>]`): unlike
+                // `[=<VALUE>]` flags (`--env-file[=<FILE>]`), clap consumes the next token when
+                // present and not starting with `-`, otherwise takes 0 tokens.
+                let takes_greedy_optional_value = is_deno && tok == "--lock";
+                if takes_greedy_optional_value {
+                    if let Some(next_tok) = argv.get(idx + 1) {
+                        if !next_tok.starts_with('-') {
+                            idx += 2;
+                            continue;
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+
+                // Only include mandatory `<VALUE>` options that ALWAYS consume the following
+                // separate argv token when written without `=`. Optional `[=<VALUE>]` flags
+                // (`--env-file`, `--v8-flags`, Deno `--inspect*`, etc.) never consume a bare
+                // separate token.
                 let takes_value = if is_bun {
                     matches!(
                         tok,
@@ -2777,5 +2794,125 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn r7_p1_1_deno_greedy_optional_lock_file_and_windows_cmdlines() {
+        let layout = TrustedWindowsClaudeLayout::from_msix_target(
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            None,
+        );
+        let deno_exe = "/opt/homebrew/bin/deno";
+        let cli_js = "/path/to/@anthropic-ai/claude-code/cli.js";
+
+        let unix_cases: Vec<(Vec<&str>, bool)> = vec![
+            (
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock",
+                    "/tmp/deno.lock",
+                    "--config",
+                    "/tmp/deno.json",
+                    cli_js,
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock",
+                    "/tmp/deno.lock",
+                    cli_js,
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock",
+                    "--config",
+                    "/tmp/deno.json",
+                    cli_js,
+                ],
+                true,
+            ),
+            (
+                vec!["deno", "run", "--cached-only", "--lock", "--", cli_js],
+                true,
+            ),
+            (
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock",
+                    "/tmp/@anthropic-ai/claude-code/deno.lock",
+                    "/tmp/unrelated.js",
+                    cli_js,
+                ],
+                false,
+            ),
+            (
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock=/tmp/@anthropic-ai/claude-code/deno.lock",
+                    "/tmp/unrelated.js",
+                    cli_js,
+                ],
+                false,
+            ),
+            (vec!["deno", "run", "--cached-only", "--lock"], false),
+            (vec!["deno", "run", "--inspect", "9229", cli_js], false),
+        ];
+
+        for (raw_argv, expected) in unix_cases {
+            let argv: Vec<String> = raw_argv.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_unix_claude_cli_exe_and_argv(deno_exe, &argv),
+                expected,
+                "unexpected Deno classification for {argv:?}"
+            );
+        }
+
+        let win_deno = r"C:\Users\Alice\.deno\bin\deno.exe";
+        let win_cases: Vec<(&str, bool)> = vec![
+            (
+                r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --lock C:\tmp\deno.lock --config C:\tmp\deno.json "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#,
+                true,
+            ),
+            (
+                r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --lock C:\tmp\deno.lock "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#,
+                true,
+            ),
+            (
+                r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --lock --config C:\tmp\deno.json "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#,
+                true,
+            ),
+            (
+                r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --lock -- "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#,
+                true,
+            ),
+            (
+                r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --lock C:\tmp\@anthropic-ai\claude-code\deno.lock C:\tmp\unrelated.js "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#,
+                false,
+            ),
+        ];
+
+        for (cmdline, expected) in win_cases {
+            assert_eq!(
+                evaluate_windows_cli_candidate(win_deno, Some(cmdline), &layout).unwrap(),
+                expected,
+                "unexpected Windows Deno classification for {cmdline}"
+            );
+        }
     }
 }
