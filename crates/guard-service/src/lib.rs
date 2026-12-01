@@ -102,4 +102,4 @@ pub use service::{
     GuardService, MAX_PERSONAL_YAML_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };
 pub use trust_root_validation::validate_release_trust_root_bytes;
-pub use windows_scm::ScmError;
+pub use windows_scm::{ScmError, ScmPublishTimeouts};

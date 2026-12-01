@@ -111,6 +111,107 @@ function Read-TrustedOwnershipMarker {
     return (Get-Content -LiteralPath $MarkerPath -Raw -ErrorAction Stop | ConvertFrom-Json)
 }
 
+if (-not ([System.Management.Automation.PSTypeName]'ClaudeGuardNative.ProcessGuard').Type) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ClaudeGuardNative {
+    public static class ProcessGuard {
+        public const uint PROCESS_TERMINATE = 0x0001;
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const uint SYNCHRONIZE = 0x00100000;
+        public const uint WAIT_OBJECT_0 = 0x00000000;
+        public const uint WAIT_TIMEOUT = 0x00000102;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        public static DateTime GetCreationTimeUtc(IntPtr hProcess) {
+            long c, e, k, u;
+            if (!GetProcessTimes(hProcess, out c, out e, out k, out u)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return DateTime.FromFileTimeUtc(c);
+        }
+
+        public static string GetImagePath(IntPtr hProcess) {
+            uint cap = 32768;
+            var sb = new StringBuilder((int)cap);
+            if (!QueryFullProcessImageNameW(hProcess, 0, sb, ref cap)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return sb.ToString(0, (int)cap);
+        }
+    }
+}
+"@ -ErrorAction Stop
+}
+
+function Open-VerifiedProcessHandle {
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Parameter(Mandatory = $true)][datetime]$ExpectedCreationDate,
+        [string]$ExpectedExePath = ""
+    )
+    $access = [ClaudeGuardNative.ProcessGuard]::PROCESS_TERMINATE -bor [ClaudeGuardNative.ProcessGuard]::PROCESS_QUERY_LIMITED_INFORMATION -bor [ClaudeGuardNative.ProcessGuard]::SYNCHRONIZE
+    $h = [ClaudeGuardNative.ProcessGuard]::OpenProcess($access, $false, [uint32]$ProcessId)
+    if ($h -eq [IntPtr]::Zero) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($err -eq 87) {
+            return [IntPtr]::Zero
+        }
+        throw "Fail-closed: OpenProcess failed for PID $ProcessId (win32 error $err)"
+    }
+    try {
+        $handleCt = [ClaudeGuardNative.ProcessGuard]::GetCreationTimeUtc($h)
+        $cimCt = [DateTime]::SpecifyKind($ExpectedCreationDate.ToUniversalTime(), [System.DateTimeKind]::Utc)
+        if ([Math]::Abs(($handleCt - $cimCt).TotalSeconds) -gt 2.0) {
+            throw "PID reuse detected on PID $ProcessId (handle CreationTime=$handleCt vs CIM=$cimCt)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedExePath)) {
+            $img = [System.IO.Path]::GetFullPath([ClaudeGuardNative.ProcessGuard]::GetImagePath($h)).ToLowerInvariant()
+            $exp = [System.IO.Path]::GetFullPath($ExpectedExePath).ToLowerInvariant()
+            if ($img -ne $exp) {
+                throw "Process image path mismatch on PID $ProcessId (handle='$img', expected='$exp')"
+            }
+        }
+        return $h
+    } catch {
+        [void][ClaudeGuardNative.ProcessGuard]::CloseHandle($h)
+        throw
+    }
+}
+
+function Get-CimProcessStrict {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+    try {
+        return Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+    } catch {
+        throw "Fail-closed: Win32_Process CIM query failed for PID ${ProcessId}: $_"
+    }
+}
+
 function Remove-StateDirExceptRetainedMarker {
     param(
         [Parameter(Mandatory = $true)][string]$RootDir,
@@ -159,38 +260,62 @@ if ($qcRc -eq 0) {
         throw "SCM reported '$ServiceName' present but Win32_Service returned null"
     }
     $svcPid = [int]$cim.ProcessId
-    $svcCreated = $null
+    $svcHandle = [IntPtr]::Zero
     if ($svcPid -gt 0) {
-        $pSvc = Get-CimInstance Win32_Process -Filter "ProcessId=$svcPid" -ErrorAction SilentlyContinue
-        if ($null -ne $pSvc) { $svcCreated = $pSvc.CreationDate }
+        $pSvc = Get-CimProcessStrict -ProcessId $svcPid
+        if ($null -eq $pSvc) {
+            $recheck = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+            if ($null -ne $recheck -and ([int]$recheck.ProcessId -eq $svcPid) -and ($recheck.State -ne "Stopped")) {
+                throw "Fail-closed: Win32_Service reports active PID $svcPid for '$ServiceName' but Win32_Process returned null"
+            }
+        } else {
+            $svcExeExpect = ""
+            if (-not [string]::IsNullOrWhiteSpace($cim.PathName)) {
+                $trimmed = $cim.PathName.Trim()
+                if ($trimmed.StartsWith('"')) {
+                    $qEnd = $trimmed.IndexOf('"', 1)
+                    if ($qEnd -gt 1) { $svcExeExpect = $trimmed.Substring(1, $qEnd - 1) }
+                } else {
+                    $svcExeExpect = $trimmed.Split(' ')[0]
+                }
+            }
+            $svcHandle = Open-VerifiedProcessHandle -ProcessId $svcPid -ExpectedCreationDate $pSvc.CreationDate -ExpectedExePath $svcExeExpect
+        }
     }
 
-    if ($cim.State -ne "Stopped") {
-        & sc.exe stop $ServiceName | Out-Null
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062) {
-            throw "sc.exe stop $ServiceName failed (exit $LASTEXITCODE); leaving files intact for retry"
-        }
-        $deadline = (Get-Date).AddSeconds(25)
-        while ((Get-Date) -lt $deadline) {
-            $cimNow = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
-            $pidAlive = $false
-            if ($svcPid -gt 0 -and $null -ne $svcCreated) {
-                $pNow = Get-CimInstance Win32_Process -Filter "ProcessId=$svcPid" -ErrorAction SilentlyContinue
-                if ($null -ne $pNow -and $pNow.CreationDate -eq $svcCreated) { $pidAlive = $true }
+    try {
+        if ($cim.State -ne "Stopped") {
+            & sc.exe stop $ServiceName | Out-Null
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062) {
+                throw "sc.exe stop $ServiceName failed (exit $LASTEXITCODE); leaving files intact for retry"
             }
-            if ($null -ne $cimNow -and $cimNow.State -eq "Stopped" -and -not $pidAlive) {
-                break
+            if ($svcHandle -ne [IntPtr]::Zero) {
+                $waitRc = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($svcHandle, 25000)
+                if ($waitRc -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+                    throw "Timed out waiting on Win32 handle for service PID $svcPid (wait=$waitRc); preserving files for retry"
+                }
             }
-            Start-Sleep -Milliseconds 250
+            $deadline = (Get-Date).AddSeconds(25)
+            while ((Get-Date) -lt $deadline) {
+                $cimNow = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+                if ($null -ne $cimNow -and $cimNow.State -eq "Stopped") {
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            }
+            $cimFinal = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+            if ($null -ne $cimFinal -and $cimFinal.State -ne "Stopped") {
+                throw "ClaudeGuardService did not finish stopping within timeout; preserving files for retry"
+            }
+        } elseif ($svcHandle -ne [IntPtr]::Zero) {
+            $waitRc = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($svcHandle, 25000)
+            if ($waitRc -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+                throw "Service PID $svcPid still alive despite Stopped state (wait=$waitRc); preserving files for retry"
+            }
         }
-        $cimFinal = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
-        $pidStillAlive = $false
-        if ($svcPid -gt 0 -and $null -ne $svcCreated) {
-            $pFinal = Get-CimInstance Win32_Process -Filter "ProcessId=$svcPid" -ErrorAction SilentlyContinue
-            if ($null -ne $pFinal -and $pFinal.CreationDate -eq $svcCreated) { $pidStillAlive = $true }
-        }
-        if ($null -ne $cimFinal -and ($cimFinal.State -ne "Stopped" -or $pidStillAlive)) {
-            throw "ClaudeGuardService did not finish stopping within timeout; preserving files for retry"
+    } finally {
+        if ($svcHandle -ne [IntPtr]::Zero) {
+            [void][ClaudeGuardNative.ProcessGuard]::CloseHandle($svcHandle)
         }
     }
 
@@ -223,7 +348,7 @@ if ($qcRc -eq 0) {
     }
 }
 
-Write-Output "==> Verifying exit of exact Claude Guard processes (path + CreationDate)..."
+Write-Output "==> Verifying exit of exact Claude Guard processes (OpenProcess + CreationTime + ExecutablePath)..."
 $targetExes = @(
     [System.IO.Path]::GetFullPath((Join-Path $BinDir "claude-guard-service.exe")).ToLowerInvariant(),
     [System.IO.Path]::GetFullPath((Join-Path $BinDir "mihomo.exe")).ToLowerInvariant()
@@ -232,68 +357,122 @@ if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
     $targetExes += [System.IO.Path]::GetFullPath((Join-Path $InstallDir "claude-guard-ui.exe")).ToLowerInvariant()
 }
 
-$allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-$tracked = @()
-foreach ($proc in $allProcs) {
-    $exe = $proc.ExecutablePath
-    if ([string]::IsNullOrWhiteSpace($exe)) { continue }
-    $norm = [System.IO.Path]::GetFullPath($exe).ToLowerInvariant()
-    if ($targetExes -contains $norm) {
-        $tracked += [PSCustomObject]@{ Pid = [int]$proc.ProcessId; Created = $proc.CreationDate; Exe = $norm }
-    }
+try {
+    $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+} catch {
+    throw "Fail-closed: Win32_Process enumeration failed during uninstall: $_"
 }
-foreach ($t in $tracked) {
-    $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($t.Pid)" -ErrorAction SilentlyContinue
-    if ($null -ne $cur -and $cur.CreationDate -eq $t.Created -and $cur.ExecutablePath -and ([System.IO.Path]::GetFullPath($cur.ExecutablePath).ToLowerInvariant() -eq $t.Exe)) {
-        Stop-Process -Id $t.Pid -Force -ErrorAction Stop
-    }
-}
-if ($tracked.Count -gt 0) {
-    $procDeadline = (Get-Date).AddSeconds(10)
-    while ((Get-Date) -lt $procDeadline) {
-        $stillAlive = $false
-        foreach ($t in $tracked) {
-            $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($t.Pid)" -ErrorAction SilentlyContinue
-            if ($null -ne $cur -and $cur.CreationDate -eq $t.Created) {
-                $stillAlive = $true
-                break
+$procHandles = [System.Collections.ArrayList]::new()
+try {
+    foreach ($proc in $allProcs) {
+        $exe = $proc.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($exe)) { continue }
+        $norm = [System.IO.Path]::GetFullPath($exe).ToLowerInvariant()
+        if ($targetExes -contains $norm) {
+            $h = Open-VerifiedProcessHandle -ProcessId ([int]$proc.ProcessId) -ExpectedCreationDate $proc.CreationDate -ExpectedExePath $norm
+            if ($h -ne [IntPtr]::Zero) {
+                [void]$procHandles.Add([PSCustomObject]@{ Pid = [int]$proc.ProcessId; Handle = $h; Exe = $norm })
             }
         }
-        if (-not $stillAlive) { break }
-        Start-Sleep -Milliseconds 200
     }
-    foreach ($t in $tracked) {
-        $curFinal = Get-CimInstance Win32_Process -Filter "ProcessId=$($t.Pid)" -ErrorAction SilentlyContinue
-        if ($null -ne $curFinal -and $curFinal.CreationDate -eq $t.Created) {
-            throw "Managed Claude Guard process PID $($t.Pid) refused to exit; preserving files for retry"
+    foreach ($item in $procHandles) {
+        $w = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($item.Handle, 0)
+        if ($w -eq [ClaudeGuardNative.ProcessGuard]::WAIT_TIMEOUT) {
+            if (-not [ClaudeGuardNative.ProcessGuard]::TerminateProcess($item.Handle, 1)) {
+                $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                $wPost = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($item.Handle, 0)
+                if ($wPost -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+                    throw "Fail-closed: TerminateProcess failed for PID $($item.Pid) ($($item.Exe)) (win32 error $err)"
+                }
+            }
+        }
+    }
+    foreach ($item in $procHandles) {
+        $waitRc = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($item.Handle, 10000)
+        if ($waitRc -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+            throw "Managed Claude Guard process PID $($item.Pid) ($($item.Exe)) refused to exit (wait=$waitRc); preserving files for retry"
+        }
+    }
+} finally {
+    foreach ($item in $procHandles) {
+        if ($item.Handle -ne [IntPtr]::Zero) {
+            [void][ClaudeGuardNative.ProcessGuard]::CloseHandle($item.Handle)
         }
     }
 }
 
-# R2-P1-04: Cleanup ONLY routes matching BOTH stable interface LUID/GUID AND exact (DestinationPrefix, NextHop);
-# if route cleanup fails, preserve managed-network-state.json for retry!
+# R2-P1-04 & R3-P1-03: Strict schema + AND (interface_guid AND interface_luid when both present)
+# + ErrorAction Stop on Get-NetRoute / Remove-NetRoute, always preserving marker on failure!
 Write-Output "==> Checking Claude Guard network ownership record before route cleanup..."
 try {
-    if ($null -ne $ownershipState -and $ownershipState.PSObject.Properties['owned_tun_routes']) {
-        $ownedRoutes = @($ownershipState.owned_tun_routes)
-        foreach ($entry in $ownedRoutes) {
-            $reqGuid = if ($entry.PSObject.Properties['interface_guid']) { [string]$entry.interface_guid } else { "" }
-            $reqLuid = if ($entry.PSObject.Properties['interface_luid']) { [string]$entry.interface_luid } else { "" }
-            $prefix = if ($entry.PSObject.Properties['destination_prefix']) { [string]$entry.destination_prefix } else { "" }
-            $nextHop = if ($entry.PSObject.Properties['next_hop']) { [string]$entry.next_hop } else { "" }
-            if (([string]::IsNullOrWhiteSpace($reqGuid) -and [string]::IsNullOrWhiteSpace($reqLuid)) -or [string]::IsNullOrWhiteSpace($prefix) -or [string]::IsNullOrWhiteSpace($nextHop)) {
-                Write-Output "INFO: skipping incomplete route ownership entry missing interface_guid/interface_luid, destination_prefix, or next_hop."
-                continue
-            }
-            $matchedAdapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
-                ($reqGuid -and ($_.InterfaceGuid -eq $reqGuid)) -or ($reqLuid -and ($_.InterfaceLuid.ToString() -eq $reqLuid))
-            })
-            foreach ($adp in $matchedAdapters) {
-                $matchingRoutes = @(Get-NetRoute -InterfaceIndex $adp.ifIndex -DestinationPrefix $prefix -ErrorAction SilentlyContinue | Where-Object {
-                    $_.NextHop -eq $nextHop
-                })
-                foreach ($r in $matchingRoutes) {
-                    Remove-NetRoute -InterfaceIndex $adp.ifIndex -DestinationPrefix $r.DestinationPrefix -NextHop $r.NextHop -Confirm:$false -ErrorAction Stop
+    if ($null -ne $ownershipState) {
+        $routesProp = $ownershipState.PSObject.Properties['owned_tun_routes']
+        if ($null -eq $routesProp -or $null -eq $routesProp.Value -or -not ($routesProp.Value -is [System.Collections.IEnumerable]) -or ($routesProp.Value -is [string])) {
+            throw "Invalid schema in managed-network-state.json: owned_tun_routes array is required"
+        }
+        $ownedRoutes = @($routesProp.Value)
+        if ($ownedRoutes.Count -gt 0) {
+            $allAdapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
+            foreach ($entry in $ownedRoutes) {
+                $guidProp = $entry.PSObject.Properties['interface_guid']
+                $luidProp = $entry.PSObject.Properties['interface_luid']
+                $prefixProp = $entry.PSObject.Properties['destination_prefix']
+                $nextHopProp = $entry.PSObject.Properties['next_hop']
+                $reqGuid = if ($null -ne $guidProp -and $null -ne $guidProp.Value) { [string]$guidProp.Value } else { "" }
+                $reqLuid = if ($null -ne $luidProp -and $null -ne $luidProp.Value) { [string]$luidProp.Value } else { "" }
+                $prefix = if ($null -ne $prefixProp -and $null -ne $prefixProp.Value) { [string]$prefixProp.Value } else { "" }
+                $nextHop = if ($null -ne $nextHopProp -and $null -ne $nextHopProp.Value) { [string]$nextHopProp.Value } else { "" }
+
+                $hasGuid = -not [string]::IsNullOrWhiteSpace($reqGuid)
+                $hasLuid = -not [string]::IsNullOrWhiteSpace($reqLuid)
+                if ((-not $hasGuid -and -not $hasLuid) -or [string]::IsNullOrWhiteSpace($prefix) -or [string]::IsNullOrWhiteSpace($nextHop)) {
+                    throw "Malformed route ownership entry missing interface_guid/interface_luid, destination_prefix, or next_hop"
+                }
+
+                $parsedGuid = [Guid]::Empty
+                if ($hasGuid -and -not [Guid]::TryParse($reqGuid, [ref]$parsedGuid)) {
+                    throw "Invalid interface_guid '$reqGuid' in managed-network-state.json"
+                }
+                [uint64]$parsedLuid = 0
+                if ($hasLuid -and -not [uint64]::TryParse($reqLuid, [ref]$parsedLuid)) {
+                    throw "Invalid interface_luid '$reqLuid' in managed-network-state.json"
+                }
+
+                if ($hasGuid -and $hasLuid) {
+                    $guidOnlyConflicts = @($allAdapters | Where-Object {
+                        $g = [Guid]::Empty
+                        ([Guid]::TryParse([string]$_.InterfaceGuid, [ref]$g)) -and ($g -eq $parsedGuid) -and ([string]$_.InterfaceLuid -ne [string]$parsedLuid)
+                    })
+                    $luidOnlyConflicts = @($allAdapters | Where-Object {
+                        $g = [Guid]::Empty
+                        ([string]$_.InterfaceLuid -eq [string]$parsedLuid) -and (-not [Guid]::TryParse([string]$_.InterfaceGuid, [ref]$g) -or $g -ne $parsedGuid)
+                    })
+                    if ($guidOnlyConflicts.Count -gt 0 -or $luidOnlyConflicts.Count -gt 0) {
+                        throw "Self-inconsistent adapter identity in managed-network-state.json: interface_guid '$reqGuid' and interface_luid '$reqLuid' do not map to the same NetAdapter"
+                    }
+                    $matchedAdapters = @($allAdapters | Where-Object {
+                        $g = [Guid]::Empty
+                        ([Guid]::TryParse([string]$_.InterfaceGuid, [ref]$g)) -and ($g -eq $parsedGuid) -and ([string]$_.InterfaceLuid -eq [string]$parsedLuid)
+                    })
+                } elseif ($hasGuid) {
+                    $matchedAdapters = @($allAdapters | Where-Object {
+                        $g = [Guid]::Empty
+                        ([Guid]::TryParse([string]$_.InterfaceGuid, [ref]$g)) -and ($g -eq $parsedGuid)
+                    })
+                } else {
+                    $matchedAdapters = @($allAdapters | Where-Object {
+                        [string]$_.InterfaceLuid -eq [string]$parsedLuid
+                    })
+                }
+
+                foreach ($adp in $matchedAdapters) {
+                    $ifaceRoutes = @(Get-NetRoute -InterfaceIndex $adp.ifIndex -ErrorAction Stop)
+                    $matchingRoutes = @($ifaceRoutes | Where-Object {
+                        ($_.DestinationPrefix -eq $prefix) -and ($_.NextHop -eq $nextHop)
+                    })
+                    foreach ($r in $matchingRoutes) {
+                        Remove-NetRoute -InterfaceIndex $adp.ifIndex -DestinationPrefix $r.DestinationPrefix -NextHop $r.NextHop -Confirm:$false -ErrorAction Stop
+                    }
                 }
             }
         }

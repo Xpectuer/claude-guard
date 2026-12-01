@@ -7116,7 +7116,7 @@ async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
         .await
         .expect("IPC server must exit promptly on SERVICE_CONTROL_SHUTDOWN")
         .unwrap();
-    bridge.report_stopped(NO_ERROR, 0);
+    bridge.report_stopped(NO_ERROR, 0).unwrap();
     assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
 }
 

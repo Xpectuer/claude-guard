@@ -21,7 +21,7 @@ use guard_service::{
     DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64, DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
 };
 
-// R2-P1-03 unified post-STOP total budget: 4s IPC grace + 7s force_shutdown_stop + 2s runtime = 13s <= 15s SCM wait hint.
+// R2-P1-03 + R3-P1-02 unified post-STOP total budget: 1s STOP_PENDING + 4s IPC grace + 6s force_shutdown_stop + 2s runtime + 1s STOPPED = 14s <= 15s SCM wait hint.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, serde::Serialize)]
@@ -521,6 +521,7 @@ fn run_windows_scm_mode(cli: Cli) {
     };
 
     let dispatch_res = run_windows_service(move |bridge, shutdown_rx| {
+        let bridge_for_rt = Arc::clone(&bridge);
         let initial_session = SessionEpochState::snapshot_live(0);
         let config = match build_service_config(cli, &initial_session) {
             Ok(cfg) => cfg,
@@ -582,7 +583,9 @@ fn run_windows_scm_mode(cli: Cli) {
                 }
             };
 
-            let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+            if let Err(err) = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS) {
+                error!("SetServiceStatus(SERVICE_STOP_PENDING) failed or timed out during shutdown: {err}");
+            }
             if status_publish_failed {
                 let (_, _ipc_err_unused) = ((), server_res.is_ok());
                 return compute_stopped_exit_codes(false, false, stop_res.is_ok());
@@ -590,8 +593,9 @@ fn run_windows_scm_mode(cli: Cli) {
             compute_stopped_exit_codes(true, server_res.is_ok(), stop_res.is_ok())
         });
 
-        // P1-03: Bounded Tokio runtime teardown so stalled blocking tasks never exceed SCM timeout.
-        rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        // P1-03 + R3-P1-02: Bounded Tokio runtime teardown clamped to remaining unified STOP budget.
+        let runtime_budget = bridge_for_rt.remaining_stop_budget().min(RUNTIME_SHUTDOWN_TIMEOUT);
+        rt.shutdown_timeout(runtime_budget);
         exit_codes
     });
 

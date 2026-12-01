@@ -31,7 +31,7 @@ const CLIENT_IPC_HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_IPC_FAST_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_IPC_SLOW_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_IPC_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
-pub const DEFAULT_FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
+pub const DEFAULT_FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 
 const MAX_QUEUED_SESSION_NOTICES: usize = 64;
 
@@ -236,18 +236,22 @@ where
 {
     let mut server_handle = tokio::spawn(server_future);
 
+    let abort_reap = if ipc_shutdown_grace >= Duration::from_millis(500) {
+        Duration::from_millis(250)
+    } else {
+        ipc_shutdown_grace / 2
+    };
+    let wait_budget = ipc_shutdown_grace.saturating_sub(abort_reap);
+
     let server_res = tokio::select! {
         joined = &mut server_handle => map_ipc_join_result(&service, joined),
         _ = wait_until_shutdown_true(&mut shutdown_rx) => {
             service.begin_shutdown();
-            match tokio::time::timeout(ipc_shutdown_grace, &mut server_handle).await {
+            match tokio::time::timeout(wait_budget, &mut server_handle).await {
                 Ok(joined) => map_ipc_join_result(&service, joined),
                 Err(_) => {
                     server_handle.abort();
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        server_handle,
-                    ).await;
+                    let _ = tokio::time::timeout(abort_reap, server_handle).await;
                     Err(ServiceError::Internal(format!(
                         "IPC server task did not exit within {}s STOP grace period and was aborted",
                         ipc_shutdown_grace.as_secs().max(1)

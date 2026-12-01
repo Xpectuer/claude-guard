@@ -33,7 +33,7 @@
    ```bash
    sudo bash packaging/macos/uninstall.sh
    ```
-   > 卸载脚本会先通过精确路径与启动时间确认 `com.claudeguard.service` 与受管 `mihomo` 退出后再清理文件；仅当受管 `data/` 目录中存在经校验的 `managed-network-state.json` 所有权记录且当前代理配置仍与记录一致时才会恢复对应前值，否则保留第三方代理配置。
+   > 卸载脚本会先通过精确路径与启动时间确认 `com.claudeguard.service` 与受管 `mihomo` 退出后再清理文件；仅当 `/Library/Application Support/ClaudeGuard/data/managed-network-state.json` 存在经完整 schema 校验的代理归属记录（含稳定 `network_service_id`、`hardware_port`、`written_state` 与 `previous_state`）且当前代理配置仍与 `written_state` 一致时才会恢复对应前值，任一步查询或写入失败都会非零退出并保留记录供重试。注：当前非提权版本尚未在守护进程/UI 运行时自动写入该 `managed-network-state.json`，因此未检测到记录时会安全跳过并保留第三方系统代理配置。
 
 ---
 
@@ -54,9 +54,12 @@
    ```
    状态应为 `RUNNING`。
 5. **卸载（如需彻底清理）**
-   - 在「设置 → 应用 → 已安装的应用」选择 **Claude Guard** 卸载；
-   - 或以管理员 PowerShell 运行 `%ProgramData%\ClaudeGuard\scripts\uninstall-cleanup.ps1`。
-   > 卸载程序会先确认 `ClaudeGuardService` 删除与受管进程退出再移除文件与卸载注册项；当前非提权构建仅在 `%ProgramData%\ClaudeGuard\data\managed-network-state.json` 存在经校验的受管状态记录且与实际接口 GUID/LUID 及 `(DestinationPrefix, NextHop)` 精确匹配时才回收对应网络路由，否则保留现有第三方 VPN/TUN 与路由配置。上述 Windows 安装、升级与卸载流程尚未在物理 Windows 真机上执行提权验收。
+   - **完整卸载（推荐）**：在「设置 → 应用 → 已安装的应用」选择 **Claude Guard**（或以管理员运行 `%ProgramFiles%\ClaudeGuard\Uninstall.exe`），完整清理服务、`%ProgramData%\ClaudeGuard`、`claude-guard-ui.exe`、快捷方式与 ARP「已安装的应用」注册表项。
+   - **手动后台清理脚本（仅清理服务与状态目录）**：若需仅卸载后台服务并保留/手动排查安装包注册项，可以管理员 PowerShell 运行：
+     ```powershell
+     & "$env:ProgramData\ClaudeGuard\scripts\uninstall-cleanup.ps1" -InstallDir "$env:ProgramFiles\ClaudeGuard"
+     ```
+     > 注意：`uninstall-cleanup.ps1` 仅停止并删除 `ClaudeGuardService`、确认相关进程退出并删除 `%ProgramData%\ClaudeGuard`，**不会**移除 `%ProgramFiles%\ClaudeGuard\claude-guard-ui.exe`、快捷方式或 ARP 卸载注册表项。此外，当前非提权实现仅具备卸载端对 `%ProgramData%\ClaudeGuard\data\managed-network-state.json` 的严格归属校验与路由回收能力，服务/UI 运行时**尚不会自动写入**该记录；当未检测到归属记录时，卸载会安全保留现有第三方 VPN/TUN 与路由配置。上述 Windows 安装、升级与卸载流程尚未在物理 Windows 真机上执行提权验收。
 
 ---
 

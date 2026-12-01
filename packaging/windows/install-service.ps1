@@ -76,10 +76,63 @@ function Assert-PathDaclSafe {
     }
 }
 
+function Assert-ExactProtectedAclSet {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][System.Security.AccessControl.FileSystemAccessRule[]]$ExpectedRules,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [switch]$AllowInheritedFromVerifiedParent
+    )
+    if (Test-IsReparsePoint -Path $Path) {
+        throw "Security boundary violation ($Label): reparse point rejected at '$Path'"
+    }
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    if (-not $AllowInheritedFromVerifiedParent -and -not $acl.AreAccessRulesProtected) {
+        throw "Security boundary violation ($Label): '$Path' does not have protected DACL"
+    }
+    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($AdminOwners -notcontains $ownerSid) {
+        throw "Security boundary violation ($Label): unexpected owner '$ownerSid' at '$Path' (expected SYSTEM or Administrators)"
+    }
+    $actualRules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+    if ($actualRules.Count -ne $ExpectedRules.Count) {
+        throw "Security boundary violation ($Label): expected $($ExpectedRules.Count) ACEs on '$Path', found $($actualRules.Count)"
+    }
+    $matchedActual = New-Object 'bool[]' $actualRules.Count
+    foreach ($exp in $ExpectedRules) {
+        $expSid = $exp.IdentityReference.Value
+        $expRights = [Int64]$exp.FileSystemRights
+        $expInh = [Int32]$exp.InheritanceFlags
+        $expProp = [Int32]$exp.PropagationFlags
+        $expType = $exp.AccessControlType
+        $foundIdx = -1
+        for ($i = 0; $i -lt $actualRules.Count; $i++) {
+            if ($matchedActual[$i]) { continue }
+            $act = $actualRules[$i]
+            if (-not $AllowInheritedFromVerifiedParent -and $act.IsInherited) {
+                throw "Security boundary violation ($Label): unexpected inherited ACE on '$Path' for SID $($act.IdentityReference.Value)"
+            }
+            if (($act.IdentityReference.Value -eq $expSid) -and
+                ($act.AccessControlType -eq $expType) -and
+                (([Int64]$act.FileSystemRights) -eq $expRights) -and
+                (([Int32]$act.InheritanceFlags) -eq $expInh) -and
+                (([Int32]$act.PropagationFlags) -eq $expProp)) {
+                $foundIdx = $i
+                break
+            }
+        }
+        if ($foundIdx -lt 0) {
+            throw "Security boundary violation ($Label): missing exact expected ACE on '$Path' (SID=$expSid Rights=0x$($expRights.ToString('X')) Inh=$expInh Prop=$expProp Type=$expType)"
+        }
+        $matchedActual[$foundIdx] = $true
+    }
+}
+
 function Assert-TrustedAdminExclusiveDir {
     param(
         [Parameter(Mandatory = $true)][string]$DirPath,
-        [Parameter(Mandatory = $true)][string]$Label
+        [Parameter(Mandatory = $true)][string]$Label,
+        [switch]$AllowProtectedParentInheritance
     )
     $full = [System.IO.Path]::GetFullPath($DirPath).TrimEnd('\')
     $root = [System.IO.Path]::GetPathRoot($full)
@@ -97,16 +150,8 @@ function Assert-TrustedAdminExclusiveDir {
     if (-not (Test-Path -LiteralPath $full -PathType Container)) {
         throw "Required directory missing for ${Label}: $full"
     }
-    Assert-PathDaclSafe -Path $full -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label $Label
-    $acl = Get-Acl -LiteralPath $full -ErrorAction Stop
-    if (-not $acl.AreAccessRulesProtected) {
-        throw "Security boundary violation ($Label): '$full' must protect DACL against inheritance"
-    }
-    foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
-        if (($AdminOwners -notcontains $rule.IdentityReference.Value) -or ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow)) {
-            throw "Security boundary violation ($Label): '$full' contains non-admin or non-Allow ACE for SID $($rule.IdentityReference.Value)"
-        }
-    }
+    $expectedAdminRules = Build-WhitelistDirectoryRules -Mode "AdminOnly"
+    Assert-ExactProtectedAclSet -Path $full -ExpectedRules $expectedAdminRules -Label $Label -AllowInheritedFromVerifiedParent:$AllowProtectedParentInheritance
 }
 
 # R2-P1-01: Top-down recursive trust validation — validates EACH parent's reparse/owner/DACL
@@ -168,9 +213,11 @@ function Build-WhitelistDirectoryRules {
         (New-Object System.Security.AccessControl.FileSystemAccessRule($SidAdmins, $full, $inh, $prop, $allow))
     )
     if ($Mode -eq "StateRoot") {
+        # Include Synchronize (0x100000) explicitly alongside ExecuteFile (0x20) so expected bitmask
+        # matches NTFS stored FileSystemRights exactly during 1-to-1 ACE set verification (R3-P1-01).
         $rules += (New-Object System.Security.AccessControl.FileSystemAccessRule(
             $SidUsers,
-            [System.Security.AccessControl.FileSystemRights]::ExecuteFile,
+            ([System.Security.AccessControl.FileSystemRights]::ExecuteFile -bor [System.Security.AccessControl.FileSystemRights]::Synchronize),
             [System.Security.AccessControl.InheritanceFlags]::None,
             $prop,
             $allow
@@ -203,24 +250,8 @@ function Set-ExactProtectedDirectoryAcl {
         [void]$acl.AddAccessRule($desired)
     }
     Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
-
-    $verified = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    if (-not $verified.AreAccessRulesProtected) {
-        throw "Failed enabling protected DACL on '$Path'"
-    }
-    $ownerSid = $verified.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    if ($AdminOwners -notcontains $ownerSid) {
-        throw "Failed locking owner of '$Path' to SYSTEM/Administrators (got $ownerSid)"
-    }
-    $vRules = @($verified.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-    if ($vRules.Count -ne $AllowedSids.Count) {
-        throw "Unexpected ACE count ($($vRules.Count) vs $($AllowedSids.Count)) on '$Path'"
-    }
-    foreach ($vRule in $vRules) {
-        if (($AllowedSids -notcontains $vRule.IdentityReference.Value) -or ($vRule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow)) {
-            throw "Unexpected leftover or non-Allow ACE for SID $($vRule.IdentityReference.Value) on '$Path'"
-        }
-    }
+    $null = $AllowedSids
+    Assert-ExactProtectedAclSet -Path $Path -ExpectedRules $DesiredRules -Label "protected directory"
 }
 
 function Ensure-HardenedDirectory {
@@ -262,33 +293,21 @@ function Set-ExactProtectedFileAcl {
     }
     $allow = [System.Security.AccessControl.AccessControlType]::Allow
     $full = [System.Security.AccessControl.FileSystemRights]::FullControl
-    [void]$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SidSystem, $full, $allow)))
-    [void]$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SidAdmins, $full, $allow)))
-    $allowedSids = @($SidSystem.Value, $SidAdmins.Value)
+    $noneInh = [System.Security.AccessControl.InheritanceFlags]::None
+    $noneProp = [System.Security.AccessControl.PropagationFlags]::None
+    $desiredRules = @(
+        (New-Object System.Security.AccessControl.FileSystemAccessRule($SidSystem, $full, $noneInh, $noneProp, $allow)),
+        (New-Object System.Security.AccessControl.FileSystemAccessRule($SidAdmins, $full, $noneInh, $noneProp, $allow))
+    )
     if ($AllowUsersReadExecute) {
         $rx = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
-        [void]$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SidUsers, $rx, $allow)))
-        $allowedSids += $SidUsers.Value
+        $desiredRules += (New-Object System.Security.AccessControl.FileSystemAccessRule($SidUsers, $rx, $noneInh, $noneProp, $allow))
+    }
+    foreach ($dr in $desiredRules) {
+        [void]$acl.AddAccessRule($dr)
     }
     Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
-
-    $verified = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    if (-not $verified.AreAccessRulesProtected) {
-        throw "Failed enabling protected DACL on file '$Path'"
-    }
-    $ownerSid = $verified.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    if ($AdminOwners -notcontains $ownerSid) {
-        throw "Failed locking owner of file '$Path' to SYSTEM/Administrators (got $ownerSid)"
-    }
-    $vRules = @($verified.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-    if ($vRules.Count -ne $allowedSids.Count) {
-        throw "Unexpected file ACE count on '$Path'"
-    }
-    foreach ($vRule in $vRules) {
-        if (($allowedSids -notcontains $vRule.IdentityReference.Value) -or ($vRule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow)) {
-            throw "Unexpected leftover file ACE for SID $($vRule.IdentityReference.Value) on '$Path'"
-        }
-    }
+    Assert-ExactProtectedAclSet -Path $Path -ExpectedRules $desiredRules -Label "protected file"
 }
 
 # R2-P1-01: Same-volume atomic file replacement via File.Replace() + transaction journal rollback.
@@ -330,6 +349,7 @@ function Publish-VerifiedFileAtomic {
 }
 
 function Invoke-PublishRollback {
+    $rollbackFailures = [System.Collections.ArrayList]::new()
     for ($i = $script:PublishedRollbackLog.Count - 1; $i -ge 0; $i--) {
         $item = $script:PublishedRollbackLog[$i]
         try {
@@ -340,20 +360,131 @@ function Invoke-PublishRollback {
                     [System.IO.File]::Move($item.Backup, $item.Dest)
                 }
                 Set-ExactProtectedFileAcl -Path $item.Dest -AllowUsersReadExecute:($item.Rx)
+                $item.Restored = $true
             } elseif (Test-Path -LiteralPath $item.Dest -PathType Leaf) {
                 [System.IO.File]::Delete($item.Dest)
+                $item.Restored = $true
+            } else {
+                $item.Restored = $true
             }
         } catch {
-            Write-Warning "Rollback warning on $($item.Dest): $_"
+            $item.Restored = $false
+            $diag = "Rollback failure restoring '$($item.Dest)' from backup '$($item.Backup)': $_"
+            [void]$rollbackFailures.Add($diag)
+            Write-Warning $diag
         }
     }
+    return $rollbackFailures
 }
 
 function Clear-PublishBackups {
     foreach ($item in $script:PublishedRollbackLog) {
         if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
-            Remove-Item -LiteralPath $item.Backup -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Stop
         }
+    }
+}
+
+# R3-P1-04: Win32 process handle guard binding OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | QUERY_LIMITED_INFORMATION)
+# to exact ExecutablePath + FILETIME creation time so PID reuse & CIM query failures are strictly impossible.
+if (-not ([System.Management.Automation.PSTypeName]'ClaudeGuardNative.ProcessGuard').Type) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace ClaudeGuardNative {
+    public static class ProcessGuard {
+        public const uint PROCESS_TERMINATE = 0x0001;
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const uint SYNCHRONIZE = 0x00100000;
+        public const uint WAIT_OBJECT_0 = 0x00000000;
+        public const uint WAIT_TIMEOUT = 0x00000102;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        public static DateTime GetCreationTimeUtc(IntPtr hProcess) {
+            long c, e, k, u;
+            if (!GetProcessTimes(hProcess, out c, out e, out k, out u)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return DateTime.FromFileTimeUtc(c);
+        }
+
+        public static string GetImagePath(IntPtr hProcess) {
+            uint cap = 32768;
+            var sb = new StringBuilder((int)cap);
+            if (!QueryFullProcessImageNameW(hProcess, 0, sb, ref cap)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return sb.ToString(0, (int)cap);
+        }
+    }
+}
+"@ -ErrorAction Stop
+}
+
+function Open-VerifiedProcessHandle {
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [Parameter(Mandatory = $true)][datetime]$ExpectedCreationDate,
+        [string]$ExpectedExePath = ""
+    )
+    $access = [ClaudeGuardNative.ProcessGuard]::PROCESS_TERMINATE -bor [ClaudeGuardNative.ProcessGuard]::PROCESS_QUERY_LIMITED_INFORMATION -bor [ClaudeGuardNative.ProcessGuard]::SYNCHRONIZE
+    $h = [ClaudeGuardNative.ProcessGuard]::OpenProcess($access, $false, [uint32]$ProcessId)
+    if ($h -eq [IntPtr]::Zero) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($err -eq 87) {
+            return [IntPtr]::Zero # Process already exited before OpenProcess
+        }
+        throw "Fail-closed: OpenProcess failed for PID $ProcessId (win32 error $err)"
+    }
+    try {
+        $handleCt = [ClaudeGuardNative.ProcessGuard]::GetCreationTimeUtc($h)
+        $cimCt = [DateTime]::SpecifyKind($ExpectedCreationDate.ToUniversalTime(), [System.DateTimeKind]::Utc)
+        if ([Math]::Abs(($handleCt - $cimCt).TotalSeconds) -gt 2.0) {
+            throw "PID reuse detected on PID $ProcessId (handle CreationTime=$handleCt vs CIM=$cimCt)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedExePath)) {
+            $img = [System.IO.Path]::GetFullPath([ClaudeGuardNative.ProcessGuard]::GetImagePath($h)).ToLowerInvariant()
+            $exp = [System.IO.Path]::GetFullPath($ExpectedExePath).ToLowerInvariant()
+            if ($img -ne $exp) {
+                throw "Process image path mismatch on PID $ProcessId (handle='$img', expected='$exp')"
+            }
+        }
+        return $h
+    } catch {
+        [void][ClaudeGuardNative.ProcessGuard]::CloseHandle($h)
+        throw
+    }
+}
+
+function Get-CimProcessStrict {
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+    try {
+        return Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+    } catch {
+        throw "Fail-closed: Win32_Process CIM query failed for PID ${ProcessId}: $_"
     }
 }
 
@@ -388,6 +519,90 @@ function Assert-ScmServiceNotMarkedForDeletion {
     throw "Failed querying Windows SCM for '$Name' via sc.exe qc (win32 error $rc; fail-closed)"
 }
 
+function Snapshot-ExistingScmServiceState {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $cim = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+    if ($null -eq $cim) {
+        throw "SCM reported '$Name' present but Win32_Service query returned null"
+    }
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    $regProps = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+    $imgPath = if ($regProps.PSObject.Properties['ImagePath']) { [string]$regProps.ImagePath } else { [string]$cim.PathName }
+    $startVal = if ($regProps.PSObject.Properties['Start']) { [int]$regProps.Start } else { 2 }
+    $objName = if ($regProps.PSObject.Properties['ObjectName']) { [string]$regProps.ObjectName } else { [string]$cim.StartName }
+    $failureActions = if ($regProps.PSObject.Properties['FailureActions']) { $regProps.FailureActions } else { $null }
+    $failureFlag = if ($regProps.PSObject.Properties['FailureActionsOnNonCrashFailures']) { [int]$regProps.FailureActionsOnNonCrashFailures } else { $null }
+    return @{
+        Exists = $true
+        ImagePath = $imgPath
+        StartValue = $startVal
+        ObjectName = $objName
+        DisplayName = [string]$cim.DisplayName
+        Description = [string]$cim.Description
+        FailureActions = $failureActions
+        FailureFlag = $failureFlag
+    }
+}
+
+function Restore-PreviousScmServiceState {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][hashtable]$Snapshot
+    )
+    if (-not $Snapshot.Exists) {
+        & sc.exe qc $Name | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            & sc.exe stop $Name | Out-Null
+            $null = $LASTEXITCODE
+            & sc.exe delete $Name | Out-Null
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1060) {
+                throw "SCM rollback failed deleting newly created '$Name' (exit $LASTEXITCODE)"
+            }
+            $delDeadline = (Get-Date).AddSeconds(10)
+            $confirmed = $false
+            while ((Get-Date) -lt $delDeadline) {
+                & sc.exe qc $Name | Out-Null
+                if ($LASTEXITCODE -eq 1060) { $confirmed = $true; break }
+                Start-Sleep -Milliseconds 250
+            }
+            if (-not $confirmed) {
+                throw "SCM rollback could not confirm deletion of '$Name' (1060 not observed)"
+            }
+        } elseif ($LASTEXITCODE -ne 1060) {
+            throw "SCM rollback failed querying '$Name' (exit $LASTEXITCODE)"
+        }
+        return
+    }
+
+    & sc.exe stop $Name | Out-Null
+    $null = $LASTEXITCODE
+    $startMode = switch ($Snapshot.StartValue) {
+        2 { "auto" }
+        3 { "demand" }
+        4 { "disabled" }
+        default { "auto" }
+    }
+    $objName = if ([string]::IsNullOrWhiteSpace($Snapshot.ObjectName)) { "LocalSystem" } else { $Snapshot.ObjectName }
+    & sc.exe config $Name start= $startMode obj= $objName DisplayName= $Snapshot.DisplayName | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "SCM rollback failed restoring config for '$Name' (exit $LASTEXITCODE)"
+    }
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    Set-ItemProperty -LiteralPath $regPath -Name "ImagePath" -Value $Snapshot.ImagePath -ErrorAction Stop
+    if (-not [string]::IsNullOrWhiteSpace($Snapshot.Description)) {
+        & sc.exe description $Name $Snapshot.Description | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SCM rollback failed restoring description for '$Name' (exit $LASTEXITCODE)"
+        }
+    }
+    if ($null -ne $Snapshot.FailureActions) {
+        Set-ItemProperty -LiteralPath $regPath -Name "FailureActions" -Value ([byte[]]$Snapshot.FailureActions) -ErrorAction Stop
+    }
+    if ($null -ne $Snapshot.FailureFlag) {
+        Set-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -Value $Snapshot.FailureFlag -ErrorAction Stop
+    }
+}
+
 function Stop-ExistingServiceAndConfirmExit {
     param([Parameter(Mandatory = $true)][string]$Name)
     $exists = Assert-ScmServiceNotMarkedForDeletion -Name $Name
@@ -399,76 +614,111 @@ function Stop-ExistingServiceAndConfirmExit {
         throw "SCM reported '$Name' present but Win32_Service query returned null"
     }
     $trackedPid = [int]$cim.ProcessId
-    $trackedCreated = $null
+    $procHandle = [IntPtr]::Zero
     if ($trackedPid -gt 0) {
-        $pInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$trackedPid" -ErrorAction SilentlyContinue
-        if ($null -ne $pInfo) { $trackedCreated = $pInfo.CreationDate }
-    }
-
-    if ($cim.State -ne "Stopped") {
-        & sc.exe stop $Name | Out-Null
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062) {
-            throw "sc.exe stop $Name failed with exit code $LASTEXITCODE"
+        $pInfo = Get-CimProcessStrict -ProcessId $trackedPid
+        if ($null -eq $pInfo) {
+            $recheck = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+            if ($null -ne $recheck -and ([int]$recheck.ProcessId -eq $trackedPid) -and ($recheck.State -ne "Stopped")) {
+                throw "Fail-closed: Win32_Service reports active PID $trackedPid for '$Name' but Win32_Process returned null"
+            }
+        } else {
+            $svcExeExpect = ""
+            if (-not [string]::IsNullOrWhiteSpace($cim.PathName)) {
+                $trimmed = $cim.PathName.Trim()
+                if ($trimmed.StartsWith('"')) {
+                    $qEnd = $trimmed.IndexOf('"', 1)
+                    if ($qEnd -gt 1) { $svcExeExpect = $trimmed.Substring(1, $qEnd - 1) }
+                } else {
+                    $svcExeExpect = $trimmed.Split(' ')[0]
+                }
+            }
+            $procHandle = Open-VerifiedProcessHandle -ProcessId $trackedPid -ExpectedCreationDate $pInfo.CreationDate -ExpectedExePath $svcExeExpect
         }
     }
 
-    $deadline = (Get-Date).AddSeconds(25)
-    while ((Get-Date) -lt $deadline) {
-        $cimNow = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
-        $pidAlive = $false
-        if ($trackedPid -gt 0 -and $null -ne $trackedCreated) {
-            $pNow = Get-CimInstance Win32_Process -Filter "ProcessId=$trackedPid" -ErrorAction SilentlyContinue
-            if ($null -ne $pNow -and $pNow.CreationDate -eq $trackedCreated) { $pidAlive = $true }
+    try {
+        if ($cim.State -ne "Stopped") {
+            & sc.exe stop $Name | Out-Null
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062) {
+                throw "sc.exe stop $Name failed with exit code $LASTEXITCODE"
+            }
         }
-        if ($null -ne $cimNow -and $cimNow.State -eq "Stopped" -and -not $pidAlive) {
-            return $true
+
+        if ($procHandle -ne [IntPtr]::Zero) {
+            $waitRc = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($procHandle, 25000)
+            if ($waitRc -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+                throw "Timed out waiting on Win32 process handle for service PID $trackedPid to exit (wait=$waitRc)"
+            }
         }
-        Start-Sleep -Milliseconds 250
+
+        $deadline = (Get-Date).AddSeconds(25)
+        while ((Get-Date) -lt $deadline) {
+            $cimNow = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+            if ($null -ne $cimNow -and $cimNow.State -eq "Stopped") {
+                return $true
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        throw "Existing service '$Name' failed reaching STOPPED state within 25s"
+    } finally {
+        if ($procHandle -ne [IntPtr]::Zero) {
+            [void][ClaudeGuardNative.ProcessGuard]::CloseHandle($procHandle)
+        }
     }
-    throw "Existing service '$Name' failed reaching STOPPED state or service PID failed to exit within 25s"
 }
 
 function Stop-ExactTargetProcesses {
     param([Parameter(Mandatory = $true)][string[]]$TargetExePaths)
     $normalizedTargets = @($TargetExePaths | ForEach-Object { [System.IO.Path]::GetFullPath($_).ToLowerInvariant() })
-    $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-    $tracked = @()
-    foreach ($proc in $allProcs) {
-        $exe = $proc.ExecutablePath
-        if ([string]::IsNullOrWhiteSpace($exe)) { continue }
-        $norm = [System.IO.Path]::GetFullPath($exe).ToLowerInvariant()
-        if ($normalizedTargets -contains $norm) {
-            $tracked += [PSCustomObject]@{ Pid = [int]$proc.ProcessId; Created = $proc.CreationDate; Exe = $norm }
-        }
+    try {
+        $allProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    } catch {
+        throw "Fail-closed: Win32_Process enumeration failed: $_"
     }
-    if ($tracked.Count -eq 0) {
-        return
-    }
-    foreach ($t in $tracked) {
-        $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($t.Pid)" -ErrorAction SilentlyContinue
-        if ($null -ne $cur -and $cur.CreationDate -eq $t.Created -and $cur.ExecutablePath -and ([System.IO.Path]::GetFullPath($cur.ExecutablePath).ToLowerInvariant() -eq $t.Exe)) {
-            Stop-Process -Id $t.Pid -Force -ErrorAction Stop
-        }
-    }
-    $deadline = (Get-Date).AddSeconds(10)
-    while ((Get-Date) -lt $deadline) {
-        $stillAlive = $false
-        foreach ($t in $tracked) {
-            $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($t.Pid)" -ErrorAction SilentlyContinue
-            if ($null -ne $cur -and $cur.CreationDate -eq $t.Created) {
-                $stillAlive = $true
-                break
+    $handles = [System.Collections.ArrayList]::new()
+    try {
+        foreach ($proc in $allProcs) {
+            $exe = $proc.ExecutablePath
+            if ([string]::IsNullOrWhiteSpace($exe)) { continue }
+            $norm = [System.IO.Path]::GetFullPath($exe).ToLowerInvariant()
+            if ($normalizedTargets -contains $norm) {
+                $h = Open-VerifiedProcessHandle -ProcessId ([int]$proc.ProcessId) -ExpectedCreationDate $proc.CreationDate -ExpectedExePath $norm
+                if ($h -ne [IntPtr]::Zero) {
+                    [void]$handles.Add([PSCustomObject]@{ Pid = [int]$proc.ProcessId; Handle = $h; Exe = $norm })
+                }
             }
         }
-        if (-not $stillAlive) { return }
-        Start-Sleep -Milliseconds 200
+        foreach ($item in $handles) {
+            $w = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($item.Handle, 0)
+            if ($w -eq [ClaudeGuardNative.ProcessGuard]::WAIT_TIMEOUT) {
+                if (-not [ClaudeGuardNative.ProcessGuard]::TerminateProcess($item.Handle, 1)) {
+                    $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                    $wPost = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($item.Handle, 0)
+                    if ($wPost -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+                        throw "Fail-closed: TerminateProcess failed for PID $($item.Pid) ($($item.Exe)) with win32 error $err"
+                    }
+                }
+            }
+        }
+        foreach ($item in $handles) {
+            $waitRc = [ClaudeGuardNative.ProcessGuard]::WaitForSingleObject($item.Handle, 10000)
+            if ($waitRc -ne [ClaudeGuardNative.ProcessGuard]::WAIT_OBJECT_0) {
+                throw "Fail-closed: verified target process PID $($item.Pid) ($($item.Exe)) did not exit within 10s (wait=$waitRc)"
+            }
+        }
+    } finally {
+        foreach ($item in $handles) {
+            if ($item.Handle -ne [IntPtr]::Zero) {
+                [void][ClaudeGuardNative.ProcessGuard]::CloseHandle($item.Handle)
+            }
+        }
     }
-    throw "Timed out waiting for exact target processes ($($normalizedTargets -join ', ')) to exit"
 }
 
 # 1. Verify the isolated staging directory FIRST.
 Assert-TrustedAdminExclusiveDir -DirPath $StageDir -Label "install stage"
-Assert-TrustedAdminExclusiveDir -DirPath $PSScriptRoot -Label "install scripts stage"
+Assert-TrustedAdminExclusiveDir -DirPath $PSScriptRoot -Label "install scripts stage" -AllowProtectedParentInheritance
 
 $StagedManifest = Join-Path $StageDir "assets-manifest.json"
 $StagedServiceExe = Join-Path $StageDir "bin\claude-guard-service.exe"
@@ -561,6 +811,11 @@ Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir (%Progr
 Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir (%ProgramFiles%\ClaudeGuard)"
 
 $serviceAlreadyExists = Stop-ExistingServiceAndConfirmExit -Name $ServiceName
+$previousScmSnapshot = if ($serviceAlreadyExists) {
+    Snapshot-ExistingScmServiceState -Name $ServiceName
+} else {
+    @{ Exists = $false }
+}
 Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
 
 # 4. Harden destination directories BEFORE publishing files.
@@ -650,7 +905,25 @@ try {
     }
     Clear-PublishBackups
 } catch {
-    Invoke-PublishRollback
-    Clear-PublishBackups
+    $installError = $_
+    $scmRollbackError = $null
+    try {
+        Restore-PreviousScmServiceState -Name $ServiceName -Snapshot $previousScmSnapshot
+    } catch {
+        $scmRollbackError = $_
+    }
+    $fileRollbackFailures = @(Invoke-PublishRollback)
+    if ($null -eq $scmRollbackError -and $fileRollbackFailures.Count -eq 0) {
+        Clear-PublishBackups
+    } else {
+        # R3-P1-01: NEVER invoke Clear-PublishBackups when any file or SCM rollback step fails!
+        Write-Warning "Preserving publish backups under '$BinDir', '$DataDir', '$StateDir', '$InstallDir' because rollback was incomplete."
+    }
+    if ($null -ne $scmRollbackError -or $fileRollbackFailures.Count -gt 0) {
+        $details = @("Install failed: $installError")
+        if ($null -ne $scmRollbackError) { $details += "SCM rollback failed: $scmRollbackError" }
+        if ($fileRollbackFailures.Count -gt 0) { $details += ("File rollback failures (backups preserved): " + ($fileRollbackFailures -join " | ")) }
+        throw ($details -join "; ")
+    }
     throw
 }

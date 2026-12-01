@@ -40,6 +40,9 @@ Unicode True
   !if "${EXPECTED_SERVICE_SHA256}" == ""
     !error "EXPECTED_SERVICE_SHA256 must be non-empty for release NSIS builds"
   !endif
+  ; R3-P1-05: Even when makensis is invoked directly without build-installer.ps1, enforce compile-time
+  ; SHA-256 binding and `--print-build-info` trust_root_mode == "release" on the actual embedded binary.
+  !system 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "verify-nsis-service.ps1" -ServiceBin "${SERVICE_BIN}" -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"' = 0
 !else
   !ifndef EXPECTED_SERVICE_SHA256
     !define EXPECTED_SERVICE_SHA256 ""
@@ -97,12 +100,21 @@ Var AdminStageRoot
     Abort
   ${EndIf}
 
-  ; Step A: Validate ancestor chain ($WINDIR, $WINDIR\Temp) has no reparse points & safe ownership.
-  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$par=Split-Path -Parent $$env:CG_STAGE_PATH; $$rt=[System.IO.Path]::GetPathRoot($$par).TrimEnd('\'); $$cur=$$rt; foreach($$s in $$par.Substring($$rt.Length).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$s); if((Get-Item -LiteralPath $$cur -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw ('Reparse at '+$$cur) } }$\""
+  ; Step A1: Validate ancestor chain ($WINDIR, $WINDIR\Temp) has zero reparse points & trusted owners (SY/BA/TI).
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$par=Split-Path -Parent $$env:CG_STAGE_PATH; $$rt=[System.IO.Path]::GetPathRoot($$par).TrimEnd('\'); $$cur=$$rt; $$ow=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); foreach($$s in $$par.Substring($$rt.Length).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$s); if((Get-Item -LiteralPath $$cur -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw ('Reparse at '+$$cur) }; $$o=(Get-Acl -LiteralPath $$cur).GetOwner([System.Security.Principal.SecurityIdentifier]).Value; if($$ow -notcontains $$o){ throw ('Untrusted owner '+$$o+' at '+$$cur) } }$\""
   Pop $0
   ${If} $0 != 0
     System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
-    MessageBox MB_OK|MB_ICONSTOP "Staging ancestor validation failed (exit $0)."
+    MessageBox MB_OK|MB_ICONSTOP "Staging ancestor reparse/owner check failed (exit $0)."
+    Abort
+  ${EndIf}
+
+  ; Step A2: Validate ancestor DACLs forbid any non-trusted non-InheritOnly modify/delete rights (0x500D0040).
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$par=Split-Path -Parent $$env:CG_STAGE_PATH; $$rt=[System.IO.Path]::GetPathRoot($$par).TrimEnd('\'); $$cur=$$rt; $$ow=@('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); foreach($$s in $$par.Substring($$rt.Length).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$s); foreach($$r in @((Get-Acl -LiteralPath $$cur).GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier]))){ if(($$r.PropagationFlags -band 1) -ne 0 -or $$ow -contains $$r.IdentityReference.Value){ continue }; if($$r.AccessControlType -eq 'Allow' -and (([Int64]$$r.FileSystemRights -band 0x500D0040) -ne 0)){ throw ('Unsafe DACL at '+$$cur) } } }$\""
+  Pop $0
+  ${If} $0 != 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
+    MessageBox MB_OK|MB_ICONSTOP "Staging ancestor DACL check failed (exit $0)."
     Abort
   ${EndIf}
 
@@ -124,13 +136,22 @@ Var AdminStageRoot
     Abort
   ${EndIf}
 
-  ; Step C: Immediately verify exact owner, protected DACL, whitelist-only ACEs (SY+BA), and non-reparse.
-  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$p=$$env:CG_STAGE_PATH; if((Get-Item -LiteralPath $$p -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw 'Reparse' }; $$a=Get-Acl -LiteralPath $$p; if(-not $$a.AreAccessRulesProtected){ throw 'Unprotected' }; $$w=@('S-1-5-18','S-1-5-32-544'); if($$w -notcontains $$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value){ throw 'BadOwner' }; foreach($$r in @($$a.GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier]))){ if($$w -notcontains $$r.IdentityReference.Value -or $$r.AccessControlType -ne 'Allow'){ throw 'BadAce' } }$\""
+  ; Step C: Verify exact owner, protected DACL, count=2, and full 1-to-1 ACE fields (SY+BA FullControl CI|OI non-inherited).
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$p=$$env:CG_STAGE_PATH; if((Get-Item -LiteralPath $$p -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw 'Reparse' }; $$a=Get-Acl -LiteralPath $$p; if(-not $$a.AreAccessRulesProtected){ throw 'Unprotected' }; $$w=@('S-1-5-18','S-1-5-32-544'); if($$w -notcontains $$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value){ throw 'BadOwner' }; $$rs=@($$a.GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier])); if($$rs.Count -ne 2){ throw 'BadCount' }$\""
+  Pop $0
+  ${If} $0 != 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
+    RMDir "${OutVar}"
+    MessageBox MB_OK|MB_ICONSTOP "Staging directory security header check failed (exit $0)."
+    Abort
+  ${EndIf}
+
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$a=Get-Acl -LiteralPath $$env:CG_STAGE_PATH; $$u=New-Object 'System.Collections.Generic.HashSet[string]'; $$w=@('S-1-5-18','S-1-5-32-544'); foreach($$r in @($$a.GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier]))){ if($$r.IsInherited -or $$r.AccessControlType -ne 'Allow' -or [int]$$r.FileSystemRights -ne 0x1F01FF -or [int]$$r.InheritanceFlags -ne 3 -or [int]$$r.PropagationFlags -ne 0 -or $$w -notcontains $$r.IdentityReference.Value){ throw 'BadAce' }; [void]$$u.Add($$r.IdentityReference.Value) }; if($$u.Count -ne 2){ throw 'BadSet' }$\""
   Pop $0
   System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
   ${If} $0 != 0
     RMDir "${OutVar}"
-    MessageBox MB_OK|MB_ICONSTOP "Staging directory security verification failed (exit $0)."
+    MessageBox MB_OK|MB_ICONSTOP "Staging directory exact ACE set check failed (exit $0)."
     Abort
   ${EndIf}
 !macroend
@@ -248,13 +269,26 @@ Section "Uninstall"
     Abort
   ${EndIf}
 
+  ClearErrors
   Delete "$INSTDIR\claude-guard-ui.exe"
   ${If} ${FileExists} "$INSTDIR\claude-guard-ui.exe"
     MessageBox MB_OK|MB_ICONSTOP "Failed removing claude-guard-ui.exe; keeping Uninstall entry for retry."
     Abort
   ${EndIf}
   Delete "$INSTDIR\Uninstall.exe"
+  ${If} ${FileExists} "$INSTDIR\Uninstall.exe"
+    MessageBox MB_OK|MB_ICONSTOP "Failed removing Uninstall.exe; keeping Uninstall entry for retry."
+    Abort
+  ${EndIf}
   RMDir "$INSTDIR"
+  ${If} ${Errors}
+  ${OrIf} ${FileExists} "$INSTDIR\*.*"
+  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\bin\claude-guard-service.exe"
+  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\bin\mihomo.exe"
+  ${OrIf} ${FileExists} "$APPDATA\ClaudeGuard\*.*"
+    MessageBox MB_OK|MB_ICONSTOP "Residual product or service files detected after cleanup; keeping ARP entry for retry."
+    Abort
+  ${EndIf}
 
   Delete "$DESKTOP\Claude Guard.lnk"
   Delete "$SMPROGRAMS\Claude Guard\Claude Guard.lnk"

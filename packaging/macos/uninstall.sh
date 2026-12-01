@@ -37,8 +37,15 @@ verify_no_symlink_if_exists() {
 
 check_no_allow_acl() {
     local target="$1"
-    local acl_out
-    acl_out="$(/bin/ls -lde "${target}" 2>/dev/null || true)"
+    local acl_out acl_rc
+    set +e
+    acl_out="$(/bin/ls -lde "${target}" 2>&1)"
+    acl_rc=$?
+    set -e
+    if [ "${acl_rc}" -ne 0 ]; then
+        echo "ERROR: security boundary violation: failed inspecting ACL on ${target} (rc=${acl_rc}): ${acl_out}" >&2
+        exit 1
+    fi
     if printf '%s\n' "${acl_out}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
         exit 1
@@ -115,15 +122,21 @@ verify_app_bundle_if_exists() {
         exit 1
     fi
     verify_root_dir_component "${app_path}" '^(0|80)$' 0
-    local app_real
+    local app_real scan_list scan_err=""
     app_real="$(cd "${app_path}" && pwd -P)"
+    scan_list="$(mktemp /tmp/cg-uninst-app-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${app_path}" >&2
+        exit 1
+    fi
     while IFS= read -r -d '' entry; do
         local uid gid
         uid="$(/usr/bin/stat -f '%u' "${entry}")"
         gid="$(/usr/bin/stat -f '%g' "${entry}")"
         if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq '^(0|80)$'; then
-            echo "ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}"
+            break
         fi
         if [ -L "${entry}" ]; then
             local link_dir link_dest dest_parent resolved_parent
@@ -131,21 +144,21 @@ verify_app_bundle_if_exists() {
             link_dest="$(readlink "${entry}")"
             case "${link_dest}" in
                 /*)
-                    echo "ERROR: absolute symlink inside ${app_path}: ${entry} -> ${link_dest}" >&2
-                    exit 1
+                    scan_err="ERROR: absolute symlink inside ${app_path}: ${entry} -> ${link_dest}"
+                    break
                     ;;
             esac
             dest_parent="$(dirname -- "${link_dest}")"
             resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
             if [ -z "${resolved_parent}" ]; then
-                echo "ERROR: broken symlink inside ${app_path}: ${entry} -> ${link_dest}" >&2
-                exit 1
+                scan_err="ERROR: broken symlink inside ${app_path}: ${entry} -> ${link_dest}"
+                break
             fi
             case "${resolved_parent}" in
                 "${app_real}"|"${app_real}/"*) ;;
                 *)
-                    echo "ERROR: escaping symlink inside ${app_path}: ${entry} -> ${resolved_parent}" >&2
-                    exit 1
+                    scan_err="ERROR: escaping symlink inside ${app_path}: ${entry} -> ${resolved_parent}"
+                    break
                     ;;
             esac
         elif [ -d "${entry}" ] || [ -f "${entry}" ]; then
@@ -153,15 +166,20 @@ verify_app_bundle_if_exists() {
             mode_oct="$(/usr/bin/stat -f '%OLp' "${entry}")"
             mode_dec=$((8#${mode_oct}))
             if [ $((mode_dec & 0022)) -ne 0 ]; then
-                echo "ERROR: writable entry inside ${app_path} (mode=${mode_oct}): ${entry}" >&2
-                exit 1
+                scan_err="ERROR: writable entry inside ${app_path} (mode=${mode_oct}): ${entry}"
+                break
             fi
             check_no_allow_acl "${entry}"
         else
-            echo "ERROR: special file inside ${app_path}: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: special file inside ${app_path}: ${entry}"
+            break
         fi
-    done < <(find "${app_path}" -mindepth 1 -print0)
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
 }
 
 verify_protected_subtree_if_exists() {
@@ -169,20 +187,32 @@ verify_protected_subtree_if_exists() {
     if [ ! -d "${dir_path}" ]; then
         return 0
     fi
+    local scan_list scan_err=""
+    scan_list="$(mktemp /tmp/cg-uninst-tree-scan.XXXXXX)"
+    if ! find "${dir_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${dir_path}" >&2
+        exit 1
+    fi
     while IFS= read -r -d '' entry; do
         if [ -L "${entry}" ]; then
-            echo "ERROR: unexpected symlink during uninstall: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: unexpected symlink during uninstall: ${entry}"
+            break
         fi
         if [ -d "${entry}" ]; then
             verify_root_dir_component "${entry}" '^0$' 0
         elif [ -f "${entry}" ]; then
             verify_root_file_if_exists "${entry}" '^0$'
         else
-            echo "ERROR: unexpected non-regular entry during uninstall: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: unexpected non-regular entry during uninstall: ${entry}"
+            break
         fi
-    done < <(find "${dir_path}" -mindepth 1 -print0)
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
 }
 
 verify_root_dir_component "/Library" '^0$' 0
@@ -394,40 +424,150 @@ terminate_and_confirm_binary_exit "${BIN_DIR}/claude-guard-service"
 terminate_and_confirm_binary_exit "${BIN_DIR}/mihomo"
 terminate_and_confirm_binary_exit "${LEGACY_HELPER_PATH}"
 
-# Restore ONLY provably owned network proxy settings BEFORE deleting ${OWNERSHIP_MARKER} (R2-P1-04).
-extract_marker_field() {
+# Restore ONLY provably owned network proxy settings BEFORE deleting ${OWNERSHIP_MARKER} (R2-P1-04 / R3-P1-03).
+require_marker_type() {
     local keypath="$1"
-    /usr/bin/plutil -extract "${keypath}" raw -o - "${OWNERSHIP_MARKER}" 2>/dev/null || true
+    local expected_type="$2"
+    local actual_type
+    actual_type="$(/usr/bin/plutil -type "${keypath}" "${OWNERSHIP_MARKER}" 2>/dev/null)" || return 1
+    [ "${actual_type}" = "${expected_type}" ]
 }
 
-normalize_enabled() {
+extract_typed_marker_field() {
+    local keypath="$1"
+    local expected_type="$2"
+    require_marker_type "${keypath}" "${expected_type}" || return 1
+    /usr/bin/plutil -extract "${keypath}" raw -o - "${OWNERSHIP_MARKER}" 2>/dev/null
+}
+
+normalize_strict_bool() {
     case "$1" in
-        1|true|True|TRUE|yes|Yes|YES) printf 'true' ;;
-        0|false|False|FALSE|no|No|NO|'') printf 'false' ;;
-        *) printf '%s' "$1" ;;
+        true|1) printf 'true' ;;
+        false|0) printf 'false' ;;
+        *) return 1 ;;
     esac
 }
 
-parse_networksetup_kv() {
+normalize_networksetup_enabled() {
+    case "$1" in
+        Yes|yes|YES|true|1) printf 'true' ;;
+        No|no|NO|false|0) printf 'false' ;;
+        *) return 1 ;;
+    esac
+}
+
+parse_networksetup_required_kv() {
     local output="$1"
     local field="$2"
-    printf '%s\n' "${output}" | sed -n "s/^${field}:[[:space:]]*//p" | head -n 1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+    local line
+    line="$(printf '%s\n' "${output}" | grep -E "^${field}:" | head -n 1 || true)"
+    [ -n "${line}" ] || return 1
+    printf '%s' "${line}" | sed -n "s/^${field}:[[:space:]]*//p" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+verify_macos_service_identity() {
+    local service_order="$1"
+    local svc_id="$2"
+    local svc_name="$3"
+    local hw_port="$4"
+    local sc_prefs="/Library/Preferences/SystemConfiguration/preferences.plist"
+
+    if [ ! -f "${sc_prefs}" ]; then
+        echo "ERROR: ${sc_prefs} missing; cannot verify stable macOS network_service_id '${svc_id}'" >&2
+        return 1
+    fi
+
+    local plist_name
+    plist_name="$(/usr/bin/plutil -extract "NetworkServices.${svc_id}.UserDefinedName" raw -o - "${sc_prefs}" 2>/dev/null)" || {
+        echo "ERROR: network_service_id '${svc_id}' not found in SystemConfiguration; refusing proxy mutation" >&2
+        return 1
+    }
+    if [ "${plist_name}" != "${svc_name}" ]; then
+        echo "ERROR: network_service_id '${svc_id}' resolves to '${plist_name}', expected '${svc_name}'" >&2
+        return 1
+    fi
+
+    printf '%s\n' "${service_order}" | awk -v tgt_name="${svc_name}" -v tgt_hw="${hw_port}" '
+        /^\([0-9]+\) / {
+            name = $0
+            sub(/^\([0-9]+\) /, "", name)
+            sub(/^\*/, "", name)
+            if (getline hwline > 0) {
+                if (name == tgt_name) {
+                    sub(/^\(Hardware Port: /, "", hwline)
+                    sub(/, Device: .*$/, "", hwline)
+                    if (hwline == tgt_hw) {
+                        matched++
+                    } else {
+                        mismatch = 1
+                    }
+                }
+            }
+        }
+        END {
+            if (mismatch || matched != 1) exit 1
+        }
+    ' || {
+        echo "ERROR: service '${svc_name}' failed stable hardware_port ('${hw_port}') check in networksetup -listnetworkserviceorder" >&2
+        return 1
+    }
+}
+
+parse_proxy_state_tuple() {
+    local base_path="$1"
+    local mode="$2" # hostport | auto
+    local en_raw srv port_raw url
+
+    en_raw="$(extract_typed_marker_field "${base_path}.enabled" "bool")" || return 1
+    en_raw="$(normalize_strict_bool "${en_raw}")" || return 1
+
+    if [ "${mode}" = "hostport" ]; then
+        srv="$(extract_typed_marker_field "${base_path}.server" "string")" || return 1
+        port_raw="$(extract_typed_marker_field "${base_path}.port" "integer")" || return 1
+        printf '%s' "${port_raw}" | grep -Eq '^[0-9]+$' || return 1
+        if [ "${port_raw}" -lt 0 ] || [ "${port_raw}" -gt 65535 ]; then
+            return 1
+        fi
+        if [ "${en_raw}" = "true" ] && { [ -z "${srv}" ] || [ "${port_raw}" -lt 1 ]; }; then
+            return 1
+        fi
+        printf '%s|%s|%s\n' "${en_raw}" "${srv}" "${port_raw}"
+    else
+        url="$(extract_typed_marker_field "${base_path}.url" "string")" || return 1
+        if [ "${en_raw}" = "true" ] && { [ -z "${url}" ] || [ "${url}" = "(null)" ]; }; then
+            return 1
+        fi
+        printf '%s|%s\n' "${en_raw}" "${url}"
+    fi
 }
 
 restore_owned_system_proxies() {
-    if [ ! -f "${OWNERSHIP_MARKER}" ]; then
+    if [ ! -e "${OWNERSHIP_MARKER}" ]; then
         echo "INFO: no Claude Guard managed-network-state.json ownership record found; preserving existing system proxy and third-party network configuration."
         return 0
     fi
+    if [ ! -f "${OWNERSHIP_MARKER}" ]; then
+        echo "ERROR: ${OWNERSHIP_MARKER} is not a regular file; retaining for inspection" >&2
+        return 1
+    fi
 
-    if ! /usr/bin/plutil -lint -s "${OWNERSHIP_MARKER}" >/dev/null 2>&1; then
+    if ! /usr/bin/plutil -convert json -o /dev/null "${OWNERSHIP_MARKER}" >/dev/null 2>&1; then
         echo "ERROR: invalid managed-network-state.json syntax at ${OWNERSHIP_MARKER}; retaining marker for inspection" >&2
         return 1
     fi
 
+    if ! require_marker_type "owned_system_proxies" "array"; then
+        echo "ERROR: invalid schema in ${OWNERSHIP_MARKER}: owned_system_proxies array missing; retaining marker" >&2
+        return 1
+    fi
+
     local entry_count
-    entry_count="$(extract_marker_field "owned_system_proxies")"
-    if [ -z "${entry_count}" ] || ! printf '%s' "${entry_count}" | grep -Eq '^[0-9]+$' || [ "${entry_count}" -eq 0 ]; then
+    entry_count="$(/usr/bin/plutil -extract "owned_system_proxies" raw -o - "${OWNERSHIP_MARKER}" 2>/dev/null)" || return 1
+    if ! printf '%s' "${entry_count}" | grep -Eq '^[0-9]+$'; then
+        echo "ERROR: invalid owned_system_proxies count '${entry_count}' in ${OWNERSHIP_MARKER}; retaining marker" >&2
+        return 1
+    fi
+    if [ "${entry_count}" -eq 0 ]; then
         echo "INFO: managed-network-state.json records zero Claude Guard owned proxies; preserving existing network configuration."
         return 0
     fi
@@ -437,103 +577,133 @@ restore_owned_system_proxies() {
         return 1
     fi
 
+    local service_order
+    service_order="$(networksetup -listnetworkserviceorder)" || {
+        echo "ERROR: networksetup -listnetworkserviceorder failed; retaining ${OWNERSHIP_MARKER}" >&2
+        return 1
+    }
+
     local idx=0
     while [ "${idx}" -lt "${entry_count}" ]; do
-        local svc_name ptype
-        svc_name="$(extract_marker_field "owned_system_proxies.${idx}.service_name")"
-        ptype="$(extract_marker_field "owned_system_proxies.${idx}.proxy_type")"
-        if [ -z "${svc_name}" ] || [ -z "${ptype}" ]; then
-            echo "ERROR: incomplete proxy ownership entry #${idx} in ${OWNERSHIP_MARKER}; retaining marker" >&2
+        local prefix svc_id svc_name hw_port ptype
+        prefix="owned_system_proxies.${idx}"
+        svc_id="$(extract_typed_marker_field "${prefix}.network_service_id" "string")" || {
+            echo "ERROR: entry #${idx} missing string network_service_id in ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+        svc_name="$(extract_typed_marker_field "${prefix}.service_name" "string")" || {
+            echo "ERROR: entry #${idx} missing string service_name in ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+        hw_port="$(extract_typed_marker_field "${prefix}.hardware_port" "string")" || {
+            echo "ERROR: entry #${idx} missing string hardware_port in ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+        ptype="$(extract_typed_marker_field "${prefix}.proxy_type" "string")" || {
+            echo "ERROR: entry #${idx} missing string proxy_type in ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+        if [ -z "${svc_id}" ] || [ -z "${svc_name}" ] || [ -z "${hw_port}" ] || [ -z "${ptype}" ]; then
+            echo "ERROR: incomplete proxy identity fields in entry #${idx} of ${OWNERSHIP_MARKER}; retaining marker" >&2
             return 1
         fi
+        require_marker_type "${prefix}.written_state" "dictionary" || {
+            echo "ERROR: entry #${idx} missing dictionary written_state in ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+        require_marker_type "${prefix}.previous_state" "dictionary" || {
+            echo "ERROR: entry #${idx} missing dictionary previous_state in ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
 
-        local w_en w_srv w_port w_url p_en p_srv p_port p_url
-        w_en="$(normalize_enabled "$(extract_marker_field "owned_system_proxies.${idx}.written_state.enabled")")"
-        w_srv="$(extract_marker_field "owned_system_proxies.${idx}.written_state.server")"
-        w_port="$(extract_marker_field "owned_system_proxies.${idx}.written_state.port")"
-        w_url="$(extract_marker_field "owned_system_proxies.${idx}.written_state.url")"
-        p_en="$(normalize_enabled "$(extract_marker_field "owned_system_proxies.${idx}.previous_state.enabled")")"
-        p_srv="$(extract_marker_field "owned_system_proxies.${idx}.previous_state.server")"
-        p_port="$(extract_marker_field "owned_system_proxies.${idx}.previous_state.port")"
-        p_url="$(extract_marker_field "owned_system_proxies.${idx}.previous_state.url")"
+        verify_macos_service_identity "${service_order}" "${svc_id}" "${svc_name}" "${hw_port}" || return 1
 
-        local cur_out cur_en cur_srv cur_port cur_url
+        local state_mode get_cmd set_cmd set_state_cmd
         case "${ptype}" in
             web)
-                cur_out="$(networksetup -getwebproxy "${svc_name}")"
-                cur_en="$(normalize_enabled "$(parse_networksetup_kv "${cur_out}" "Enabled")")"
-                cur_srv="$(parse_networksetup_kv "${cur_out}" "Server")"
-                cur_port="$(parse_networksetup_kv "${cur_out}" "Port")"
-                if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port:-0}" = "${w_port:-0}" ]; then
-                    if [ "${p_en}" = "true" ] && [ -n "${p_srv}" ] && [ -n "${p_port}" ]; then
-                        networksetup -setwebproxy "${svc_name}" "${p_srv}" "${p_port}"
-                        networksetup -setwebproxystate "${svc_name}" on
-                    else
-                        networksetup -setwebproxystate "${svc_name}" off
-                    fi
-                else
-                    echo "INFO: preserving third-party modified web proxy on '${svc_name}' (no longer matches Claude Guard written state)."
-                fi
-                ;;
+                state_mode="hostport"; get_cmd="-getwebproxy"; set_cmd="-setwebproxy"; set_state_cmd="-setwebproxystate" ;;
             secureweb)
-                cur_out="$(networksetup -getsecurewebproxy "${svc_name}")"
-                cur_en="$(normalize_enabled "$(parse_networksetup_kv "${cur_out}" "Enabled")")"
-                cur_srv="$(parse_networksetup_kv "${cur_out}" "Server")"
-                cur_port="$(parse_networksetup_kv "${cur_out}" "Port")"
-                if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port:-0}" = "${w_port:-0}" ]; then
-                    if [ "${p_en}" = "true" ] && [ -n "${p_srv}" ] && [ -n "${p_port}" ]; then
-                        networksetup -setsecurewebproxy "${svc_name}" "${p_srv}" "${p_port}"
-                        networksetup -setsecurewebproxystate "${svc_name}" on
-                    else
-                        networksetup -setsecurewebproxystate "${svc_name}" off
-                    fi
-                else
-                    echo "INFO: preserving third-party modified secureweb proxy on '${svc_name}'."
-                fi
-                ;;
+                state_mode="hostport"; get_cmd="-getsecurewebproxy"; set_cmd="-setsecurewebproxy"; set_state_cmd="-setsecurewebproxystate" ;;
             socksfirewall)
-                cur_out="$(networksetup -getsocksfirewallproxy "${svc_name}")"
-                cur_en="$(normalize_enabled "$(parse_networksetup_kv "${cur_out}" "Enabled")")"
-                cur_srv="$(parse_networksetup_kv "${cur_out}" "Server")"
-                cur_port="$(parse_networksetup_kv "${cur_out}" "Port")"
-                if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port:-0}" = "${w_port:-0}" ]; then
-                    if [ "${p_en}" = "true" ] && [ -n "${p_srv}" ] && [ -n "${p_port}" ]; then
-                        networksetup -setsocksfirewallproxy "${svc_name}" "${p_srv}" "${p_port}"
-                        networksetup -setsocksfirewallproxystate "${svc_name}" on
-                    else
-                        networksetup -setsocksfirewallproxystate "${svc_name}" off
-                    fi
-                else
-                    echo "INFO: preserving third-party modified SOCKS proxy on '${svc_name}'."
-                fi
-                ;;
+                state_mode="hostport"; get_cmd="-getsocksfirewallproxy"; set_cmd="-setsocksfirewallproxy"; set_state_cmd="-setsocksfirewallproxystate" ;;
             auto|autoproxy)
-                cur_out="$(networksetup -getautoproxyurl "${svc_name}")"
-                cur_en="$(normalize_enabled "$(parse_networksetup_kv "${cur_out}" "Enabled")")"
-                cur_url="$(parse_networksetup_kv "${cur_out}" "URL")"
-                if [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; then
-                    if [ "${p_en}" = "true" ] && [ -n "${p_url}" ]; then
-                        networksetup -setautoproxyurl "${svc_name}" "${p_url}"
-                        networksetup -setautoproxystate "${svc_name}" on
-                    else
-                        networksetup -setautoproxystate "${svc_name}" off
-                    fi
-                else
-                    echo "INFO: preserving third-party modified auto proxy on '${svc_name}'."
-                fi
-                ;;
+                state_mode="auto"; get_cmd="-getautoproxyurl"; set_cmd="-setautoproxyurl"; set_state_cmd="-setautoproxystate" ;;
             *)
-                echo "ERROR: unrecognized proxy_type '${ptype}' in ${OWNERSHIP_MARKER}; retaining marker" >&2
+                echo "ERROR: unrecognized proxy_type '${ptype}' in entry #${idx} of ${OWNERSHIP_MARKER}; retaining marker" >&2
                 return 1
                 ;;
         esac
+
+        local w_tuple p_tuple cur_out cur_en_raw cur_en
+        w_tuple="$(parse_proxy_state_tuple "${prefix}.written_state" "${state_mode}")" || {
+            echo "ERROR: invalid written_state schema in entry #${idx} of ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+        p_tuple="$(parse_proxy_state_tuple "${prefix}.previous_state" "${state_mode}")" || {
+            echo "ERROR: invalid previous_state schema in entry #${idx} of ${OWNERSHIP_MARKER}; retaining marker" >&2
+            return 1
+        }
+
+        cur_out="$(networksetup "${get_cmd}" "${svc_name}")" || {
+            echo "ERROR: networksetup ${get_cmd} failed for '${svc_name}'; retaining ${OWNERSHIP_MARKER}" >&2
+            return 1
+        }
+        cur_en_raw="$(parse_networksetup_required_kv "${cur_out}" "Enabled")" || {
+            echo "ERROR: missing Enabled line from networksetup ${get_cmd} for '${svc_name}'; retaining marker" >&2
+            return 1
+        }
+        cur_en="$(normalize_networksetup_enabled "${cur_en_raw}")" || {
+            echo "ERROR: unrecognized Enabled value '${cur_en_raw}' from networksetup ${get_cmd}; retaining marker" >&2
+            return 1
+        }
+
+        if [ "${state_mode}" = "hostport" ]; then
+            local w_en w_srv w_port p_en p_srv p_port cur_srv cur_port
+            IFS='|' read -r w_en w_srv w_port <<< "${w_tuple}"
+            IFS='|' read -r p_en p_srv p_port <<< "${p_tuple}"
+            cur_srv="$(parse_networksetup_required_kv "${cur_out}" "Server")" || return 1
+            cur_port="$(parse_networksetup_required_kv "${cur_out}" "Port")" || return 1
+            printf '%s' "${cur_port}" | grep -Eq '^[0-9]+$' || return 1
+            [ "${cur_srv}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_srv=""
+            if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port}" = "${w_port}" ]; then
+                if [ "${p_en}" = "true" ]; then
+                    networksetup "${set_cmd}" "${svc_name}" "${p_srv}" "${p_port}" || return 1
+                    networksetup "${set_state_cmd}" "${svc_name}" on || return 1
+                else
+                    networksetup "${set_state_cmd}" "${svc_name}" off || return 1
+                fi
+            else
+                echo "INFO: preserving third-party modified ${ptype} proxy on '${svc_name}' (current does not match Claude Guard written_state)."
+            fi
+        else
+            local w_en w_url p_en p_url cur_url
+            IFS='|' read -r w_en w_url <<< "${w_tuple}"
+            IFS='|' read -r p_en p_url <<< "${p_tuple}"
+            cur_url="$(parse_networksetup_required_kv "${cur_out}" "URL")" || return 1
+            [ "${cur_url}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_url=""
+            if [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; then
+                if [ "${p_en}" = "true" ]; then
+                    networksetup "${set_cmd}" "${svc_name}" "${p_url}" || return 1
+                    networksetup "${set_state_cmd}" "${svc_name}" on || return 1
+                else
+                    networksetup "${set_state_cmd}" "${svc_name}" off || return 1
+                fi
+            else
+                echo "INFO: preserving third-party modified auto proxy on '${svc_name}' (current does not match Claude Guard written_state)."
+            fi
+        fi
+
         idx=$((idx + 1))
     done
     return 0
 }
 
-if ! restore_owned_system_proxies; then
-    echo "ERROR: proxy restoration failed; keeping ${OWNERSHIP_MARKER} and state directory for retry" >&2
+set +e
+restore_owned_system_proxies
+proxy_restore_rc=$?
+set -e
+if [ "${proxy_restore_rc}" -ne 0 ]; then
+    echo "ERROR: proxy restoration failed (rc=${proxy_restore_rc}); keeping ${OWNERSHIP_MARKER} and state directory for retry" >&2
     exit 1
 fi
 

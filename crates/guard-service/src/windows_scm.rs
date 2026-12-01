@@ -2,6 +2,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
@@ -50,6 +51,32 @@ pub const SERVICE_EXIT_CODE_STOP_UNCONFIRMED: u32 = 3;
 
 /// Default SCM pending wait hint in milliseconds.
 pub const DEFAULT_SCM_WAIT_HINT_MS: u32 = 15_000;
+
+/// Unified Windows SCM STOP deadline budget (`1s STOP_PENDING + 4s IPC + 6s force_stop + 2s runtime + 1s STOPPED = 14s <= 15s`).
+pub const DEFAULT_TOTAL_STOP_BUDGET: Duration = Duration::from_secs(14);
+pub const DEFAULT_STATUS_PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_STOP_PENDING_PUBLISH_TIMEOUT: Duration = Duration::from_secs(1);
+pub const DEFAULT_STOPPED_PUBLISH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Configurable timeouts for `ScmRuntimeBridge` publish acknowledgments and unified STOP deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScmPublishTimeouts {
+    pub status_ack: Duration,
+    pub stop_pending_ack: Duration,
+    pub stopped_ack: Duration,
+    pub total_stop_budget: Duration,
+}
+
+impl Default for ScmPublishTimeouts {
+    fn default() -> Self {
+        Self {
+            status_ack: DEFAULT_STATUS_PUBLISH_TIMEOUT,
+            stop_pending_ack: DEFAULT_STOP_PENDING_PUBLISH_TIMEOUT,
+            stopped_ack: DEFAULT_STOPPED_PUBLISH_TIMEOUT,
+            total_stop_budget: DEFAULT_TOTAL_STOP_BUDGET,
+        }
+    }
+}
 
 /// Controls accepted once the daemon is actively serving IPC (`SERVICE_RUNNING`).
 pub const RUNNING_CONTROLS_ACCEPTED: u32 =
@@ -379,6 +406,10 @@ pub enum ScmError {
         state: ScmLifecycleState,
         win32_error: u32,
     },
+    PublishTimeout {
+        state: ScmLifecycleState,
+        timeout: Duration,
+    },
     PublisherUnavailable,
 }
 
@@ -396,6 +427,11 @@ impl fmt::Display for ScmError {
                 f,
                 "SetServiceStatus failed while publishing {:?} (win32 error {win32_error})",
                 state
+            ),
+            Self::PublishTimeout { state, timeout } => write!(
+                f,
+                "timed out after {:?} waiting for SetServiceStatus({:?}) acknowledgment",
+                timeout, state
             ),
             Self::PublisherUnavailable => write!(f, "Windows SCM status publisher actor exited"),
         }
@@ -565,6 +601,9 @@ pub struct ScmRuntimeBridge {
     service: OnceLock<Arc<GuardService>>,
     shutdown_tx: watch::Sender<bool>,
     stop_requested: Arc<AtomicBool>,
+    stop_deadline: Mutex<Option<Instant>>,
+    publish_timed_out: AtomicBool,
+    timeouts: ScmPublishTimeouts,
     session_refresh: SessionRefreshSignal,
 }
 
@@ -572,6 +611,11 @@ impl Drop for ScmRuntimeBridge {
     fn drop(&mut self) {
         if let Ok(mut tx) = self.cmd_tx.lock() {
             *tx = None;
+        }
+        // R3-P1-02: If a SetServiceStatus sink already timed out (hung Win32 SCM call), do NOT
+        // block indefinitely waiting to join the stuck actor thread during drop/exit.
+        if self.publish_timed_out.load(Ordering::SeqCst) {
+            return;
         }
         if let Ok(mut h) = self.actor_handle.lock() {
             if let Some(handle) = h.take() {
@@ -602,6 +646,20 @@ impl ScmRuntimeBridge {
         session_refresh: SessionRefreshSignal,
         status_sink: FallibleStatusSink,
     ) -> Self {
+        Self::with_fallible_sink_and_timeouts(
+            shutdown_tx,
+            session_refresh,
+            status_sink,
+            ScmPublishTimeouts::default(),
+        )
+    }
+
+    pub fn with_fallible_sink_and_timeouts(
+        shutdown_tx: watch::Sender<bool>,
+        session_refresh: SessionRefreshSignal,
+        status_sink: FallibleStatusSink,
+        timeouts: ScmPublishTimeouts,
+    ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let publisher = ScmStatusPublisher {
@@ -622,6 +680,9 @@ impl ScmRuntimeBridge {
             service: OnceLock::new(),
             shutdown_tx,
             stop_requested,
+            stop_deadline: Mutex::new(None),
+            publish_timed_out: AtomicBool::new(false),
+            timeouts,
             session_refresh,
         }
     }
@@ -638,6 +699,57 @@ impl ScmRuntimeBridge {
         tx.send(cmd).map_err(|_| ScmError::PublisherUnavailable)
     }
 
+    fn ensure_stop_deadline(&self) -> Instant {
+        if let Ok(mut slot) = self.stop_deadline.lock() {
+            if let Some(deadline) = *slot {
+                return deadline;
+            }
+            let deadline = Instant::now() + self.timeouts.total_stop_budget;
+            *slot = Some(deadline);
+            deadline
+        } else {
+            Instant::now() + self.timeouts.total_stop_budget
+        }
+    }
+
+    pub fn stop_deadline(&self) -> Option<Instant> {
+        self.stop_deadline.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn remaining_stop_budget(&self) -> Duration {
+        match self.stop_deadline() {
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+            None => self.timeouts.total_stop_budget,
+        }
+    }
+
+    pub fn has_publish_timed_out(&self) -> bool {
+        self.publish_timed_out.load(Ordering::SeqCst)
+    }
+
+    fn recv_publish_ack(
+        &self,
+        rx: mpsc::Receiver<Result<(), ScmError>>,
+        state: ScmLifecycleState,
+        timeout: Duration,
+    ) -> Result<(), ScmError> {
+        if timeout.is_zero() {
+            self.publish_timed_out.store(true, Ordering::SeqCst);
+            return Err(ScmError::PublishTimeout {
+                state,
+                timeout: Duration::ZERO,
+            });
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(inner) => inner,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.publish_timed_out.store(true, Ordering::SeqCst);
+                Err(ScmError::PublishTimeout { state, timeout })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ScmError::PublisherUnavailable),
+        }
+    }
+
     pub fn session_refresh_signal(&self) -> SessionRefreshSignal {
         self.session_refresh.clone()
     }
@@ -649,7 +761,7 @@ impl ScmRuntimeBridge {
     fn query_snapshot(&self) -> (ScmLifecycleState, ScmStatusReport, Option<u32>) {
         let (reply, rx) = mpsc::sync_channel(1);
         if self.send_cmd(PublisherCmd::Query { reply }).is_ok() {
-            if let Ok(snap) = rx.recv() {
+            if let Ok(snap) = rx.recv_timeout(self.timeouts.status_ack) {
                 return snap;
             }
         }
@@ -684,8 +796,9 @@ impl ScmRuntimeBridge {
     }
 
     /// Non-blocking shutdown trigger used when `HandlerEx` or a failed `report_running()`
-    /// immediately aborts service lifecycle and wakes IPC shutdown wait.
+    /// immediately aborts service lifecycle, anchors the unified STOP deadline, and wakes IPC.
     pub fn request_stop_and_signal_shutdown(&self) {
+        let _ = self.ensure_stop_deadline();
         self.stop_requested.store(true, Ordering::SeqCst);
         let _ = self.send_cmd(PublisherCmd::StopPendingAsync {
             wait_hint_ms: DEFAULT_SCM_WAIT_HINT_MS,
@@ -702,36 +815,50 @@ impl ScmRuntimeBridge {
             wait_hint_ms,
             reply,
         })?;
-        rx.recv().map_err(|_| ScmError::PublisherUnavailable)?
+        self.recv_publish_ack(rx, ScmLifecycleState::StartPending, self.timeouts.status_ack)
     }
 
     pub fn report_running(&self) -> Result<(), ScmError> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(PublisherCmd::Running { reply })?;
-        rx.recv().map_err(|_| ScmError::PublisherUnavailable)?
+        let timeout = match self.stop_deadline() {
+            Some(deadline) => deadline
+                .saturating_duration_since(Instant::now())
+                .min(self.timeouts.status_ack),
+            None => self.timeouts.status_ack,
+        };
+        self.recv_publish_ack(rx, ScmLifecycleState::Running, timeout)
     }
 
     pub fn report_stop_pending(&self, wait_hint_ms: u32) -> Result<(), ScmError> {
+        let deadline = self.ensure_stop_deadline();
         let (reply, rx) = mpsc::sync_channel(1);
         self.send_cmd(PublisherCmd::StopPendingSync {
             wait_hint_ms,
             reply,
         })?;
-        rx.recv().map_err(|_| ScmError::PublisherUnavailable)?
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.timeouts.stop_pending_ack);
+        self.recv_publish_ack(rx, ScmLifecycleState::StopPending, timeout)
     }
 
-    pub fn report_stopped(&self, win32_exit_code: u32, service_specific_exit_code: u32) {
+    pub fn report_stopped(
+        &self,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+    ) -> Result<(), ScmError> {
+        let deadline = self.ensure_stop_deadline();
         let (reply, rx) = mpsc::sync_channel(1);
-        if self
-            .send_cmd(PublisherCmd::Stopped {
-                win32_exit_code,
-                service_specific_exit_code,
-                reply,
-            })
-            .is_ok()
-        {
-            let _ = rx.recv();
-        }
+        self.send_cmd(PublisherCmd::Stopped {
+            win32_exit_code,
+            service_specific_exit_code,
+            reply,
+        })?;
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.timeouts.stopped_ack);
+        self.recv_publish_ack(rx, ScmLifecycleState::Stopped, timeout)
     }
 
     /// Handle an SCM control event (`SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`,
@@ -973,21 +1100,25 @@ mod win32_scm {
             *slot = Some(Arc::clone(&bridge));
         }
 
-        let _ = bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS);
-        if let Some(status_err) = bridge.first_publish_error() {
+        if let Err(start_err) = bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS) {
             tracing::error!(
-                win32_error = status_err,
+                error = %start_err,
                 "SetServiceStatus(SERVICE_START_PENDING) failed"
             );
-            let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
-            bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
+            if !bridge.has_publish_timed_out() {
+                let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+            }
+            let _ = bridge.report_stopped(
+                ERROR_SERVICE_SPECIFIC_ERROR,
+                SERVICE_EXIT_CODE_INIT_FAILED,
+            );
             if let Ok(mut slot) = active_bridge_slot().lock() {
                 *slot = None;
             }
             record_result(
                 result_cell.as_ref(),
                 Err(ServiceError::Internal(format!(
-                    "SetServiceStatus(SERVICE_START_PENDING) failed (win32 error {status_err})"
+                    "SetServiceStatus(SERVICE_START_PENDING) failed ({start_err})"
                 ))),
             );
             return;
@@ -1014,26 +1145,46 @@ mod win32_scm {
             }
         };
 
-        let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
-        bridge.report_stopped(win32_exit, specific_exit);
+        if !bridge.has_publish_timed_out() && bridge.stop_deadline().is_none() {
+            let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+        }
+        let stopped_res = bridge.report_stopped(win32_exit, specific_exit);
 
         if let Ok(mut slot) = active_bridge_slot().lock() {
             *slot = None;
         }
 
-        if let Some(status_err) = bridge.first_publish_error() {
+        if let Err(ref stop_err) = stopped_res {
             tracing::error!(
-                win32_error = status_err,
-                "SetServiceStatus failed during Windows SCM lifecycle"
+                error = %stop_err,
+                "SetServiceStatus(SERVICE_STOPPED) failed or timed out during shutdown"
             );
             if win32_exit == 0 && specific_exit == 0 {
                 record_result(
                     result_cell.as_ref(),
                     Err(ServiceError::Internal(format!(
-                        "SetServiceStatus failed during Windows SCM lifecycle (win32 error {status_err})"
+                        "SetServiceStatus(SERVICE_STOPPED) failed or timed out ({stop_err})"
                     ))),
                 );
                 return;
+            }
+        }
+
+        if !bridge.has_publish_timed_out() {
+            if let Some(status_err) = bridge.first_publish_error() {
+                tracing::error!(
+                    win32_error = status_err,
+                    "SetServiceStatus failed during Windows SCM lifecycle"
+                );
+                if win32_exit == 0 && specific_exit == 0 {
+                    record_result(
+                        result_cell.as_ref(),
+                        Err(ServiceError::Internal(format!(
+                            "SetServiceStatus failed during Windows SCM lifecycle (win32 error {status_err})"
+                        ))),
+                    );
+                    return;
+                }
             }
         }
 
@@ -1063,8 +1214,10 @@ mod win32_scm {
         if outcome.is_err() {
             if let Ok(mut slot) = active_bridge_slot().lock() {
                 if let Some(ref bridge) = *slot {
-                    let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
-                    bridge.report_stopped(
+                    if !bridge.has_publish_timed_out() {
+                        let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+                    }
+                    let _ = bridge.report_stopped(
                         ERROR_SERVICE_SPECIFIC_ERROR,
                         SERVICE_EXIT_CODE_INIT_FAILED,
                     );
@@ -1409,13 +1562,15 @@ mod tests {
         assert!(*shutdown_rx.borrow());
 
         watcher.await.unwrap();
-        bridge.report_stopped(NO_ERROR, 0);
+        bridge.report_stopped(NO_ERROR, 0).unwrap();
         assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
 
         // No further state changes may publish after SERVICE_STOPPED.
         assert!(bridge.report_running().is_err());
         assert!(bridge.report_stop_pending(1000).is_err());
-        bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, 9);
+        bridge
+            .report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, 9)
+            .unwrap();
 
         let statuses = recorded.lock().unwrap();
         assert_eq!(
@@ -1494,10 +1649,10 @@ mod tests {
                     std::thread::yield_now();
                 }
                 let _ = b.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
-                b.report_stopped(NO_ERROR, 0);
+                let _ = b.report_stopped(NO_ERROR, 0);
                 // Any subsequent emissions must be dropped silently after STOPPED.
                 let _ = b.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
-                b.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, 7);
+                let _ = b.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, 7);
             }));
         }
 
@@ -1578,9 +1733,143 @@ mod tests {
             .unwrap();
         assert!(*shutdown_rx.borrow());
 
-        bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
+        bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED)
+            .unwrap();
         assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
         let seq = events.lock().unwrap().clone();
         assert_eq!(seq.last().copied(), Some(SERVICE_STOPPED));
+    }
+
+    #[test]
+    fn r3_p1_02_blocked_status_sink_returns_publish_timeout_across_running_stop_pending_and_stopped()
+    {
+        use std::sync::Condvar;
+
+        // 1. Test `report_running()` returning Err(PublishTimeout) within bounded status_ack budget.
+        let gate_running = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_running_sink = Arc::clone(&gate_running);
+        let (tx1, _rx1) = watch::channel(false);
+        let bridge_run = ScmRuntimeBridge::with_fallible_sink_and_timeouts(
+            tx1,
+            SessionRefreshSignal::new(),
+            Box::new(move |status| {
+                if status.dw_current_state == SERVICE_RUNNING {
+                    let (lk, cv) = &*gate_running_sink;
+                    let mut released = lk.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(())
+            }),
+            ScmPublishTimeouts {
+                status_ack: Duration::from_millis(60),
+                stop_pending_ack: Duration::from_millis(40),
+                stopped_ack: Duration::from_millis(40),
+                total_stop_budget: Duration::from_millis(160),
+            },
+        );
+        bridge_run
+            .report_start_pending(DEFAULT_SCM_WAIT_HINT_MS)
+            .unwrap();
+        let t_run = Instant::now();
+        let err_run = bridge_run
+            .report_running()
+            .expect_err("blocked sink on RUNNING must return PublishTimeout");
+        assert!(matches!(
+            err_run,
+            ScmError::PublishTimeout {
+                state: ScmLifecycleState::Running,
+                ..
+            }
+        ));
+        assert!(
+            t_run.elapsed() < Duration::from_millis(300),
+            "report_running blocked too long: {:?}",
+            t_run.elapsed()
+        );
+        assert!(bridge_run.has_publish_timed_out());
+        {
+            let (lk, cv) = &*gate_running;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        drop(bridge_run);
+
+        // 2. Test unified STOP deadline covering `report_stop_pending()` and `report_stopped()`!
+        let gate_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_stop_sink = Arc::clone(&gate_stop);
+        let (tx2, _rx2) = watch::channel(false);
+        let timeouts = ScmPublishTimeouts {
+            status_ack: Duration::from_millis(120),
+            stop_pending_ack: Duration::from_millis(50),
+            stopped_ack: Duration::from_millis(50),
+            total_stop_budget: Duration::from_millis(180),
+        };
+        let bridge_stop = ScmRuntimeBridge::with_fallible_sink_and_timeouts(
+            tx2,
+            SessionRefreshSignal::new(),
+            Box::new(move |status| {
+                if status.dw_current_state == SERVICE_STOP_PENDING
+                    || status.dw_current_state == SERVICE_STOPPED
+                {
+                    let (lk, cv) = &*gate_stop_sink;
+                    let mut released = lk.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+                Ok(())
+            }),
+            timeouts,
+        );
+        bridge_stop
+            .report_start_pending(DEFAULT_SCM_WAIT_HINT_MS)
+            .unwrap();
+        bridge_stop.report_running().unwrap();
+
+        let stop_started = Instant::now();
+        assert_eq!(bridge_stop.handle_control(SERVICE_CONTROL_STOP, 0), NO_ERROR);
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(30),
+            "HandlerEx must remain non-blocking even when STOP_PENDING sink will block"
+        );
+        assert!(bridge_stop.stop_deadline().is_some());
+
+        // `report_stop_pending()` must fail closed with PublishTimeout within stop_pending_ack.
+        let err_pending = bridge_stop
+            .report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS)
+            .expect_err("blocked STOP_PENDING publish must return PublishTimeout");
+        assert!(matches!(
+            err_pending,
+            ScmError::PublishTimeout {
+                state: ScmLifecycleState::StopPending,
+                ..
+            }
+        ));
+
+        // `report_stopped()` must also return PublishTimeout within unified total_stop_budget!
+        let err_stopped = bridge_stop
+            .report_stopped(NO_ERROR, 0)
+            .expect_err("blocked STOPPED publish must return PublishTimeout");
+        assert!(matches!(
+            err_stopped,
+            ScmError::PublishTimeout {
+                state: ScmLifecycleState::Stopped,
+                ..
+            }
+        ));
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(400),
+            "unified STOP deadline exceeded budget: {:?}",
+            stop_started.elapsed()
+        );
+        assert!(bridge_stop.has_publish_timed_out());
+        {
+            let (lk, cv) = &*gate_stop;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        drop(bridge_stop);
     }
 }

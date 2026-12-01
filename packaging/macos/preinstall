@@ -35,8 +35,15 @@ verify_no_symlink_if_exists() {
 
 check_no_allow_acl() {
     local target="$1"
-    local acl_out
-    acl_out="$(/bin/ls -lde "${target}" 2>/dev/null || true)"
+    local acl_out acl_rc
+    set +e
+    acl_out="$(/bin/ls -lde "${target}" 2>&1)"
+    acl_rc=$?
+    set -e
+    if [ "${acl_rc}" -ne 0 ]; then
+        echo "ERROR: security boundary violation: failed inspecting ACL on ${target} (rc=${acl_rc}): ${acl_out}" >&2
+        exit 1
+    fi
     if printf '%s\n' "${acl_out}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
         exit 1
@@ -115,20 +122,32 @@ verify_dir_files_if_exists() {
     if [ ! -d "${dir_path}" ]; then
         return 0
     fi
+    local scan_list scan_err=""
+    scan_list="$(mktemp /tmp/cg-pre-scan.XXXXXX)"
+    if ! find "${dir_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating directory tree ${dir_path}" >&2
+        exit 1
+    fi
     while IFS= read -r -d '' entry; do
         if [ -L "${entry}" ]; then
-            echo "ERROR: unexpected symlink inside protected tree: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: unexpected symlink inside protected tree: ${entry}"
+            break
         fi
         if [ -d "${entry}" ]; then
             verify_root_dir_component "${entry}" '^0$' 0
         elif [ -f "${entry}" ]; then
             verify_root_file_if_exists "${entry}" '^0$'
         else
-            echo "ERROR: unexpected non-regular entry in protected tree: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: unexpected non-regular entry in protected tree: ${entry}"
+            break
         fi
-    done < <(find "${dir_path}" -mindepth 1 -print0)
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
 }
 
 verify_existing_app_bundle() {
@@ -142,15 +161,21 @@ verify_existing_app_bundle() {
         exit 1
     fi
     verify_root_dir_component "${app_path}" '^(0|80)$' 0
-    local app_real
+    local app_real scan_list scan_err=""
     app_real="$(cd "${app_path}" && pwd -P)"
+    scan_list="$(mktemp /tmp/cg-pre-app-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${app_path}" >&2
+        exit 1
+    fi
     while IFS= read -r -d '' entry; do
         local uid gid mode_oct mode_dec
         uid="$(/usr/bin/stat -f '%u' "${entry}")"
         gid="$(/usr/bin/stat -f '%g' "${entry}")"
         if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq '^(0|80)$'; then
-            echo "ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}"
+            break
         fi
         if [ -L "${entry}" ]; then
             local link_dir link_dest dest_parent resolved_parent
@@ -158,36 +183,41 @@ verify_existing_app_bundle() {
             link_dest="$(readlink "${entry}")"
             case "${link_dest}" in
                 /*)
-                    echo "ERROR: absolute symlink inside ${app_path} is forbidden: ${entry} -> ${link_dest}" >&2
-                    exit 1
+                    scan_err="ERROR: absolute symlink inside ${app_path} is forbidden: ${entry} -> ${link_dest}"
+                    break
                     ;;
             esac
             dest_parent="$(dirname -- "${link_dest}")"
             resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
             if [ -z "${resolved_parent}" ]; then
-                echo "ERROR: invalid or broken symlink inside ${app_path}: ${entry} -> ${link_dest}" >&2
-                exit 1
+                scan_err="ERROR: invalid or broken symlink inside ${app_path}: ${entry} -> ${link_dest}"
+                break
             fi
             case "${resolved_parent}" in
                 "${app_real}"|"${app_real}/"*) ;;
                 *)
-                    echo "ERROR: escaping symlink inside ${app_path}: ${entry} -> ${resolved_parent}" >&2
-                    exit 1
+                    scan_err="ERROR: escaping symlink inside ${app_path}: ${entry} -> ${resolved_parent}"
+                    break
                     ;;
             esac
         elif [ -d "${entry}" ] || [ -f "${entry}" ]; then
             mode_oct="$(/usr/bin/stat -f '%OLp' "${entry}")"
             mode_dec=$((8#${mode_oct}))
             if [ $((mode_dec & 0022)) -ne 0 ]; then
-                echo "ERROR: writable entry inside ${app_path} (mode=${mode_oct}): ${entry}" >&2
-                exit 1
+                scan_err="ERROR: writable entry inside ${app_path} (mode=${mode_oct}): ${entry}"
+                break
             fi
             check_no_allow_acl "${entry}"
         else
-            echo "ERROR: special file type inside ${app_path}: ${entry}" >&2
-            exit 1
+            scan_err="ERROR: special file type inside ${app_path}: ${entry}"
+            break
         fi
-    done < <(find "${app_path}" -mindepth 1 -print0)
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
 }
 
 verify_existing_install_tree() {

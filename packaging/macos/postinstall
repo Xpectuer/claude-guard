@@ -33,8 +33,15 @@ verify_no_symlink() {
 
 check_no_allow_acl() {
     local target="$1"
-    local acl_out
-    acl_out="$(/bin/ls -lde "${target}" 2>/dev/null || true)"
+    local acl_out acl_rc
+    set +e
+    acl_out="$(/bin/ls -lde "${target}" 2>&1)"
+    acl_rc=$?
+    set -e
+    if [ "${acl_rc}" -ne 0 ]; then
+        echo "ERROR: security boundary violation: failed inspecting ACL on ${target} (rc=${acl_rc}): ${acl_out}" >&2
+        exit 1
+    fi
     if printf '%s\n' "${acl_out}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
         exit 1
@@ -232,29 +239,41 @@ if [ -e "${APP_PATH}" ]; then
         exit 1
     fi
     app_real="$(cd "${APP_PATH}" && pwd -P)"
+    app_sym_list="$(mktemp /tmp/cg-post-syms.XXXXXX)"
+    if ! find "${APP_PATH}" -type l -print0 >"${app_sym_list}"; then
+        rm -f "${app_sym_list}"
+        echo "ERROR: security boundary violation: failed scanning symlinks inside ${APP_PATH}" >&2
+        exit 1
+    fi
+    app_sym_err=""
     while IFS= read -r -d '' sym; do
         link_dir="$(dirname "${sym}")"
         link_dest="$(readlink "${sym}")"
         case "${link_dest}" in
             /*)
-                echo "ERROR: absolute symlink inside ${APP_PATH} is forbidden: ${sym} -> ${link_dest}" >&2
-                exit 1
+                app_sym_err="ERROR: absolute symlink inside ${APP_PATH} is forbidden: ${sym} -> ${link_dest}"
+                break
                 ;;
         esac
         dest_parent="$(dirname -- "${link_dest}")"
         resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
         if [ -z "${resolved_parent}" ]; then
-            echo "ERROR: invalid or broken external symlink inside ${APP_PATH}: ${sym} -> ${link_dest}" >&2
-            exit 1
+            app_sym_err="ERROR: invalid or broken external symlink inside ${APP_PATH}: ${sym} -> ${link_dest}"
+            break
         fi
         case "${resolved_parent}" in
             "${app_real}"|"${app_real}/"*) ;;
             *)
-                echo "ERROR: escaping symlink inside ${APP_PATH}: ${sym} -> ${resolved_parent}" >&2
-                exit 1
+                app_sym_err="ERROR: escaping symlink inside ${APP_PATH}: ${sym} -> ${resolved_parent}"
+                break
                 ;;
         esac
-    done < <(find "${APP_PATH}" -type l -print0)
+    done < "${app_sym_list}"
+    rm -f "${app_sym_list}"
+    if [ -n "${app_sym_err}" ]; then
+        echo "${app_sym_err}" >&2
+        exit 1
+    fi
 
     find "${APP_PATH}" -exec chown -h root:wheel {} +
     find "${APP_PATH}" ! -type l -exec chmod go-w {} +
