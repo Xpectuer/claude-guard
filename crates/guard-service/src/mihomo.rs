@@ -576,11 +576,16 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
 }
 
 /// Persisted metadata for an active managed `mihomo` child process, enabling safe startup
-/// orphan reclamation with PID-reuse protection (P1-2).
+/// orphan reclamation with high-precision PID-reuse protection (P1-2, P1-C).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedMihomoState {
     pub pid: u32,
-    pub process_start_time_secs: u64,
+    /// Full-precision OS process creation timestamp:
+    /// - macOS: microseconds since epoch (`pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`)
+    /// - Linux: raw kernel clock ticks (`/proc/<pid>/stat` field 22)
+    /// - Windows: raw 100ns `FILETIME` ticks (`GetProcessTimes` `lpCreationTime`)
+    #[serde(alias = "process_start_time_secs")]
+    pub process_start_time_raw: u64,
     pub runtime_yaml_path: PathBuf,
     pub exe_path: PathBuf,
 }
@@ -601,13 +606,13 @@ pub fn save_mihomo_state(
     atomic_write_protected_file(state_path, &bytes)
 }
 
-/// Best-effort removal of `mihomo.state.json` once `mihomo` exit is confirmed.
+/// Best-effort removal of `mihomo.state.json` once `mihomo` exit is affirmatively confirmed.
 pub fn clear_mihomo_state(state_path: &Path) {
     let _ = fs::remove_file(state_path);
 }
 
-/// Query a process's stable OS creation/start timestamp (seconds) to guard against PID reuse.
-pub fn query_process_start_time_secs(pid: u32) -> Option<u64> {
+/// Query a process's full-precision OS creation/start timestamp to guard against PID reuse (P1-C).
+pub fn query_process_start_time_raw(pid: u32) -> Option<u64> {
     if pid == 0 {
         return None;
     }
@@ -626,7 +631,11 @@ pub fn query_process_start_time_secs(pid: u32) -> Option<u64> {
             )
         };
         if rc == size {
-            Some(info.pbi_start_tvsec)
+            Some(
+                info.pbi_start_tvsec
+                    .saturating_mul(1_000_000)
+                    .saturating_add(info.pbi_start_tvusec),
+            )
         } else {
             None
         }
@@ -636,7 +645,7 @@ pub fn query_process_start_time_secs(pid: u32) -> Option<u64> {
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let after_comm = stat.rsplit_once(')')?.1;
-        // Field 22 in /proc/<pid>/stat is index 19 after the closing `)` of comm.
+        // Field 22 in /proc/<pid>/stat is index 19 after the closing `)` of comm (raw kernel ticks).
         after_comm
             .split_whitespace()
             .nth(19)
@@ -645,7 +654,7 @@ pub fn query_process_start_time_secs(pid: u32) -> Option<u64> {
 
     #[cfg(windows)]
     {
-        windows_proc::query_process_start_time_secs_win(pid)
+        windows_proc::query_process_start_time_raw_win(pid)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -669,10 +678,12 @@ fn paths_match_expected_exe(actual: &Path, expected: &Path) -> bool {
     }
 }
 
+/// Returns `true` ONLY when `pid` is affirmatively confirmed absent (`ESRCH`) or terminated zombie (`Z`/`SZOMB`).
+/// Permission errors (`EPERM`) return `false` so uncertain live processes are NEVER treated as exited (P1-C).
 #[cfg(unix)]
-fn is_unix_pid_dead_or_zombie(pid: u32) -> bool {
+fn is_unix_pid_definitely_dead_or_zombie(pid: u32) -> bool {
     if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-        return true;
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
     }
     #[cfg(target_os = "macos")]
     {
@@ -689,19 +700,24 @@ fn is_unix_pid_dead_or_zombie(pid: u32) -> bool {
                 size,
             )
         };
-        if rc != size {
-            return true;
+        if rc == size {
+            info.pbi_status == SZOMB
+        } else {
+            // On macOS/XNU, `proc_find()` inside `PROC_PIDTBSDINFO` skips zombie processes and
+            // reports `ESRCH` even while `kill(pid, 0)` still succeeds; permission/other errors
+            // (`EPERM`) remain `false` fail-closed.
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         }
-        info.pbi_status == SZOMB
     }
     #[cfg(target_os = "linux")]
     {
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return true;
-        };
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_none_or(|state| state == "Z" || state == "X")
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state == "Z" || state == "X"),
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -710,14 +726,16 @@ fn is_unix_pid_dead_or_zombie(pid: u32) -> bool {
 }
 
 /// Reclaim a confirmed orphaned `mihomo` child recorded in `mihomo.state.json` from a prior
-/// daemon crash (P1-2).
+/// daemon crash (P1-2, P1-C).
 ///
 /// Safety guarantees:
 /// - Reads `state_path` via `open_and_verify_protected_file` (`ServiceOnly` ACL).
-/// - Verifies BOTH live executable path == `expected_mihomo_bin` AND live process start time ==
-///   recorded `process_start_time_secs` BEFORE signaling, preventing PID-reuse false kills.
-/// - Clears stale state files when the recorded PID already exited or was reused by another binary.
-/// - Returns `Ok(Some(pid))` only after affirmatively confirming termination of the orphan.
+/// - Verifies BOTH live executable path == `expected_mihomo_bin` AND full-precision live process
+///   start timestamp == recorded `process_start_time_raw` BEFORE signaling, preventing PID-reuse kills.
+/// - If the PID is still live and identity inspection FAILS (e.g. `EPERM`/`ERROR_ACCESS_DENIED`)
+///   or termination cannot be confirmed, **PRESERVES `state_path` untouched** and returns `Err(...)`
+///   fail-closed so the next `tunnel.start` remains blocked until orphan exit is confirmed!
+/// - Clears `state_path` ONLY when exit or PID-reuse non-match is affirmatively confirmed.
 pub fn reclaim_orphaned_mihomo_state(
     state_path: &Path,
     expected_mihomo_bin: &Path,
@@ -743,13 +761,11 @@ pub fn reclaim_orphaned_mihomo_state(
         })?;
     drop(file);
 
-    let state: PersistedMihomoState = match serde_json::from_slice(&buf) {
-        Ok(s) => s,
-        Err(_) => {
-            clear_mihomo_state(state_path);
-            return Ok(None);
-        }
-    };
+    let state: PersistedMihomoState = serde_json::from_slice(&buf).map_err(|_| {
+        ServiceError::MihomoOperation(
+            "persisted mihomo.state.json is malformed; preserving state file fail-closed".into(),
+        )
+    })?;
 
     if state.pid == 0 || state.pid == std::process::id() {
         clear_mihomo_state(state_path);
@@ -758,18 +774,41 @@ pub fn reclaim_orphaned_mihomo_state(
 
     #[cfg(unix)]
     {
-        let Ok(live_exe) = platform_user::resolve_unix_pid_executable_path(state.pid) else {
+        if is_unix_pid_definitely_dead_or_zombie(state.pid) {
             clear_mihomo_state(state_path);
             return Ok(None);
+        }
+
+        // Process is NOT confirmed dead -> identity MUST be positively inspected. If inspection
+        // fails while the PID is alive, preserve `state_path` and fail closed (P1-C)!
+        let live_exe = match platform_user::resolve_unix_pid_executable_path(state.pid) {
+            Ok(p) => p,
+            Err(err) => {
+                if is_unix_pid_definitely_dead_or_zombie(state.pid) {
+                    clear_mihomo_state(state_path);
+                    return Ok(None);
+                }
+                return Err(ServiceError::MihomoOperation(format!(
+                    "unable to read executable path of live recorded mihomo PID {} (preserving mihomo.state.json fail-closed): {err}",
+                    state.pid
+                )));
+            }
         };
-        let Some(live_start) = query_process_start_time_secs(state.pid) else {
-            clear_mihomo_state(state_path);
-            return Ok(None);
+        let Some(live_start) = query_process_start_time_raw(state.pid) else {
+            if is_unix_pid_definitely_dead_or_zombie(state.pid) {
+                clear_mihomo_state(state_path);
+                return Ok(None);
+            }
+            return Err(ServiceError::MihomoOperation(format!(
+                "unable to read start timestamp of live recorded mihomo PID {} (preserving mihomo.state.json fail-closed)",
+                state.pid
+            )));
         };
-        if live_start != state.process_start_time_secs
+
+        if live_start != state.process_start_time_raw
             || !paths_match_expected_exe(&live_exe, expected_mihomo_bin)
         {
-            // PID was reused by another process (or different binary) -> NEVER kill it.
+            // Positively proved PID was reused by another process -> NEVER kill it, clear stale record.
             clear_mihomo_state(state_path);
             return Ok(None);
         }
@@ -779,7 +818,7 @@ pub fn reclaim_orphaned_mihomo_state(
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut exited = false;
         while Instant::now() < deadline {
-            if is_unix_pid_dead_or_zombie(state.pid) {
+            if is_unix_pid_definitely_dead_or_zombie(state.pid) {
                 exited = true;
                 break;
             }
@@ -787,13 +826,13 @@ pub fn reclaim_orphaned_mihomo_state(
         }
 
         if !exited {
-            // Re-verify identity right before SIGKILL.
-            if query_process_start_time_secs(state.pid) == Some(state.process_start_time_secs) {
+            // Re-verify full-precision identity right before SIGKILL.
+            if query_process_start_time_raw(state.pid) == Some(state.process_start_time_raw) {
                 let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
             }
             let kill_deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < kill_deadline {
-                if is_unix_pid_dead_or_zombie(state.pid) {
+                if is_unix_pid_definitely_dead_or_zombie(state.pid) {
                     exited = true;
                     break;
                 }
@@ -802,8 +841,9 @@ pub fn reclaim_orphaned_mihomo_state(
         }
 
         if !exited {
+            // P1-C: Preserve `state_path` untouched when exit cannot be confirmed!
             return Err(ServiceError::MihomoOperation(format!(
-                "failed confirming exit of orphaned mihomo PID {}",
+                "failed confirming exit of orphaned mihomo PID {} (preserving mihomo.state.json fail-closed)",
                 state.pid
             )));
         }
@@ -815,7 +855,7 @@ pub fn reclaim_orphaned_mihomo_state(
     {
         let reclaimed = windows_proc::reclaim_orphaned_mihomo_win(
             state.pid,
-            state.process_start_time_secs,
+            state.process_start_time_raw,
             expected_mihomo_bin,
         )?;
         clear_mihomo_state(state_path);
@@ -1075,14 +1115,14 @@ mod windows_proc {
         }
     }
 
-    pub(super) fn query_process_start_time_secs_win(pid: u32) -> Option<u64> {
+    pub(super) fn query_process_start_time_raw_win(pid: u32) -> Option<u64> {
         let handle = OwnedHandle::new(unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         })?;
-        query_handle_start_time_secs(&handle)
+        query_handle_start_time_raw(&handle)
     }
 
-    fn query_handle_start_time_secs(handle: &OwnedHandle) -> Option<u64> {
+    fn query_handle_start_time_raw(handle: &OwnedHandle) -> Option<u64> {
         let mut creation = FileTime::default();
         let mut exit = FileTime::default();
         let mut kernel = FileTime::default();
@@ -1101,7 +1141,7 @@ mod windows_proc {
         }
         let ticks_100ns =
             ((creation.dw_high_date_time as u64) << 32) | (creation.dw_low_date_time as u64);
-        Some(ticks_100ns / 10_000_000)
+        Some(ticks_100ns)
     }
 
     fn query_handle_image_path(handle: &OwnedHandle) -> Option<PathBuf> {
@@ -1117,32 +1157,51 @@ mod windows_proc {
 
     pub(super) fn reclaim_orphaned_mihomo_win(
         pid: u32,
-        expected_start_secs: u64,
+        expected_start_raw: u64,
         expected_mihomo_bin: &Path,
     ) -> Result<Option<u32>, ServiceError> {
-        let Some(handle) = OwnedHandle::new(unsafe {
+        // Win32 `ERROR_INVALID_PARAMETER` (87) is returned by `OpenProcess` when `pid` does not exist.
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+
+        let handle = match OwnedHandle::new(unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
                 0,
                 pid,
             )
-        }) else {
-            return Ok(None);
+        }) {
+            Some(h) => h,
+            None => {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+                    return Ok(None);
+                }
+                // P1-C: `ERROR_ACCESS_DENIED` or any other failure on a live PID MUST fail closed
+                // so `mihomo.state.json` is preserved!
+                return Err(ServiceError::MihomoOperation(format!(
+                    "unable to open recorded mihomo PID {pid} for orphan verification (preserving mihomo.state.json fail-closed, os_err={:?})",
+                    err.raw_os_error()
+                )));
+            }
         };
-        let Some(live_start) = query_handle_start_time_secs(&handle) else {
-            return Ok(None);
+        let Some(live_start) = query_handle_start_time_raw(&handle) else {
+            return Err(ServiceError::MihomoOperation(format!(
+                "unable to query creation timestamp of recorded mihomo PID {pid} (preserving mihomo.state.json fail-closed)"
+            )));
         };
         let Some(live_exe) = query_handle_image_path(&handle) else {
-            return Ok(None);
+            return Err(ServiceError::MihomoOperation(format!(
+                "unable to query image path of recorded mihomo PID {pid} (preserving mihomo.state.json fail-closed)"
+            )));
         };
-        if live_start != expected_start_secs
+        if live_start != expected_start_raw
             || !paths_match_expected_exe(&live_exe, expected_mihomo_bin)
         {
             return Ok(None);
         }
         if !terminate_and_wait_sync(&handle) {
             return Err(ServiceError::MihomoOperation(format!(
-                "failed confirming termination of orphaned mihomo PID {pid}"
+                "failed confirming termination of orphaned mihomo PID {pid} (preserving mihomo.state.json fail-closed)"
             )));
         }
         Ok(Some(pid))
@@ -1611,14 +1670,48 @@ mod tests {
             .unwrap();
         let pid = child.id();
         let actual_exe = platform_user::resolve_unix_pid_executable_path(pid).unwrap();
-        let actual_start = query_process_start_time_secs(pid).unwrap();
+        let actual_start = query_process_start_time_raw(pid).unwrap();
 
-        // 1. Simulated PID reuse (wrong start_time_secs) -> MUST NOT kill child, just clears state!
+        // 0. P1-C: Malformed state JSON MUST return Err and PRESERVE state file fail-closed!
+        atomic_write_protected_file(&state_path, b"{not valid json").unwrap();
+        assert!(
+            reclaim_orphaned_mihomo_state(&state_path, &actual_exe).is_err(),
+            "malformed mihomo.state.json must fail closed"
+        );
+        assert!(
+            state_path.exists(),
+            "malformed mihomo.state.json must be preserved fail-closed"
+        );
+
+        // 0b. P1-C: Live PID whose identity cannot be read (e.g. PID 1 when running non-root)
+        //     MUST return Err and PRESERVE `mihomo.state.json` fail-closed!
+        if platform_user::current_euid() != 0 {
+            save_mihomo_state(
+                &state_path,
+                &PersistedMihomoState {
+                    pid: 1,
+                    process_start_time_raw: 12345,
+                    runtime_yaml_path: dir.path().join("runtime.yaml"),
+                    exe_path: actual_exe.clone(),
+                },
+            )
+            .unwrap();
+            assert!(
+                reclaim_orphaned_mihomo_state(&state_path, &actual_exe).is_err(),
+                "unreadable live PID identity must return Err fail-closed"
+            );
+            assert!(
+                state_path.exists(),
+                "mihomo.state.json must be preserved when live PID identity read fails"
+            );
+        }
+
+        // 1. Simulated PID reuse (wrong full-precision start timestamp) -> MUST NOT kill child, just clears state!
         save_mihomo_state(
             &state_path,
             &PersistedMihomoState {
                 pid,
-                process_start_time_secs: actual_start.saturating_add(999),
+                process_start_time_raw: actual_start.saturating_add(1),
                 runtime_yaml_path: dir.path().join("runtime.yaml"),
                 exe_path: actual_exe.clone(),
             },
@@ -1637,7 +1730,7 @@ mod tests {
             &state_path,
             &PersistedMihomoState {
                 pid,
-                process_start_time_secs: actual_start,
+                process_start_time_raw: actual_start,
                 runtime_yaml_path: dir.path().join("runtime.yaml"),
                 exe_path: PathBuf::from("/bin/nonexistent-mihomo"),
             },
@@ -1649,12 +1742,12 @@ mod tests {
         assert_eq!(wrong_exe, None);
         assert!(child.try_wait().unwrap().is_none());
 
-        // 3. Exact PID + start_time + exe match -> MUST terminate orphan and return Some(pid)!
+        // 3. Exact PID + full-precision start_time + exe match -> MUST terminate orphan and return Some(pid)!
         save_mihomo_state(
             &state_path,
             &PersistedMihomoState {
                 pid,
-                process_start_time_secs: actual_start,
+                process_start_time_raw: actual_start,
                 runtime_yaml_path: dir.path().join("runtime.yaml"),
                 exe_path: actual_exe.clone(),
             },

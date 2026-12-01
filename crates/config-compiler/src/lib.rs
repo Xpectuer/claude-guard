@@ -195,8 +195,9 @@ rules:
 
         // RULE-SET rules (top-level & embedded in AND) stripped; static personal rules preserved.
         let rules = rules_as_strings(&doc);
-        assert_eq!(rules[0], "IP-CIDR6,::/0,REJECT,no-resolve");
-        assert_eq!(rules[1], "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve");
+        assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+        assert_eq!(rules[2], "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve");
         assert!(!rules.iter().any(|r| r.contains("RULE-SET")));
         assert!(rules.contains(&"DOMAIN-SUFFIX,bilibili.com,DIRECT".to_string()));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,Proxy"));
@@ -1275,7 +1276,8 @@ rules:
         assert!(doc["proxies"].as_sequence().unwrap().is_empty());
 
         let rules = rules_as_strings(&doc);
-        assert_eq!(rules[0], "IP-CIDR6,::/0,REJECT,no-resolve");
+        assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
         for domain in DEFAULT_CLAUDE_DOMAINS {
             assert!(
                 rules.contains(&format!("DOMAIN-SUFFIX,{domain},REJECT")),
@@ -1353,7 +1355,8 @@ rules:
             &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
         );
         let rules = rules_as_strings(&doc);
-        assert_eq!(rules[0], "IP-CIDR6,::/0,REJECT,no-resolve");
+        assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
 
         // Both IPv6-only personal nodes rejected; IPv4 node preserved.
         assert_eq!(report.rejected_proxies_count, 2);
@@ -1418,5 +1421,87 @@ rules:
         assert!(!sanitized.contains("11111111-2222-4333-8444-555555555555"));
         assert_eq!(truncate_utf8_safe("中文节点测试", 5), "中");
         assert_eq!(truncate_utf8_safe("中文节点测试", 6), "中文");
+    }
+
+    /// P0-A + P0-E: Standalone `probe_urls` hosts (independent of `claude_domains`) MUST be
+    /// explicitly REJECTed before `MATCH,DIRECT` AND included in `sniffer.force-domain` in
+    /// Kill-Switch config, and `SRC-IP-CIDR,::/0,REJECT` MUST precede `IP-CIDR6,::/0,REJECT,no-resolve`
+    /// and all domain/personal rules in both normal and Kill-Switch configs.
+    #[test]
+    fn p0_a_and_p0_e_killswitch_rejects_standalone_probe_hosts_and_src_ip_cidr6_leads_all_rules() {
+        let mut tk = sample_teamkey(DnsProfile::Cn);
+        tk.constraints.probe_urls = vec![
+            "https://icanhazip.com/".into(),
+            "https://api.ipify.org/?format=text".into(),
+        ];
+
+        // 1. Kill-Switch config
+        let ks_report = compile_killswitch_config(&tk, &sample_options()).unwrap();
+        let ks_doc = parse_yaml(&ks_report.runtime_yaml);
+        let ks_rules = rules_as_strings(&ks_doc);
+        let match_idx = ks_rules
+            .iter()
+            .position(|r| r == "MATCH,DIRECT")
+            .expect("killswitch must end with MATCH,DIRECT");
+
+        assert_eq!(ks_rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(ks_rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+
+        let ks_force_domains: Vec<&str> = ks_doc["sniffer"]["force-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+        for probe_host in ["icanhazip.com", "api.ipify.org"] {
+            let reject_rule = format!("DOMAIN,{probe_host},REJECT");
+            let pos = ks_rules
+                .iter()
+                .position(|r| r == &reject_rule)
+                .unwrap_or_else(|| panic!("killswitch missing `{reject_rule}`"));
+            assert!(
+                pos < match_idx,
+                "`{reject_rule}` (idx={pos}) must precede `MATCH,DIRECT` (idx={match_idx})"
+            );
+            let quic_rule =
+                format!("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,{probe_host})),REJECT");
+            let quic_pos = ks_rules
+                .iter()
+                .position(|r| r == &quic_rule)
+                .unwrap_or_else(|| panic!("killswitch missing QUIC reject `{quic_rule}`"));
+            assert!(quic_pos < match_idx);
+            assert!(
+                ks_force_domains.contains(&probe_host),
+                "killswitch sniffer.force-domain missing probe host `{probe_host}`"
+            );
+        }
+
+        // 2. Normal runtime config also starts with SRC-IP-CIDR,::/0,REJECT -> IP-CIDR6,::/0,REJECT,no-resolve
+        //    before claude_domains and personal rules, and sniffs probe hosts.
+        let personal = "rules:\n  - DOMAIN-SUFFIX,example.org,DIRECT\n  - MATCH,DIRECT\n";
+        let rt_report = compile_runtime_config(&tk, Some(personal), &sample_options()).unwrap();
+        let rt_doc = parse_yaml(&rt_report.runtime_yaml);
+        let rt_rules = rules_as_strings(&rt_doc);
+        assert_eq!(rt_rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rt_rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+        let first_claude_idx = rt_rules
+            .iter()
+            .position(|r| r.contains("claude.ai"))
+            .unwrap();
+        let personal_idx = rt_rules
+            .iter()
+            .position(|r| r == "DOMAIN-SUFFIX,example.org,DIRECT")
+            .unwrap();
+        assert!(1 < first_claude_idx && first_claude_idx < personal_idx);
+
+        let rt_force_domains: Vec<&str> = rt_doc["sniffer"]["force-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(rt_force_domains.contains(&"icanhazip.com"));
+        assert!(rt_force_domains.contains(&"api.ipify.org"));
     }
 }

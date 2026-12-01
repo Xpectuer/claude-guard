@@ -23,6 +23,7 @@ pub const DEFAULT_MAX_PROVIDERS: usize = 16;
 pub const DEFAULT_MAX_EXPANDED_PROXIES: usize = 2048;
 pub const DEFAULT_MAX_EXPANDED_RULES: usize = 50_000;
 pub const DEFAULT_MAX_EXPANDED_GROUP_MEMBERS: usize = 50_000;
+pub const DEFAULT_MAX_SCANNED_GROUP_CANDIDATES: usize = 100_000;
 pub const DEFAULT_MAX_SERIALIZED_YAML_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 const MAX_FILTER_PATTERN_BYTES: usize = 256;
 const MAX_FILTER_NFA_STATES: usize = 128;
@@ -49,6 +50,8 @@ pub struct FetcherPolicy {
     pub max_expanded_rules: usize,
     /// Maximum cumulative materialized proxy-group member entries across all groups (P1-3).
     pub max_expanded_group_members: usize,
+    /// Maximum cumulative candidate proxy evaluations across all groups BEFORE regex filtering (P1-D).
+    pub max_scanned_group_candidates: usize,
     /// Maximum serialized expanded YAML byte size before handing to `config-compiler` (P1-3).
     pub max_serialized_yaml_bytes: usize,
     /// Allow RFC 5737 documentation IPv4 ranges (false in production).
@@ -86,6 +89,7 @@ impl FetcherPolicy {
             max_expanded_proxies: DEFAULT_MAX_EXPANDED_PROXIES,
             max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
             max_expanded_group_members: DEFAULT_MAX_EXPANDED_GROUP_MEMBERS,
+            max_scanned_group_candidates: DEFAULT_MAX_SCANNED_GROUP_CANDIDATES,
             max_serialized_yaml_bytes: DEFAULT_MAX_SERIALIZED_YAML_BYTES,
             allow_documentation_ips: false,
             #[cfg(test)]
@@ -570,7 +574,10 @@ impl ConstrainedFetcher {
 
             let mut materialized_groups = 0usize;
             let mut total_group_members = 0usize;
+            let mut total_scanned_candidates = 0usize;
+            let mut total_scanned_bytes = 0usize;
             let mut estimated_extra_bytes = 0usize;
+            let max_scanned_bytes = self.policy.max_serialized_yaml_bytes.saturating_mul(4);
 
             if let Some(Value::Sequence(groups)) =
                 root_map.get_mut(Value::String("proxy-groups".into()))
@@ -639,14 +646,37 @@ impl ConstrainedFetcher {
                             _ => None,
                         };
 
-                    let mut dynamic_candidates: Vec<String> = Vec::new();
+                    // P1-D: Deduplicate `use` provider references BEFORE streaming candidates and
+                    // enforce raw `use` entry + pre-filter candidate count, byte, and deadline budgets
+                    // without cloning entire provider lists into an intermediate Vec!
+                    let mut use_provider_slices: Vec<&[String]> = Vec::new();
+                    let mut seen_use_providers: HashSet<String> = HashSet::new();
                     let mut remaining_use = Vec::new();
 
                     if let Some(Value::Sequence(use_list)) = gmap.get(&use_key).cloned() {
                         for item in use_list {
+                            total_scanned_candidates = total_scanned_candidates.saturating_add(1);
+                            if total_scanned_candidates > self.policy.max_scanned_group_candidates {
+                                return Err(ServiceError::Fetch(format!(
+                                    "proxy-group candidate scan count exceeds pre-filter budget ({})",
+                                    self.policy.max_scanned_group_candidates
+                                )));
+                            }
+                            if total_scanned_candidates.is_multiple_of(64)
+                                && total_deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .is_zero()
+                            {
+                                return Err(ServiceError::Fetch(format!(
+                                    "cumulative subscription expansion timeout exceeded ({}s)",
+                                    self.policy.total_timeout.as_secs().max(1)
+                                )));
+                            }
                             if let Some(name) = item.as_str() {
                                 if let Some(expanded_names) = provider_proxy_names.get(name) {
-                                    dynamic_candidates.extend(expanded_names.iter().cloned());
+                                    if seen_use_providers.insert(name.to_string()) {
+                                        use_provider_slices.push(expanded_names.as_slice());
+                                    }
                                     continue;
                                 }
                             }
@@ -654,15 +684,18 @@ impl ConstrainedFetcher {
                         }
                     }
 
+                    let mut candidate_sources: Vec<(&[String], bool)> = Vec::new();
+                    for slice in use_provider_slices {
+                        candidate_sources.push((slice, false));
+                    }
                     if include_all {
-                        dynamic_candidates.extend(all_proxy_names.iter().cloned());
+                        candidate_sources.push((all_proxy_names.as_slice(), true));
                     } else {
                         if include_all_proxies {
-                            dynamic_candidates
-                                .extend(original_top_level_proxy_names.iter().cloned());
+                            candidate_sources.push((original_top_level_proxy_names.as_slice(), true));
                         }
                         if include_all_providers {
-                            dynamic_candidates.extend(all_provider_proxy_names.iter().cloned());
+                            candidate_sources.push((all_provider_proxy_names.as_slice(), true));
                         }
                     }
 
@@ -679,42 +712,71 @@ impl ConstrainedFetcher {
                     let mut seen_additions: HashSet<String> = existing_members;
                     let mut additions: Vec<Value> = Vec::new();
 
-                    for candidate in dynamic_candidates {
-                        if candidate.eq_ignore_ascii_case(TEAM_EXIT_PROXY_NAME)
-                            && (include_all || include_all_proxies || include_all_providers)
-                        {
-                            // Never auto-pull a reserved/colliding team exit name via `include-all*`.
-                            continue;
-                        }
-                        if let Some(ref matcher) = include_matcher {
-                            if !matcher.is_match(&candidate) {
-                                continue;
-                            }
-                        }
-                        if let Some(ref matcher) = exclude_matcher {
-                            if matcher.is_match(&candidate) {
-                                continue;
-                            }
-                        }
-                        if seen_additions.insert(candidate.clone()) {
-                            total_group_members = total_group_members.saturating_add(1);
-                            estimated_extra_bytes =
-                                estimated_extra_bytes.saturating_add(candidate.len() + 8);
-                            if total_group_members > self.policy.max_expanded_group_members {
+                    for (slice, from_include_all) in candidate_sources {
+                        for candidate in slice {
+                            // P1-D: Account for EVERY candidate BEFORE running regex filtering so
+                            // rejected/filtered-out candidates cannot bypass CPU/memory/time budgets.
+                            total_scanned_candidates = total_scanned_candidates.saturating_add(1);
+                            total_scanned_bytes =
+                                total_scanned_bytes.saturating_add(candidate.len() + 8);
+                            if total_scanned_candidates > self.policy.max_scanned_group_candidates {
                                 return Err(ServiceError::Fetch(format!(
-                                    "expanded proxy-group member count exceeds pre-expansion budget ({})",
-                                    self.policy.max_expanded_group_members
+                                    "proxy-group candidate scan count exceeds pre-filter budget ({})",
+                                    self.policy.max_scanned_group_candidates
                                 )));
                             }
-                            if raw_yaml.len().saturating_add(estimated_extra_bytes)
-                                > self.policy.max_serialized_yaml_bytes
+                            if total_scanned_bytes > max_scanned_bytes {
+                                return Err(ServiceError::Fetch(format!(
+                                    "proxy-group candidate scan byte budget exceeded ({max_scanned_bytes} bytes)"
+                                )));
+                            }
+                            if total_scanned_candidates.is_multiple_of(64)
+                                && total_deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .is_zero()
                             {
                                 return Err(ServiceError::Fetch(format!(
-                                    "expanded subscription estimated size exceeds limit ({} bytes)",
-                                    self.policy.max_serialized_yaml_bytes
+                                    "cumulative subscription expansion timeout exceeded ({}s)",
+                                    self.policy.total_timeout.as_secs().max(1)
                                 )));
                             }
-                            additions.push(Value::String(candidate));
+
+                            if from_include_all
+                                && candidate.eq_ignore_ascii_case(TEAM_EXIT_PROXY_NAME)
+                            {
+                                // Never auto-pull a reserved/colliding team exit name via `include-all*`.
+                                continue;
+                            }
+                            if let Some(ref matcher) = include_matcher {
+                                if !matcher.is_match(candidate) {
+                                    continue;
+                                }
+                            }
+                            if let Some(ref matcher) = exclude_matcher {
+                                if matcher.is_match(candidate) {
+                                    continue;
+                                }
+                            }
+                            if seen_additions.insert(candidate.clone()) {
+                                total_group_members = total_group_members.saturating_add(1);
+                                estimated_extra_bytes =
+                                    estimated_extra_bytes.saturating_add(candidate.len() + 8);
+                                if total_group_members > self.policy.max_expanded_group_members {
+                                    return Err(ServiceError::Fetch(format!(
+                                        "expanded proxy-group member count exceeds pre-expansion budget ({})",
+                                        self.policy.max_expanded_group_members
+                                    )));
+                                }
+                                if raw_yaml.len().saturating_add(estimated_extra_bytes)
+                                    > self.policy.max_serialized_yaml_bytes
+                                {
+                                    return Err(ServiceError::Fetch(format!(
+                                        "expanded subscription estimated size exceeds limit ({} bytes)",
+                                        self.policy.max_serialized_yaml_bytes
+                                    )));
+                                }
+                                additions.push(Value::String(candidate.clone()));
+                            }
                         }
                     }
 
@@ -3083,5 +3145,98 @@ proxy-groups:
         );
 
         doh_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_d_pre_dedups_use_providers_and_enforces_pre_filter_candidate_scan_budget() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/p.yaml" => {
+                let mut body = String::from("proxies:\n");
+                for i in 0..8 {
+                    body.push_str(&format!(
+                        "  - name: \"Node-{i}\"\n    type: ss\n    server: 198.51.100.{}\n    port: 8388\n    cipher: aes-256-gcm\n    password: pass\n",
+                        10 + i
+                    ));
+                }
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+        })
+        .await;
+
+        // 1. Duplicate `use` entries are deduplicated BEFORE streaming provider slices,
+        //    AND excessive raw `use` entries hit `max_scanned_group_candidates`!
+        let mut policy_dup = FetcherPolicy::allow_loopback_for_tests();
+        policy_dup.max_scanned_group_candidates = 12;
+        let fetcher_dup = ConstrainedFetcher::new(policy_dup);
+        let sub_many_dup_use = format!(
+            "proxy-providers:\n  p1:\n    type: http\n    url: http://{addr}/p.yaml\nproxy-groups:\n  - name: \"G\"\n    type: select\n    use:\n{}",
+            "      - p1\n".repeat(20)
+        );
+        let err = fetcher_dup
+            .expand_personal_subscription(&sub_many_dup_use)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pre-filter budget"),
+            "excessive duplicate `use` references must trip pre-filter budget, got {err}"
+        );
+
+        // 2. All-filtered-out candidates STILL count toward pre-filter scan budget!
+        let mut policy_filtered = FetcherPolicy::allow_loopback_for_tests();
+        policy_filtered.max_scanned_group_candidates = 5;
+        let fetcher_filtered = ConstrainedFetcher::new(policy_filtered);
+        let sub_all_excluded = format!(
+            r#"
+proxy-providers:
+  p1:
+    type: http
+    url: http://{addr}/p.yaml
+proxy-groups:
+  - name: "EmptyAfterExclude"
+    type: select
+    use:
+      - p1
+    exclude-filter: ".*"
+"#
+        );
+        let err = fetcher_filtered
+            .expand_personal_subscription(&sub_all_excluded)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pre-filter budget"),
+            "all-filtered-out candidates must still trip pre-filter scan budget, got {err}"
+        );
+
+        // 3. Moderate duplicate `use: [p1, p1]` within budget deduplicates cleanly (only 8 members scanned, not 16).
+        let mut policy_ok = FetcherPolicy::allow_loopback_for_tests();
+        policy_ok.max_scanned_group_candidates = 12; // 2 use items + 8 unique provider nodes = 10 <= 12 (would be 18 without pre-dedup!)
+        let fetcher_ok = ConstrainedFetcher::new(policy_ok);
+        let sub_two_dup = format!(
+            r#"
+proxy-providers:
+  p1:
+    type: http
+    url: http://{addr}/p.yaml
+proxy-groups:
+  - name: "DedupGroup"
+    type: select
+    use:
+      - p1
+      - p1
+"#
+        );
+        let expanded = fetcher_ok
+            .expand_personal_subscription(&sub_two_dup)
+            .await
+            .expect("pre-deduping duplicate use references must avoid double-scanning provider");
+        assert_eq!(expanded.expanded_proxies_count, 8);
+
+        server.abort();
     }
 }

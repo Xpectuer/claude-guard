@@ -447,10 +447,10 @@ pub fn compile_runtime_config(
         )),
     );
 
-    // 3b. Sniffer block covering TLS/QUIC (443) + HTTP (80) & force-domain for all claude_domains (P0-2).
+    // 3b. Sniffer block covering TLS/QUIC (443) + HTTP (80) & force-domain for all claude_domains + probe_hosts (P0-2, P0-A).
     root.insert(
         str_val("sniffer"),
-        Value::Mapping(build_sniffer_block(&claude_domains)),
+        Value::Mapping(build_sniffer_block(&claude_domains, &probe_hosts)),
     );
 
     // 4. Proxies: fixed TEAM-CLAUDE-EXIT node at index 0, followed by sanitized personal proxies.
@@ -500,10 +500,11 @@ pub fn compile_runtime_config(
     })
 }
 
-/// Compile a minimal fail-closed Kill-Switch `runtime.yaml` (P0-1, P0-2, P0-3):
+/// Compile a minimal fail-closed Kill-Switch `runtime.yaml` (P0-1, P0-2, P0-3, P0-A, P0-E):
 /// retains TUN (with IPv6 takeover), DNS (`ipv6: false`), `sniffer`, and local `external-controller`,
-/// emits NO personal proxies/rules, unconditionally `REJECT`s IPv6 and ALL `claude_domains`
-/// (TCP + QUIC UDP/443), and allows unrelated daily traffic via `MATCH,DIRECT`.
+/// emits NO personal proxies/rules, unconditionally `REJECT`s IPv6 (via `SRC-IP-CIDR,::/0,REJECT` +
+/// `IP-CIDR6,::/0,REJECT,no-resolve`), ALL `claude_domains` AND ALL `probe_urls` hosts (TCP + QUIC
+/// UDP/443), and allows unrelated daily traffic via `MATCH,DIRECT`.
 pub fn compile_killswitch_config(
     teamkey: &TeamKey,
     options: &CompileOptions,
@@ -517,6 +518,7 @@ pub fn compile_killswitch_config(
     validate_options(options)?;
 
     let claude_domains = deduplicate_lowercase(&teamkey.constraints.claude_domains);
+    let probe_hosts = teamkey.probe_hosts()?;
 
     let mut root = Mapping::new();
     insert_str(&mut root, "mode", "rule");
@@ -543,19 +545,32 @@ pub fn compile_killswitch_config(
     );
     root.insert(
         str_val("sniffer"),
-        Value::Mapping(build_sniffer_block(&claude_domains)),
+        Value::Mapping(build_sniffer_block(&claude_domains, &probe_hosts)),
     );
     root.insert(str_val("proxies"), Value::Sequence(Vec::new()));
 
-    let mut rules = Vec::with_capacity(2 + claude_domains.len() * 2);
+    let mut rules = Vec::with_capacity(3 + claude_domains.len() * 2 + probe_hosts.len() * 2);
+    // P0-E: Match `metadata.SrcIP` FIRST (immune to `sniffer.override-destination: true` clearing
+    // `DstIP`), followed by `IP-CIDR6,::/0,REJECT,no-resolve` as defense-in-depth for unsniffed IPv6.
+    rules.push(str_val("SRC-IP-CIDR,::/0,REJECT"));
     rules.push(str_val("IP-CIDR6,::/0,REJECT,no-resolve"));
     for domain in &claude_domains {
         rules.push(str_val(&format!(
             "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT"
         )));
     }
+    for host in &probe_hosts {
+        rules.push(str_val(&format!(
+            "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,{host})),REJECT"
+        )));
+    }
     for domain in &claude_domains {
         rules.push(str_val(&format!("DOMAIN-SUFFIX,{domain},REJECT")));
+    }
+    // P0-A: Explicitly REJECT all `probe_urls` hosts BEFORE `MATCH,DIRECT` so standalone probe
+    // endpoints never silently fall back to direct ISP traffic under Kill-Switch.
+    for host in &probe_hosts {
+        rules.push(str_val(&format!("DOMAIN,{host},REJECT")));
     }
     rules.push(str_val("MATCH,DIRECT"));
     root.insert(str_val("rules"), Value::Sequence(rules));
@@ -635,10 +650,10 @@ fn build_tun_block() -> Mapping {
     tun
 }
 
-/// Build `mihomo v1.19.34` sniffer block (P0-2) covering TLS/QUIC (443) and HTTP (80) with
-/// `force-domain` synced to all `claude_domains` (both exact and `+.` wildcard) so DoH, cached
-/// DNS, or IP-literal connections to Claude cannot bypass domain rules.
-fn build_sniffer_block(claude_domains: &[String]) -> Mapping {
+/// Build `mihomo v1.19.34` sniffer block (P0-2, P0-A) covering TLS/QUIC (443) and HTTP (80) with
+/// `force-domain` synced to all `claude_domains` (exact + `+.` wildcard) AND all `probe_hosts` so
+/// DoH, cached DNS, or IP-literal connections to Claude or probe hosts cannot bypass domain rules.
+fn build_sniffer_block(claude_domains: &[String], probe_hosts: &[String]) -> Mapping {
     let mut sniffer = Mapping::new();
     insert_bool(&mut sniffer, "enable", true);
     insert_bool(&mut sniffer, "force-dns-mapping", true);
@@ -658,10 +673,22 @@ fn build_sniffer_block(claude_domains: &[String]) -> Mapping {
     sniff.insert(str_val("HTTP"), Value::Mapping(http_cfg));
     sniffer.insert(str_val("sniff"), Value::Mapping(sniff));
 
-    let mut force_domains = Vec::with_capacity(claude_domains.len() * 2);
+    let mut seen = HashSet::new();
+    let mut force_domains = Vec::with_capacity(claude_domains.len() * 2 + probe_hosts.len());
     for domain in claude_domains {
-        force_domains.push(str_val(domain));
-        force_domains.push(str_val(&format!("+.{domain}")));
+        if seen.insert(domain.clone()) {
+            force_domains.push(str_val(domain));
+        }
+        let wildcard = format!("+.{domain}");
+        if seen.insert(wildcard.clone()) {
+            force_domains.push(str_val(&wildcard));
+        }
+    }
+    for host in probe_hosts {
+        let lower = host.trim().to_ascii_lowercase();
+        if !lower.is_empty() && seen.insert(lower.clone()) {
+            force_domains.push(str_val(&lower));
+        }
     }
     sniffer.insert(str_val("force-domain"), Value::Sequence(force_domains));
 
@@ -791,10 +818,16 @@ fn build_prepend_rules(
     claude_domains: &[String],
     probe_hosts: &[String],
 ) -> Vec<Value> {
-    let mut rules = Vec::with_capacity(2 + claude_domains.len() * 2 + probe_hosts.len());
+    let mut rules = Vec::with_capacity(3 + claude_domains.len() * 2 + probe_hosts.len());
 
-    // 0. P0-3: Deterministically reject ALL IPv6 traffic entering TUN so dual-stack AAAA/literal
-    // IPv6 traffic can never bypass IPv4 team exit rules or escape via physical NIC.
+    // 0a. P0-E: Deterministically reject ALL IPv6 traffic entering TUN via `SRC-IP-CIDR,::/0,REJECT`.
+    // In mihomo v1.19.34, `sniffer.override-destination: true` clears `metadata.DstIP` when TLS/QUIC/HTTP
+    // sniffing succeeds, which can cause destination-only `IP-CIDR6` rules to miss; `sniffer` NEVER
+    // mutates `metadata.SrcIP`, so every IPv6 connection sourced from TUN's `inet6-address`
+    // (`fdfe:dcba:9876::1/126`) hits `SRC-IP-CIDR,::/0,REJECT` 100% of the time without matching IPv4.
+    rules.push(str_val("SRC-IP-CIDR,::/0,REJECT"));
+
+    // 0b. P0-3 / P0-E defense-in-depth: also reject unsniffed IPv6 destinations directly.
     rules.push(str_val("IP-CIDR6,::/0,REJECT,no-resolve"));
 
     // 1. Prevent relay public IP loopback or accidental routing via personal airport.
