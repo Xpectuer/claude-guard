@@ -753,17 +753,45 @@ fn is_localized_connected_state(state_lower: &str) -> bool {
         || state_lower == "подключено"
 }
 
+fn de_lossy_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s,
+        Some(other) => other.to_string(),
+    })
+}
+
+fn de_null_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Debug, Deserialize)]
 struct WindowsNetAdapterRecord {
-    #[serde(rename = "InterfaceGuid", default)]
+    #[serde(rename = "InterfaceGuid", default, deserialize_with = "de_lossy_string")]
     interface_guid: String,
-    #[serde(rename = "ifIndex", alias = "InterfaceIndex", default)]
+    #[serde(
+        rename = "ifIndex",
+        alias = "InterfaceIndex",
+        default,
+        deserialize_with = "de_null_u32"
+    )]
     if_index: u32,
-    #[serde(rename = "Name", default)]
+    #[serde(rename = "Name", default, deserialize_with = "de_lossy_string")]
     name: String,
-    #[serde(rename = "InterfaceDescription", default)]
+    #[serde(
+        rename = "InterfaceDescription",
+        default,
+        deserialize_with = "de_lossy_string"
+    )]
     interface_description: String,
-    #[serde(rename = "Status", default)]
+    #[serde(rename = "Status", default, deserialize_with = "de_lossy_string")]
     status: String,
 }
 
@@ -1751,7 +1779,16 @@ fn windows_adapter_matches_baseline(
     false
 }
 
-/// Parse Windows PowerShell `Get-NetAdapter | Select-Object InterfaceGuid,ifIndex,Name,Status`
+/// P1-A: Windows pre-spawn interface baseline PowerShell command.
+///
+/// Explicitly passes `-IncludeHidden` so hidden/disconnected adapters are captured alongside
+/// visible ones before `mihomo` spawns, and `-ErrorAction Stop` so enumeration failures fail
+/// closed (`Err`) rather than producing a partial or empty baseline.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD: &str =
+    "Get-NetAdapter -IncludeHidden -ErrorAction Stop | Select-Object InterfaceGuid,ifIndex,Name,Status | ConvertTo-Json -Compress";
+
+/// Parse Windows PowerShell `Get-NetAdapter -IncludeHidden | Select-Object InterfaceGuid,ifIndex,Name,Status`
 /// JSON output into the COMPLETE set of pre-existing adapter stable identifiers (P1-A).
 ///
 /// Captures ALL adapters regardless of `Status` (including Down / Disconnected / Disabled) and
@@ -1832,19 +1869,18 @@ fn snapshot_pre_spawn_interfaces_os() -> Result<BTreeSet<String>, ServiceError> 
 
     #[cfg(windows)]
     {
-        let adapter_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-            Get-NetAdapter -ErrorAction Stop | \
-            ForEach-Object { [PSCustomObject]@{ InterfaceGuid = [string]$_.InterfaceGuid; ifIndex = [int]$_.ifIndex; Name = [string]$_.Name; InterfaceDescription = [string]$_.InterfaceDescription; Status = [string]$_.Status } } | \
-            ConvertTo-Json -Compress";
+        let adapter_ps = format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); {WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD}"
+        );
         let out = run_command_with_timeout(
             "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", adapter_ps],
+            &["-NoProfile", "-NonInteractive", "-Command", &adapter_ps],
             DEFAULT_ENV_CMD_TIMEOUT,
             MAX_ENV_CMD_OUTPUT_BYTES,
         )?;
         if !out.status.success() {
             return Err(ServiceError::Internal(format!(
-                "Get-NetAdapter exited with status {:?} during pre-spawn baseline snapshot",
+                "Get-NetAdapter -IncludeHidden exited with status {:?} during pre-spawn baseline snapshot",
                 out.status.code()
             )));
         }
@@ -2538,6 +2574,124 @@ pub fn parse_managed_claude_app_candidates(
     matched
 }
 
+#[cfg(unix)]
+fn unix_pid_confirmed_gone(pid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// P0-C: Terminate each target Unix PID and affirmatively confirm process exit (`ESRCH`) without
+/// silently swallowing `SIGTERM`/`SIGKILL` errors or still-alive processes.
+#[cfg(unix)]
+fn terminate_unix_pids_confirmed(pids: &[u32]) -> Result<Vec<u32>, ServiceError> {
+    let mut terminated = Vec::new();
+    let mut failures = Vec::new();
+
+    for &pid in pids {
+        let pid_t = pid as libc::pid_t;
+        if pid_t <= 0 {
+            failures.push(format!("pid={pid} invalid pid"));
+            continue;
+        }
+        let term_rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+        if term_rc != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::ESRCH) {
+                terminated.push(pid);
+                continue;
+            }
+            failures.push(format!("pid={pid} SIGTERM failed (errno={errno:?})"));
+            continue;
+        }
+
+        let mut exited = false;
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(50));
+            if unix_pid_confirmed_gone(pid_t) {
+                exited = true;
+                break;
+            }
+        }
+
+        if !exited {
+            let kill_rc = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+            if kill_rc != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::ESRCH) {
+                    exited = true;
+                } else {
+                    failures.push(format!("pid={pid} SIGKILL failed (errno={errno:?})"));
+                    continue;
+                }
+            }
+            if !exited {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if unix_pid_confirmed_gone(pid_t) {
+                        exited = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if exited {
+            terminated.push(pid);
+        } else {
+            failures.push(format!("pid={pid} still alive after SIGKILL"));
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(ServiceError::Internal(format!(
+            "failed confirming termination of managed Claude apps: {}",
+            failures.join("; ")
+        )));
+    }
+    Ok(terminated)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn build_windows_terminate_managed_apps_ps_script(owner_sid: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+         $targetSid = '{owner_sid}'; \
+         $failed = New-Object System.Collections.Generic.List[string]; \
+         Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {{ \
+           $exe = [string]$_.ExecutablePath; \
+           $cl = [string]$_.CommandLine; \
+           $isClaude = ($exe -match '(?i)\\\\(AnthropicClaude|Claude)\\\\claude\\.exe$'); \
+           $isIsoChrome = ($exe -match '(?i)\\\\(chrome|msedge|chromium)\\.exe$') -and ($cl -match '(?i)ClaudeGuard(\\\\|/)chrome-profile'); \
+           if ($isClaude -or $isIsoChrome) {{ \
+             $sidRes = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue; \
+             $procSid = if ($sidRes -and $sidRes.Sid) {{ [string]$sidRes.Sid }} else {{ '' }}; \
+             if ($procSid -ieq $targetSid) {{ \
+               $targetPid = [int]$_.ProcessId; \
+               try {{ \
+                 Stop-Process -Id $targetPid -Force -ErrorAction Stop; \
+                 $gone = $false; \
+                 for ($i = 0; $i -lt 20; $i++) {{ \
+                   if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ $gone = $true; break }} \
+                   Start-Sleep -Milliseconds 25; \
+                 }}; \
+                 if ($gone) {{ Write-Output $targetPid }} else {{ $failed.Add(\"pid=$targetPid still alive after Stop-Process\") }} \
+               }} catch {{ \
+                 if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ \
+                   Write-Output $targetPid \
+                 }} else {{ \
+                   $failed.Add(\"pid=$targetPid stop error: $($_.Exception.Message)\") \
+                 }} \
+               }} \
+             }} \
+           }} \
+         }}; \
+         if ($failed.Count -gt 0) {{ \
+           [Console]::Error.WriteLine(($failed -join '; ')); \
+           exit 1 \
+         }}"
+    )
+}
+
 fn terminate_managed_claude_apps_os() -> Result<Vec<u32>, ServiceError> {
     #[cfg(unix)]
     {
@@ -2564,25 +2718,7 @@ fn terminate_managed_claude_apps_os() -> Result<Vec<u32>, ServiceError> {
             allowed_uid,
             std::process::id(),
         );
-        let mut terminated = Vec::new();
-        for pid in pids {
-            let pid_t = pid as libc::pid_t;
-            if unsafe { libc::kill(pid_t, libc::SIGTERM) } == 0 {
-                let mut exited = false;
-                for _ in 0..15 {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if unsafe { libc::kill(pid_t, 0) } != 0 {
-                        exited = true;
-                        break;
-                    }
-                }
-                if !exited {
-                    let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-                }
-                terminated.push(pid);
-            }
-        }
-        Ok(terminated)
+        terminate_unix_pids_confirmed(&pids)
     }
 
     #[cfg(windows)]
@@ -2606,23 +2742,7 @@ fn terminate_managed_claude_apps_os() -> Result<Vec<u32>, ServiceError> {
         {
             return Ok(Vec::new());
         }
-        let ps_script = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-             $targetSid = '{owner_sid}'; \
-             Get-CimInstance Win32_Process | ForEach-Object {{ \
-               $exe = [string]$_.ExecutablePath; \
-               $cl = [string]$_.CommandLine; \
-               $isClaude = ($exe -match '(?i)\\\\(AnthropicClaude|Claude)\\\\claude\\.exe$'); \
-               $isIsoChrome = ($exe -match '(?i)\\\\(chrome|msedge|chromium)\\.exe$') -and ($cl -match '(?i)ClaudeGuard(\\\\|/)chrome-profile'); \
-               if ($isClaude -or $isIsoChrome) {{ \
-                 $sidRes = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue; \
-                 $procSid = if ($sidRes -and $sidRes.Sid) {{ [string]$sidRes.Sid }} else {{ '' }}; \
-                 if ($procSid -ieq $targetSid) {{ \
-                   try {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $_.ProcessId }} catch {{ }} \
-                 }} \
-               }} \
-             }}"
-        );
+        let ps_script = build_windows_terminate_managed_apps_ps_script(&owner_sid);
         let out = run_command_with_timeout(
             "powershell",
             &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
@@ -2630,9 +2750,15 @@ fn terminate_managed_claude_apps_os() -> Result<Vec<u32>, ServiceError> {
             MAX_ENV_CMD_OUTPUT_BYTES,
         )?;
         if !out.status.success() {
+            let stderr_summary = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(ServiceError::Internal(format!(
-                "Windows kill-switch app termination exited with status {:?}",
-                out.status.code()
+                "Windows kill-switch app termination exited with status {:?}{}",
+                out.status.code(),
+                if stderr_summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_summary}")
+                }
             )));
         }
         let terminated: Vec<u32> = String::from_utf8_lossy(&out.stdout)
@@ -3549,5 +3675,60 @@ default            192.168.1.1        UGScg                 en0
             EXPECTED_MANAGED_TUN_IPV4,
             EXPECTED_MANAGED_TUN_IPV6
         ));
+    }
+
+    #[test]
+    fn r4_p1_a_windows_pre_spawn_cmd_includes_hidden_and_error_action_stop() {
+        assert!(
+            WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD.contains("-IncludeHidden"),
+            "Windows pre-spawn baseline command MUST include -IncludeHidden: {WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD}"
+        );
+        assert!(
+            WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD.contains("-ErrorAction Stop"),
+            "Windows pre-spawn baseline command MUST fail closed with -ErrorAction Stop: {WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD}"
+        );
+        assert!(WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD.contains("InterfaceGuid"));
+        assert!(WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD.contains("ifIndex"));
+
+        // Hidden adapters with null Status/Name or Disconnected status MUST still parse cleanly
+        // into stable GUID/ifIndex baseline keys.
+        let hidden_json = r#"[
+            {"InterfaceGuid":"{AAAA1111-2222-3333-4444-555566667777}","ifIndex":19,"Name":"HiddenAdapter","Status":"Not Present"},
+            {"InterfaceGuid":null,"ifIndex":20,"Name":"WAN Miniport (IP)","Status":null}
+        ]"#;
+        let baseline = parse_windows_all_adapter_ids_json(hidden_json).unwrap();
+        assert!(baseline.contains("guid:aaaa1111-2222-3333-4444-555566667777"));
+        assert!(baseline.contains("ifindex:19"));
+        assert!(baseline.contains("ifindex:20"));
+    }
+
+    #[test]
+    fn r4_p0_c_process_terminator_never_silently_swallows_errors() {
+        let win_ps = build_windows_terminate_managed_apps_ps_script("S-1-5-21-100-200-300-1001");
+        assert!(win_ps.contains("Get-CimInstance Win32_Process -ErrorAction Stop"));
+        assert!(win_ps.contains("Stop-Process -Id $targetPid -Force -ErrorAction Stop"));
+        assert!(win_ps.contains("$failed.Add("));
+        assert!(win_ps.contains("exit 1"));
+        assert!(
+            !win_ps.contains("catch { }"),
+            "Windows terminator must NEVER swallow Stop-Process exceptions"
+        );
+
+        #[cfg(unix)]
+        {
+            // Invalid PID 0 must return Err rather than silently succeeding.
+            assert!(terminate_unix_pids_confirmed(&[0]).is_err());
+
+            // Non-existent PID (ESRCH) is already gone -> Ok.
+            // Spawn a short-lived child and reap it first to guarantee a dead PID, or check PID 0 error.
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exit 0")
+                .spawn()
+                .unwrap();
+            let dead_pid = child.id();
+            let _ = child.wait();
+            assert!(terminate_unix_pids_confirmed(&[dead_pid]).is_ok());
+        }
     }
 }
