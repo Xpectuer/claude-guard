@@ -17,18 +17,19 @@ use guard_service::{
     run_service_with_bounded_cleanup, validate_production_asset_pins, FetcherPolicy, GuardService,
     IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig, ServiceError,
     SessionEpochState, SessionRefreshSignal, BUILTIN_ADMIN_VERIFYING_KEY_B64,
-    DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64, DEFAULT_UNIX_SOCKET_PATH,
-    DEFAULT_WINDOWS_PIPE_NAME,
+    DEFAULT_FORCE_STOP_TIMEOUT, DEFAULT_IPC_SHUTDOWN_GRACE, DEFAULT_LEGACY_SINGBOX_PORT,
+    DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64, DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
 };
 
-const DAEMON_SHUTDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+// R2-P1-03 unified post-STOP total budget: 4s IPC grace + 7s force_shutdown_stop + 2s runtime = 13s <= 15s SCM wait hint.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, serde::Serialize)]
 struct BuildInfoReport<'a> {
     version: &'a str,
     target_os: &'a str,
     target_arch: &'a str,
+    trust_root_mode: &'a str,
     release_trust_root: bool,
     builtin_pubkey_b64: &'a str,
     pubkey_sha256: String,
@@ -54,6 +55,11 @@ fn build_build_info_report() -> Result<BuildInfoReport<'static>, String> {
         version: env!("CARGO_PKG_VERSION"),
         target_os: std::env::consts::OS,
         target_arch: std::env::consts::ARCH,
+        trust_root_mode: if cfg!(feature = "release-trust-root") {
+            "release"
+        } else {
+            "dev"
+        },
         release_trust_root: cfg!(feature = "release-trust-root"),
         builtin_pubkey_b64: trimmed,
         pubkey_sha256,
@@ -413,10 +419,11 @@ async fn run_daemon_lifecycle(
         "starting claude-guard-service IPC server"
     );
     let server_svc = Arc::clone(&service);
+    let server_shutdown = shutdown_rx.clone();
     let server_future = async move {
         run_ipc_server_with_options(
             server_svc,
-            shutdown_rx,
+            server_shutdown,
             initial_session,
             session_refresh,
             ready_tx,
@@ -424,11 +431,16 @@ async fn run_daemon_lifecycle(
         .await
     };
 
-    // P1-03: Always run bounded `force_shutdown_stop()` via isolated cleanup wrapper even if
-    // the IPC server task panics or exits unexpectedly.
-    let (server_res, stop_res) =
-        run_service_with_bounded_cleanup(service, server_future, DAEMON_SHUTDOWN_STOP_TIMEOUT)
-            .await;
+    // P1-03 + R2-P1-03: Unified bounded STOP grace + bounded force_shutdown_stop cleanup even
+    // when the IPC server task panics or hangs past STOP grace.
+    let (server_res, stop_res) = run_service_with_bounded_cleanup(
+        service,
+        server_future,
+        shutdown_rx,
+        DEFAULT_IPC_SHUTDOWN_GRACE,
+        DEFAULT_FORCE_STOP_TIMEOUT,
+    )
+    .await;
 
     if let Err(ref e) = stop_res {
         error!("error stopping managed tunnel during shutdown: {e}");
@@ -553,12 +565,14 @@ fn run_windows_scm_mode(cli: Cli) {
             );
             tokio::pin!(lifecycle_fut);
 
+            let mut status_publish_failed = false;
             let (server_res, stop_res) = tokio::select! {
                 ready_res = ready_rx => {
                     if ready_res.is_ok() && !bridge.is_stop_requested() {
                         if let Err(err) = bridge.report_running() {
-                            error!("failed transitioning Windows SCM state to SERVICE_RUNNING: {err}");
-                            service.begin_shutdown();
+                            error!("failed transitioning Windows SCM state to SERVICE_RUNNING (aborting service immediately): {err}");
+                            status_publish_failed = true;
+                            bridge.request_stop_and_signal_shutdown();
                         }
                     }
                     lifecycle_fut.await
@@ -569,6 +583,10 @@ fn run_windows_scm_mode(cli: Cli) {
             };
 
             let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
+            if status_publish_failed {
+                let (_, _ipc_err_unused) = ((), server_res.is_ok());
+                return compute_stopped_exit_codes(false, false, stop_res.is_ok());
+            }
             compute_stopped_exit_codes(true, server_res.is_ok(), stop_res.is_ok())
         });
 
@@ -656,6 +674,14 @@ mod tests {
         assert_eq!(
             report.release_trust_root,
             cfg!(feature = "release-trust-root")
+        );
+        assert_eq!(
+            report.trust_root_mode,
+            if cfg!(feature = "release-trust-root") {
+                "release"
+            } else {
+                "dev"
+            }
         );
         assert_eq!(report.pubkey_sha256.len(), 64);
         assert!(!report.builtin_pubkey_b64.is_empty());

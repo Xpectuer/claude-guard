@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Claude Guard macOS pkg postinstall script (runs as root).
-# Enforces P1-07 (stopped service verification) & P2-02 (component-walk symlink/owner verification).
+# Enforces R2-P0-01 (lsof -a exact PID intersection), P1-07 (stopped service verification),
+# and R2-P2-01 (uid/gid/ACL/symlink verification).
 
 SUPPORT_DIR="/Library/Application Support/ClaudeGuard"
 BIN_DIR="${SUPPORT_DIR}/bin"
@@ -30,9 +31,20 @@ verify_no_symlink() {
     fi
 }
 
+check_no_allow_acl() {
+    local target="$1"
+    local acl_out
+    acl_out="$(/bin/ls -lde "${target}" 2>/dev/null || true)"
+    if printf '%s\n' "${acl_out}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
+        echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
+        exit 1
+    fi
+}
+
 verify_root_dir_component() {
     local dir_path="$1"
-    local allow_admin_group_write="$2"
+    local allowed_gid_regex="$2"
+    local allow_group_write="$3"
     verify_no_symlink "${dir_path}"
     if [ ! -e "${dir_path}" ]; then
         return 0
@@ -41,11 +53,16 @@ verify_root_dir_component() {
         echo "ERROR: expected directory at ${dir_path}" >&2
         exit 1
     fi
-    local uid mode_oct mode_dec
+    local uid gid mode_oct mode_dec
     uid="$(/usr/bin/stat -f '%u' "${dir_path}")"
+    gid="$(/usr/bin/stat -f '%g' "${dir_path}")"
     mode_oct="$(/usr/bin/stat -f '%OLp' "${dir_path}")"
     if [ "${uid}" -ne 0 ]; then
         echo "ERROR: untrusted owner uid=${uid} on ${dir_path} (expected root)" >&2
+        exit 1
+    fi
+    if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        echo "ERROR: untrusted group gid=${gid} on ${dir_path}" >&2
         exit 1
     fi
     mode_dec=$((8#${mode_oct}))
@@ -53,10 +70,11 @@ verify_root_dir_component() {
         echo "ERROR: world-writable directory ${dir_path} (mode=${mode_oct})" >&2
         exit 1
     fi
-    if [ "${allow_admin_group_write}" -eq 0 ] && [ $((mode_dec & 0020)) -ne 0 ]; then
+    if [ "${allow_group_write}" -eq 0 ] && [ $((mode_dec & 0020)) -ne 0 ]; then
         echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
         exit 1
     fi
+    check_no_allow_acl "${dir_path}"
 }
 
 ensure_trusted_dir() {
@@ -72,7 +90,7 @@ ensure_trusted_dir() {
     chown -h root:wheel "${dir_path}"
     chmod -h "${mode}" "${dir_path}"
     chmod -N "${dir_path}" >/dev/null 2>&1 || true
-    verify_root_dir_component "${dir_path}" 0
+    verify_root_dir_component "${dir_path}" '^0$' 0
 }
 
 harden_regular_file() {
@@ -87,27 +105,83 @@ harden_regular_file() {
     chmod -h "${mode}" "${file_path}"
     chmod -N "${file_path}" >/dev/null 2>&1 || true
     xattr -d com.apple.quarantine "${file_path}" >/dev/null 2>&1 || true
+    local uid gid mode_oct mode_dec
+    uid="$(/usr/bin/stat -f '%u' "${file_path}")"
+    gid="$(/usr/bin/stat -f '%g' "${file_path}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${file_path}")"
+    mode_dec=$((8#${mode_oct}))
+    if [ "${uid}" -ne 0 ] || [ "${gid}" -ne 0 ] || [ $((mode_dec & 0022)) -ne 0 ]; then
+        echo "ERROR: failed locking permissions on ${file_path}" >&2
+        exit 1
+    fi
+    check_no_allow_acl "${file_path}"
+}
+
+resolve_real_path() {
+    local p="$1"
+    local d base
+    d="$(dirname "${p}")"
+    base="$(basename "${p}")"
+    if [ -d "${d}" ]; then
+        printf '%s/%s\n' "$(cd "${d}" && pwd -P)" "${base}"
+    else
+        printf '%s\n' "${p}"
+    fi
 }
 
 pids_for_exact_binary() {
     local target_path="$1"
-    if [ ! -e "${target_path}" ] || [ ! -x /usr/sbin/lsof ]; then
+    if [ ! -e "${target_path}" ]; then
         return 0
     fi
-    /usr/sbin/lsof -nP -d txt -F p -- "${target_path}" 2>/dev/null \
-        | sed -n 's/^p//p' \
-        | sort -u || true
+    if [ ! -x /usr/sbin/lsof ]; then
+        echo "ERROR: /usr/sbin/lsof unavailable to enumerate exact binary processes" >&2
+        exit 1
+    fi
+    local target_real err_file out_text rc
+    target_real="$(resolve_real_path "${target_path}")"
+    err_file="$(mktemp /tmp/cg-lsof-post-err.XXXXXX)"
+    set +e
+    out_text="$(/usr/sbin/lsof -a -nP -d txt -F pn -- "${target_path}" 2>"${err_file}")"
+    rc=$?
+    set -e
+    local err_text
+    err_text="$(cat "${err_file}")"
+    rm -f "${err_file}"
+
+    if [ "${rc}" -eq 1 ] && [ -z "${out_text}" ] && [ -z "${err_text}" ]; then
+        return 0
+    fi
+    if [ "${rc}" -ne 0 ]; then
+        echo "ERROR: lsof enumeration failed for ${target_path} (rc=${rc}): ${err_text}" >&2
+        exit 1
+    fi
+
+    local cur_pid=""
+    while IFS= read -r line; do
+        case "${line}" in
+            p*)
+                cur_pid="${line#p}"
+                ;;
+            n*)
+                local mapped="${line#n}"
+                if [ -n "${cur_pid}" ] && { [ "${mapped}" = "${target_path}" ] || [ "${mapped}" = "${target_real}" ]; }; then
+                    printf '%s\n' "${cur_pid}"
+                fi
+                ;;
+        esac
+    done <<< "${out_text}" | sort -u
 }
 
 # Verify ancestor chain before touching target paths.
-verify_root_dir_component "/Library" 0
-verify_root_dir_component "/Library/Application Support" 1
-verify_root_dir_component "/Library/Logs" 1
-verify_root_dir_component "/Library/LaunchDaemons" 0
-verify_root_dir_component "/Applications" 1
-verify_root_dir_component "/private" 0
-verify_root_dir_component "/private/var" 0
-verify_root_dir_component "${RUN_DIR}" 1
+verify_root_dir_component "/Library" '^0$' 0
+verify_root_dir_component "/Library/Application Support" '^(0|80)$' 0
+verify_root_dir_component "/Library/Logs" '^(0|80)$' 0
+verify_root_dir_component "/Library/LaunchDaemons" '^0$' 0
+verify_root_dir_component "/Applications" '^(0|80)$' 1
+verify_root_dir_component "/private" '^0$' 0
+verify_root_dir_component "/private/var" '^0$' 0
+verify_root_dir_component "${RUN_DIR}" '^(0|1|80)$' 1
 
 # Defensive stop confirmation (in case postinstall runs directly without preinstall).
 if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then

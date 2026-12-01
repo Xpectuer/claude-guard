@@ -198,66 +198,6 @@ GEOIP_SHA256="$(read_pin "geoip_sha256")"
 GEOSITE_SRC="$(read_pin "geosite_path")"
 GEOSITE_SHA256="$(read_pin "geosite_sha256")"
 
-if [ -n "${SERVICE_BIN}" ]; then
-    echo "==> Verifying claude-guard-service architecture and release-trust-root metadata..."
-    if command -v lipo >/dev/null 2>&1; then
-        BIN_ARCHS="$(lipo -archs "${SERVICE_BIN}")"
-        case " ${BIN_ARCHS} " in
-            *" ${ARCH} "*) ;;
-            *)
-                echo "ERROR: ${SERVICE_BIN} architectures (${BIN_ARCHS}) do not include ${ARCH}" >&2
-                exit 1
-                ;;
-        esac
-    fi
-
-    if ! BUILD_INFO_JSON="$("${SERVICE_BIN}" --print-build-info)"; then
-        echo "ERROR: failed executing '${SERVICE_BIN} --print-build-info' to verify release trust-root provenance" >&2
-        exit 1
-    fi
-
-    python3 - "${BUILD_INFO_JSON}" "${EXPECTED_RUST_ARCH}" "${ALLOW_DEV_SERVICE}" "${EXPECTED_PUBKEY_SHA256}" <<'PY'
-import json
-import sys
-
-info = json.loads(sys.argv[1])
-expected_arch = sys.argv[2]
-allow_dev = sys.argv[3] == "1"
-expected_sha = sys.argv[4].lower()
-
-if info.get("target_os") != "macos":
-    raise SystemExit(f"ERROR: service target_os mismatch: {info.get('target_os')!r} (expected 'macos')")
-if info.get("target_arch") != expected_arch:
-    raise SystemExit(f"ERROR: service target_arch mismatch: {info.get('target_arch')!r} (expected {expected_arch!r})")
-
-is_release = bool(info.get("release_trust_root"))
-is_placeholder = bool(info.get("is_placeholder_pubkey"))
-actual_sha = str(info.get("pubkey_sha256", "")).lower()
-actual_b64 = str(info.get("builtin_pubkey_b64", "")).strip()
-placeholder_b64 = "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
-placeholder_sha = "532ee095a3dde52f3f0844fa061f8d717986e141cd6e2ebaaaebc49c86867927"
-
-if not allow_dev:
-    if not is_release:
-        raise SystemExit(
-            "ERROR: service binary was NOT built with `--features release-trust-root`; "
-            "pass --allow-dev-service only for internal dev packages"
-        )
-    if is_placeholder or actual_b64 == placeholder_b64 or actual_sha == placeholder_sha:
-        raise SystemExit("ERROR: service binary still embeds placeholder admin Ed25519 key")
-
-if expected_sha and actual_sha != expected_sha:
-    raise SystemExit(
-        f"ERROR: service pubkey_sha256 mismatch: got {actual_sha}, expected {expected_sha}"
-    )
-
-print(
-    f"  OK  service build-info: os={info['target_os']} arch={info['target_arch']} "
-    f"release_trust_root={is_release} pubkey_sha256={actual_sha[:16]}..."
-)
-PY
-fi
-
 WORK_DIR="$(mktemp -d)"
 cleanup() {
     rm -rf "${WORK_DIR}"
@@ -286,11 +226,71 @@ cp "${GEOIP_SRC}" "${PAYLOAD_GEOIP}"
 cp "${GEOSITE_SRC}" "${PAYLOAD_GEOSITE}"
 chmod 0644 "${PAYLOAD_GEOIP}" "${PAYLOAD_GEOSITE}"
 
+# R2-P1-06: Copy claude-guard-service ONCE into the isolated build directory BEFORE running all
+# architecture, `--print-build-info`, placeholder, and SHA-256 checks exclusively on `${PAYLOAD_SERVICE}`.
 EXPECTED_SERVICE_SHA256=""
 if [ -n "${SERVICE_BIN}" ]; then
-    EXPECTED_SERVICE_SHA256="$(shasum -a 256 "${SERVICE_BIN}" | awk '{print $1}')"
     cp "${SERVICE_BIN}" "${PAYLOAD_SERVICE}"
     chmod 0755 "${PAYLOAD_SERVICE}"
+    EXPECTED_SERVICE_SHA256="$(shasum -a 256 "${PAYLOAD_SERVICE}" | awk '{print $1}')"
+
+    echo "==> Verifying copied payload claude-guard-service architecture and release-trust-root metadata..."
+    if command -v lipo >/dev/null 2>&1; then
+        BIN_ARCHS="$(lipo -archs "${PAYLOAD_SERVICE}")"
+        case " ${BIN_ARCHS} " in
+            *" ${ARCH} "*) ;;
+            *)
+                echo "ERROR: copied ${PAYLOAD_SERVICE} architectures (${BIN_ARCHS}) do not include ${ARCH}" >&2
+                exit 1
+                ;;
+        esac
+    fi
+
+    if ! BUILD_INFO_JSON="$("${PAYLOAD_SERVICE}" --print-build-info)"; then
+        echo "ERROR: failed executing '${PAYLOAD_SERVICE} --print-build-info' to verify release trust-root provenance" >&2
+        exit 1
+    fi
+
+    python3 - "${BUILD_INFO_JSON}" "${EXPECTED_RUST_ARCH}" "${ALLOW_DEV_SERVICE}" "${EXPECTED_PUBKEY_SHA256}" <<'PY'
+import json
+import sys
+
+info = json.loads(sys.argv[1])
+expected_arch = sys.argv[2]
+allow_dev = sys.argv[3] == "1"
+expected_sha = sys.argv[4].lower()
+
+if info.get("target_os") != "macos":
+    raise SystemExit(f"ERROR: service target_os mismatch: {info.get('target_os')!r} (expected 'macos')")
+if info.get("target_arch") != expected_arch:
+    raise SystemExit(f"ERROR: service target_arch mismatch: {info.get('target_arch')!r} (expected {expected_arch!r})")
+
+is_release = bool(info.get("release_trust_root")) and info.get("trust_root_mode") == "release"
+is_placeholder = bool(info.get("is_placeholder_pubkey"))
+actual_sha = str(info.get("pubkey_sha256", "")).lower()
+actual_b64 = str(info.get("builtin_pubkey_b64", "")).strip()
+placeholder_b64 = "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
+placeholder_sha = "532ee095a3dde52f3f0844fa061f8d717986e141cd6e2ebaaaebc49c86867927"
+
+if not allow_dev:
+    if not is_release:
+        raise SystemExit(
+            "ERROR: service binary was NOT built with `--features release-trust-root`; "
+            "pass --allow-dev-service only for internal dev packages"
+        )
+    if is_placeholder or actual_b64 == placeholder_b64 or actual_sha == placeholder_sha:
+        raise SystemExit("ERROR: service binary still embeds placeholder admin Ed25519 key")
+
+if expected_sha and actual_sha != expected_sha:
+    raise SystemExit(
+        f"ERROR: service pubkey_sha256 mismatch: got {actual_sha}, expected {expected_sha}"
+    )
+
+print(
+    f"  OK  service build-info: os={info['target_os']} arch={info['target_arch']} "
+    f"mode={info.get('trust_root_mode')} release_trust_root={info.get('release_trust_root')} pubkey_sha256={actual_sha[:16]}..."
+)
+PY
 fi
 
 if [ -n "${APP_BUNDLE}" ]; then

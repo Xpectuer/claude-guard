@@ -1,9 +1,11 @@
 ; Claude Guard Windows x64 NSIS Installer Script
-; Aligns with SPEC.md Section 8.2, Item #7 Decisions #3/#4, and Review R1 Hardening (P0-01, P1-05, P1-07):
-; - Creates a fresh cryptographic-GUID admin-exclusive staging dir (D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA))
-;   and verifies owner/DACL/no-reparse-point BEFORE unpacking or running any payload/script.
-; - Never unpacks or executes directly in unverified %ProgramData%\ClaudeGuard.
-; - Enforces release-trust-root verification of claude-guard-service.exe unless ALLOW_DEV_SERVICE=1.
+; Aligns with SPEC.md Section 8.2, Item #7 Decisions #3/#4, and Review R1/R2 Hardening:
+; - Compile-time release gate requires -DEXPECTED_SERVICE_SHA256=<64-hex> (from build-installer.ps1)
+;   unless explicitly compiled with -DALLOW_DEV_SERVICE=1 (naming output *-dev-setup.exe).
+; - Atomically creates a cryptographic-GUID admin-only staging directory via Win32 CreateDirectoryW
+;   + SDDL D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (failing on ERROR_ALREADY_EXISTS) and verifies
+;   exact owner/protected/whitelist ACEs BEFORE unpacking any files.
+; - Keeps all script command strings comfortably under NSIS's 1024-char string limit.
 
 Unicode True
 !include "MUI2.nsh"
@@ -21,11 +23,37 @@ Unicode True
 !ifndef UI_BIN
   !define UI_BIN "..\..\apps\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\claude-guard-ui.exe"
 !endif
+!ifndef MIHOMO_BIN
+  !define MIHOMO_BIN "${STAGE_DIR}\mihomo-windows-amd64.exe"
+!endif
 !ifndef ALLOW_DEV_SERVICE
   !define ALLOW_DEV_SERVICE "0"
 !endif
 !ifndef EXPECTED_PUBKEY_SHA256
   !define EXPECTED_PUBKEY_SHA256 ""
+!endif
+
+!if "${ALLOW_DEV_SERVICE}" != "1"
+  !ifndef EXPECTED_SERVICE_SHA256
+    !error "Release NSIS build requires -DEXPECTED_SERVICE_SHA256=<64-hex> (build via packaging/windows/build-installer.ps1 or pass -DALLOW_DEV_SERVICE=1)"
+  !endif
+  !if "${EXPECTED_SERVICE_SHA256}" == ""
+    !error "EXPECTED_SERVICE_SHA256 must be non-empty for release NSIS builds"
+  !endif
+!else
+  !ifndef EXPECTED_SERVICE_SHA256
+    !define EXPECTED_SERVICE_SHA256 ""
+  !endif
+!endif
+
+!ifdef NSIS_PTR_SIZE
+  !if ${NSIS_PTR_SIZE} == 8
+    !define SA_STRUCT_SIZE 24
+  !else
+    !define SA_STRUCT_SIZE 12
+  !endif
+!else
+  !define SA_STRUCT_SIZE 12
 !endif
 
 Name "Claude Guard"
@@ -54,23 +82,55 @@ Var AdminStageRoot
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; R2-P1-01: Create exclusive admin-only staging directory atomically using CreateDirectoryW (fails
+; if entry pre-exists!) after verifying ancestors, and verify exact whitelist DACL (SY+BA only).
 !macro CreateAdminExclusiveStageDir OutVar Prefix
   System::Call 'ole32::CoCreateGuid(g .r1) i .r2'
   ${If} $2 != 0
-    MessageBox MB_OK|MB_ICONSTOP "Failed generating cryptographic staging identifier."
+    MessageBox MB_OK|MB_ICONSTOP "Failed generating staging identifier."
     Abort
   ${EndIf}
   StrCpy ${OutVar} "$WINDIR\Temp\${Prefix}-$1"
   System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", w "${OutVar}") i .r3'
   ${If} $3 == 0
-    MessageBox MB_OK|MB_ICONSTOP "Failed binding staging path environment variable."
+    MessageBox MB_OK|MB_ICONSTOP "Failed binding staging path variable."
     Abort
   ${EndIf}
-  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$p=$$env:CG_STAGE_PATH; $$parent=Split-Path -Parent $$p; $$root=[System.IO.Path]::GetPathRoot($$p).TrimEnd('\'); $$cur=$$root; foreach($$seg in ($$parent.Substring($$root.Length)).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$seg); if((Get-Item -LiteralPath $$cur -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw ('Unsafe reparse point at '+$$cur) } }; if(Test-Path -LiteralPath $$p){ throw ('Staging path already exists: '+$$p) }; $$sec=New-Object System.Security.AccessControl.DirectorySecurity; $$sy=New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18'); $$ba=New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'); $$sec.SetOwner($$ba); $$sec.SetAccessRuleProtection($$true,$$false); $$inh=[System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit; $$prop=[System.Security.AccessControl.PropagationFlags]::None; $$full=[System.Security.AccessControl.FileSystemRights]::FullControl; $$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($$sy,$$full,$$inh,$$prop,[System.Security.AccessControl.AccessControlType]::Allow))); $$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($$ba,$$full,$$inh,$$prop,[System.Security.AccessControl.AccessControlType]::Allow))); [void][System.IO.Directory]::CreateDirectory($$p,$$sec); if((Get-Item -LiteralPath $$p -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw ('Staging dir is reparse point: '+$$p) }; $$acl=Get-Acl -LiteralPath $$p; if(-not $$acl.AreAccessRulesProtected){ throw 'Staging DACL protection not active' }; $$own=$$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; if($$own -notin @($$sy.Value,$$ba.Value)){ throw ('Unexpected staging owner: '+$$own) }$\""
+
+  ; Step A: Validate ancestor chain ($WINDIR, $WINDIR\Temp) has no reparse points & safe ownership.
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$par=Split-Path -Parent $$env:CG_STAGE_PATH; $$rt=[System.IO.Path]::GetPathRoot($$par).TrimEnd('\'); $$cur=$$rt; foreach($$s in $$par.Substring($$rt.Length).Split('\',[System.StringSplitOptions]::RemoveEmptyEntries)){ $$cur=($$cur+'\'+$$s); if((Get-Item -LiteralPath $$cur -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw ('Reparse at '+$$cur) } }$\""
+  Pop $0
+  ${If} $0 != 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
+    MessageBox MB_OK|MB_ICONSTOP "Staging ancestor validation failed (exit $0)."
+    Abort
+  ${EndIf}
+
+  ; Step B: Atomically CreateDirectoryW ONLY IF NEW with D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA).
+  System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", i 1, *p 0 .r3, p 0) i .r4'
+  ${If} $4 == 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
+    MessageBox MB_OK|MB_ICONSTOP "Failed constructing admin-only security descriptor."
+    Abort
+  ${EndIf}
+  System::Call '*(i ${SA_STRUCT_SIZE}, p r3, i 0) p .r5'
+  System::Call 'kernel32::CreateDirectoryW(w "${OutVar}", p r5) i .r6 ? e'
+  Pop $7
+  System::Free $5
+  System::Call 'kernel32::LocalFree(p r3)'
+  ${If} $6 == 0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
+    MessageBox MB_OK|MB_ICONSTOP "Atomic staging directory creation failed (win32 error $7)."
+    Abort
+  ${EndIf}
+
+  ; Step C: Immediately verify exact owner, protected DACL, whitelist-only ACEs (SY+BA), and non-reparse.
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$p=$$env:CG_STAGE_PATH; if((Get-Item -LiteralPath $$p -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw 'Reparse' }; $$a=Get-Acl -LiteralPath $$p; if(-not $$a.AreAccessRulesProtected){ throw 'Unprotected' }; $$w=@('S-1-5-18','S-1-5-32-544'); if($$w -notcontains $$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value){ throw 'BadOwner' }; foreach($$r in @($$a.GetAccessRules($$true,$$true,[System.Security.Principal.SecurityIdentifier]))){ if($$w -notcontains $$r.IdentityReference.Value -or $$r.AccessControlType -ne 'Allow'){ throw 'BadAce' } }$\""
   Pop $0
   System::Call 'kernel32::SetEnvironmentVariableW(w "CG_STAGE_PATH", n)'
   ${If} $0 != 0
-    MessageBox MB_OK|MB_ICONSTOP "Failed creating hardened admin-only staging directory (exit $0). Installation aborted."
+    RMDir "${OutVar}"
+    MessageBox MB_OK|MB_ICONSTOP "Staging directory security verification failed (exit $0)."
     Abort
   ${EndIf}
 !macroend
@@ -84,8 +144,9 @@ FunctionEnd
 
 Section "Install" SecMain
   SetShellVarContext all
+  ClearErrors
 
-  ; 1. P0-01: Allocate & lock admin-only staging dir D:P(SY,BA) BEFORE unpacking ANY payload!
+  ; 1. Allocate & verify exclusive admin-only staging dir BEFORE unpacking ANY payload.
   !insertmacro CreateAdminExclusiveStageDir $AdminStageRoot "ClaudeGuard-Install"
 
   CreateDirectory "$AdminStageRoot\ui"
@@ -101,7 +162,7 @@ Section "Install" SecMain
 
   SetOutPath "$AdminStageRoot\bin"
   File "/oname=claude-guard-service.exe" "${SERVICE_BIN}"
-  File "/oname=mihomo.exe" "${STAGE_DIR}\mihomo-windows-amd64.exe"
+  File "/oname=mihomo.exe" "${MIHOMO_BIN}"
 
   SetOutPath "$AdminStageRoot\data"
   File "/oname=geoip.metadb" "${STAGE_DIR}\geoip.metadb"
@@ -111,24 +172,12 @@ Section "Install" SecMain
   File "install-service.ps1"
   File "uninstall-cleanup.ps1"
 
-  ; 2. Run PowerShell installer strictly from locked $AdminStageRoot:
-  ;    - verifies manifest + release-trust-root --print-build-info
-  ;    - validates ancestors/targets (no reparse points, trusted owners, no non-admin write ACEs)
-  ;    - stops prior service & confirms process exit (MARKED_FOR_DELETE check)
-  ;    - hardens target directories with SetAccessRuleProtection($true,$false) BEFORE publishing files
-  ;    - publishes files atomically, verifies destination hashes, and registers/starts service
+  ; 2. Run PowerShell installer strictly from locked $AdminStageRoot passing compile-time hashes.
+  ; Note: With `SetShellVarContext all`, NSIS `$APPDATA` resolves to `%ProgramData%` (Common AppData).
   !if "${ALLOW_DEV_SERVICE}" == "1"
-    !if "${EXPECTED_PUBKEY_SHA256}" != ""
-      nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$COMMONPROGRAMDATA\ClaudeGuard" -AllowDevService -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"'
-    !else
-      nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$COMMONPROGRAMDATA\ClaudeGuard" -AllowDevService'
-    !endif
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$APPDATA\ClaudeGuard" -AllowDevService -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"'
   !else
-    !if "${EXPECTED_PUBKEY_SHA256}" != ""
-      nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$COMMONPROGRAMDATA\ClaudeGuard" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"'
-    !else
-      nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$COMMONPROGRAMDATA\ClaudeGuard"'
-    !endif
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$APPDATA\ClaudeGuard" -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"'
   !endif
   Pop $0
 
@@ -140,8 +189,12 @@ Section "Install" SecMain
     Abort
   ${EndIf}
 
-  ; 3. Write hardened Uninstaller inside already-hardened $INSTDIR and register shortcuts/ARP.
+  ; 3. Write hardened Uninstaller inside already-hardened $INSTDIR and verify registration.
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONSTOP "Failed writing Uninstall.exe."
+    Abort
+  ${EndIf}
   nsExec::ExecToLog 'icacls.exe "$INSTDIR\Uninstall.exe" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /setowner "*S-1-5-32-544"'
   Pop $0
   ${If} $0 != 0
@@ -166,33 +219,47 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext all
+  ClearErrors
 
-  ; 1. P0-01: Run uninstall script strictly from a fresh admin-only staging directory rather than
-  ;    executing unverified scripts from %ProgramData%\ClaudeGuard.
+  ; 1. Run uninstall cleanup strictly from fresh exclusive admin staging dir.
   !insertmacro CreateAdminExclusiveStageDir $AdminStageRoot "ClaudeGuard-Uninstall"
 
   SetOutPath "$AdminStageRoot"
   File "uninstall-cleanup.ps1"
 
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\uninstall-cleanup.ps1" -StateDir "$COMMONPROGRAMDATA\ClaudeGuard" -InstallDir "$INSTDIR"'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\uninstall-cleanup.ps1" -StateDir "$APPDATA\ClaudeGuard" -InstallDir "$INSTDIR"'
   Pop $0
 
   SetOutPath "$WINDIR\Temp"
   RMDir /r "$AdminStageRoot"
 
   ${If} $0 != 0
-    MessageBox MB_OK|MB_ICONSTOP "Claude Guard service cleanup did not complete safely (exit code $0). Uninstall stopped so you can retry or reboot first."
+    MessageBox MB_OK|MB_ICONSTOP "Claude Guard cleanup did not finish cleanly (exit code $0). Uninstall stopped preserving ARP registration for retry."
     Abort
   ${EndIf}
+
+  ; 2. Validate & remove UI executables and verify removal before removing ARP registry keys (R2-P1-05).
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CG_INST_DIR", w "$INSTDIR")'
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$ErrorActionPreference='Stop'; $$d=$$env:CG_INST_DIR; if($$d -and (Test-Path -LiteralPath $$d)){ if((Get-Item -LiteralPath $$d -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint){ throw 'InstallDir is reparse point' } }$\""
+  Pop $0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "CG_INST_DIR", n)'
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "InstallDir safety check failed before removing UI files (exit $0)."
+    Abort
+  ${EndIf}
+
+  Delete "$INSTDIR\claude-guard-ui.exe"
+  ${If} ${FileExists} "$INSTDIR\claude-guard-ui.exe"
+    MessageBox MB_OK|MB_ICONSTOP "Failed removing claude-guard-ui.exe; keeping Uninstall entry for retry."
+    Abort
+  ${EndIf}
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
 
   Delete "$DESKTOP\Claude Guard.lnk"
   Delete "$SMPROGRAMS\Claude Guard\Claude Guard.lnk"
   Delete "$SMPROGRAMS\Claude Guard\Uninstall Claude Guard.lnk"
   RMDir "$SMPROGRAMS\Claude Guard"
-
-  Delete "$INSTDIR\claude-guard-ui.exe"
-  Delete "$INSTDIR\Uninstall.exe"
-  RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "Software\ClaudeGuard"
   DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"

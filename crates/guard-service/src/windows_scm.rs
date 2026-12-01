@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use tokio::sync::watch;
 
@@ -368,6 +369,66 @@ pub fn compute_stopped_exit_codes(init_ok: bool, ipc_ok: bool, stop_ok: bool) ->
 pub type StatusSink = Box<dyn Fn(ScmStatusReport) + Send + Sync>;
 pub type FallibleStatusSink = Box<dyn Fn(ScmStatusReport) -> Result<(), u32> + Send + Sync>;
 
+/// Unified Windows SCM bridge error distinguishing state-machine transition errors from
+/// Win32 `SetServiceStatus` publish failures so callers abort immediately rather than serving
+/// unnoticed after a failed `SERVICE_RUNNING` publish (R2-P1-03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScmError {
+    InvalidTransition(ScmTransitionError),
+    StatusPublishFailed {
+        state: ScmLifecycleState,
+        win32_error: u32,
+    },
+    PublisherUnavailable,
+}
+
+impl From<ScmTransitionError> for ScmError {
+    fn from(err: ScmTransitionError) -> Self {
+        Self::InvalidTransition(err)
+    }
+}
+
+impl fmt::Display for ScmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTransition(e) => write!(f, "{e}"),
+            Self::StatusPublishFailed { state, win32_error } => write!(
+                f,
+                "SetServiceStatus failed while publishing {:?} (win32 error {win32_error})",
+                state
+            ),
+            Self::PublisherUnavailable => write!(f, "Windows SCM status publisher actor exited"),
+        }
+    }
+}
+
+impl std::error::Error for ScmError {}
+
+enum PublisherCmd {
+    StartPending {
+        wait_hint_ms: u32,
+        reply: mpsc::SyncSender<Result<(), ScmError>>,
+    },
+    Running {
+        reply: mpsc::SyncSender<Result<(), ScmError>>,
+    },
+    StopPendingSync {
+        wait_hint_ms: u32,
+        reply: mpsc::SyncSender<Result<(), ScmError>>,
+    },
+    StopPendingAsync {
+        wait_hint_ms: u32,
+    },
+    Stopped {
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        reply: mpsc::SyncSender<Result<(), ScmError>>,
+    },
+    Query {
+        reply: mpsc::SyncSender<(ScmLifecycleState, ScmStatusReport, Option<u32>)>,
+    },
+}
+
 struct ScmStatusPublisher {
     machine: ScmStateMachine,
     stopped_published: bool,
@@ -376,29 +437,148 @@ struct ScmStatusPublisher {
 }
 
 impl ScmStatusPublisher {
-    fn emit_locked(&mut self, status: ScmStatusReport) -> Result<(), u32> {
-        if let Err(err_code) = (self.sink)(status) {
+    fn emit_locked(
+        &mut self,
+        state: ScmLifecycleState,
+        status: ScmStatusReport,
+    ) -> Result<(), ScmError> {
+        if let Err(win32_error) = (self.sink)(status) {
             if self.first_publish_error.is_none() {
-                self.first_publish_error = Some(err_code);
+                self.first_publish_error = Some(win32_error);
             }
-            return Err(err_code);
+            return Err(ScmError::StatusPublishFailed { state, win32_error });
         }
         Ok(())
+    }
+
+    fn run_actor(
+        mut self,
+        rx: mpsc::Receiver<PublisherCmd>,
+        stop_requested: Arc<AtomicBool>,
+    ) {
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                PublisherCmd::StartPending {
+                    wait_hint_ms,
+                    reply,
+                } => {
+                    let res = if self.stopped_published {
+                        Err(ScmError::InvalidTransition(ScmTransitionError {
+                            from: self.machine.state(),
+                            attempted: ScmLifecycleState::StartPending,
+                        }))
+                    } else {
+                        match self.machine.enter_start_pending(wait_hint_ms) {
+                            Ok(status) => self.emit_locked(ScmLifecycleState::StartPending, status),
+                            Err(e) => Err(ScmError::InvalidTransition(e)),
+                        }
+                    };
+                    let _ = reply.send(res);
+                }
+                PublisherCmd::Running { reply } => {
+                    let res = if self.stopped_published
+                        || stop_requested.load(Ordering::SeqCst)
+                        || self.machine.state() == ScmLifecycleState::StopPending
+                        || self.machine.state() == ScmLifecycleState::Stopped
+                    {
+                        Err(ScmError::InvalidTransition(ScmTransitionError {
+                            from: self.machine.state(),
+                            attempted: ScmLifecycleState::Running,
+                        }))
+                    } else {
+                        match self.machine.enter_running() {
+                            Ok(status) => self.emit_locked(ScmLifecycleState::Running, status),
+                            Err(e) => Err(ScmError::InvalidTransition(e)),
+                        }
+                    };
+                    let _ = reply.send(res);
+                }
+                PublisherCmd::StopPendingSync {
+                    wait_hint_ms,
+                    reply,
+                } => {
+                    let res = if self.stopped_published
+                        || self.machine.state() == ScmLifecycleState::Stopped
+                    {
+                        Err(ScmError::InvalidTransition(ScmTransitionError {
+                            from: self.machine.state(),
+                            attempted: ScmLifecycleState::StopPending,
+                        }))
+                    } else {
+                        match self.machine.enter_stop_pending(wait_hint_ms) {
+                            Ok(status) => self.emit_locked(ScmLifecycleState::StopPending, status),
+                            Err(e) => Err(ScmError::InvalidTransition(e)),
+                        }
+                    };
+                    let _ = reply.send(res);
+                }
+                PublisherCmd::StopPendingAsync { wait_hint_ms } => {
+                    if !self.stopped_published && self.machine.state() != ScmLifecycleState::Stopped
+                    {
+                        if let Ok(status) = self.machine.enter_stop_pending(wait_hint_ms) {
+                            let _ = self.emit_locked(ScmLifecycleState::StopPending, status);
+                        }
+                    }
+                }
+                PublisherCmd::Stopped {
+                    win32_exit_code,
+                    service_specific_exit_code,
+                    reply,
+                } => {
+                    let res = if self.stopped_published
+                        || self.machine.state() == ScmLifecycleState::Stopped
+                    {
+                        Ok(())
+                    } else {
+                        let status = self
+                            .machine
+                            .enter_stopped(win32_exit_code, service_specific_exit_code);
+                        self.stopped_published = true;
+                        self.emit_locked(ScmLifecycleState::Stopped, status)
+                    };
+                    let _ = reply.send(res);
+                }
+                PublisherCmd::Query { reply } => {
+                    let _ = reply.send((
+                        self.machine.state(),
+                        self.machine.current_status(),
+                        self.first_publish_error,
+                    ));
+                }
+            }
+        }
     }
 }
 
 /// Cross-platform coordination bridge shared between Windows SCM callbacks (`ServiceMain` /
 /// `HandlerEx`), the Tokio IPC server (`SessionRefreshSignal` + `shutdown_tx`), and `GuardService`.
 ///
-/// All state transitions and `SetServiceStatus` emissions happen under a single serialized
-/// `Mutex<ScmStatusPublisher>` so out-of-order states (e.g. `RUNNING` after `STOP_PENDING` or
-/// any status after `STOPPED`) are structurally impossible (P1-02).
+/// All `ScmStateMachine` transitions and `SetServiceStatus` emissions are executed exclusively by a
+/// single dedicated publisher actor thread so:
+/// 1) `HandlerEx` NEVER holds a publisher lock or synchronously invokes Win32 `SetServiceStatus` (R2-P1-03);
+/// 2) Out-of-order states (e.g. `RUNNING` after `STOP_PENDING` or anything after `STOPPED`) are
+///    structurally impossible (P1-02);
+/// 3) `SetServiceStatus` publish errors propagate synchronously to callers like `report_running()`.
 pub struct ScmRuntimeBridge {
-    publisher: Mutex<ScmStatusPublisher>,
+    cmd_tx: Mutex<Option<mpsc::Sender<PublisherCmd>>>,
+    actor_handle: Mutex<Option<JoinHandle<()>>>,
     service: OnceLock<Arc<GuardService>>,
     shutdown_tx: watch::Sender<bool>,
-    stop_requested: AtomicBool,
+    stop_requested: Arc<AtomicBool>,
     session_refresh: SessionRefreshSignal,
+}
+
+impl Drop for ScmRuntimeBridge {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.cmd_tx.lock() {
+            *tx = None;
+        }
+        if let Ok(mut h) = self.actor_handle.lock() {
+            if let Some(handle) = h.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl ScmRuntimeBridge {
@@ -422,18 +602,40 @@ impl ScmRuntimeBridge {
         session_refresh: SessionRefreshSignal,
         status_sink: FallibleStatusSink,
     ) -> Self {
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let publisher = ScmStatusPublisher {
+            machine: ScmStateMachine::new(),
+            stopped_published: false,
+            first_publish_error: None,
+            sink: status_sink,
+        };
+        let actor_stop = Arc::clone(&stop_requested);
+        let handle = std::thread::Builder::new()
+            .name("scm-status-publisher".into())
+            .spawn(move || publisher.run_actor(cmd_rx, actor_stop))
+            .expect("failed spawning scm-status-publisher thread");
+
         Self {
-            publisher: Mutex::new(ScmStatusPublisher {
-                machine: ScmStateMachine::new(),
-                stopped_published: false,
-                first_publish_error: None,
-                sink: status_sink,
-            }),
+            cmd_tx: Mutex::new(Some(cmd_tx)),
+            actor_handle: Mutex::new(Some(handle)),
             service: OnceLock::new(),
             shutdown_tx,
-            stop_requested: AtomicBool::new(false),
+            stop_requested,
             session_refresh,
         }
+    }
+
+    fn send_cmd(&self, cmd: PublisherCmd) -> Result<(), ScmError> {
+        let tx_opt = self
+            .cmd_tx
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        let Some(tx) = tx_opt else {
+            return Err(ScmError::PublisherUnavailable);
+        };
+        tx.send(cmd).map_err(|_| ScmError::PublisherUnavailable)
     }
 
     pub fn session_refresh_signal(&self) -> SessionRefreshSignal {
@@ -444,27 +646,30 @@ impl ScmRuntimeBridge {
         self.stop_requested.load(Ordering::SeqCst)
     }
 
+    fn query_snapshot(&self) -> (ScmLifecycleState, ScmStatusReport, Option<u32>) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self.send_cmd(PublisherCmd::Query { reply }).is_ok() {
+            if let Ok(snap) = rx.recv() {
+                return snap;
+            }
+        }
+        (
+            ScmLifecycleState::Stopped,
+            ScmStatusReport::default(),
+            None,
+        )
+    }
+
     pub fn current_state(&self) -> ScmLifecycleState {
-        self.publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned")
-            .machine
-            .state()
+        self.query_snapshot().0
     }
 
     pub fn current_status(&self) -> ScmStatusReport {
-        self.publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned")
-            .machine
-            .current_status()
+        self.query_snapshot().1
     }
 
     pub fn first_publish_error(&self) -> Option<u32> {
-        self.publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned")
-            .first_publish_error
+        self.query_snapshot().2
     }
 
     /// Attach the initialized `GuardService`; if SCM already delivered STOP/SHUTDOWN during
@@ -478,75 +683,55 @@ impl ScmRuntimeBridge {
         }
     }
 
-    pub fn report_start_pending(&self, wait_hint_ms: u32) -> Result<(), ScmTransitionError> {
-        let mut pub_guard = self
-            .publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned");
-        if pub_guard.stopped_published {
-            return Err(ScmTransitionError {
-                from: pub_guard.machine.state(),
-                attempted: ScmLifecycleState::StartPending,
-            });
+    /// Non-blocking shutdown trigger used when `HandlerEx` or a failed `report_running()`
+    /// immediately aborts service lifecycle and wakes IPC shutdown wait.
+    pub fn request_stop_and_signal_shutdown(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        let _ = self.send_cmd(PublisherCmd::StopPendingAsync {
+            wait_hint_ms: DEFAULT_SCM_WAIT_HINT_MS,
+        });
+        if let Some(svc) = self.service.get() {
+            svc.begin_shutdown();
         }
-        let status = pub_guard.machine.enter_start_pending(wait_hint_ms)?;
-        let _ = pub_guard.emit_locked(status);
-        Ok(())
+        let _ = self.shutdown_tx.send(true);
     }
 
-    pub fn report_running(&self) -> Result<(), ScmTransitionError> {
-        let mut pub_guard = self
-            .publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned");
-        if pub_guard.stopped_published || self.is_stop_requested() {
-            return Err(ScmTransitionError {
-                from: pub_guard.machine.state(),
-                attempted: ScmLifecycleState::Running,
-            });
-        }
-        if pub_guard.machine.state() == ScmLifecycleState::StopPending
-            || pub_guard.machine.state() == ScmLifecycleState::Stopped
-        {
-            return Err(ScmTransitionError {
-                from: pub_guard.machine.state(),
-                attempted: ScmLifecycleState::Running,
-            });
-        }
-        let status = pub_guard.machine.enter_running()?;
-        let _ = pub_guard.emit_locked(status);
-        Ok(())
+    pub fn report_start_pending(&self, wait_hint_ms: u32) -> Result<(), ScmError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(PublisherCmd::StartPending {
+            wait_hint_ms,
+            reply,
+        })?;
+        rx.recv().map_err(|_| ScmError::PublisherUnavailable)?
     }
 
-    pub fn report_stop_pending(&self, wait_hint_ms: u32) -> Result<(), ScmTransitionError> {
-        let mut pub_guard = self
-            .publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned");
-        if pub_guard.stopped_published || pub_guard.machine.state() == ScmLifecycleState::Stopped {
-            return Err(ScmTransitionError {
-                from: pub_guard.machine.state(),
-                attempted: ScmLifecycleState::StopPending,
-            });
-        }
-        let status = pub_guard.machine.enter_stop_pending(wait_hint_ms)?;
-        let _ = pub_guard.emit_locked(status);
-        Ok(())
+    pub fn report_running(&self) -> Result<(), ScmError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(PublisherCmd::Running { reply })?;
+        rx.recv().map_err(|_| ScmError::PublisherUnavailable)?
+    }
+
+    pub fn report_stop_pending(&self, wait_hint_ms: u32) -> Result<(), ScmError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send_cmd(PublisherCmd::StopPendingSync {
+            wait_hint_ms,
+            reply,
+        })?;
+        rx.recv().map_err(|_| ScmError::PublisherUnavailable)?
     }
 
     pub fn report_stopped(&self, win32_exit_code: u32, service_specific_exit_code: u32) {
-        let mut pub_guard = self
-            .publisher
-            .lock()
-            .expect("SCM publisher mutex poisoned");
-        if pub_guard.stopped_published || pub_guard.machine.state() == ScmLifecycleState::Stopped {
-            return;
+        let (reply, rx) = mpsc::sync_channel(1);
+        if self
+            .send_cmd(PublisherCmd::Stopped {
+                win32_exit_code,
+                service_specific_exit_code,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
         }
-        let status = pub_guard
-            .machine
-            .enter_stopped(win32_exit_code, service_specific_exit_code);
-        pub_guard.stopped_published = true;
-        let _ = pub_guard.emit_locked(status);
     }
 
     /// Handle an SCM control event (`SERVICE_CONTROL_STOP`, `SERVICE_CONTROL_SHUTDOWN`,
@@ -558,8 +743,8 @@ impl ScmRuntimeBridge {
 
     /// Handle an SCM control event along with the parsed `WTSSESSION_NOTIFICATION.dwSessionId`.
     ///
-    /// Strictly avoids logging or nested blocking locks so it is safe to run on the Win32
-    /// `HandlerEx` callback thread (P1-01, P1-02).
+    /// Never holds the publisher lock or invokes Win32 `SetServiceStatus` synchronously inside
+    /// `HandlerEx`; posts state/control intents non-blockingly and returns immediately (R2-P1-03).
     pub fn handle_control_with_session(
         &self,
         control: u32,
@@ -569,25 +754,17 @@ impl ScmRuntimeBridge {
         let (action, return_code) = classify_scm_control(control, event_type);
         match action {
             ScmControlAction::Stop { reason: _ } => {
-                self.stop_requested.store(true, Ordering::SeqCst);
-                let _ = self.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
-                if let Some(svc) = self.service.get() {
-                    svc.begin_shutdown();
-                }
-                let _ = self.shutdown_tx.send(true);
+                self.request_stop_and_signal_shutdown();
             }
             ScmControlAction::Interrogate => {
-                // Microsoft HandlerEx contract & P1-02: return NO_ERROR without calling
-                // `SetServiceStatus` (never replay cached state from HandlerEx).
+                // Microsoft HandlerEx contract & P1-02: return NO_ERROR without calling `SetServiceStatus`.
             }
             ScmControlAction::SessionRefresh { event, .. } => {
                 let kind = match event {
-                    WtsSessionEvent::ConsoleConnect | WtsSessionEvent::SessionLogon => {
-                        SessionChangeKind::ConnectOrLogon
-                    }
-                    WtsSessionEvent::ConsoleDisconnect | WtsSessionEvent::SessionLogoff => {
-                        SessionChangeKind::DisconnectOrLogoff
-                    }
+                    WtsSessionEvent::ConsoleConnect => SessionChangeKind::ConsoleConnect,
+                    WtsSessionEvent::ConsoleDisconnect => SessionChangeKind::ConsoleDisconnect,
+                    WtsSessionEvent::SessionLogon => SessionChangeKind::SessionLogon,
+                    WtsSessionEvent::SessionLogoff => SessionChangeKind::SessionLogoff,
                 };
                 self.session_refresh.notify_session_change(SessionChangeNotice {
                     kind,
@@ -1210,7 +1387,7 @@ mod tests {
         assert_eq!(
             notices.last().copied(),
             Some(SessionChangeNotice {
-                kind: SessionChangeKind::DisconnectOrLogoff,
+                kind: SessionChangeKind::ConsoleDisconnect,
                 wts_session_id: Some(42),
             })
         );
@@ -1342,5 +1519,68 @@ mod tests {
         for &s in &seq[2..stop_idx] {
             assert_eq!(s, SERVICE_STOP_PENDING);
         }
+    }
+
+    #[tokio::test]
+    async fn r2_p1_03_report_running_sink_failure_returns_err_immediately_and_handlerex_is_nonblocking() {
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let session_refresh = SessionRefreshSignal::new();
+        let events = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let events_sink = Arc::clone(&events);
+
+        // Hold sink blocked briefly during STOP_PENDING from another trigger? Here test sink error
+        // propagation on RUNNING immediately, plus HandlerEx returning promptly even while sink sleeps!
+        let slow_or_fail_sink = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::clone(&slow_or_fail_sink);
+        let bridge = Arc::new(ScmRuntimeBridge::with_fallible_sink(
+            shutdown_tx,
+            session_refresh,
+            Box::new(move |status| {
+                events_sink.lock().unwrap().push(status.dw_current_state);
+                if status.dw_current_state == SERVICE_RUNNING && fail_flag.load(Ordering::SeqCst) {
+                    return Err(1359);
+                }
+                if status.dw_current_state == SERVICE_STOP_PENDING {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Ok(())
+            }),
+        ));
+
+        bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+        slow_or_fail_sink.store(true, Ordering::SeqCst);
+
+        // 1. report_running() MUST return Err(ScmError::StatusPublishFailed) immediately, NOT Ok(())!
+        let err = bridge
+            .report_running()
+            .expect_err("failed SetServiceStatus(SERVICE_RUNNING) must propagate synchronously");
+        assert_eq!(
+            err,
+            ScmError::StatusPublishFailed {
+                state: ScmLifecycleState::Running,
+                win32_error: 1359,
+            }
+        );
+        assert_eq!(bridge.first_publish_error(), Some(1359));
+
+        // 2. Immediately trigger shutdown + Verify HandlerEx does NOT block on slow sink (80ms)
+        let started = std::time::Instant::now();
+        assert_eq!(bridge.handle_control(SERVICE_CONTROL_STOP, 0), NO_ERROR);
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "HandlerEx must return immediately without synchronously calling SetServiceStatus ({:?})",
+            started.elapsed()
+        );
+        assert!(bridge.is_stop_requested());
+        tokio::time::timeout(Duration::from_millis(150), shutdown_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*shutdown_rx.borrow());
+
+        bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
+        assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
+        let seq = events.lock().unwrap().clone();
+        assert_eq!(seq.last().copied(), Some(SERVICE_STOPPED));
     }
 }

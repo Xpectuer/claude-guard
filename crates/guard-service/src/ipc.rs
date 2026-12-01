@@ -30,13 +30,24 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CLIENT_IPC_HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_IPC_FAST_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_IPC_SLOW_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_IPC_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+pub const DEFAULT_FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(7);
+
 const MAX_QUEUED_SESSION_NOTICES: usize = 64;
 
-/// Classification of an interactive session transition event (P1-01).
+/// Classification of an interactive session transition event (P1-01, R2-P1-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionChangeKind {
-    ConnectOrLogon,
-    DisconnectOrLogoff,
+    ConsoleConnect,
+    ConsoleDisconnect,
+    SessionLogon,
+    SessionLogoff,
+}
+
+impl SessionChangeKind {
+    pub fn is_teardown(self) -> bool {
+        matches!(self, Self::ConsoleDisconnect | Self::SessionLogoff)
+    }
 }
 
 /// Exact SCM/session change notification including `WTSSESSION_NOTIFICATION.dwSessionId`.
@@ -97,14 +108,23 @@ impl SessionRefreshSignal {
 
     /// Deliver an exact SCM session change notice (non-blocking).
     pub fn notify_session_change(&self, notice: SessionChangeNotice) {
-        if notice.kind == SessionChangeKind::DisconnectOrLogoff {
+        if notice.kind.is_teardown() {
             let hook_opt = self
                 .immediate_hook
                 .lock()
                 .ok()
                 .and_then(|g| g.clone());
             if let Some(hook) = hook_opt {
-                if let Some(cleared) = hook.coordinator.on_scm_teardown(notice.wts_session_id) {
+                let cleared_opt = match notice.kind {
+                    SessionChangeKind::ConsoleDisconnect => {
+                        hook.coordinator.on_scm_disconnect(notice.wts_session_id)
+                    }
+                    SessionChangeKind::SessionLogoff => {
+                        hook.coordinator.on_scm_logoff(notice.wts_session_id)
+                    }
+                    _ => None,
+                };
+                if let Some(cleared) = cleared_opt {
                     if let Some(svc) = hook.service.upgrade() {
                         svc.suspend_handshakes_immediately();
                     }
@@ -126,9 +146,9 @@ impl SessionRefreshSignal {
     /// Convenience trigger preserving legacy boolean signature (`force_epoch_bump`).
     pub fn trigger(&self, force_epoch_bump: bool) {
         let kind = if force_epoch_bump {
-            SessionChangeKind::DisconnectOrLogoff
+            SessionChangeKind::SessionLogoff
         } else {
-            SessionChangeKind::ConnectOrLogon
+            SessionChangeKind::SessionLogon
         };
         self.notify_session_change(SessionChangeNotice {
             kind,
@@ -159,9 +179,7 @@ impl SessionRefreshSignal {
     /// Wait until a refresh trigger arrives, returning `true` if any queued notice is a teardown.
     pub async fn wait_for_refresh(&self) -> bool {
         let notices = self.wait_for_notices().await;
-        notices
-            .iter()
-            .any(|n| n.kind == SessionChangeKind::DisconnectOrLogoff)
+        notices.iter().any(|n| n.kind.is_teardown())
     }
 }
 
@@ -174,19 +192,11 @@ async fn wait_optional_session_notices(
     }
 }
 
-/// Run an IPC server future inside an isolated spawned Tokio task alongside bounded
-/// `force_shutdown_stop()` cleanup so that even if the IPC task panics or exits early,
-/// `begin_shutdown()` and `force_shutdown_stop()` (bounded to `stop_timeout`) ALWAYS execute (P1-03).
-pub async fn run_service_with_bounded_cleanup<F>(
-    service: Arc<GuardService>,
-    server_future: F,
-    stop_timeout: Duration,
-) -> (Result<(), ServiceError>, Result<(), ServiceError>)
-where
-    F: std::future::Future<Output = Result<(), ServiceError>> + Send + 'static,
-{
-    let server_handle = tokio::spawn(server_future);
-    let server_res = match server_handle.await {
+fn map_ipc_join_result(
+    service: &GuardService,
+    joined: Result<Result<(), ServiceError>, tokio::task::JoinError>,
+) -> Result<(), ServiceError> {
+    match joined {
         Ok(res) => res,
         Err(join_err) => {
             service.begin_shutdown();
@@ -194,6 +204,55 @@ where
                 Err(ServiceError::Internal("IPC server task panicked".into()))
             } else {
                 Err(ServiceError::Internal("IPC server task cancelled".into()))
+            }
+        }
+    }
+}
+
+async fn wait_until_shutdown_true(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow_and_update() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Run an IPC server future inside an isolated spawned Tokio task alongside unified STOP budgets
+/// (`ipc_shutdown_grace` for graceful IPC teardown once `shutdown_rx` signals, followed by
+/// `stop_timeout` for `force_shutdown_stop()`). Guarantees that even a hung or panicking IPC task
+/// NEVER skips or outlives the SCM stop budget (P1-03, R2-P1-03).
+pub async fn run_service_with_bounded_cleanup<F>(
+    service: Arc<GuardService>,
+    server_future: F,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ipc_shutdown_grace: Duration,
+    stop_timeout: Duration,
+) -> (Result<(), ServiceError>, Result<(), ServiceError>)
+where
+    F: std::future::Future<Output = Result<(), ServiceError>> + Send + 'static,
+{
+    let mut server_handle = tokio::spawn(server_future);
+
+    let server_res = tokio::select! {
+        joined = &mut server_handle => map_ipc_join_result(&service, joined),
+        _ = wait_until_shutdown_true(&mut shutdown_rx) => {
+            service.begin_shutdown();
+            match tokio::time::timeout(ipc_shutdown_grace, &mut server_handle).await {
+                Ok(joined) => map_ipc_join_result(&service, joined),
+                Err(_) => {
+                    server_handle.abort();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        server_handle,
+                    ).await;
+                    Err(ServiceError::Internal(format!(
+                        "IPC server task did not exit within {}s STOP grace period and was aborted",
+                        ipc_shutdown_grace.as_secs().max(1)
+                    )))
+                }
             }
         }
     };
@@ -1322,7 +1381,7 @@ async fn serve_unix_listener_ref_with_session(
                 }
                 let force_bump = notices
                     .iter()
-                    .any(|n| n.kind == SessionChangeKind::DisconnectOrLogoff);
+                    .any(|n| n.kind.is_teardown());
                 if let Some(ref tx) = session_tx {
                     refresh_unix_session_epoch(&service, tx, force_bump, &mut token_rotation_dirty);
                 }
@@ -1608,6 +1667,8 @@ mod windows_ipc {
         }
     }
 
+    const ISOLATION_REJECT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
     #[allow(clippy::too_many_arguments)]
     fn refresh_windows_session_and_pipe(
         service: &GuardService,
@@ -1621,25 +1682,36 @@ mod windows_ipc {
         pipe_dacl_dirty: &mut bool,
         notices: &[SessionChangeNotice],
     ) {
-        let mut saw_disconnect = false;
+        let mut saw_teardown = false;
         let mut force_refresh = false;
         for notice in notices {
             match notice.kind {
-                SessionChangeKind::DisconnectOrLogoff => {
-                    saw_disconnect = true;
-                    if let Some(cleared) = coordinator.on_scm_teardown(notice.wts_session_id) {
+                SessionChangeKind::ConsoleDisconnect => {
+                    saw_teardown = true;
+                    if let Some(cleared) = coordinator.on_scm_disconnect(notice.wts_session_id) {
                         service.suspend_handshakes_immediately();
                         let _ = session_tx.send(cleared);
                     }
                 }
-                SessionChangeKind::ConnectOrLogon => {
+                SessionChangeKind::SessionLogoff => {
+                    saw_teardown = true;
+                    if let Some(cleared) = coordinator.on_scm_logoff(notice.wts_session_id) {
+                        service.suspend_handshakes_immediately();
+                        let _ = session_tx.send(cleared);
+                    }
+                }
+                SessionChangeKind::ConsoleConnect => {
+                    force_refresh = true;
+                    coordinator.on_scm_console_connect(notice.wts_session_id);
+                }
+                SessionChangeKind::SessionLogon => {
                     force_refresh = true;
                 }
             }
         }
 
         // Tighten pipe DACL to `SYSTEM`-only immediately on disconnect/logoff even before WTS query settles.
-        if coordinator.is_isolated() || saw_disconnect {
+        if coordinator.is_isolated() || saw_teardown {
             let isolated_sddl = build_windows_pipe_sddl_for_session(
                 &coordinator.current_effective(),
                 current_sid,
@@ -1858,7 +1930,7 @@ mod windows_ipc {
 
                     if service.is_shutting_down() || *shutdown_rx.borrow() {
                         service.begin_shutdown();
-                        let _ = connected.shutdown().await;
+                        drop(connected);
                         break;
                     }
 
@@ -1872,13 +1944,31 @@ mod windows_ipc {
                             "IPC session isolated or pipe DACL update pending; client connections temporarily suspended",
                             None,
                         );
-                        let _ = write_json_line_timeout(&mut connected, &resp, write_timeout).await;
-                        let _ = connected.shutdown().await;
+                        tokio::select! {
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    service.begin_shutdown();
+                                    drop(connected);
+                                    break;
+                                }
+                            }
+                            _ = async {
+                                let _ = write_json_line_timeout(
+                                    &mut connected,
+                                    &resp,
+                                    ISOLATION_REJECT_WRITE_TIMEOUT,
+                                ).await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(200),
+                                    connected.shutdown(),
+                                ).await;
+                            } => {}
+                        }
                         continue;
                     }
 
                     let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
-                        let _ = connected.shutdown().await;
+                        drop(connected);
                         continue;
                     };
 
