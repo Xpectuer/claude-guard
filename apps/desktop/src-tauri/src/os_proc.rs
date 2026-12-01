@@ -1,5 +1,67 @@
-//! OS-level process inspection and handle/identity-pinned termination helpers
+//! OS-level process inspection, three-state classification (`Gone`/`ForeignOrNonTarget`/`Alive`),
+//! process instance identity (`(pid, start_stamp)`), and graceful-then-bounded termination
 //! shared by `chrome_launcher` and `claude_launcher`.
+
+/// Monotonic OS-bound process instance identity preventing PID reuse races between scan and exit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProcInstanceId {
+    pub pid: u32,
+    pub start_stamp: String,
+}
+
+/// Result of re-verifying a process's command-line/executable right before signaling it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyTargetResult {
+    Confirmed,
+    Mismatch,
+    AlreadyExited,
+}
+
+/// Capture live `(pid, start_stamp)` for a newly spawned child process if still running.
+pub fn capture_proc_instance_id(pid: u32) -> Option<ProcInstanceId> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid = unsafe { libc::geteuid() };
+        match query_macos_proc_bsd_checked(pid, uid) {
+            Ok(ProcInspectStatus::Alive(info)) => Some(ProcInstanceId {
+                pid,
+                start_stamp: info.start_stamp_string(),
+            }),
+            _ => None,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match query_linux_proc_starttime(pid) {
+            Ok(ProcInspectStatus::Alive(start_stamp)) => Some(ProcInstanceId { pid, start_stamp }),
+            _ => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Ok((sid, sess)) = current_windows_sid_and_session() else {
+            return None;
+        };
+        match inspect_windows_process_strict(pid, &sid, sess, Some(sess), None) {
+            Ok(ProcInspectStatus::Alive(d)) => Some(ProcInstanceId {
+                pid,
+                start_stamp: d.creation_filetime.to_string(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Strict three-state result for process inspection (never folds unknown errors into empty!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcInspectStatus<T> {
+    Gone,
+    ForeignOrNonTarget,
+    Alive(T),
+}
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,7 +72,17 @@ pub struct MacOsProcBsd {
 }
 
 #[cfg(target_os = "macos")]
-pub fn query_macos_proc_bsd(pid: u32) -> Option<MacOsProcBsd> {
+impl MacOsProcBsd {
+    pub fn start_stamp_string(&self) -> String {
+        format!("{}:{}", self.start_tvsec, self.start_tvusec)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn query_macos_proc_bsd_checked(
+    pid: u32,
+    expected_uid: u32,
+) -> Result<ProcInspectStatus<MacOsProcBsd>, String> {
     const PROC_PIDTBSDINFO: libc::c_int = 3;
     const MAXCOMLEN: usize = 16;
 
@@ -62,18 +134,32 @@ pub fn query_macos_proc_bsd(pid: u32) -> Option<MacOsProcBsd> {
             expected_sz,
         )
     };
-    if rc != expected_sz || info.pbi_pid != pid {
-        return None;
+    if rc <= 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::ESRCH) {
+            return Ok(ProcInspectStatus::Gone);
+        }
+        return Err(format!(
+            "proc_pidinfo(PROC_PIDTBSDINFO) failed for pid {pid} (errno={errno:?})"
+        ));
     }
-    Some(MacOsProcBsd {
+    if rc != expected_sz || info.pbi_pid != pid {
+        return Err(format!(
+            "proc_pidinfo(PROC_PIDTBSDINFO) returned mismatched size/pid for {pid}"
+        ));
+    }
+    if info.pbi_uid != expected_uid {
+        return Ok(ProcInspectStatus::ForeignOrNonTarget);
+    }
+    Ok(ProcInspectStatus::Alive(MacOsProcBsd {
         uid: info.pbi_uid,
         start_tvsec: info.pbi_start_tvsec,
         start_tvusec: info.pbi_start_tvusec,
-    })
+    }))
 }
 
 #[cfg(target_os = "macos")]
-pub fn query_macos_proc_path(pid: u32) -> Option<String> {
+pub fn query_macos_proc_path_checked(pid: u32) -> Result<ProcInspectStatus<String>, String> {
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
     extern "C" {
@@ -92,66 +178,167 @@ pub fn query_macos_proc_path(pid: u32) -> Option<String> {
             pbuf.len() as u32,
         )
     };
-    if plen <= 0 || (plen as usize) >= pbuf.len() {
-        return None;
+    if plen <= 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::ESRCH) {
+            return Ok(ProcInspectStatus::Gone);
+        }
+        return Err(format!(
+            "proc_pidpath failed for pid {pid} (errno={errno:?})"
+        ));
     }
-    std::str::from_utf8(&pbuf[..(plen as usize)])
-        .ok()
-        .map(|s| s.to_string())
+    if (plen as usize) >= pbuf.len() {
+        return Err(format!("proc_pidpath truncated output for pid {pid}"));
+    }
+    let exe = std::str::from_utf8(&pbuf[..(plen as usize)])
+        .map_err(|_| format!("proc_pidpath returned non-UTF-8 path for pid {pid}"))?;
+    Ok(ProcInspectStatus::Alive(exe.to_string()))
 }
 
 #[cfg(target_os = "macos")]
-pub fn list_macos_all_pids() -> Result<Vec<u32>, String> {
+pub fn query_macos_proc_path(pid: u32) -> Option<String> {
+    match query_macos_proc_path_checked(pid) {
+        Ok(ProcInspectStatus::Alive(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// Enumerate all PIDs owned by `uid` on macOS, growing capacity until output fits strictly below
+/// buffer capacity so no live UID processes are ever truncated (R2 P1-B).
+#[cfg(target_os = "macos")]
+pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
+    const PROC_UID_ONLY: u32 = 4;
+
     extern "C" {
-        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut std::ffi::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
     }
-    let count_hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
-    if count_hint < 0 {
-        return Err("proc_listallpids count query failed".into());
+
+    let bytes_hint = unsafe { proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+    if bytes_hint < 0 {
+        return Err(format!(
+            "proc_listpids(PROC_UID_ONLY, {uid}) size query failed"
+        ));
     }
-    let cap = (count_hint as usize).saturating_add(64);
-    let mut pids = vec![0 as libc::pid_t; cap];
-    let bytes_filled = unsafe {
-        proc_listallpids(
-            pids.as_mut_ptr().cast::<std::ffi::c_void>(),
-            (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-        )
+
+    let pid_sz = std::mem::size_of::<libc::pid_t>();
+    let mut cap_elems = ((bytes_hint as usize) / pid_sz)
+        .saturating_add(128)
+        .max(512);
+
+    for _ in 0..8 {
+        let mut pids = vec![0 as libc::pid_t; cap_elems];
+        let cap_bytes = cap_elems.saturating_mul(pid_sz);
+        let cap_bytes_i32 = libc::c_int::try_from(cap_bytes)
+            .map_err(|_| "proc_listpids buffer size overflow".to_string())?;
+        let bytes_filled = unsafe {
+            proc_listpids(
+                PROC_UID_ONLY,
+                uid,
+                pids.as_mut_ptr().cast::<std::ffi::c_void>(),
+                cap_bytes_i32,
+            )
+        };
+        if bytes_filled < 0 {
+            return Err(format!("proc_listpids(PROC_UID_ONLY, {uid}) failed"));
+        }
+        let filled_bytes = bytes_filled as usize;
+        if filled_bytes >= cap_bytes {
+            cap_elems = cap_elems.saturating_mul(2);
+            continue;
+        }
+        let count = filled_bytes / pid_sz;
+        return Ok(pids
+            .into_iter()
+            .take(count)
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .collect());
+    }
+
+    Err("proc_listpids buffer repeatedly filled without fitting all UID processes".into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn query_linux_proc_starttime(pid: u32) -> Result<ProcInspectStatus<String>, String> {
+    let raw = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProcInspectStatus::Gone),
+        Err(e) => {
+            return Err(format!(
+                "failed reading /proc/{pid}/stat: {}",
+                e.kind()
+            ));
+        }
     };
-    if bytes_filled < 0 {
-        return Err("proc_listallpids failed".into());
-    }
-    let n = bytes_filled as usize;
-    Ok(pids
-        .into_iter()
-        .take(n)
-        .filter(|&p| p > 0)
-        .map(|p| p as u32)
-        .collect())
+    let Some(rparen) = raw.rfind(')') else {
+        return Err(format!("malformed /proc/{pid}/stat"));
+    };
+    let rest = raw[rparen + 1..].trim_start();
+    let Some(start) = rest.split_whitespace().nth(19) else {
+        return Err(format!("missing start time field in /proc/{pid}/stat"));
+    };
+    Ok(ProcInspectStatus::Alive(start.to_string()))
 }
 
 #[cfg(unix)]
 pub fn terminate_verified_unix_pid(
     pid: u32,
-    verify_still_target: impl Fn(u32) -> Result<bool, String>,
+    expected_stamp: Option<&str>,
+    verify_still_target: impl Fn(u32) -> Result<VerifyTargetResult, String>,
 ) -> Result<(), String> {
     let my_uid = unsafe { libc::geteuid() };
+
     #[cfg(target_os = "macos")]
-    let start_before = {
-        let Some(info) = query_macos_proc_bsd(pid) else {
-            return Ok(());
-        };
-        if info.uid != my_uid {
+    let start_before = match query_macos_proc_bsd_checked(pid, my_uid)? {
+        ProcInspectStatus::Gone => return Ok(()),
+        ProcInspectStatus::ForeignOrNonTarget => {
             return Err(format!("refusing to terminate pid {pid}: UID mismatch"));
         }
-        (info.start_tvsec, info.start_tvusec)
+        ProcInspectStatus::Alive(info) => {
+            let live_stamp = info.start_stamp_string();
+            if let Some(exp) = expected_stamp {
+                if live_stamp != exp {
+                    return Err(format!(
+                        "refusing to terminate pid {pid}: process start time `{live_stamp}` differs from captured `{exp}` (PID reused)"
+                    ));
+                }
+            }
+            live_stamp
+        }
     };
-    #[cfg(not(target_os = "macos"))]
-    let _ = my_uid;
+    #[cfg(target_os = "linux")]
+    let start_before = match query_linux_proc_starttime(pid)? {
+        ProcInspectStatus::Gone => return Ok(()),
+        ProcInspectStatus::ForeignOrNonTarget => {
+            return Err(format!("refusing to terminate pid {pid}"));
+        }
+        ProcInspectStatus::Alive(live_stamp) => {
+            if let Some(exp) = expected_stamp {
+                if live_stamp != exp {
+                    return Err(format!(
+                        "refusing to terminate pid {pid}: Linux start time `{live_stamp}` differs from captured `{exp}`"
+                    ));
+                }
+            }
+            live_stamp
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (my_uid, expected_stamp);
 
-    if !verify_still_target(pid)? {
-        return Err(format!(
-            "refusing to terminate pid {pid}: live process identity mismatch"
-        ));
+    match verify_still_target(pid)? {
+        VerifyTargetResult::Confirmed => {}
+        VerifyTargetResult::AlreadyExited => return Ok(()),
+        VerifyTargetResult::Mismatch => {
+            return Err(format!(
+                "refusing to terminate pid {pid}: live process identity mismatch"
+            ));
+        }
     }
 
     let pid_t = pid as libc::pid_t;
@@ -173,19 +360,43 @@ pub fn terminate_verified_unix_pid(
             break;
         }
         #[cfg(target_os = "macos")]
-        if let Some(info_now) = query_macos_proc_bsd(pid) {
-            if (info_now.start_tvsec, info_now.start_tvusec) != start_before {
+        match query_macos_proc_bsd_checked(pid, my_uid) {
+            Ok(ProcInspectStatus::Gone) => {
                 gone = true;
                 break;
             }
+            Ok(ProcInspectStatus::Alive(now)) if now.start_stamp_string() != start_before => {
+                gone = true;
+                break;
+            }
+            _ => {}
+        }
+        #[cfg(target_os = "linux")]
+        match query_linux_proc_starttime(pid) {
+            Ok(ProcInspectStatus::Gone) => {
+                gone = true;
+                break;
+            }
+            Ok(ProcInspectStatus::Alive(now)) if now != start_before => {
+                gone = true;
+                break;
+            }
+            _ => {}
         }
     }
 
     if !gone {
         #[cfg(target_os = "macos")]
-        let still_same = query_macos_proc_bsd(pid)
-            .is_some_and(|i| (i.start_tvsec, i.start_tvusec) == start_before && i.uid == my_uid);
-        #[cfg(not(target_os = "macos"))]
+        let still_same = matches!(
+            query_macos_proc_bsd_checked(pid, my_uid),
+            Ok(ProcInspectStatus::Alive(now)) if now.start_stamp_string() == start_before
+        );
+        #[cfg(target_os = "linux")]
+        let still_same = matches!(
+            query_linux_proc_starttime(pid),
+            Ok(ProcInspectStatus::Alive(now)) if now == start_before
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let still_same = true;
 
         if still_same {
@@ -198,8 +409,17 @@ pub fn terminate_verified_unix_pid(
                     break;
                 }
                 #[cfg(target_os = "macos")]
-                if let Some(info_now) = query_macos_proc_bsd(pid) {
-                    if (info_now.start_tvsec, info_now.start_tvusec) != start_before {
+                if let Ok(ProcInspectStatus::Alive(now)) =
+                    query_macos_proc_bsd_checked(pid, my_uid)
+                {
+                    if now.start_stamp_string() != start_before {
+                        gone = true;
+                        break;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if let Ok(ProcInspectStatus::Alive(now)) = query_linux_proc_starttime(pid) {
+                    if now != start_before {
                         gone = true;
                         break;
                     }
@@ -319,19 +539,51 @@ pub fn current_windows_sid_and_session() -> Result<(String, u32), String> {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct WinActiveProcDetails {
+    pub image_path: String,
+    pub creation_filetime: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinFileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(windows)]
+impl WinFileTime {
+    fn as_u64(self) -> u64 {
+        ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
+    }
+}
+
+#[cfg(windows)]
 /// # Safety
 /// `proc_handle` must be a valid open Windows process handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
-pub unsafe fn query_windows_handle_sid_session_and_image(
+pub unsafe fn query_windows_handle_details(
     proc_handle: *mut std::ffi::c_void,
     pid: u32,
     expected_sid: &str,
     expected_session: u32,
-) -> Result<String, String> {
+) -> Result<ProcInspectStatus<WinActiveProcDetails>, String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
+    const STILL_ACTIVE: u32 = 259;
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            h_process: *mut std::ffi::c_void,
+            lp_creation_time: *mut WinFileTime,
+            lp_exit_time: *mut WinFileTime,
+            lp_kernel_time: *mut WinFileTime,
+            lp_user_time: *mut WinFileTime,
+        ) -> i32;
         fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
         fn QueryFullProcessImageNameW(
             h_process: *mut std::ffi::c_void,
@@ -341,16 +593,33 @@ pub unsafe fn query_windows_handle_sid_session_and_image(
         ) -> i32;
     }
 
-    let mut proc_session = u32::MAX;
-    if unsafe { ProcessIdToSessionId(pid, &mut proc_session) } == 0
-        || proc_session != expected_session
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) } != 0 && exit_code != STILL_ACTIVE
     {
-        return Err(format!("pid {pid} session mismatch"));
+        return Ok(ProcInspectStatus::Gone);
+    }
+
+    let mut proc_session = u32::MAX;
+    if unsafe { ProcessIdToSessionId(pid, &mut proc_session) } == 0 {
+        return Err(format!("ProcessIdToSessionId failed for pid {pid}"));
+    }
+    if proc_session != expected_session {
+        return Ok(ProcInspectStatus::ForeignOrNonTarget);
     }
 
     let sid = extract_token_sid_from_handle(proc_handle, pid)?;
     if !sid.eq_ignore_ascii_case(expected_sid) {
-        return Err(format!("pid {pid} belongs to another SID"));
+        return Ok(ProcInspectStatus::ForeignOrNonTarget);
+    }
+
+    let (mut ct, mut et, mut kt, mut ut) = (
+        WinFileTime::default(),
+        WinFileTime::default(),
+        WinFileTime::default(),
+        WinFileTime::default(),
+    );
+    if unsafe { GetProcessTimes(proc_handle, &mut ct, &mut et, &mut kt, &mut ut) } == 0 {
+        return Err(format!("GetProcessTimes failed for pid {pid}"));
     }
 
     let mut path_buf = vec![0u16; 4096];
@@ -362,34 +631,111 @@ pub unsafe fn query_windows_handle_sid_session_and_image(
     {
         return Err(format!("QueryFullProcessImageNameW failed for pid {pid}"));
     }
-    Ok(OsString::from_wide(&path_buf[..path_len as usize])
-        .to_string_lossy()
-        .to_string())
+
+    Ok(ProcInspectStatus::Alive(WinActiveProcDetails {
+        image_path: OsString::from_wide(&path_buf[..path_len as usize])
+            .to_string_lossy()
+            .to_string(),
+        creation_filetime: ct.as_u64(),
+    }))
 }
 
 #[cfg(windows)]
-pub fn inspect_windows_process_if_same_session(
+pub fn inspect_windows_process_strict(
     pid: u32,
     expected_sid: &str,
     expected_session: u32,
-) -> Option<String> {
+    row_session_id: Option<u32>,
+    expected_cim_filetime: Option<i64>,
+) -> Result<ProcInspectStatus<WinActiveProcDetails>, String> {
     use std::ffi::c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    if let Some(sess) = row_session_id {
+        if sess != expected_session {
+            return Ok(ProcInspectStatus::ForeignOrNonTarget);
+        }
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn SetLastError(err: u32);
         fn CloseHandle(h: *mut c_void) -> i32;
     }
 
+    unsafe { SetLastError(0) };
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        return None;
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INVALID_PARAMETER {
+            return Ok(ProcInspectStatus::Gone);
+        }
+        return Err(format!(
+            "OpenProcess failed for active same-session candidate pid {pid} (win32={err})"
+        ));
     }
+
     let res = unsafe {
-        query_windows_handle_sid_session_and_image(handle, pid, expected_sid, expected_session)
+        query_windows_handle_details(handle, pid, expected_sid, expected_session)
     };
     unsafe { CloseHandle(handle) };
-    res.ok()
+
+    let details = match res? {
+        ProcInspectStatus::Alive(d) => d,
+        other => return Ok(other),
+    };
+
+    if let Some(cim_ft) = expected_cim_filetime {
+        if (details.creation_filetime as i64).abs_diff(cim_ft) > 20_000_000 {
+            return Err(format!(
+                "pid {pid} creation timestamp diverged from CIM row (possible PID reuse)"
+            ));
+        }
+    }
+
+    Ok(ProcInspectStatus::Alive(details))
+}
+
+#[cfg(windows)]
+fn request_windows_graceful_close(pid: u32) -> usize {
+    use std::ffi::c_void;
+    const WM_CLOSE: u32 = 0x0010;
+
+    #[repr(C)]
+    struct EnumState {
+        target_pid: u32,
+        posted_count: usize,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    extern "system" fn enum_proc(hwnd: *mut c_void, l_param: isize) -> i32 {
+        let state = unsafe { &mut *(l_param as *mut EnumState) };
+        let mut win_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid == state.target_pid && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+            state.posted_count += 1;
+        }
+        1
+    }
+
+    let mut state = EnumState {
+        target_pid: pid,
+        posted_count: 0,
+    };
+    unsafe { EnumWindows(enum_proc, (&mut state as *mut EnumState) as isize) };
+    state.posted_count
 }
 
 #[cfg(windows)]
@@ -397,22 +743,27 @@ pub fn terminate_verified_windows_process(
     pid: u32,
     expected_sid: &str,
     expected_session: u32,
-    verify_live_image: impl FnOnce(&str) -> Result<(), String>,
+    expected_creation_filetime: Option<u64>,
+    verify_live_image: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::ffi::c_void;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_OBJECT_0: u32 = 0;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, pid: u32) -> *mut c_void;
         fn TerminateProcess(h_process: *mut c_void, exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn GetLastError() -> u32;
+        fn SetLastError(err: u32);
         fn CloseHandle(h: *mut c_void) -> i32;
     }
 
+    unsafe { SetLastError(0) };
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
@@ -421,23 +772,58 @@ pub fn terminate_verified_windows_process(
         )
     };
     if handle.is_null() {
-        return Err(format!("OpenProcess failed for pid {pid}"));
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INVALID_PARAMETER {
+            return Ok(());
+        }
+        return Err(format!("OpenProcess failed for pid {pid} (win32={err})"));
     }
 
     let res = (|| -> Result<(), String> {
-        let image = unsafe {
-            query_windows_handle_sid_session_and_image(
-                handle,
-                pid,
-                expected_sid,
-                expected_session,
-            )
-        }?;
-        verify_live_image(&image)?;
+        let details = match unsafe {
+            query_windows_handle_details(handle, pid, expected_sid, expected_session)
+        }? {
+            ProcInspectStatus::Gone => return Ok(()),
+            ProcInspectStatus::ForeignOrNonTarget => {
+                return Err(format!("refusing to terminate pid {pid}: SID/session mismatch"));
+            }
+            ProcInspectStatus::Alive(d) => d,
+        };
+
+        if let Some(exp_ft) = expected_creation_filetime {
+            if details.creation_filetime != exp_ft {
+                return Err(format!(
+                    "refusing to terminate pid {pid}: creation time `{}` differs from `{exp_ft}` (PID reused)",
+                    details.creation_filetime
+                ));
+            }
+        }
+        verify_live_image(&details.image_path)?;
+
+        // SPEC §6.2: Prefer graceful WM_CLOSE to target PID's top-level windows with bounded wait
+        // before falling back to TerminateProcess on the same verified handle.
+        let sent_wm_close = request_windows_graceful_close(pid);
+        let graceful_ms = if sent_wm_close > 0 { 1500 } else { 250 };
+        if unsafe { WaitForSingleObject(handle, graceful_ms) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+
+        // Re-verify process identity on the same handle before force termination.
+        if let ProcInspectStatus::Alive(recheck) = unsafe {
+            query_windows_handle_details(handle, pid, expected_sid, expected_session)
+        }? {
+            if recheck.creation_filetime != details.creation_filetime {
+                return Ok(());
+            }
+            verify_live_image(&recheck.image_path)?;
+        } else {
+            return Ok(());
+        }
+
         if unsafe { TerminateProcess(handle, 1) } == 0 {
             return Err(format!("TerminateProcess failed for pid {pid}"));
         }
-        let wait = unsafe { WaitForSingleObject(handle, 5000) };
+        let wait = unsafe { WaitForSingleObject(handle, 3000) };
         if wait != WAIT_OBJECT_0 {
             return Err(format!("pid {pid} did not exit within timeout (wait={wait})"));
         }

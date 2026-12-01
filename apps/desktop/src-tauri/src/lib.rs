@@ -9,6 +9,7 @@ pub mod win_proxy;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,9 +19,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::Serialize;
 use shared_types::ipc::{
-    DetectionState, DiagnosticCheck, EnvInspectResult, ProxiesListResult, ProxyGroupInfo,
-    ServiceState, ServiceStatusResult, StopLegacySingboxResult, SubscriptionApplyResult,
-    TeamKeyImportResult, TunnelStartResult, TunnelStopResult,
+    DetectionState, DiagnosticCheck, DiagnosticsBundleResult, EnvInspectResult, ProxiesListResult,
+    ProxyGroupInfo, ServiceState, ServiceStatusResult, StopLegacySingboxResult,
+    SubscriptionApplyResult, TeamKeyImportResult, TunnelStartResult, TunnelStopResult,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
@@ -100,15 +101,36 @@ pub struct SubscriptionSyncResult {
 
 pub type ProxySelectionMap = HashMap<(String, String), (String, String)>;
 
+#[derive(Debug, Default)]
+pub struct SnapshotCommitState {
+    pub committed_seq: u64,
+    pub early_tracker: EarlyLaunchTracker,
+    pub last_status: Option<ServiceStatusResult>,
+    pub proxy_token_map: ProxySelectionMap,
+    pub last_snapshot: Option<UiSnapshot>,
+}
+
+pub struct SnapshotRawInputs {
+    pub capture_seq: u64,
+    pub status: Option<ServiceStatusResult>,
+    pub ipc_identity_error: Option<String>,
+    pub ipc_error: Option<String>,
+    pub env_res: Option<Result<EnvInspectResult, String>>,
+    pub win_proxy: WinProxyStatus,
+    pub scanned_claude_desktop: Option<Vec<os_proc::ProcInstanceId>>,
+    pub has_personal_yaml: bool,
+    pub personal_yaml_bytes: usize,
+    pub proxy_groups: Vec<ProxyGroupInfo>,
+    pub proxy_map: ProxySelectionMap,
+    pub claude_install_path: Option<String>,
+}
+
 pub struct AppState {
     pub ipc: Arc<IpcClient>,
-    pub early_tracker: Arc<Mutex<EarlyLaunchTracker>>,
-    pub last_status: Arc<Mutex<Option<ServiceStatusResult>>>,
+    pub commit_state: Arc<Mutex<SnapshotCommitState>>,
     pub lifecycle_lock: Arc<Mutex<()>>,
-    pub managed_chrome_pids: Arc<Mutex<Vec<u32>>>,
-    pub proxy_token_map: Arc<Mutex<ProxySelectionMap>>,
+    pub managed_chrome_instances: Arc<Mutex<Vec<os_proc::ProcInstanceId>>>,
     pub snapshot_seq: Arc<AtomicU64>,
-    pub last_committed_seq: Arc<Mutex<u64>>,
     pub tray: Arc<std::sync::Mutex<Option<TrayController<tauri::Wry>>>>,
 }
 
@@ -116,13 +138,10 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             ipc: Arc::new(IpcClient::production()),
-            early_tracker: Arc::new(Mutex::new(EarlyLaunchTracker::new())),
-            last_status: Arc::new(Mutex::new(None)),
+            commit_state: Arc::new(Mutex::new(SnapshotCommitState::default())),
             lifecycle_lock: Arc::new(Mutex::new(())),
-            managed_chrome_pids: Arc::new(Mutex::new(Vec::new())),
-            proxy_token_map: Arc::new(Mutex::new(HashMap::new())),
+            managed_chrome_instances: Arc::new(Mutex::new(Vec::new())),
             snapshot_seq: Arc::new(AtomicU64::new(0)),
-            last_committed_seq: Arc::new(Mutex::new(0)),
             tray: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -278,6 +297,9 @@ fn sanitize_env_inspect(mut env: EnvInspectResult) -> EnvInspectResult {
 }
 
 fn sanitize_status_for_ui(mut st: ServiceStatusResult) -> ServiceStatusResult {
+    if let Some(ref mut member) = st.active_member {
+        *member = sanitize_display_text(member);
+    }
     if let Some(ref mut err) = st.last_error {
         *err = sanitize_display_text(err);
     }
@@ -481,6 +503,19 @@ pub fn build_alert_items(
         });
     }
 
+    if early_launch.scan_error {
+        alerts.push(AlertItem {
+            code: "claude_scan_failed".into(),
+            title: "Claude 桌面端进程状态未确认（已暂停普通启动）".into(),
+            detail: "本机 Claude 桌面端运行态扫描失败，为防止专线就绪前已启动的应用保留直连，已禁止绿灯与普通启动；若确认存在旧实例，仍可执行「重启 Claude 桌面端」。".into(),
+            action: if early_launch.needs_restart {
+                Some("restart_claude".into())
+            } else {
+                None
+            },
+        });
+    }
+
     alerts
 }
 
@@ -511,6 +546,7 @@ pub fn assemble_ui_snapshot(
         env_inspect_failed,
         &win_proxy,
         early_launch.needs_restart,
+        early_launch.scan_error,
     );
 
     let sanitized_status = status.map(sanitize_status_for_ui);
@@ -556,7 +592,48 @@ pub fn assemble_ui_snapshot(
     }
 }
 
-async fn collect_snapshot(state: &AppState) -> UiSnapshot {
+/// Atomically commit snapshot data + `EarlyLaunchTracker` + `proxy_token_map` ONLY when
+/// `capture_seq > state.committed_seq`. Stale background polls perform zero state mutations.
+pub fn commit_snapshot_if_latest(
+    state: &mut SnapshotCommitState,
+    inputs: SnapshotRawInputs,
+) -> Option<UiSnapshot> {
+    if inputs.capture_seq <= state.committed_seq {
+        return None;
+    }
+    state.committed_seq = inputs.capture_seq;
+
+    let base_ready = inputs.status.as_ref().is_some_and(|st| {
+        st.state == ServiceState::Ready
+            && st.tun_up
+            && st.tun_interface_confirmed
+            && !st.killswitch_active
+            && !st.stop_unconfirmed
+    });
+    let early_launch = state
+        .early_tracker
+        .observe(base_ready, inputs.scanned_claude_desktop.as_deref());
+    state.last_status = inputs.status.clone();
+    state.proxy_token_map = inputs.proxy_map;
+
+    let snap = assemble_ui_snapshot(
+        inputs.capture_seq,
+        inputs.status,
+        inputs.ipc_identity_error,
+        inputs.ipc_error,
+        inputs.env_res,
+        inputs.win_proxy,
+        early_launch,
+        inputs.has_personal_yaml,
+        inputs.personal_yaml_bytes,
+        inputs.proxy_groups,
+        inputs.claude_install_path,
+    );
+    state.last_snapshot = Some(snap.clone());
+    Some(snap)
+}
+
+async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
     let capture_seq = state.snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let status_res = state.ipc.service_status().await;
 
@@ -609,25 +686,11 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
             detail: "检测 HKCU 系统代理任务异常".into(),
         });
 
-    let running_claude_pids =
-        tokio::task::spawn_blocking(claude_launcher::detect_running_claude_desktop_pids)
+    let scanned_claude_desktop =
+        tokio::task::spawn_blocking(claude_launcher::detect_running_claude_desktop_instances)
             .await
-            .map_err(|_| "Claude 桌面端扫描任务异常".to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-            .unwrap_or_default();
-
-    let base_ready = status.as_ref().is_some_and(|st| {
-        st.state == ServiceState::Ready
-            && st.tun_up
-            && st.tun_interface_confirmed
-            && !st.killswitch_active
-            && !st.stop_unconfirmed
-    });
-
-    let early_launch = {
-        let mut tracker = state.early_tracker.lock().await;
-        tracker.observe(base_ready, &running_claude_pids)
-    };
+            .ok()
+            .and_then(|r| r.ok());
 
     let (proxy_groups, proxy_map) = if status
         .as_ref()
@@ -653,41 +716,54 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
     .ok()
     .flatten();
 
-    let raw_status_for_cache = status.clone();
-    let snap = assemble_ui_snapshot(
-        capture_seq,
-        status,
-        ipc_identity_error,
-        ipc_error,
-        env_res,
-        win_proxy,
-        early_launch,
-        has_personal_yaml,
-        personal_yaml_bytes,
-        proxy_groups,
-        claude_install_path,
-    );
-
-    // Commit monotonically so stale async background polls never overwrite newer tray/state.
-    let should_commit = {
-        let mut committed = state.last_committed_seq.lock().await;
-        if capture_seq > *committed {
-            *committed = capture_seq;
-            true
+    let (committed, snap) = {
+        let mut guard = state.commit_state.lock().await;
+        if let Some(committed_snap) = commit_snapshot_if_latest(
+            &mut guard,
+            SnapshotRawInputs {
+                capture_seq,
+                status,
+                ipc_identity_error,
+                ipc_error,
+                env_res,
+                win_proxy,
+                scanned_claude_desktop,
+                has_personal_yaml,
+                personal_yaml_bytes,
+                proxy_groups,
+                proxy_map,
+                claude_install_path,
+            },
+        ) {
+            (true, committed_snap)
         } else {
-            false
+            let fallback = guard.last_snapshot.clone().unwrap_or_else(|| {
+                assemble_ui_snapshot(
+                    guard.committed_seq,
+                    None,
+                    None,
+                    Some("状态快照已由更新周期接管".into()),
+                    None,
+                    WinProxyStatus {
+                        applicable: cfg!(windows),
+                        state: DetectionState::Unknown,
+                        proxy_enable: None,
+                        proxy_server_set: false,
+                        auto_config_url_set: false,
+                        detail: String::new(),
+                    },
+                    guard.early_tracker.observe(true, None),
+                    has_personal_yaml,
+                    personal_yaml_bytes,
+                    Vec::new(),
+                    None,
+                )
+            });
+            (false, fallback)
         }
     };
 
-    if should_commit {
-        {
-            let mut guard = state.last_status.lock().await;
-            *guard = raw_status_for_cache;
-        }
-        {
-            let mut pmap = state.proxy_token_map.lock().await;
-            *pmap = proxy_map;
-        }
+    if committed {
         if let Ok(guard) = state.tray.lock() {
             if let Some(ref tray) = *guard {
                 tray.sync(snap.traffic_light, snap.ready_for_launch);
@@ -695,13 +771,16 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
         }
     }
 
-    snap
+    (snap, committed)
+}
+
+async fn collect_snapshot(state: &AppState) -> UiSnapshot {
+    collect_snapshot_checked(state).await.0
 }
 
 async fn refresh_and_emit(app: &AppHandle, state: &AppState) -> UiSnapshot {
-    let snap = collect_snapshot(state).await;
-    let committed = *state.last_committed_seq.lock().await;
-    if snap.snapshot_seq >= committed {
+    let (snap, committed) = collect_snapshot_checked(state).await;
+    if committed {
         let _ = app.emit("claude-guard://snapshot", &snap);
     }
     snap
@@ -732,11 +811,12 @@ async fn import_teamkey(
         return Err("团队凭证内容为空或超过最大允许长度（48 KiB）".into());
     }
 
-    let res = state
+    let mut res = state
         .ipc
         .teamkey_import(trimmed.to_string())
         .await
         .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
+    res.member_name = sanitize_display_text(&res.member_name);
 
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
@@ -752,11 +832,16 @@ async fn start_tunnel(
         .map_err(|e| sanitize_display_text(&format!("读取本地个人订阅失败：{e}")))?
         .filter(|s| !s.trim().is_empty());
 
-    let res = state
+    let mut res = state
         .ipc
         .tunnel_start(personal_yaml_opt)
         .await
         .map_err(|e| sanitize_display_text(&e.to_string()))?;
+    res.warnings = res
+        .warnings
+        .into_iter()
+        .map(|w| sanitize_display_text(&w))
+        .collect();
 
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
@@ -788,30 +873,142 @@ async fn load_personal_subscription_text() -> Result<String, String> {
     }
 }
 
+/// Reject private/loopback/link-local/unspecified/multicast/CGNAT/ULA IPs (including IPv4-mapped IPv6).
+pub fn is_forbidden_subscription_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            let is_ietf_reserved = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+            v4.is_unspecified()
+                || oct[0] == 0
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || oct[0] >= 240
+                || is_cgnat
+                || is_benchmark
+                || is_ietf_reserved
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_subscription_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local
+        }
+    }
+}
+
 /// Validate and redact a personal subscription URL so embedded secrets/tokens are NEVER echoed
-/// in UI text, alerts, or error strings (P2-6).
+/// and plaintext `http://`, userinfo, local hostnames, or non-public IP literals are rejected (R2 P2-D).
 pub fn validate_and_redact_subscription_url(raw: &str) -> Result<(url::Url, String), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("请输入个人机场订阅 URL".into());
     }
     let parsed = url::Url::parse(trimmed)
-        .map_err(|_| "个人订阅 URL 格式无效（仅支持 http:// 或 https://）".to_string())?;
+        .map_err(|_| "个人订阅 URL 格式无效（仅支持 https://）".to_string())?;
     let scheme = parsed.scheme().to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err("个人订阅 URL 仅支持 http:// 或 https:// 协议".into());
+    if scheme != "https" {
+        return Err("个人订阅 URL 仅支持安全的 https:// 协议".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("个人订阅 URL 不允许包含内嵌用户名或密码".into());
     }
-    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+    let Some(raw_host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return Err("个人订阅 URL 缺少有效主机名".into());
     };
+    let host_unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let host_lower = host_unbracketed.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err("个人订阅 URL 不允许指向本机或内网域名".into());
+    }
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        if is_forbidden_subscription_ip(ip) {
+            return Err("个人订阅 URL 不允许指向内网、回环或保留 IP 地址".into());
+        }
+    }
+
     let redacted = match parsed.port() {
-        Some(port) => format!("{scheme}://{host}:{port}/***"),
-        None => format!("{scheme}://{host}/***"),
+        Some(port) => format!("https://{raw_host}:{port}/***"),
+        None => format!("https://{raw_host}/***"),
     };
     Ok((parsed, redacted))
+}
+
+/// Validate a redirect target URL, forbidding HTTPS downgrade and cross-origin hops (R2 P2-D).
+pub fn validate_subscription_redirect_target(
+    current: &url::Url,
+    location: &str,
+    redacted_label: &str,
+) -> Result<url::Url, String> {
+    let next = current
+        .join(location.trim())
+        .map_err(|_| format!("拉取个人订阅失败（来源：{redacted_label}，原因：重定向地址无效）"))?;
+    let (validated, _) = validate_and_redact_subscription_url(next.as_str()).map_err(|reason| {
+        format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
+    })?;
+    if validated.origin() != current.origin() {
+        return Err(format!(
+            "拉取个人订阅失败（来源：{redacted_label}，原因：禁止跨站重定向）"
+        ));
+    }
+    Ok(validated)
+}
+
+async fn resolve_and_validate_public_addrs(
+    parsed_url: &url::Url,
+    redacted_label: &str,
+) -> Result<(String, Vec<SocketAddr>), String> {
+    let raw_host = parsed_url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("拉取个人订阅失败（来源：{redacted_label}，原因：缺少主机名）"))?;
+    let host_unbracketed = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = parsed_url.port_or_known_default().unwrap_or(443);
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_unbracketed.as_str(), port))
+        .await
+        .map_err(|_| format!("拉取个人订阅失败（来源：{redacted_label}，原因：域名解析失败）"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "拉取个人订阅失败（来源：{redacted_label}，原因：未解析到可用公网地址）"
+        ));
+    }
+    if addrs.iter().any(|a| is_forbidden_subscription_ip(a.ip())) {
+        return Err(format!(
+            "拉取个人订阅失败（来源：{redacted_label}，原因：目标解析至内网或保留地址，已拦截）"
+        ));
+    }
+    Ok((host_unbracketed, addrs))
+}
+
+fn subscription_client_builder(host_for_tls: &str, addrs: &[SocketAddr]) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host_for_tls, addrs)
 }
 
 async fn apply_and_persist_personal_yaml(
@@ -859,31 +1056,59 @@ async fn sync_subscription_url(
     state: State<'_, AppState>,
     subscription_url: String,
 ) -> Result<SubscriptionSyncResult, String> {
+    const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
     let _guard = state.lifecycle_lock.lock().await;
-    let (parsed_url, redacted_label) = validate_and_redact_subscription_url(&subscription_url)?;
+    let (mut current_url, redacted_label) = validate_and_redact_subscription_url(&subscription_url)?;
 
-    let client = reqwest::Client::builder()
-        .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|_| format!("初始化订阅同步客户端失败（来源：{redacted_label}）"))?;
+    let mut final_resp = None;
+    for hop in 0..=MAX_SUBSCRIPTION_REDIRECTS {
+        let (host, addrs) = resolve_and_validate_public_addrs(&current_url, &redacted_label).await?;
+        let client = subscription_client_builder(&host, &addrs)
+            .build()
+            .map_err(|_| format!("初始化订阅同步客户端失败（来源：{redacted_label}）"))?;
 
-    let mut resp = client
-        .get(parsed_url)
-        .send()
-        .await
-        .map_err(|e| {
-            let reason = if e.is_timeout() {
-                "请求超时"
-            } else if e.is_connect() {
-                "无法连接服务器"
-            } else if e.is_redirect() {
-                "重定向次数过多或异常"
-            } else {
-                "网络请求失败"
-            };
-            format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
-        })?;
+        let resp = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "请求超时"
+                } else if e.is_connect() {
+                    "无法连接服务器"
+                } else if e.is_redirect() {
+                    "重定向次数过多或异常"
+                } else {
+                    "网络请求失败"
+                };
+                format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
+            })?;
+
+        if resp.status().is_redirection() {
+            if hop == MAX_SUBSCRIPTION_REDIRECTS {
+                return Err(format!(
+                    "拉取个人订阅失败（来源：{redacted_label}，原因：重定向次数过多或异常）"
+                ));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    format!("拉取个人订阅失败（来源：{redacted_label}，原因：重定向缺少目标地址）")
+                })?;
+            current_url =
+                validate_subscription_redirect_target(&current_url, location, &redacted_label)?;
+            continue;
+        }
+
+        final_resp = Some(resp);
+        break;
+    }
+
+    let mut resp = final_resp.ok_or_else(|| {
+        format!("拉取个人订阅失败（来源：{redacted_label}，原因：未获得有效响应）")
+    })?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -960,8 +1185,8 @@ async fn list_proxies(state: State<'_, AppState>) -> Result<Vec<ProxyGroupInfo>,
         .map_err(|e| sanitize_display_text(&e.to_string()))?;
     let (sanitized, map) = sanitize_proxy_groups_with_map(raw);
     {
-        let mut guard = state.proxy_token_map.lock().await;
-        *guard = map;
+        let mut guard = state.commit_state.lock().await;
+        guard.proxy_token_map = map;
     }
     Ok(sanitized)
 }
@@ -977,8 +1202,9 @@ async fn select_proxy(
         return Err("禁止修改受保护的团队核心线路或内置策略".into());
     }
     let (raw_group, raw_proxy) = {
-        let guard = state.proxy_token_map.lock().await;
+        let guard = state.commit_state.lock().await;
         guard
+            .proxy_token_map
             .get(&(group.clone(), proxy.clone()))
             .cloned()
             .unwrap_or((group, proxy))
@@ -995,15 +1221,68 @@ async fn select_proxy(
     Ok(())
 }
 
+async fn verify_live_ready_and_clean_before_spawn(ipc: &IpcClient) -> Result<(), String> {
+    let status = ipc
+        .service_status()
+        .await
+        .map_err(|e| sanitize_display_text(&format!("启动前复核守护服务状态失败：{e}")))?;
+    if status.state != ServiceState::Ready
+        || !status.tun_up
+        || !status.tun_interface_confirmed
+        || status.killswitch_active
+        || status.stop_unconfirmed
+    {
+        return Err("启动前复核发现新加坡固定出口专线未处于稳定就绪态，已阻止启动".into());
+    }
+
+    let env = ipc
+        .env_inspect()
+        .await
+        .map_err(|e| sanitize_display_text(&format!("启动前复核运行环境失败：{e}")))?;
+    if env.system_proxy_enabled
+        || env.system_proxy_state != DetectionState::Disabled
+        || env.conflict_detection_state != DetectionState::Disabled
+        || !env.conflict_processes.is_empty()
+    {
+        return Err("启动前复核检测到系统代理或冲突进程，已阻止启动".into());
+    }
+
+    let win_proxy = tokio::task::spawn_blocking(win_proxy::inspect_hkcu_system_proxy)
+        .await
+        .map_err(|_| "启动前复核 HKCU 系统代理任务异常".to_string())?;
+    if win_proxy.applicable && win_proxy.state != DetectionState::Disabled {
+        return Err("启动前复核检测到 Windows HKCU 系统代理未关闭，已阻止启动".into());
+    }
+    Ok(())
+}
+
 async fn perform_launch_isolated_chrome(state: &AppState) -> Result<u32, String> {
     let snap = collect_snapshot(state).await;
     if !snap.ready_for_launch {
         return Err("新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动隔离浏览器".into());
     }
     let known_managed = {
-        let guard = state.managed_chrome_pids.lock().await;
+        let guard = state.managed_chrome_instances.lock().await;
         guard.clone()
     };
+    if known_managed.is_empty() {
+        tokio::task::spawn_blocking(|| -> Result<(), String> {
+            if !chrome_launcher::detect_isolated_chrome_pids()
+                .map_err(|e| sanitize_display_text(&e.to_string()))?
+                .is_empty()
+            {
+                chrome_launcher::terminate_isolated_chrome_instances()
+                    .map_err(|e| sanitize_display_text(&e.to_string()))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "清理未受管隔离浏览器任务异常".to_string())??;
+    }
+
+    // Re-verify live tunnel & clean proxy/env immediately BEFORE spawning after any cleanup (R2 P2-C).
+    verify_live_ready_and_clean_before_spawn(&state.ipc).await?;
+
     let outcome = tokio::task::spawn_blocking(move || {
         chrome_launcher::launch_isolated_chrome_managed(&known_managed)
     })
@@ -1012,8 +1291,8 @@ async fn perform_launch_isolated_chrome(state: &AppState) -> Result<u32, String>
     .map_err(|e| sanitize_display_text(&e.to_string()))?;
 
     {
-        let mut guard = state.managed_chrome_pids.lock().await;
-        *guard = outcome.active_managed_pids;
+        let mut guard = state.managed_chrome_instances.lock().await;
+        *guard = outcome.active_managed;
     }
     Ok(outcome.spawned_pid)
 }
@@ -1023,6 +1302,8 @@ async fn perform_launch_claude_desktop(state: &AppState) -> Result<String, Strin
     if !snap.ready_for_launch {
         return Err("新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动 Claude 桌面端".into());
     }
+    verify_live_ready_and_clean_before_spawn(&state.ipc).await?;
+
     let install = tokio::task::spawn_blocking(claude_launcher::launch_claude_desktop)
         .await
         .map_err(|_| "启动 Claude 桌面端任务异常".to_string())?
@@ -1063,17 +1344,28 @@ async fn restart_claude_desktop(
         return Err("新加坡固定出口专线尚未就绪或存在系统代理/环境异常，禁止在此状态下重启 Claude 桌面端".into());
     }
 
-    let install = tokio::task::spawn_blocking(|| {
-        claude_launcher::terminate_claude_desktop_instances()?;
-        claude_launcher::launch_claude_desktop()
+    tokio::task::spawn_blocking(|| {
+        claude_launcher::terminate_claude_desktop_instances().map(|_| ())
     })
     .await
-    .map_err(|_| "重启 Claude 桌面端任务异常".to_string())?
+    .map_err(|_| "终止旧 Claude 桌面端任务异常".to_string())?
     .map_err(|e| sanitize_display_text(&e.to_string()))?;
 
+    // Strictly re-verify Ready + clean environment AFTER terminating old Desktop and BEFORE spawning new one.
+    verify_live_ready_and_clean_before_spawn(&state.ipc).await?;
+
+    let install = tokio::task::spawn_blocking(claude_launcher::launch_claude_desktop)
+        .await
+        .map_err(|_| "启动 Claude 桌面端任务异常".to_string())?
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
+
     {
-        let mut tracker = state.early_tracker.lock().await;
-        tracker.mark_restarted();
+        let new_seq = state.snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut guard = state.commit_state.lock().await;
+        guard.early_tracker.mark_restarted();
+        if new_seq > guard.committed_seq {
+            guard.committed_seq = new_seq;
+        }
     }
     let _ = refresh_and_emit(&app, &state).await;
     Ok(install.display_location())
@@ -1129,70 +1421,104 @@ async fn stop_legacy_singbox(
     Ok(res)
 }
 
-#[tauri::command]
-async fn collect_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsUiReport, String> {
-    let (bundle_res, ipc_err_opt) = match state.ipc.diagnostics_bundle().await {
-        Ok(b) => (Some(b), None),
-        Err(err) => (None, Some(err.to_string())),
-    };
-
+/// Build a fully redacted diagnostics report (R2 P2-E): sanitizes every bundle/UI check name,
+/// detail, summary_text, and rendered full_text so internal engine/brand/policy terms never leak.
+pub fn build_sanitized_diagnostics_report(
+    bundle_res: Result<DiagnosticsBundleResult, String>,
+    win_check: Option<DiagnosticCheck>,
+    profile_dir_ok: &str,
+    claude_loc: Option<&str>,
+) -> DiagnosticsUiReport {
     let mut checks = Vec::new();
-    let mut summary_text = if let Some(bundle) = bundle_res {
-        checks.extend(bundle.checks);
-        bundle.summary_text
-    } else {
-        format!(
+    let mut summary_text = match bundle_res {
+        Ok(bundle) => {
+            for chk in bundle.checks {
+                checks.push(DiagnosticCheck {
+                    name: sanitize_display_text(&chk.name),
+                    ok: chk.ok,
+                    detail: sanitize_display_text(&chk.detail),
+                });
+            }
+            sanitize_display_text(&bundle.summary_text)
+        }
+        Err(ipc_err) => format!(
             "Claude Guard 脱敏诊断报告 | 守护服务未连接或身份校验失败: {}",
-            ipc_err_opt.as_deref().unwrap_or("unknown")
-        )
+            sanitize_display_text(&ipc_err)
+        ),
     };
 
-    if let Some(win_check) =
-        tokio::task::spawn_blocking(win_proxy::build_ui_proxy_diagnostic_check)
-            .await
-            .ok()
-            .flatten()
-    {
+    if let Some(wc) = win_check {
         summary_text.push_str(&format!(
             " | UI HKCU 代理: {}",
-            if win_check.ok { "Disabled" } else { "Alert" }
+            if wc.ok { "Disabled" } else { "Alert" }
         ));
-        checks.push(win_check);
+        checks.push(DiagnosticCheck {
+            name: sanitize_display_text(&wc.name),
+            ok: wc.ok,
+            detail: sanitize_display_text(&wc.detail),
+        });
     }
+
+    checks.push(DiagnosticCheck {
+        name: "ui_isolated_chrome_profile".into(),
+        ok: true,
+        detail: sanitize_display_text(&format!("隔离浏览器配置目录：{profile_dir_ok}")),
+    });
+
+    checks.push(DiagnosticCheck {
+        name: "ui_claude_desktop_install".into(),
+        ok: claude_loc.is_some(),
+        detail: sanitize_display_text(
+            &claude_loc
+                .map(|p| format!("已检测到 Claude 桌面端：{p}"))
+                .unwrap_or_else(|| "未检测到本机 Claude 桌面端安装".into()),
+        ),
+    });
+
+    summary_text = sanitize_display_text(&summary_text);
+    let mut lines = vec![summary_text.clone(), String::new(), "检查明细：".to_string()];
+    for chk in &checks {
+        let icon = if chk.ok { "PASS" } else { "WARN" };
+        lines.push(format!("- [{icon}] {}: {}", chk.name, chk.detail));
+    }
+    let full_text = sanitize_display_text(&lines.join("\n"));
+
+    DiagnosticsUiReport {
+        summary_text,
+        full_text,
+        checks,
+    }
+}
+
+#[tauri::command]
+async fn collect_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsUiReport, String> {
+    let bundle_res = state
+        .ipc
+        .diagnostics_bundle()
+        .await
+        .map_err(|e| e.to_string());
+
+    let win_check = tokio::task::spawn_blocking(win_proxy::build_ui_proxy_diagnostic_check)
+        .await
+        .ok()
+        .flatten();
 
     let profile_dir_ok = user_storage::isolated_chrome_profile_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "<unresolved>".into());
-    checks.push(DiagnosticCheck {
-        name: "ui_isolated_chrome_profile".into(),
-        ok: true,
-        detail: format!("隔离浏览器配置目录：{profile_dir_ok}"),
-    });
 
     let claude_loc = tokio::task::spawn_blocking(claude_launcher::discover_claude_desktop)
         .await
         .ok()
         .flatten()
         .map(|i| i.display_location());
-    checks.push(DiagnosticCheck {
-        name: "ui_claude_desktop_install".into(),
-        ok: claude_loc.is_some(),
-        detail: claude_loc
-            .map(|p| format!("已检测到 Claude 桌面端：{p}"))
-            .unwrap_or_else(|| "未检测到本机 Claude 桌面端安装".into()),
-    });
 
-    let mut lines = vec![summary_text.clone(), String::new(), "检查明细：".to_string()];
-    for chk in &checks {
-        let icon = if chk.ok { "PASS" } else { "WARN" };
-        lines.push(format!("- [{icon}] {}: {}", chk.name, chk.detail));
-    }
-
-    Ok(DiagnosticsUiReport {
-        summary_text,
-        full_text: lines.join("\n"),
-        checks,
-    })
+    Ok(build_sanitized_diagnostics_report(
+        bundle_res,
+        win_check,
+        &profile_dir_ok,
+        claude_loc.as_deref(),
+    ))
 }
 
 #[tauri::command]
@@ -1378,13 +1704,31 @@ where
         }
     }
 
-    // 4. Stop tunnel if still active/killswitched/unconfirmed, confirming Stopped before UI exit.
+    // 4. Stop tunnel if still active/killswitched/unconfirmed, ONLY after a mandatory final full rescan
+    //    (CLI + managed apps) strictly preceding `stop_tunnel` so races during app exit are blocked (R2 P1-B).
     let tunnel_active = status.tun_up
         || status.process_alive
         || status.killswitch_active
         || status.stop_unconfirmed
         || status.state != ServiceState::Stopped;
     if tunnel_active {
+        let final_cli = scan_cli()
+            .await
+            .map_err(|e| format!("停止专线前终端 claude CLI 复检失败，已阻止退出：{e}"))?;
+        if !final_cli.is_empty() {
+            return Err(format!(
+                "停止专线前检测到 {} 个终端 claude CLI 会话正在运行（PID: {:?}），为防切回直连，已阻断退出；请先关闭 CLI 后再重试。",
+                final_cli.len(),
+                final_cli
+            ));
+        }
+        let (final_desktop, final_chrome) = scan_apps()
+            .await
+            .map_err(|e| format!("停止专线前受管应用复检失败，已阻止退出：{e}"))?;
+        if !final_desktop.is_empty() || !final_chrome.is_empty() {
+            return Err("停止专线前检测到受管应用重新启动，已阻止停机与退出".into());
+        }
+
         let use_force = force_stop || status.killswitch_active || status.stop_unconfirmed;
         let stop_res = stop_tunnel(use_force)
             .await
@@ -1469,7 +1813,7 @@ async fn confirm_exit(
     }
 
     {
-        let mut guard = state.managed_chrome_pids.lock().await;
+        let mut guard = state.managed_chrome_instances.lock().await;
         guard.clear();
     }
     app.exit(0);
@@ -1700,6 +2044,7 @@ mod tests {
             needs_restart: true,
             running_before_ready: true,
             pre_ready_pids: vec![888],
+            scan_error: false,
             message: Some("建议重启".into()),
         };
 
@@ -1805,6 +2150,7 @@ mod tests {
             needs_restart: false,
             running_before_ready: false,
             pre_ready_pids: vec![],
+            scan_error: false,
             message: None,
         };
 
@@ -1928,10 +2274,22 @@ mod tests {
     }
 
     #[test]
-    fn p2_6_subscription_url_validator_redacts_secrets_and_rejects_bad_schemes() {
+    fn p2_6_and_r2_p2_d_subscription_url_ssrf_https_redirect_and_redaction() {
         assert!(validate_and_redact_subscription_url("").is_err());
         assert!(validate_and_redact_subscription_url("file:///etc/passwd").is_err());
+        assert!(validate_and_redact_subscription_url("http://sub.example.com/a").is_err());
         assert!(validate_and_redact_subscription_url("https://user:pass@sub.example.com/a").is_err());
+        assert!(validate_and_redact_subscription_url("https://localhost/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://127.0.0.1/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://10.0.0.1/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://172.16.0.1/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://192.168.1.1/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://169.254.169.254/latest").is_err());
+        assert!(validate_and_redact_subscription_url("https://100.64.0.1/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://[::1]/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://[fc00::1]/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://[fe80::1]/sub").is_err());
+        assert!(validate_and_redact_subscription_url("https://[::ffff:127.0.0.1]/sub").is_err());
 
         let (parsed, redacted) =
             validate_and_redact_subscription_url("https://sub.example.com/api/v1/client/subscribe?token=supersecret123")
@@ -1940,5 +2298,278 @@ mod tests {
         assert!(!redacted.contains("supersecret123"));
         assert!(!redacted.contains("subscribe"));
         assert_eq!(redacted, "https://sub.example.com/***");
+
+        // Redirect validation rejects HTTP downgrade, cross-origin, and loopback redirects without leaking tokens.
+        assert!(validate_subscription_redirect_target(
+            &parsed,
+            "http://sub.example.com/other",
+            &redacted
+        )
+        .is_err());
+        assert!(validate_subscription_redirect_target(
+            &parsed,
+            "https://evil.example.org/other",
+            &redacted
+        )
+        .is_err());
+        assert!(validate_subscription_redirect_target(
+            &parsed,
+            "https://127.0.0.1/other",
+            &redacted
+        )
+        .is_err());
+        let same_origin = validate_subscription_redirect_target(
+            &parsed,
+            "/api/v2/client/subscribe?token=nextsecret",
+            &redacted,
+        )
+        .unwrap();
+        assert_eq!(same_origin.origin(), parsed.origin());
+
+        // Client builder with referer disabled + redirect::Policy::none + resolved public SocketAddr builds cleanly.
+        let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        assert!(!is_forbidden_subscription_ip(public_ip));
+        let built = subscription_client_builder(
+            "sub.example.com",
+            &[SocketAddr::new(public_ip, 443)],
+        )
+        .build();
+        assert!(built.is_ok());
+    }
+
+    #[tokio::test]
+    async fn r2_p1_b_exit_rescan_strictly_before_stop_tunnel_blocks_late_cli() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+        let cli_calls = Arc::new(AtomicU64::new(0));
+        let stop_called = Arc::new(AtomicU64::new(0));
+
+        let cli_calls_c = Arc::clone(&cli_calls);
+        let stop_called_c = Arc::clone(&stop_called);
+        let err = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            move || {
+                let n = cli_calls_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(vec![])
+                    } else {
+                        Ok(vec![888])
+                    }
+                }
+            },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_called_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("888"));
+        assert_eq!(cli_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn r2_p1_c_stale_snapshot_commit_performs_zero_mutations_and_scan_failure_preserves_yellow() {
+        let mut commit_state = SnapshotCommitState::default();
+        let ready_status = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(12),
+            active_member: Some("Mihomo-User".into()),
+            expected_exit_ip: Some("198.51.100.1".into()),
+            dns_profile: Some(DnsProfile::Cn),
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+        let stopped_status = ServiceStatusResult {
+            state: ServiceState::Stopped,
+            tun_up: false,
+            tun_interface_confirmed: false,
+            process_alive: false,
+            ..ready_status.clone()
+        };
+        let clean_env = EnvInspectResult {
+            system_proxy_enabled: false,
+            conflict_processes: Vec::new(),
+            tun_interfaces: vec!["utun4".into()],
+            legacy_rollout_findings: Vec::new(),
+            system_proxy_state: DetectionState::Disabled,
+            conflict_detection_state: DetectionState::Disabled,
+        };
+        let clean_win = WinProxyStatus {
+            applicable: false,
+            state: DetectionState::Disabled,
+            proxy_enable: None,
+            proxy_server_set: false,
+            auto_config_url_set: false,
+            detail: String::new(),
+        };
+
+        // 1. Poll #5 observes pre-Ready Claude PID 501 while Stopped -> recorded.
+        let s1 = commit_snapshot_if_latest(
+            &mut commit_state,
+            SnapshotRawInputs {
+                capture_seq: 5,
+                status: Some(stopped_status.clone()),
+                ipc_identity_error: None,
+                ipc_error: None,
+                env_res: Some(Ok(clean_env.clone())),
+                win_proxy: clean_win.clone(),
+                scanned_claude_desktop: Some(vec![os_proc::ProcInstanceId {
+                    pid: 501,
+                    start_stamp: "100:1".into(),
+                }]),
+                has_personal_yaml: false,
+                personal_yaml_bytes: 0,
+                proxy_groups: vec![],
+                proxy_map: HashMap::new(),
+                claude_install_path: None,
+            },
+        )
+        .unwrap();
+        assert!(s1.early_launch.running_before_ready);
+
+        // 2. Poll #10 arrives Ready + scan FAILED (`None`) -> preserves Yellow + needs_restart = true!
+        let mut pmap_new = HashMap::new();
+        pmap_new.insert(("A".into(), "B".into()), ("rawA".into(), "rawB".into()));
+        let s2 = commit_snapshot_if_latest(
+            &mut commit_state,
+            SnapshotRawInputs {
+                capture_seq: 10,
+                status: Some(ready_status.clone()),
+                ipc_identity_error: None,
+                ipc_error: None,
+                env_res: Some(Ok(clean_env.clone())),
+                win_proxy: clean_win.clone(),
+                scanned_claude_desktop: None,
+                has_personal_yaml: false,
+                personal_yaml_bytes: 0,
+                proxy_groups: vec![],
+                proxy_map: pmap_new.clone(),
+                claude_install_path: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(s2.traffic_light, TrafficLight::Yellow);
+        assert!(s2.early_launch.scan_error);
+        assert!(s2.early_launch.needs_restart);
+        assert!(!s2.ready_for_launch);
+        assert!(s2.ready_for_restart);
+        assert!(s2.alerts.iter().any(|a| a.code == "claude_scan_failed"));
+        // Active member is sanitized in UI snapshot (R2 P2-E).
+        assert!(!s2
+            .status
+            .as_ref()
+            .unwrap()
+            .active_member
+            .as_deref()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("mihomo"));
+
+        // 3. Stale poll #8 arriving AFTER #10 MUST perform ZERO mutations on early_tracker / last_status / proxy_token_map!
+        let stale = commit_snapshot_if_latest(
+            &mut commit_state,
+            SnapshotRawInputs {
+                capture_seq: 8,
+                status: Some(stopped_status),
+                ipc_identity_error: None,
+                ipc_error: None,
+                env_res: Some(Ok(clean_env)),
+                win_proxy: clean_win,
+                scanned_claude_desktop: Some(vec![]),
+                has_personal_yaml: false,
+                personal_yaml_bytes: 0,
+                proxy_groups: vec![],
+                proxy_map: HashMap::new(),
+                claude_install_path: None,
+            },
+        );
+        assert!(stale.is_none());
+        assert_eq!(commit_state.committed_seq, 10);
+        assert_eq!(
+            commit_state.last_status.as_ref().unwrap().state,
+            ServiceState::Ready
+        );
+        assert_eq!(commit_state.proxy_token_map, pmap_new);
+    }
+
+    #[test]
+    fn r2_p2_e_diagnostics_and_member_name_sanitize_forbidden_terms() {
+        let report = build_sanitized_diagnostics_report(
+            Ok(DiagnosticsBundleResult {
+                summary_text: "Mihomo core via DMIT VLESS Reality for TEAM-CLAUDE-EXIT".into(),
+                checks: vec![DiagnosticCheck {
+                    name: "sing-box_clash_check".into(),
+                    ok: false,
+                    detail: "Clash Verge & mihomo detected".into(),
+                }],
+            }),
+            Some(DiagnosticCheck {
+                name: "win_clash_proxy".into(),
+                ok: false,
+                detail: "HKCU DMIT proxy active".into(),
+            }),
+            "/tmp/profile",
+            Some("/Applications/Claude.app"),
+        );
+
+        let all_text = format!(
+            "{}\n{}\n{}",
+            report.summary_text,
+            report.full_text,
+            report
+                .checks
+                .iter()
+                .map(|c| format!("{}:{}", c.name, c.detail))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+        .to_ascii_lowercase();
+
+        for forbidden in [
+            "clash",
+            "mihomo",
+            "sing-box",
+            "dmit",
+            "vless",
+            "reality",
+            "team-claude-exit",
+        ] {
+            assert!(
+                !all_text.contains(forbidden),
+                "diagnostics report leaked `{forbidden}`: {all_text}"
+            );
+        }
     }
 }

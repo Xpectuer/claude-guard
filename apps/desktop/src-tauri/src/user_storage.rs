@@ -6,8 +6,8 @@ use shared_types::crypto::TeamKeyEnvelope;
 use thiserror::Error;
 
 use crate::fs_guard::{
-    self, open_verified_regular_file, verify_existing_dir_chain, write_verified_private_file_atomic,
-    TrustChainPolicy,
+    self, open_verified_regular_file, remove_verified_regular_file, verify_existing_dir_chain,
+    write_verified_private_file_atomic, TrustChainPolicy,
 };
 
 /// Maximum personal subscription YAML size accepted by `guard-service` (8 MiB, F-19).
@@ -269,28 +269,15 @@ pub fn load_personal_yaml_at(path: &Path) -> Result<Option<String>, StorageError
     Ok(Some(text))
 }
 
-/// Remove `personal.yaml` at `path` if it exists (ignoring `NotFound`, rejecting symlinks/untrusted dirs).
+/// Remove `personal.yaml` at `path` safely via verified parent handle (`unlinkat` / pinned-dir
+/// handle deletion), rejecting symlinks, FIFOs, and non-regular files.
 pub fn clear_personal_yaml_at(path: &Path) -> Result<(), StorageError> {
-    verify_existing_ancestors_when_absent(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || is_windows_reparse(&meta) || meta.is_dir() {
-                return Err(StorageError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: "refusing to unlink non-regular personal.yaml path".into(),
-                });
-            }
-            fs::remove_file(path).map_err(|source| StorageError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(StorageError::Io {
+    remove_verified_regular_file(path, &TrustChainPolicy::current_user_private()).map_err(|reason| {
+        StorageError::SecurityBoundary {
             path: path.to_path_buf(),
-            source,
-        }),
-    }
+            reason,
+        }
+    })
 }
 
 pub fn save_personal_yaml(yaml_content: &str) -> Result<PathBuf, StorageError> {
@@ -407,6 +394,14 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         assert!(matches!(
             load_personal_yaml_at(&fifo_path),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
+        assert!(matches!(
+            clear_personal_yaml_at(&fifo_path),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
+        assert!(matches!(
+            clear_personal_yaml_at(&via_sym),
             Err(StorageError::SecurityBoundary { .. })
         ));
     }

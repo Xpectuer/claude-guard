@@ -423,7 +423,7 @@ pub fn write_verified_private_file_atomic(
     {
         use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
-        walk_or_create_dir_windows(parent, true)?;
+        let _pinned_ancestors = walk_or_create_dir_windows(parent, true)?;
 
         let mut verified_target = parent.to_path_buf();
         verified_target.push(leaf);
@@ -460,6 +460,7 @@ pub fn write_verified_private_file_atomic(
                     e.kind()
                 )
             })?;
+        verify_windows_final_path_matches(&tmp_file, &tmp_path)?;
         if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
@@ -478,6 +479,188 @@ pub fn write_verified_private_file_atomic(
             ));
         }
         Ok(verified_target)
+    }
+}
+
+/// Remove `target_path` strictly via a verified parent directory handle and handle/lstat
+/// regular-file checks (Unix `unlinkat`, Windows `SetFileInformationByHandle` while holding
+/// pinned non-reparse ancestor handles). Returns `Ok(())` cleanly if missing.
+pub fn remove_verified_regular_file(
+    target_path: &Path,
+    #[allow(unused_variables)] policy: &TrustChainPolicy,
+) -> Result<(), String> {
+    let normalized = normalize_os_alias_path(target_path)?;
+    let parent = normalized
+        .parent()
+        .ok_or_else(|| format!("path `{}` has no parent directory", normalized.display()))?;
+    let leaf = normalized
+        .file_name()
+        .ok_or_else(|| format!("path `{}` has no file name", normalized.display()))?;
+
+    // Check any deepest existing ancestor first so absent parent doesn't bypass symlink checks.
+    let mut anc_opt: Option<&Path> = Some(parent);
+    while let Some(cur) = anc_opt {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                verify_existing_dir_chain(cur, policy)?;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anc_opt = cur.parent();
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect ancestor `{}`: {}",
+                    cur.display(),
+                    e.kind()
+                ));
+            }
+        }
+    }
+
+    if fs::symlink_metadata(parent).is_err() {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir_fd = walk_or_create_dir_unix(parent, policy, false)?;
+        let leaf_c = CString::new(leaf.as_bytes())
+            .map_err(|_| format!("invalid NUL byte in file name `{}`", normalized.display()))?;
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(format!(
+                "fstatat failed for `{}`: {}",
+                normalized.display(),
+                err.kind()
+            ));
+        }
+
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(format!(
+                "refusing to unlink non-regular file `{}` (symlink/FIFO/socket/dir rejected)",
+                normalized.display()
+            ));
+        }
+        if policy.enforce_leaf_permissions {
+            let owner_ok = if policy.allowed_uids.is_empty() {
+                st.st_uid == 0 || st.st_uid == unsafe { libc::geteuid() }
+            } else {
+                policy.allowed_uids.contains(&st.st_uid)
+            };
+            if !owner_ok || (st.st_mode & 0o022) != 0 {
+                return Err(format!(
+                    "refusing to unlink untrusted file `{}`",
+                    normalized.display()
+                ));
+            }
+        }
+
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf_c.as_ptr(), 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(());
+            }
+            return Err(format!(
+                "unlinkat failed for `{}`: {}",
+                normalized.display(),
+                err.kind()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        const DELETE_ACCESS: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+
+        #[repr(C)]
+        struct FileDispositionInfo {
+            delete_file: u8,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetFileInformationByHandle(
+                h_file: *mut c_void,
+                file_information_class: u32,
+                lp_file_information: *const c_void,
+                dw_buffer_size: u32,
+            ) -> i32;
+        }
+
+        let _pinned_ancestors = walk_or_create_dir_windows(parent, false)?;
+        let target = parent.join(leaf);
+        let file = match fs::OpenOptions::new()
+            .access_mode(DELETE_ACCESS | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&target)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "failed opening `{}` for deletion: {}",
+                    target.display(),
+                    e.kind()
+                ));
+            }
+        };
+
+        let info = query_windows_handle_info(&file, &target)?;
+        if (info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        {
+            return Err(format!(
+                "refusing to delete directory or Windows reparse point `{}`",
+                target.display()
+            ));
+        }
+        verify_windows_final_path_matches(&file, &target)?;
+
+        let disp = FileDispositionInfo { delete_file: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_DISPOSITION_INFO_CLASS,
+                (&disp as *const FileDispositionInfo).cast::<c_void>(),
+                std::mem::size_of::<FileDispositionInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "SetFileInformationByHandle delete failed for `{}`",
+                target.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -872,26 +1055,83 @@ fn query_windows_handle_info(
 }
 
 #[cfg(windows)]
-fn open_windows_dir_handle_nofollow(dir: &Path) -> std::io::Result<File> {
+fn open_windows_dir_handle_nofollow(dir: &Path, lock_delete: bool) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Omit FILE_SHARE_DELETE on pinned leaf/workspace ancestors while held open.
+    let share = if lock_delete { 0x3 } else { 0x7 };
 
     fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(0x7)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir)
 }
 
 #[cfg(windows)]
-fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<(), String> {
+fn verify_windows_final_path_matches(file: &File, expected_path: &Path) -> Result<(), String> {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    let mut buf = vec![0u16; 4096];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    };
+    if len == 0 || (len as usize) >= buf.len() {
+        return Err(format!(
+            "GetFinalPathNameByHandleW failed for `{}`",
+            expected_path.display()
+        ));
+    }
+    let final_raw = OsString::from_wide(&buf[..len as usize])
+        .to_string_lossy()
+        .to_string();
+    let final_clean = final_raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| final_raw.strip_prefix(r"\\?\").map(|s| s.to_string()))
+        .unwrap_or(final_raw);
+
+    let norm = |s: &str| {
+        s.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let expected_str = expected_path.to_string_lossy().to_string();
+    if norm(&final_clean) != norm(&expected_str) {
+        return Err(format!(
+            "Windows handle final path `{final_clean}` diverged from verified target `{expected_str}`"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<Vec<File>, String> {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
+    let mut pinned = Vec::new();
     let mut cur = PathBuf::new();
-    for comp in dir.components() {
+    let comps: Vec<Component<'_>> = dir.components().collect();
+    let total = comps.len();
+
+    for (idx, comp) in comps.into_iter().enumerate() {
+        let is_deep = idx + 1 >= total.saturating_sub(1);
         match comp {
             Component::Prefix(p) => cur.push(p.as_os_str()),
             Component::RootDir => cur.push(comp.as_os_str()),
@@ -904,7 +1144,7 @@ fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<(), St
             }
             Component::Normal(seg) => {
                 cur.push(seg);
-                let handle = match open_windows_dir_handle_nofollow(&cur) {
+                let handle = match open_windows_dir_handle_nofollow(&cur, is_deep) {
                     Ok(h) => h,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_missing => {
                         fs::create_dir(&cur).map_err(|ce| {
@@ -914,7 +1154,7 @@ fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<(), St
                                 ce.kind()
                             )
                         })?;
-                        open_windows_dir_handle_nofollow(&cur).map_err(|re| {
+                        open_windows_dir_handle_nofollow(&cur, is_deep).map_err(|re| {
                             format!(
                                 "failed opening created directory `{}`: {}",
                                 cur.display(),
@@ -943,10 +1183,11 @@ fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<(), St
                         cur.display()
                     ));
                 }
+                pinned.push(handle);
             }
         }
     }
-    Ok(())
+    Ok(pinned)
 }
 
 #[cfg(windows)]
@@ -960,7 +1201,7 @@ fn open_verified_regular_file_windows(
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-    walk_or_create_dir_windows(parent, false)?;
+    let _pinned_ancestors = walk_or_create_dir_windows(parent, false)?;
 
     let lmeta = fs::symlink_metadata(full_path).map_err(|e| {
         format!(
@@ -991,6 +1232,7 @@ fn open_verified_regular_file_windows(
                 e.kind()
             )
         })?;
+    verify_windows_final_path_matches(&file, full_path)?;
     let identity = open_file_identity(&file, full_path)?;
 
     Ok(VerifiedOpenFile {

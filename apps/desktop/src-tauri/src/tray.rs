@@ -70,6 +70,9 @@ pub struct LaunchReadiness {
 /// - `early_needs_restart == true` keeps traffic light `Yellow` and disables ordinary launch
 ///   (`ready_for_launch = false`), enabling ONLY explicit `ready_for_restart = true` when core
 ///   tunnel & environment checks are otherwise clean.
+/// - `claude_scan_failed == true` fails closed by preventing `Green` and blocking ordinary launch
+///   (`ready_for_launch = false`) while preserving explicit `ready_for_restart` if an earlier scan
+///   had already flagged a pre-Ready Claude Desktop instance (`early_needs_restart = true`).
 pub fn evaluate_launch_readiness(
     status: Option<&ServiceStatusResult>,
     ipc_identity_or_auth_error: bool,
@@ -77,6 +80,7 @@ pub fn evaluate_launch_readiness(
     env_inspect_failed: bool,
     win_proxy: &WinProxyStatus,
     early_needs_restart: bool,
+    claude_scan_failed: bool,
 ) -> LaunchReadiness {
     let win_conflict = win_proxy.applicable && win_proxy.state == DetectionState::Enabled;
     let win_unknown = win_proxy.applicable && win_proxy.state == DetectionState::Unknown;
@@ -120,7 +124,10 @@ pub fn evaluate_launch_readiness(
                 || env_state == EnvCheckState::Conflict
             {
                 TrafficLight::Red
-            } else if env_state == EnvCheckState::Unknown || early_needs_restart {
+            } else if env_state == EnvCheckState::Unknown
+                || early_needs_restart
+                || claude_scan_failed
+            {
                 TrafficLight::Yellow
             } else {
                 TrafficLight::Green
@@ -134,7 +141,7 @@ pub fn evaluate_launch_readiness(
             } else {
                 TrafficLight::Yellow
             }
-        } else if env_state != EnvCheckState::Clean {
+        } else if env_state != EnvCheckState::Clean || claude_scan_failed {
             TrafficLight::Yellow
         } else {
             TrafficLight::Gray
@@ -147,6 +154,7 @@ pub fn evaluate_launch_readiness(
         && base_ready
         && env_state == EnvCheckState::Clean
         && !early_needs_restart
+        && !claude_scan_failed
         && !ipc_identity_or_auth_error;
 
     let ready_for_restart = !ipc_identity_or_auth_error
@@ -200,6 +208,7 @@ pub fn compute_traffic_light(
         false,
         &synthetic_win,
         early_needs_restart,
+        false,
     )
     .traffic_light
 }
@@ -583,13 +592,13 @@ mod tests {
         };
 
         // 1. Clean + Ready + no early launch -> Green + ready_for_launch
-        let ok = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false);
+        let ok = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false, false);
         assert_eq!(ok.traffic_light, TrafficLight::Green);
         assert!(ok.ready_for_launch);
         assert!(!ok.ready_for_restart);
 
         // 2. env.inspect failed -> NOT Green, launch BLOCKED!
-        let env_fail = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, false);
+        let env_fail = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, false, false);
         assert_ne!(env_fail.traffic_light, TrafficLight::Green);
         assert!(!env_fail.ready_for_launch);
         assert!(!env_fail.ready_for_restart);
@@ -598,27 +607,41 @@ mod tests {
         // 3. Windows HKCU proxy Unknown -> NOT Green, launch BLOCKED!
         let mut unknown_win = clean_win.clone();
         unknown_win.state = DetectionState::Unknown;
-        let win_unk = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &unknown_win, false);
+        let win_unk = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &unknown_win, false, false);
         assert_ne!(win_unk.traffic_light, TrafficLight::Green);
         assert!(!win_unk.ready_for_launch);
 
         // 4. Service env conflict_detection_state Unknown -> NOT Green, launch BLOCKED!
         let mut unk_env = clean_env.clone();
         unk_env.conflict_detection_state = DetectionState::Unknown;
-        let proc_unk = evaluate_launch_readiness(Some(&ready), false, Some(&unk_env), false, &clean_win, false);
+        let proc_unk = evaluate_launch_readiness(Some(&ready), false, Some(&unk_env), false, &clean_win, false, false);
         assert_ne!(proc_unk.traffic_light, TrafficLight::Green);
         assert!(!proc_unk.ready_for_launch);
 
         // 5. Early launch pending: Yellow + ordinary launch BLOCKED + explicit restart ALLOWED ONLY when env is clean!
-        let early = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true);
+        let early = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true, false);
         assert_eq!(early.traffic_light, TrafficLight::Yellow);
         assert!(!early.ready_for_launch);
         assert!(early.ready_for_restart);
 
         // 6. Early launch pending + Unknown env -> BOTH launch AND restart blocked!
-        let early_unk = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, true);
+        let early_unk = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, true, false);
         assert!(!early_unk.ready_for_launch);
         assert!(!early_unk.ready_for_restart);
+
+        // 7. Claude Desktop process scan failed -> NOT Green, ordinary launch BLOCKED,
+        //    and explicit restart stays available if early_needs_restart was already true!
+        let scan_err_no_early =
+            evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false, true);
+        assert_eq!(scan_err_no_early.traffic_light, TrafficLight::Yellow);
+        assert!(!scan_err_no_early.ready_for_launch);
+        assert!(!scan_err_no_early.ready_for_restart);
+
+        let scan_err_with_early =
+            evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true, true);
+        assert_eq!(scan_err_with_early.traffic_light, TrafficLight::Yellow);
+        assert!(!scan_err_with_early.ready_for_launch);
+        assert!(scan_err_with_early.ready_for_restart);
     }
 
     #[test]
