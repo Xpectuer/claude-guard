@@ -132,6 +132,7 @@ pub struct AppState {
     pub lifecycle_lock: Arc<Mutex<()>>,
     pub managed_chrome_instances: Arc<Mutex<Vec<os_proc::ProcInstanceId>>>,
     pub snapshot_seq: Arc<AtomicU64>,
+    pub subscription_gen: Arc<AtomicU64>,
     pub tray: Arc<std::sync::Mutex<TrayHolder<tauri::Wry>>>,
 }
 
@@ -143,6 +144,7 @@ impl AppState {
             lifecycle_lock: Arc::new(Mutex::new(())),
             managed_chrome_instances: Arc::new(Mutex::new(Vec::new())),
             snapshot_seq: Arc::new(AtomicU64::new(0)),
+            subscription_gen: Arc::new(AtomicU64::new(0)),
             tray: Arc::new(std::sync::Mutex::new(TrayHolder::default())),
         }
     }
@@ -1057,6 +1059,37 @@ async fn apply_and_persist_personal_yaml(
     Ok(res)
 }
 
+/// Verify that subscription generation has not been bumped by a newer save/clear while an async
+/// URL download was in flight, and finalize persistence monotonically under `lifecycle_lock` (R4 P2-1).
+pub fn verify_subscription_generation_current(
+    subscription_gen: &AtomicU64,
+    expected_gen: u64,
+    redacted_label: &str,
+) -> Result<(), String> {
+    if subscription_gen.load(Ordering::SeqCst) != expected_gen {
+        return Err(format!(
+            "订阅配置已在下载期间被清空或手动更新，已取消应用过时下载结果（来源：{redacted_label}）"
+        ));
+    }
+    Ok(())
+}
+
+pub async fn finalize_subscription_sync_with<FApply, FApplyFut>(
+    subscription_gen: &AtomicU64,
+    expected_gen: u64,
+    redacted_label: &str,
+    apply_and_persist: FApply,
+) -> Result<SubscriptionApplyResult, String>
+where
+    FApply: FnOnce() -> FApplyFut,
+    FApplyFut: Future<Output = Result<SubscriptionApplyResult, String>>,
+{
+    verify_subscription_generation_current(subscription_gen, expected_gen, redacted_label)?;
+    let res = apply_and_persist().await?;
+    subscription_gen.fetch_add(1, Ordering::SeqCst);
+    Ok(res)
+}
+
 #[tauri::command]
 async fn save_and_apply_subscription(
     app: AppHandle,
@@ -1065,6 +1098,7 @@ async fn save_and_apply_subscription(
 ) -> Result<SubscriptionApplyResult, String> {
     let _guard = state.lifecycle_lock.lock().await;
     let res = apply_and_persist_personal_yaml(&state, yaml_content).await?;
+    state.subscription_gen.fetch_add(1, Ordering::SeqCst);
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
 }
@@ -1077,6 +1111,7 @@ async fn sync_subscription_url(
 ) -> Result<SubscriptionSyncResult, String> {
     const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
     let (mut current_url, redacted_label) = validate_and_redact_subscription_url(&subscription_url)?;
+    let start_gen = state.subscription_gen.load(Ordering::SeqCst);
     let label_for_fetch = redacted_label.clone();
 
     // Execute ALL network/DNS/redirect/body work OUTSIDE `state.lifecycle_lock` and under a single
@@ -1184,7 +1219,13 @@ async fn sync_subscription_url(
 
     let byte_len = yaml_text.len();
     let _guard = state.lifecycle_lock.lock().await;
-    let apply_result = apply_and_persist_personal_yaml(&state, yaml_text).await?;
+    let apply_result = finalize_subscription_sync_with(
+        &state.subscription_gen,
+        start_gen,
+        &redacted_label,
+        || apply_and_persist_personal_yaml(&state, yaml_text),
+    )
+    .await?;
     let _ = refresh_and_emit(&app, &state).await;
     Ok(SubscriptionSyncResult {
         apply_result,
@@ -1201,6 +1242,7 @@ async fn clear_subscription(
     let _guard = state.lifecycle_lock.lock().await;
     user_storage::clear_personal_yaml()
         .map_err(|e| sanitize_display_text(&format!("清除本地个人订阅失败：{e}")))?;
+    state.subscription_gen.fetch_add(1, Ordering::SeqCst);
     if let Err(err) = state.ipc.subscription_apply(String::new()).await {
         // If no teamkey is imported yet or service is stopped/offline, local clear still succeeds.
         if !matches!(
@@ -2699,5 +2741,130 @@ mod tests {
         assert!(err.contains("整体超时"));
         assert!(err.contains("https://sub.example.com/***"));
         assert!(!err.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn r4_p1_1_bun_run_and_blank_windows_cmdline_block_exit_stop_tunnel() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+        let layout = claude_launcher::TrustedWindowsClaudeLayout::default();
+
+        // Case A: `bun run <claude-code cli.js>` with user args MUST block `tunnel.stop`!
+        let stop_called = Arc::new(AtomicU64::new(0));
+        let stop_c1 = Arc::clone(&stop_called);
+        let bun_cli = claude_launcher::classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "run".into(),
+                "/opt/bun/@anthropic-ai/claude-code/cli.js".into(),
+                "--prompt".into(),
+                "claude-guard".into(),
+            ],
+        );
+        assert!(bun_cli);
+        let res_bun = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async move { Ok(if bun_cli { vec![701] } else { vec![] }) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c1);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_bun.is_err());
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+
+        // Case B: Windows whitespace-only `CommandLine` on active runtime MUST fail closed and block `tunnel.stop`!
+        let stop_c2 = Arc::clone(&stop_called);
+        let res_blank = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async {
+                claude_launcher::evaluate_windows_cli_candidate(
+                    r"C:\Users\Alice\.bun\bin\bun.exe",
+                    Some("   "),
+                    &layout,
+                )
+                .map(|is_cli| if is_cli { vec![702] } else { vec![] })
+                .map_err(|e| e.to_string())
+            },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c2);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_blank.is_err());
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn r4_p2_1_stale_subscription_download_rejected_after_newer_clear_or_save() {
+        let sub_gen = AtomicU64::new(3);
+        let start_gen = sub_gen.load(Ordering::SeqCst);
+
+        // Concurrent clear/manual save advances subscription_gen before download finalizes.
+        sub_gen.fetch_add(1, Ordering::SeqCst);
+
+        let persist_calls = Arc::new(AtomicU64::new(0));
+        let persist_c = Arc::clone(&persist_calls);
+        let err = finalize_subscription_sync_with(
+            &sub_gen,
+            start_gen,
+            "https://sub.example.com/***",
+            move || {
+                let c = Arc::clone(&persist_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(SubscriptionApplyResult {
+                        ok: true,
+                        stripped_claude_rules_count: 0,
+                        warnings: vec![],
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("过时下载结果"));
+        assert!(err.contains("https://sub.example.com/***"));
+        assert_eq!(
+            persist_calls.load(Ordering::SeqCst),
+            0,
+            "stale download MUST NOT overwrite later clear or manual save"
+        );
+        assert_eq!(sub_gen.load(Ordering::SeqCst), 4);
     }
 }

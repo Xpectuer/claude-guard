@@ -880,11 +880,34 @@ pub fn is_trusted_windows_claude_exe_path(
     false
 }
 
-/// Extract the script entrypoint token for a JS/TS runtime (`node`/`bun`/`deno`) while ignoring
-/// user/application arguments passed AFTER the entrypoint script (R3 P1-2).
+fn is_claude_code_runtime_entrypoint(entry: &str) -> bool {
+    let norm = entry.trim().to_ascii_lowercase().replace('\\', "/");
+    if norm.is_empty()
+        || norm.contains("claude-guard")
+        || norm.contains("claudeguard")
+        || norm.contains("claude.app")
+    {
+        return false;
+    }
+    norm.contains("/@anthropic-ai/claude-code/")
+        || norm == "@anthropic-ai/claude-code"
+        || norm.starts_with("@anthropic-ai/claude-code@")
+        || norm.starts_with("@anthropic-ai/claude-code/")
+        || norm.ends_with("/@anthropic-ai/claude-code")
+        || norm.contains(":@anthropic-ai/claude-code")
+        || norm == "claude"
+        || norm.ends_with("/claude")
+}
+
+/// Extract the script entrypoint token for a JS/TS runtime (`node`/`bun`/`bunx`/`deno`) while
+/// skipping runtime subcommands (`bun run`, `bun x`, `deno run`) and runtime flags without ever
+/// letting user prompt arguments after the entrypoint suppress CLI detection (R4 P1-1).
 fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Option<&'a str> {
+    let base_no_ext = exe_base.strip_suffix(".exe").unwrap_or(exe_base);
+    let is_deno = base_no_ext == "deno";
+    let is_bun = base_no_ext == "bun";
+    let mut skipped_subcommand = false;
     let mut idx = 1usize;
-    let is_deno = exe_base.starts_with("deno");
     while idx < argv.len() {
         let tok = argv[idx].as_str();
         if tok == "--" {
@@ -893,10 +916,25 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
         if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
             return None;
         }
-        if matches!(
-            tok,
-            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" | "--conditions" | "-C" | "--env-file"
-        ) {
+        if !tok.contains('=')
+            && matches!(
+                tok,
+                "-r" | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--experimental-loader"
+                    | "--conditions"
+                    | "-C"
+                    | "--env-file"
+                    | "--cwd"
+                    | "--preload"
+                    | "--tsconfig"
+                    | "--tsconfig-override"
+                    | "--config"
+                    | "-c"
+                    | "--package"
+            )
+        {
             idx += 2;
             continue;
         }
@@ -904,7 +942,11 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
             idx += 1;
             continue;
         }
-        if is_deno && tok.eq_ignore_ascii_case("run") {
+        if !skipped_subcommand
+            && ((is_deno && tok.eq_ignore_ascii_case("run"))
+                || (is_bun && (tok.eq_ignore_ascii_case("run") || tok.eq_ignore_ascii_case("x"))))
+        {
+            skipped_subcommand = true;
             idx += 1;
             continue;
         }
@@ -915,7 +957,7 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
 
 /// Determine whether a Unix process `(exe_path, argv)` is a terminal `claude` CLI session,
 /// enforcing strict mutual exclusion with macOS/Linux Claude Desktop and Claude Guard ONLY on
-/// the executable/entrypoint path — never dropping CLI sessions due to user prompt arguments (R3 P1-2).
+/// the executable/entrypoint path — never dropping CLI sessions due to user prompt arguments (R4 P1-1).
 pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) -> bool {
     let exe_trimmed = exe_path.trim();
     if exe_trimmed.is_empty() {
@@ -940,21 +982,11 @@ pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) ->
     }
 
     // JS/TS runtime launchers: inspect ONLY the runtime's script entrypoint token, never later user args.
-    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "deno") {
+    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "bunx" | "deno") {
         let Some(entry) = find_js_runtime_entrypoint_arg(&exe_base, argv) else {
             return false;
         };
-        let entry_lower = entry.trim().to_ascii_lowercase();
-        if entry_lower.contains("claude-guard")
-            || entry_lower.contains("claudeguard")
-            || entry_lower.contains("claude.app")
-        {
-            return false;
-        }
-        return entry_lower.contains("/@anthropic-ai/claude-code/")
-            || entry_lower == "claude"
-            || entry_lower.ends_with("/claude")
-            || entry_lower.ends_with("npm:@anthropic-ai/claude-code");
+        return is_claude_code_runtime_entrypoint(entry);
     }
 
     false
@@ -974,8 +1006,8 @@ fn is_trusted_linux_claude_exe(exe_path: &str) -> bool {
 }
 
 /// Evaluate whether an active Windows process `(exe_path, cmdline)` is a terminal `claude` CLI session.
-/// Fails closed (`Err`) if an active JS runtime process (`node.exe`/`bun.exe`/`deno.exe`) lacks
-/// `CommandLine` metadata instead of silently omitting it (R3 P1-2).
+/// Fails closed (`Err`) if an active JS runtime process (`node.exe`/`bun.exe`/`bunx.exe`/`deno.exe`)
+/// lacks `CommandLine` or supplies only whitespace (`cmdline.trim().is_empty()`) (R4 P1-1).
 pub fn evaluate_windows_cli_candidate(
     exe_path: &str,
     cmdline: Option<&str>,
@@ -1000,24 +1032,48 @@ pub fn evaluate_windows_cli_candidate(
         return Ok(true);
     }
 
-    if matches!(exe_base, "node.exe" | "nodejs.exe" | "bun.exe" | "deno.exe") {
-        let Some(cmd) = cmdline else {
+    if matches!(
+        exe_base,
+        "node.exe" | "nodejs.exe" | "bun.exe" | "bunx.exe" | "deno.exe"
+    ) {
+        let Some(cmd) = cmdline.filter(|c| !c.trim().is_empty()) else {
             return Err(ClaudeLaunchError::Process(format!(
-                "active Windows runtime `{exe_path}` omitted CommandLine metadata (fail-closed)"
+                "active Windows runtime `{exe_path}` omitted or returned blank CommandLine metadata (fail-closed)"
             )));
         };
         let parsed_argv = crate::chrome_launcher::parse_windows_command_line(cmd);
         let Some(entry) = find_js_runtime_entrypoint_arg(exe_base, &parsed_argv) else {
             return Ok(false);
         };
-        let entry_norm = entry.trim().to_ascii_lowercase().replace('\\', "/");
-        if entry_norm.contains("claudeguard") || entry_norm.contains("claude-guard") {
-            return Ok(false);
-        }
-        return Ok(entry_norm.contains("/@anthropic-ai/claude-code/"));
+        return Ok(is_claude_code_runtime_entrypoint(entry));
     }
 
     Ok(false)
+}
+
+/// Bind Windows CIM `CreationDate.ToFileTimeUtc()` tightly to live handle `GetProcessTimes` (15ms)
+/// before running [`evaluate_windows_cli_candidate`] so missing/reused timestamps never slip through (R4 P1-1).
+pub fn evaluate_windows_cli_row_details(
+    exe_path: &str,
+    cmdline: Option<&str>,
+    row_creation_filetime: Option<i64>,
+    handle_creation_filetime: u64,
+    desktop_layout: &TrustedWindowsClaudeLayout,
+) -> Result<bool, ClaudeLaunchError> {
+    if is_trusted_windows_claude_exe_path(exe_path, desktop_layout) {
+        return Ok(false);
+    }
+    let Some(cim_ft) = row_creation_filetime else {
+        return Err(ClaudeLaunchError::Process(format!(
+            "active Windows CLI/runtime candidate `{exe_path}` omitted CreationDate metadata (fail-closed)"
+        )));
+    };
+    if !os_proc::windows_cim_filetime_matches_handle(handle_creation_filetime, cim_ft) {
+        return Err(ClaudeLaunchError::Process(format!(
+            "Windows CLI/runtime candidate `{exe_path}` CIM creation timestamp `{cim_ft}` diverged from handle `{handle_creation_filetime}` (fail-closed)"
+        )));
+    }
+    evaluate_windows_cli_candidate(exe_path, cmdline, desktop_layout)
 }
 
 /// Pure boolean wrapper evaluating Windows CLI candidacy when `CommandLine` is present.
@@ -1437,7 +1493,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                     if exe_base == "claude" {
                         return Ok(os_proc::ProcInspectStatus::Alive((exe, Vec::new())));
                     }
-                    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "deno") {
+                    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "bunx" | "deno") {
                         match query_macos_proc_argv_checked(p, my_uid, stamp)? {
                             os_proc::ProcInspectStatus::Alive(args) => {
                                 return Ok(os_proc::ProcInspectStatus::Alive((exe, args)))
@@ -1564,7 +1620,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
 
         let ps = "$ErrorActionPreference = 'Stop'; \
                   [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                  @(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'claude.exe' -or $_.Name -ieq 'node.exe' -or $_.Name -ieq 'nodejs.exe' -or $_.Name -ieq 'bun.exe' -or $_.Name -ieq 'deno.exe' } | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; SessionId = $_.SessionId; CommandLine = $_.CommandLine; CreationFileTime = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null } } }) | ConvertTo-Json -Compress";
+                  @(Get-CimInstance Win32_Process | Where-Object { $_.Name -ieq 'claude.exe' -or $_.Name -ieq 'node.exe' -or $_.Name -ieq 'nodejs.exe' -or $_.Name -ieq 'bun.exe' -or $_.Name -ieq 'bunx.exe' -or $_.Name -ieq 'deno.exe' } | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; SessionId = $_.SessionId; CommandLine = $_.CommandLine; CreationFileTime = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { $null } } }) | ConvertTo-Json -Compress";
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps])
             .stdin(Stdio::null())
@@ -1602,9 +1658,11 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                 os_proc::ProcInspectStatus::Gone
                 | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
             };
-            if evaluate_windows_cli_candidate(
+            if evaluate_windows_cli_row_details(
                 &details.image_path,
                 row.command_line.as_deref(),
+                row.creation_file_time,
+                details.creation_filetime,
                 &desktop_layout,
             )? {
                 matched.push(pid);
@@ -2096,5 +2154,125 @@ mod tests {
                 "claude-guard".into(),
             ]
         ));
+    }
+
+    #[test]
+    fn r4_p1_1_bun_deno_node_subcommands_blank_cmdline_and_creation_time_precision() {
+        let layout = TrustedWindowsClaudeLayout::from_msix_target(
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            None,
+        );
+
+        // 1. `bun run <claude-code cli.js>` (with runtime flags and user args containing claude-guard/--type=renderer)
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "--bun".into(),
+                "--cwd".into(),
+                "/tmp/work".into(),
+                "run".into(),
+                "/Users/alice/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"
+                    .into(),
+                "--prompt".into(),
+                "claude-guard --type=renderer".into(),
+            ]
+        ));
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Users\Alice\.bun\bin\bun.exe",
+                Some(
+                    r#""C:\Users\Alice\.bun\bin\bun.exe" --cwd C:\work run "C:\Users\Alice\.bun\install\global\node_modules\@anthropic-ai\claude-code\cli.js" --prompt "claude-guard --type=renderer""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
+
+        // 2. `bun x @anthropic-ai/claude-code`, `bunx @anthropic-ai/claude-code`, `deno run <claude-code>`, and `node <claude-code>`
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &["bun".into(), "x".into(), "@anthropic-ai/claude-code".into()]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bunx",
+            &["bunx".into(), "@anthropic-ai/claude-code@latest".into()]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/deno",
+            &[
+                "deno".into(),
+                "run".into(),
+                "-A".into(),
+                "npm:@anthropic-ai/claude-code".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/node",
+            &[
+                "node".into(),
+                "--env-file".into(),
+                ".env".into(),
+                "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+
+        // 3. `bun run /tmp/unrelated.js --prompt claude` MUST NOT false-positive!
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "run".into(),
+                "/tmp/unrelated.js".into(),
+                "--prompt".into(),
+                "claude".into(),
+            ]
+        ));
+        assert!(
+            !evaluate_windows_cli_candidate(
+                r"C:\Users\Alice\.bun\bin\bun.exe",
+                Some(r#""C:\Users\Alice\.bun\bin\bun.exe" run C:\tmp\unrelated.js --prompt claude"#),
+                &layout
+            )
+            .unwrap()
+        );
+
+        // 4. Windows blank/whitespace CommandLine AND missing/mismatched CreationDate MUST fail closed (Err)!
+        assert!(evaluate_windows_cli_candidate(
+            r"C:\Users\Alice\.bun\bin\bun.exe",
+            Some("   "),
+            &layout
+        )
+        .is_err());
+        assert!(evaluate_windows_cli_candidate(
+            r"C:\Program Files\nodejs\node.exe",
+            Some(""),
+            &layout
+        )
+        .is_err());
+
+        let base_ft: i64 = 133_500_000_000_000_000;
+        assert!(evaluate_windows_cli_row_details(
+            r"C:\Users\Alice\.bun\bin\bun.exe",
+            Some(r#""C:\Users\Alice\.bun\bin\bun.exe" run C:\Users\Alice\.bun\install\global\node_modules\@anthropic-ai\claude-code\cli.js"#),
+            None,
+            base_ft as u64,
+            &layout
+        ).is_err());
+        assert!(evaluate_windows_cli_row_details(
+            r"C:\Users\Alice\.bun\bin\bun.exe",
+            Some(r#""C:\Users\Alice\.bun\bin\bun.exe" run C:\Users\Alice\.bun\install\global\node_modules\@anthropic-ai\claude-code\cli.js"#),
+            Some(base_ft),
+            (base_ft + 2_000_000) as u64,
+            &layout
+        ).is_err());
+        assert!(evaluate_windows_cli_row_details(
+            r"C:\Users\Alice\.bun\bin\bun.exe",
+            Some(r#""C:\Users\Alice\.bun\bin\bun.exe" run C:\Users\Alice\.bun\install\global\node_modules\@anthropic-ai\claude-code\cli.js"#),
+            Some(base_ft),
+            base_ft as u64,
+            &layout
+        ).unwrap());
     }
 }
