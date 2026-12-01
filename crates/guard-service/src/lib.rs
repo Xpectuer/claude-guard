@@ -7,19 +7,26 @@ pub mod integrity;
 pub mod ipc;
 pub mod mihomo;
 pub mod peer_auth;
+pub mod platform_user;
 pub mod probe;
 pub mod service;
 
 pub use config::{
-    default_builtin_verifying_key, IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig,
-    ServiceConfig, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
+    default_builtin_verifying_key, default_protected_runtime_yaml_path,
+    default_protected_teamkey_path, default_service_state_dir, parse_verifying_key_b64,
+    validate_protected_teamkey_path_separation, IntegrityManifest, IpcConfig, PeerAuthConfig,
+    ProbeConfig, ServiceConfig, DEFAULT_IPC_READ_TIMEOUT_SECS, DEFAULT_LEGACY_SINGBOX_PORT,
+    DEFAULT_MACOS_RUNTIME_YAML_PATH, DEFAULT_MACOS_SERVICE_STATE_DIR, DEFAULT_MACOS_TEAMKEY_PATH,
+    DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS, DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_UNIX_SOCKET_PATH,
     DEFAULT_WINDOWS_PIPE_NAME,
 };
 pub use controller::{is_forbidden_proxy_name, MihomoControllerClient, FORBIDDEN_PROXY_NAMES};
 pub use env_inspect::{
-    check_legacy_port_listening, inspect_shell_profile_for_legacy_rollout,
+    check_legacy_port_listening, cmdline_matches_legacy_rollout,
+    detect_conflict_processes_with_command, inspect_shell_profile_for_legacy_rollout,
     parse_ifconfig_tun_interfaces, parse_networksetup_services, parse_ps_conflicts,
-    parse_scutil_proxy_output, parse_windows_tasklist_conflicts, EnvOperations,
+    parse_scutil_proxy_output, parse_unix_legacy_singbox_candidates,
+    parse_windows_netsh_tun_interfaces, parse_windows_tasklist_conflicts, EnvOperations,
     SystemEnvOperations,
 };
 pub use error::ServiceError;
@@ -29,10 +36,18 @@ pub use fetcher::{
 pub use integrity::{compute_file_sha256, verify_file_integrity, verify_integrity_manifest};
 pub use ipc::run_ipc_server;
 #[cfg(unix)]
-pub use ipc::{bind_unix_listener, send_unix_rpc, serve_unix_listener};
-pub use peer_auth::{verify_peer_identity, PeerIdentity};
+pub use ipc::{
+    bind_unix_listener, bind_unix_listener_with_options, send_unix_rpc,
+    send_unix_rpc_with_handshake, serve_unix_listener,
+};
+pub use mihomo::StderrRingBuffer;
+pub use peer_auth::{
+    build_windows_pipe_sddl, verify_handshake_token, verify_peer_identity,
+    verify_unix_peer_uid_for_context, verify_windows_peer_sid_for_context, PeerIdentity,
+};
+pub use platform_user::{resolve_default_shell_profile_paths, shell_profile_paths_for_home};
 pub use probe::{
     redact_probe_host, ExitProbeRunner, HttpExitProbeRunner, ProbeDecision, ProbeRoundOutcome,
     ProbeTracker,
 };
-pub use service::GuardService;
+pub use service::{build_system_proxy_diagnostic_check, GuardService, MAX_PERSONAL_YAML_BYTES};

@@ -735,7 +735,7 @@ fn read_bounded_stream_and_drain<R: Read>(stream: Option<R>, max_bytes: usize) -
 /// Sanitize and bound subprocess output so error messages remain actionable without leaking
 /// embedded secrets, UUIDs, IPv4 addresses, URLs, unlabeled keys/tokens, or space-separated
 /// key-value secrets (P1-4).
-pub(crate) fn sanitize_subprocess_text(raw: &str) -> String {
+pub fn sanitize_subprocess_text(raw: &str) -> String {
     let mut cleaned_lines = Vec::new();
     let mut total_bytes = 0usize;
 

@@ -1,13 +1,15 @@
 pub mod compiler;
 pub mod error;
 pub mod validate;
+pub mod yaml_guard;
 
 pub use compiler::{compile_runtime_config, CompileOptions, CompileReport};
 pub use error::CompileError;
 pub use validate::{
-    find_mihomo_binary, validate_and_atomic_write, validate_yaml_with_mihomo,
-    validate_yaml_with_mihomo_timeout, MihomoValidationResult,
+    find_mihomo_binary, sanitize_subprocess_text, validate_and_atomic_write,
+    validate_yaml_with_mihomo, validate_yaml_with_mihomo_timeout, MihomoValidationResult,
 };
+pub use yaml_guard::{parse_safe_yaml, precheck_yaml_safety, YamlSafetyLimits};
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,8 @@ use std::time::Duration;
 use shared_types::ipc::{ConflictProcess, EnvInspectResult, LegacyRolloutFinding};
 
 use crate::error::ServiceError;
+#[cfg(unix)]
+use crate::platform_user;
 
 const MAX_SHELL_PROFILE_BYTES: usize = 512 * 1024;
 
@@ -36,9 +38,15 @@ pub trait EnvOperations: Send + Sync {
         shell_profiles: &[PathBuf],
     ) -> EnvInspectResult;
 
+    /// Strictly fallible conflict-process scan used by `tunnel.start` precheck (F-14: fail-closed).
+    fn detect_conflicts(
+        &self,
+        managed_mihomo_pid: Option<u32>,
+    ) -> Result<Vec<ConflictProcess>, ServiceError>;
+
     fn disable_system_proxy(&self) -> Result<(), ServiceError>;
 
-    fn stop_legacy_singbox(&self) -> Result<Vec<u32>, ServiceError>;
+    fn stop_legacy_singbox(&self, legacy_port: u16) -> Result<Vec<u32>, ServiceError>;
 }
 
 /// Real OS-backed environment inspector and remediator.
@@ -53,7 +61,16 @@ impl EnvOperations for SystemEnvOperations {
         shell_profiles: &[PathBuf],
     ) -> EnvInspectResult {
         let system_proxy_enabled = detect_system_proxy_enabled();
-        let conflict_processes = detect_conflict_processes(managed_mihomo_pid);
+        let conflict_processes = match detect_conflict_processes_os(managed_mihomo_pid) {
+            Ok(list) => list,
+            Err(err) => vec![ConflictProcess {
+                pid: 0,
+                name: "process-enumeration-failed".into(),
+                detail: Some(format!(
+                    "冲突进程枚举失败（fail-closed，无法确认安全状态）：{err}"
+                )),
+            }],
+        };
         let tun_interfaces = detect_active_tun_interfaces();
         let mut legacy_rollout_findings = Vec::new();
 
@@ -62,7 +79,9 @@ impl EnvOperations for SystemEnvOperations {
                 legacy_rollout_findings.push(LegacyRolloutFinding {
                     kind: "legacy_singbox_process".into(),
                     location: format!("pid:{}", proc_info.pid),
-                    description: "检测到旧版 team-rollout 或后台 sing-box 进程正在运行，建议先一键停止".into(),
+                    description:
+                        "检测到旧版 team-rollout 或后台 sing-box 进程正在运行，建议先一键停止"
+                            .into(),
                 });
             }
         }
@@ -78,7 +97,9 @@ impl EnvOperations for SystemEnvOperations {
         }
 
         for profile_path in shell_profiles {
-            if let Some(finding) = inspect_shell_profile_for_legacy_rollout(profile_path, legacy_port) {
+            if let Some(finding) =
+                inspect_shell_profile_for_legacy_rollout(profile_path, legacy_port)
+            {
                 legacy_rollout_findings.push(finding);
             }
         }
@@ -91,12 +112,19 @@ impl EnvOperations for SystemEnvOperations {
         }
     }
 
+    fn detect_conflicts(
+        &self,
+        managed_mihomo_pid: Option<u32>,
+    ) -> Result<Vec<ConflictProcess>, ServiceError> {
+        detect_conflict_processes_os(managed_mihomo_pid)
+    }
+
     fn disable_system_proxy(&self) -> Result<(), ServiceError> {
         disable_system_proxy_os()
     }
 
-    fn stop_legacy_singbox(&self) -> Result<Vec<u32>, ServiceError> {
-        stop_legacy_singbox_os()
+    fn stop_legacy_singbox(&self, legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
+        stop_legacy_singbox_os(legacy_port)
     }
 }
 
@@ -124,18 +152,25 @@ pub fn parse_scutil_proxy_output(output: &str) -> bool {
     false
 }
 
-/// Parse `networksetup -listallnetworkservices` output into enabled service names.
+/// Parse `networksetup -listallnetworkservices` output into enabled service names (F-21).
+///
+/// Preserves full service names containing spaces (e.g. `"Thunderbolt Bridge"`,
+/// `"USB 10/100/1000 LAN"`) and skips the header note using the locale-agnostic `(*)` marker
+/// rather than relying solely on the English `"An asterisk"` prefix.
 pub fn parse_networksetup_services(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty()
-                && !line.starts_with('*')
-                && !line.starts_with("An asterisk")
-        })
-        .map(str::to_string)
-        .collect()
+    let mut services = Vec::new();
+    for (idx, raw_line) in output.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        // The first informational line explains the `(*)` disabled marker across locales.
+        if idx == 0 && (line.contains("(*)") || line.starts_with("An asterisk")) {
+            continue;
+        }
+        services.push(line.to_string());
+    }
+    services
 }
 
 /// Parse Unix `ps -axo pid=,comm=` output to identify conflicting proxy/TUN processes.
@@ -237,6 +272,100 @@ fn is_singbox_process_name(name: &str) -> bool {
     stem == "sing-box"
 }
 
+/// Narrow legacy `team-rollout` `sing-box` matcher (F-16):
+///
+/// Parses `ps -axo pid=,uid=,args=` output and returns ONLY PIDs that satisfy ALL of:
+/// 1. Executable basename is `sing-box`
+/// 2. Process UID matches `allowed_uid` (fail-closed if `None`)
+/// 3. Process is either listening on `legacy_port` (`port_listener_pids`) OR its command line /
+///    path carries explicit legacy `team-rollout` / `claude-*` / `legacy_port` markers.
+pub fn parse_unix_legacy_singbox_candidates(
+    ps_pid_uid_args_output: &str,
+    allowed_uid: Option<u32>,
+    legacy_port: u16,
+    port_listener_pids: &[u32],
+    self_pid: u32,
+) -> Vec<u32> {
+    let Some(expected_uid) = allowed_uid else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for line in ps_pid_uid_args_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, after_pid)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let after_pid = after_pid.trim_start();
+        let Some((uid_str, args_raw)) = after_pid.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        if uid != expected_uid {
+            continue;
+        }
+        let args = args_raw.trim();
+        if !cmdline_is_singbox_executable(args) {
+            continue;
+        }
+        if port_listener_pids.contains(&pid) || cmdline_matches_legacy_rollout(args, legacy_port) {
+            matched.push(pid);
+        }
+    }
+    matched
+}
+
+fn cmdline_is_singbox_executable(args: &str) -> bool {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Check quoted argv[0] or first whitespace-delimited token, plus paths with spaces ending in `/sing-box`.
+    let first = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    if is_singbox_process_name(base) {
+        return true;
+    }
+    // Handle macOS paths containing spaces before `/sing-box` (e.g. `/Users/a/Library/Application Support/team-rollout/sing-box run ...`).
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find("/sing-box") {
+        let after = &lower[pos + "/sing-box".len()..];
+        if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` if a `sing-box` command line carries explicit legacy `team-rollout` markers (F-16).
+pub fn cmdline_matches_legacy_rollout(args: &str, legacy_port: u16) -> bool {
+    let lower = args.to_ascii_lowercase();
+    let port_colon = format!(":{legacy_port}");
+    lower.contains("team-rollout")
+        || lower.contains("claude-team")
+        || lower.contains("claude-relay")
+        || lower.contains("claude-guard")
+        || lower.contains("sing-box-claude")
+        || lower.contains(&port_colon)
+}
+
 /// Parse `ifconfig` output (macOS/BSD) to list active (`UP` + `RUNNING`) TUN interfaces with an IP address.
 pub fn parse_ifconfig_tun_interfaces(output: &str) -> Vec<String> {
     let mut result = Vec::new();
@@ -273,6 +402,101 @@ pub fn parse_ifconfig_tun_interfaces(output: &str) -> Vec<String> {
     }
     flush(&mut current_iface, is_up_running, has_ip, &mut result);
     result
+}
+
+/// Parse Windows `netsh interface show interface` output into active TUN/Wintun interface names (F-21).
+///
+/// Preserves full interface names containing spaces (e.g. `"Claude Guard Wintun"`,
+/// `"Mihomo TUN Adapter"`) and handles both English and localized Windows state labels.
+pub fn parse_windows_netsh_tun_interfaces(output: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut past_separator = false;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().all(|c| c == '-' || c.is_whitespace()) && trimmed.contains("---") {
+            past_separator = true;
+            continue;
+        }
+        if !past_separator {
+            continue;
+        }
+
+        let cols = split_columns_by_multi_space(trimmed);
+        if cols.len() < 4 {
+            continue;
+        }
+
+        let state = cols[1].trim().to_ascii_lowercase();
+        let iface_name = cols[3..].join("  ");
+        let name_lower = iface_name.to_ascii_lowercase();
+
+        let is_connected = is_localized_connected_state(&state);
+        let is_tun = name_lower.contains("wintun")
+            || name_lower.contains("tun")
+            || name_lower.contains("utun");
+
+        if is_connected && is_tun {
+            result.push(iface_name);
+        }
+    }
+    result
+}
+
+fn split_columns_by_multi_space(line: &str) -> Vec<&str> {
+    let mut cols = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b' ' || bytes[i] == b'\t' {
+            let ws_start = i;
+            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if i - ws_start >= 2 || bytes[ws_start] == b'\t' {
+                let segment = line[start..ws_start].trim();
+                if !segment.is_empty() {
+                    cols.push(segment);
+                }
+                start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        cols.push(tail);
+    }
+    cols
+}
+
+fn is_localized_connected_state(state_lower: &str) -> bool {
+    // Reject known disconnected words explicitly first.
+    if state_lower.contains("disconnected")
+        || state_lower.contains("已断开")
+        || state_lower.contains("已中斷")
+        || state_lower.contains("getrennt")
+        || state_lower.contains("déconnecté")
+        || state_lower.contains("desconectado")
+        || state_lower.contains("切断")
+        || state_lower.contains("отключ")
+    {
+        return false;
+    }
+    state_lower == "connected"
+        || state_lower == "已连接"
+        || state_lower == "已連線"
+        || state_lower == "verbunden"
+        || state_lower == "connecté"
+        || state_lower == "conectado"
+        || state_lower == "接続済み"
+        || state_lower == "подключено"
 }
 
 /// Inspect a user shell profile (e.g. `~/.zshrc`, PowerShell `$PROFILE`) for legacy `team-rollout`
@@ -357,29 +581,64 @@ fn detect_system_proxy_enabled() -> bool {
     }
 }
 
-fn detect_conflict_processes(managed_mihomo_pid: Option<u32>) -> Vec<ConflictProcess> {
+/// Run an OS process-enumeration command fail-closed (F-14): command spawn errors or non-zero
+/// exit statuses return `Err(ServiceError::Internal(_))` rather than an empty conflict list.
+pub fn detect_conflict_processes_with_command(
+    program: &str,
+    args: &[&str],
+    self_pid: u32,
+    managed_mihomo_pid: Option<u32>,
+    is_windows_csv: bool,
+) -> Result<Vec<ConflictProcess>, ServiceError> {
+    let out = Command::new(program).args(args).output().map_err(|e| {
+        ServiceError::Internal(format!(
+            "failed executing process enumeration command `{program}`: {}",
+            e.kind()
+        ))
+    })?;
+    if !out.status.success() {
+        return Err(ServiceError::Internal(format!(
+            "process enumeration command `{program}` exited with status {:?}",
+            out.status.code()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if is_windows_csv {
+        Ok(parse_windows_tasklist_conflicts(
+            &text,
+            self_pid,
+            managed_mihomo_pid,
+        ))
+    } else {
+        Ok(parse_ps_conflicts(&text, self_pid, managed_mihomo_pid))
+    }
+}
+
+fn detect_conflict_processes_os(
+    managed_mihomo_pid: Option<u32>,
+) -> Result<Vec<ConflictProcess>, ServiceError> {
     let self_pid = std::process::id();
 
     #[cfg(unix)]
     {
-        match Command::new("ps").args(["-axo", "pid=,comm="]).output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                parse_ps_conflicts(&text, self_pid, managed_mihomo_pid)
-            }
-            _ => Vec::new(),
-        }
+        detect_conflict_processes_with_command(
+            "ps",
+            &["-axo", "pid=,comm="],
+            self_pid,
+            managed_mihomo_pid,
+            false,
+        )
     }
 
     #[cfg(windows)]
     {
-        match Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                parse_windows_tasklist_conflicts(&text, self_pid, managed_mihomo_pid)
-            }
-            _ => Vec::new(),
-        }
+        detect_conflict_processes_with_command(
+            "tasklist",
+            &["/FO", "CSV", "/NH"],
+            self_pid,
+            managed_mihomo_pid,
+            true,
+        )
     }
 }
 
@@ -425,18 +684,7 @@ fn detect_active_tun_interfaces() -> Vec<String> {
         {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
-                text.lines()
-                    .filter_map(|line| {
-                        let lower = line.to_ascii_lowercase();
-                        if lower.contains("connected")
-                            && (lower.contains("wintun") || lower.contains("tun"))
-                        {
-                            line.split_whitespace().last().map(str::to_string)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+                parse_windows_netsh_tun_interfaces(&text)
             }
             _ => Vec::new(),
         }
@@ -501,30 +749,99 @@ fn disable_system_proxy_os() -> Result<(), ServiceError> {
     }
 }
 
-fn stop_legacy_singbox_os() -> Result<Vec<u32>, ServiceError> {
-    let conflicts = detect_conflict_processes(None);
-    let singbox_pids: Vec<u32> = conflicts
-        .into_iter()
-        .filter(|p| is_singbox_process_name(&p.name))
-        .map(|p| p.pid)
-        .collect();
-
-    if singbox_pids.is_empty() {
-        return Ok(Vec::new());
+#[cfg(unix)]
+fn find_unix_port_listener_pids(port: u16) -> Vec<u32> {
+    let spec = format!("-iTCP:{port}");
+    let Ok(out) = Command::new("lsof")
+        .args(["-nP", &spec, "-sTCP:LISTEN", "-Fp"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
     }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(|line| line.strip_prefix('p')?.trim().parse::<u32>().ok())
+        .collect()
+}
 
-    let mut stopped = Vec::new();
+#[cfg(unix)]
+fn verify_unix_pid_still_legacy_singbox(
+    pid: u32,
+    allowed_uid: Option<u32>,
+    legacy_port: u16,
+    port_listener_pids: &[u32],
+) -> bool {
+    let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid=,uid=,args="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let matches = parse_unix_legacy_singbox_candidates(
+        &text,
+        allowed_uid,
+        legacy_port,
+        port_listener_pids,
+        std::process::id(),
+    );
+    matches.contains(&pid)
+}
 
+fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
     #[cfg(unix)]
     {
+        let euid = platform_user::current_euid();
+        let allowed_uid = if euid == 0 {
+            platform_user::resolve_interactive_console_uid()
+        } else {
+            Some(euid)
+        };
+
+        let out = Command::new("ps")
+            .args(["-axo", "pid=,uid=,args="])
+            .output()
+            .map_err(|e| {
+                ServiceError::Internal(format!("failed executing ps for legacy sing-box scan: {}", e.kind()))
+            })?;
+        if !out.status.success() {
+            return Err(ServiceError::Internal(format!(
+                "ps exited with status {:?} during legacy sing-box scan",
+                out.status.code()
+            )));
+        }
+
+        let port_listener_pids = find_unix_port_listener_pids(legacy_port);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let singbox_pids = parse_unix_legacy_singbox_candidates(
+            &text,
+            allowed_uid,
+            legacy_port,
+            &port_listener_pids,
+            std::process::id(),
+        );
+
+        if singbox_pids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut stopped = Vec::new();
         for pid in singbox_pids {
+            // F-16: Re-verify target PID identity right before signaling (guards against PID reuse).
+            if !verify_unix_pid_still_legacy_singbox(pid, allowed_uid, legacy_port, &port_listener_pids) {
+                continue;
+            }
             let pid_t = pid as libc::pid_t;
-            // Send SIGTERM first for clean shutdown.
             let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
             if rc != 0 {
                 continue;
             }
-            // Wait up to 2s for process exit before escalating to SIGKILL.
             let mut exited = false;
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(100));
@@ -534,16 +851,58 @@ fn stop_legacy_singbox_os() -> Result<Vec<u32>, ServiceError> {
                     break;
                 }
             }
-            if !exited {
+            if !exited
+                && verify_unix_pid_still_legacy_singbox(
+                    pid,
+                    allowed_uid,
+                    legacy_port,
+                    &port_listener_pids,
+                )
+            {
                 let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
             }
             stopped.push(pid);
         }
+        Ok(stopped)
     }
 
     #[cfg(windows)]
     {
-        for pid in singbox_pids {
+        // F-16: Restrict Windows termination to `sing-box.exe` processes matching legacy markers
+        // or listening on `legacy_port` (never blindly killing unrelated user sing-box processes).
+        let ps_script = format!(
+            "$p = {legacy_port}; \
+             $listeners = @(Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess); \
+             Get-CimInstance Win32_Process -Filter \"Name = 'sing-box.exe'\" | ForEach-Object {{ \
+               $cl = [string]$_.CommandLine; \
+               if (($listeners -contains $_.ProcessId) -or ($cl -match 'team-rollout|claude-team|claude-relay|claude-guard|sing-box-claude|:{legacy_port}')) {{ \
+                 $_.ProcessId \
+               }} \
+             }}"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .output()
+            .map_err(|e| {
+                ServiceError::Internal(format!(
+                    "failed inspecting legacy sing-box processes on Windows: {}",
+                    e.kind()
+                ))
+            })?;
+        if !out.status.success() {
+            return Err(ServiceError::Internal(format!(
+                "legacy sing-box inspection exited with status {:?}",
+                out.status.code()
+            )));
+        }
+        let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .filter(|&pid| pid != std::process::id())
+            .collect();
+
+        let mut stopped = Vec::new();
+        for pid in pids {
             let status = Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/F"])
                 .status();
@@ -551,7 +910,97 @@ fn stop_legacy_singbox_os() -> Result<Vec<u32>, ServiceError> {
                 stopped.push(pid);
             }
         }
+        Ok(stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f14_conflict_process_enumeration_failure_returns_error_fail_closed() {
+        let missing = detect_conflict_processes_with_command(
+            "/nonexistent/claude-guard-no-such-ps",
+            &[],
+            1,
+            None,
+            false,
+        );
+        assert!(missing.is_err(), "missing process scanner must fail closed");
+
+        #[cfg(unix)]
+        {
+            let nonzero = detect_conflict_processes_with_command(
+                "/usr/bin/false",
+                &[],
+                1,
+                None,
+                false,
+            );
+            assert!(nonzero.is_err(), "non-zero exit from ps must fail closed");
+        }
     }
 
-    Ok(stopped)
+    #[test]
+    fn f16_legacy_singbox_narrow_matcher_ignores_unrelated_and_other_user_processes() {
+        let ps_out = "\
+  101   501 /opt/homebrew/bin/sing-box run -c /Users/alice/my-personal-vpn/config.json
+  102   502 /Users/bob/team-rollout/sing-box run -c /Users/bob/team-rollout/config.json
+  103   501 /Users/alice/team-rollout/sing-box run -c /Users/alice/team-rollout/config.json
+  104   501 /usr/local/bin/sing-box run -c /tmp/custom.json
+  105   501 /Users/alice/Library/Application Support/team-rollout/sing-box run -c config.json
+  106   501 /usr/local/bin/clash-verge --team-rollout
+";
+        // PID 104 is listening on legacy port 17890; PID 101 is unrelated personal sing-box;
+        // PID 102 belongs to uid 502 (must not be touched for uid 501); PID 106 is not sing-box.
+        let matched =
+            parse_unix_legacy_singbox_candidates(ps_out, Some(501), 17890, &[104], 9999);
+        assert_eq!(matched, vec![103, 104, 105]);
+
+        // Fail-closed if allowed_uid is None (e.g. root with no active console user).
+        let matched_none =
+            parse_unix_legacy_singbox_candidates(ps_out, None, 17890, &[104], 9999);
+        assert!(matched_none.is_empty());
+    }
+
+    #[test]
+    fn f21_windows_netsh_and_networksetup_preserve_spaces_and_handle_locales() {
+        let netsh_en = "\
+Admin State    State          Type             Interface Name
+-------------------------------------------------------------------------
+Enabled        Connected      Dedicated        Ethernet 2
+Enabled        Connected      Dedicated        Claude Guard Wintun
+Enabled        Disconnected   Dedicated        Old Wintun Adapter
+Enabled        Connected      Dedicated        Mihomo TUN Adapter
+";
+        assert_eq!(
+            parse_windows_netsh_tun_interfaces(netsh_en),
+            vec!["Claude Guard Wintun", "Mihomo TUN Adapter"]
+        );
+
+        let netsh_zh = "\
+管理员状态     状态           类型             接口名称
+-------------------------------------------------------------------------
+已启用         已连接         专用             WLAN
+已启用         已连接         专用             Claude Guard Wintun
+已启用         已断开         专用             Legacy TUN Interface
+";
+        assert_eq!(
+            parse_windows_netsh_tun_interfaces(netsh_zh),
+            vec!["Claude Guard Wintun"]
+        );
+
+        let networksetup_zh = "\
+星号 (*) 表示网络服务已停用。
+Wi-Fi
+*Bluetooth PAN
+USB 10/100/1000 LAN
+Thunderbolt Bridge
+";
+        assert_eq!(
+            parse_networksetup_services(networksetup_zh),
+            vec!["Wi-Fi", "USB 10/100/1000 LAN", "Thunderbolt Bridge"]
+        );
+    }
 }

@@ -4,15 +4,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use shared_types::{decode_verifying_key, ValidationPolicy};
+use shared_types::ValidationPolicy;
 use tokio::sync::watch;
 use tracing::{error, info};
 
 use guard_service::{
-    default_builtin_verifying_key, run_ipc_server, FetcherPolicy, GuardService, IntegrityManifest,
-    IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig, DEFAULT_LEGACY_SINGBOX_PORT,
-    DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
+    default_builtin_verifying_key, default_protected_runtime_yaml_path,
+    default_protected_teamkey_path, parse_verifying_key_b64, run_ipc_server, FetcherPolicy,
+    GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
+    DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
 };
+
+fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
+    u32::from_str_radix(trimmed, 8).map_err(|_| format!("invalid octal socket mode `{raw}`"))
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,6 +30,15 @@ struct Cli {
     /// Local IPC endpoint (Unix Domain Socket path on macOS/Unix, Named Pipe on Windows).
     #[arg(long)]
     endpoint: Option<String>,
+
+    /// Unix socket permissions in octal (e.g. `0666` or `0660`; defaults to `0660` if
+    /// `--socket-group` is set, otherwise `0666` paired with strict kernel peer UID+exe auth).
+    #[arg(long, value_parser = parse_octal_mode)]
+    socket_mode: Option<u32>,
+
+    /// Optional Unix group name applied to the IPC socket via `chown` before relaxing mode.
+    #[arg(long)]
+    socket_group: Option<String>,
 
     /// Absolute path to the embedded, SHA-256 verified `mihomo` binary.
     #[arg(long)]
@@ -45,13 +60,13 @@ struct Cli {
     #[arg(long)]
     geosite_sha256: Option<String>,
 
-    /// Absolute output path for compiled `runtime.yaml`.
+    /// Absolute output path for compiled `runtime.yaml` (defaults to protected service state dir).
     #[arg(long)]
-    runtime_yaml: PathBuf,
+    runtime_yaml: Option<PathBuf>,
 
-    /// Absolute protected storage path for verified `.teamkey`.
+    /// Absolute protected storage path for verified `.teamkey` copy (defaults to protected service state dir).
     #[arg(long)]
-    teamkey_path: PathBuf,
+    teamkey_path: Option<PathBuf>,
 
     /// Optional base64 Ed25519 admin verifying key overriding built-in key.
     #[arg(long)]
@@ -65,6 +80,11 @@ struct Cli {
     #[arg(long = "allow-peer-exe")]
     allow_peer_exe: Vec<PathBuf>,
 
+    /// Allowed Unix peer UIDs (repeatable; defaults to active console user under root, or current euid).
+    #[cfg(unix)]
+    #[arg(long = "allow-peer-uid")]
+    allow_peer_uid: Vec<u32>,
+
     /// Exit-IP probe interval in seconds (default 20).
     #[arg(long, default_value_t = 20)]
     probe_interval_secs: u64,
@@ -72,6 +92,52 @@ struct Cli {
     /// Exit-IP probe request timeout in seconds (default 8).
     #[arg(long, default_value_t = 8)]
     probe_timeout_secs: u64,
+}
+
+/// Wait for OS termination signals (`SIGTERM` or `SIGINT` on Unix; `Ctrl+C` on Windows).
+///
+/// NOTE (Step 5 boundary): Full Windows Service Control Manager (`ServiceMain` /
+/// `RegisterServiceCtrlHandlerExW`) dispatcher integration is deferred to Step 5 packaging;
+/// `mihomo.exe` is additionally protected by a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigterm = signal(SignalKind::terminate());
+        let sigint = signal(SignalKind::interrupt());
+        match (sigterm, sigint) {
+            (Ok(mut term), Ok(mut intr)) => {
+                tokio::select! {
+                    _ = term.recv() => {
+                        info!("received SIGTERM; initiating graceful daemon shutdown");
+                    }
+                    _ = intr.recv() => {
+                        info!("received SIGINT; initiating graceful daemon shutdown");
+                    }
+                }
+            }
+            (Ok(mut term), Err(_)) => {
+                tokio::select! {
+                    _ = term.recv() => {
+                        info!("received SIGTERM; initiating graceful daemon shutdown");
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("received Ctrl+C; initiating graceful daemon shutdown");
+                    }
+                }
+            }
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+                info!("received Ctrl+C; initiating graceful daemon shutdown");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        info!("received Ctrl+C; initiating graceful daemon shutdown");
+    }
 }
 
 #[tokio::main]
@@ -85,8 +151,9 @@ async fn main() {
 
     let cli = Cli::parse();
 
+    // F-10: Strictly fail-closed verifying key loading (zero silent fallback).
     let verifying_key = if let Some(ref b64) = cli.verifying_key_b64 {
-        match decode_verifying_key(b64) {
+        match parse_verifying_key_b64(b64) {
             Ok(vk) => vk,
             Err(e) => {
                 error!("invalid --verifying-key-b64: {e}");
@@ -94,9 +161,10 @@ async fn main() {
             }
         }
     } else if let Some(ref path) = cli.verifying_key_file {
-        match fs::read_to_string(path).and_then(|s| {
-            decode_verifying_key(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        }) {
+        match fs::read_to_string(path)
+            .map_err(|e| format!("failed reading key file: {}", e.kind()))
+            .and_then(|s| parse_verifying_key_b64(&s).map_err(|e| e.to_string()))
+        {
             Ok(vk) => vk,
             Err(e) => {
                 error!("failed loading --verifying-key-file: {e}");
@@ -104,7 +172,13 @@ async fn main() {
             }
         }
     } else {
-        default_builtin_verifying_key()
+        match default_builtin_verifying_key() {
+            Ok(vk) => vk,
+            Err(e) => {
+                error!("invalid built-in Ed25519 verifying key (fail-closed): {e}");
+                std::process::exit(2);
+            }
+        }
     };
 
     let endpoint = cli.endpoint.unwrap_or_else(|| {
@@ -115,18 +189,43 @@ async fn main() {
         }
     });
 
-    let peer_auth = if cli.allow_peer_exe.is_empty() {
+    // F-2: If a dedicated Unix socket group is configured without an explicit mode, default to 0660;
+    // otherwise default to IpcConfig::default().unix_socket_mode (0666 + strict peer UID+exe auth).
+    let default_ipc = IpcConfig::default();
+    let unix_socket_mode = cli.socket_mode.unwrap_or_else(|| {
+        if cli.socket_group.is_some() {
+            0o660
+        } else {
+            default_ipc.unix_socket_mode
+        }
+    });
+
+    let mut peer_auth = if cli.allow_peer_exe.is_empty() {
         PeerAuthConfig::default()
     } else {
         PeerAuthConfig {
             allowed_executables: cli.allow_peer_exe,
+            ..PeerAuthConfig::default()
         }
     };
+    #[cfg(unix)]
+    if !cli.allow_peer_uid.is_empty() {
+        peer_auth.allowed_uids = Some(cli.allow_peer_uid);
+    }
+
+    let runtime_yaml_path = cli
+        .runtime_yaml
+        .unwrap_or_else(default_protected_runtime_yaml_path);
+    let teamkey_path = cli
+        .teamkey_path
+        .unwrap_or_else(default_protected_teamkey_path);
 
     let config = ServiceConfig {
         ipc: IpcConfig {
             endpoint,
-            ..IpcConfig::default()
+            unix_socket_mode,
+            unix_socket_group: cli.socket_group,
+            ..default_ipc
         },
         peer_auth,
         verifying_key,
@@ -134,8 +233,8 @@ async fn main() {
         allow_documentation_ips_in_compiler: false,
         mihomo_bin: cli.mihomo_bin,
         data_dir: cli.data_dir,
-        runtime_yaml_path: cli.runtime_yaml,
-        teamkey_path: cli.teamkey_path,
+        runtime_yaml_path,
+        teamkey_path,
         integrity: IntegrityManifest {
             mihomo_sha256: cli.mihomo_sha256,
             geoip_metadb_sha256: cli.geoip_sha256,
@@ -152,7 +251,9 @@ async fn main() {
         mihomo_startup_timeout: Duration::from_secs(5),
         mihomo_stop_grace_period: Duration::from_secs(3),
         legacy_singbox_port: DEFAULT_LEGACY_SINGBOX_PORT,
-        shell_profile_paths: ServiceConfig::default_shell_profile_paths(),
+        // F-8: Leave explicit override empty and dynamically resolve live interactive console user profiles.
+        shell_profile_paths: Vec::new(),
+        resolve_console_user_profiles: true,
         enforce_precheck_conflicts: true,
     };
 
@@ -166,13 +267,10 @@ async fn main() {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let shutdown_service = Arc::clone(&service);
+    // F-5: Stop accepting new IPC connections first on SIGTERM/SIGINT, then cleanly stop mihomo
+    // after the IPC server loop exits so no concurrent RPC can race a fresh tunnel.start.
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("shutdown signal received; stopping managed tunnel and IPC server");
-        let _ = shutdown_service
-            .tunnel_stop(shared_types::ipc::TunnelStopParams { force: false })
-            .await;
+        wait_for_shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
 
@@ -180,7 +278,17 @@ async fn main() {
         endpoint = %service.config().ipc.endpoint,
         "starting claude-guard-service IPC server"
     );
-    if let Err(e) = run_ipc_server(service, shutdown_rx).await {
+    let server_res = run_ipc_server(Arc::clone(&service), shutdown_rx).await;
+
+    info!("stopping managed mihomo tunnel before process exit");
+    if let Err(e) = service
+        .tunnel_stop(shared_types::ipc::TunnelStopParams { force: false })
+        .await
+    {
+        error!("error stopping managed tunnel during shutdown: {e}");
+    }
+
+    if let Err(e) = server_res {
         error!("IPC server terminated with error: {e}");
         std::process::exit(1);
     }

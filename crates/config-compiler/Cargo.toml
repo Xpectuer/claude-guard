@@ -12,6 +12,7 @@ shared-types = { path = "../shared-types" }
 tempfile.workspace = true
 thiserror.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

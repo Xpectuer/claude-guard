@@ -1,19 +1,24 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use config_compiler::{parse_safe_yaml, precheck_yaml_safety, YamlSafetyLimits};
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::StatusCode;
 use serde_yaml::{Mapping, Value};
 use shared_types::{is_documentation_ipv4, is_public_ipv4};
 use tokio::net::lookup_host;
 use url::{Host, Url};
+use zeroize::Zeroizing;
 
 use crate::error::ServiceError;
 
 pub const DEFAULT_MAX_REDIRECTS: usize = 3;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_TOTAL_TIMEOUT_SECS: u64 = 45;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024; // 20 MiB cumulative across providers
+pub const DEFAULT_MAX_PROVIDERS: usize = 16;
 pub const DEFAULT_MAX_EXPANDED_PROXIES: usize = 2048;
 pub const DEFAULT_MAX_EXPANDED_RULES: usize = 50_000;
 
@@ -24,8 +29,14 @@ pub struct FetcherPolicy {
     pub max_redirects: usize,
     /// Per-request timeout (default 15s).
     pub request_timeout: Duration,
-    /// Maximum response body size in bytes (default 5 MiB).
+    /// Cumulative wall-clock timeout across all provider fetches in one expansion (default 45s, F-23).
+    pub total_timeout: Duration,
+    /// Maximum response body size in bytes per fetch (default 5 MiB).
     pub max_body_bytes: usize,
+    /// Cumulative downloaded byte budget across all provider fetches in one expansion (default 20 MiB, F-23).
+    pub max_total_bytes: usize,
+    /// Maximum total HTTP providers (proxy + rule) fetched in one expansion (default 16, F-23).
+    pub max_providers: usize,
     /// Maximum total proxies expanded across all remote `proxy-providers`.
     pub max_expanded_proxies: usize,
     /// Maximum total rules expanded across all remote `rule-providers`.
@@ -51,7 +62,10 @@ impl FetcherPolicy {
         Self {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            total_timeout: Duration::from_secs(DEFAULT_TOTAL_TIMEOUT_SECS),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_providers: DEFAULT_MAX_PROVIDERS,
             max_expanded_proxies: DEFAULT_MAX_EXPANDED_PROXIES,
             max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
             allow_documentation_ips: false,
@@ -74,7 +88,7 @@ impl FetcherPolicy {
 /// Output of pre-fetching and statically expanding remote HTTP providers in a personal subscription.
 #[derive(Debug, Clone)]
 pub struct ExpandedSubscription {
-    pub yaml: String,
+    pub yaml: Zeroizing<String>,
     pub expanded_proxy_providers: usize,
     pub expanded_rule_providers: usize,
     pub expanded_proxies_count: usize,
@@ -104,19 +118,62 @@ impl ConstrainedFetcher {
 
     /// Fetch raw bytes from a remote HTTP/HTTPS URL under strict SSRF, redirect, and size bounds.
     pub async fn fetch_bytes(&self, raw_url: &str) -> Result<Vec<u8>, ServiceError> {
+        self.fetch_bytes_with_budget(
+            raw_url,
+            self.policy.max_body_bytes,
+            self.policy.request_timeout,
+        )
+        .await
+    }
+
+    async fn fetch_bytes_with_budget(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ServiceError> {
+        if timeout.is_zero() {
+            return Err(ServiceError::Fetch(
+                "cumulative fetch timeout budget exhausted".into(),
+            ));
+        }
         let mut current_url = parse_and_validate_url(raw_url)?;
+        let deadline = Instant::now() + timeout;
 
         for hop in 0..=self.policy.max_redirects {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ServiceError::Fetch(format!(
+                    "request timed out after {}s",
+                    timeout.as_secs().max(1)
+                )));
+            }
+
             let (host_str, validated_addrs, is_domain) =
                 self.resolve_and_validate_target(&current_url).await?;
 
             let mut builder = reqwest::Client::builder()
                 .no_proxy()
                 .redirect(RedirectPolicy::none())
-                .timeout(self.policy.request_timeout)
+                .timeout(remaining)
                 .user_agent("claude-guard-service/0.1");
 
             if is_domain {
+                // F-1 defense-in-depth: reqwest's `resolve_to_addrs` matches `url.host_str()`
+                // strictly by exact string equality. Guarantee the request URL's host matches
+                // `host_str` identically so reqwest can NEVER fall back to unpinned system DNS.
+                if current_url.host_str() != Some(host_str.as_str()) {
+                    current_url.set_host(Some(&host_str)).map_err(|_| {
+                        ServiceError::Fetch(
+                            "failed normalizing remote URL host for DNS pinning".into(),
+                        )
+                    })?;
+                    if current_url.host_str() != Some(host_str.as_str()) {
+                        return Err(ServiceError::Fetch(
+                            "remote URL host mismatch against pinned DNS target".into(),
+                        ));
+                    }
+                }
                 builder = builder.resolve_to_addrs(&host_str, &validated_addrs);
             }
 
@@ -132,7 +189,7 @@ impl ConstrainedFetcher {
                     if err.is_timeout() {
                         ServiceError::Fetch(format!(
                             "request timed out after {}s",
-                            self.policy.request_timeout.as_secs()
+                            timeout.as_secs().max(1)
                         ))
                     } else {
                         ServiceError::Fetch("network request to remote endpoint failed".into())
@@ -169,10 +226,9 @@ impl ConstrainedFetcher {
             }
 
             if let Some(content_len) = response.content_length() {
-                if content_len > self.policy.max_body_bytes as u64 {
+                if content_len > max_bytes as u64 {
                     return Err(ServiceError::Fetch(format!(
-                        "remote response exceeds maximum allowed size ({} bytes)",
-                        self.policy.max_body_bytes
+                        "remote response exceeds maximum allowed size ({max_bytes} bytes)"
                     )));
                 }
             }
@@ -183,10 +239,9 @@ impl ConstrainedFetcher {
                 .await
                 .map_err(|_| ServiceError::Fetch("failed reading remote response stream".into()))?
             {
-                if body.len().saturating_add(chunk.len()) > self.policy.max_body_bytes {
+                if body.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(ServiceError::Fetch(format!(
-                        "remote response exceeded maximum allowed size ({} bytes)",
-                        self.policy.max_body_bytes
+                        "remote response exceeded maximum allowed size ({max_bytes} bytes)"
                     )));
                 }
                 body.extend_from_slice(&chunk);
@@ -216,12 +271,17 @@ impl ConstrainedFetcher {
         &self,
         raw_yaml: &str,
     ) -> Result<ExpandedSubscription, ServiceError> {
-        let mut root: Value = match serde_yaml::from_str(raw_yaml) {
+        // Pre-parse safety guard against YAML alias bombs and excessive nesting BEFORE serde_yaml.
+        precheck_yaml_safety(raw_yaml, YamlSafetyLimits::default()).map_err(|reason| {
+            ServiceError::Fetch(format!("unsafe personal subscription YAML rejected: {reason}"))
+        })?;
+
+        let mut root: Value = match parse_safe_yaml(raw_yaml, YamlSafetyLimits::default()) {
             Ok(v) => v,
             Err(_) => {
-                // Delegate malformed YAML reporting to config-compiler directly.
+                // Delegate syntax-malformed YAML reporting to config-compiler directly.
                 return Ok(ExpandedSubscription {
-                    yaml: raw_yaml.to_string(),
+                    yaml: Zeroizing::new(raw_yaml.to_string()),
                     expanded_proxy_providers: 0,
                     expanded_rule_providers: 0,
                     expanded_proxies_count: 0,
@@ -233,7 +293,7 @@ impl ConstrainedFetcher {
 
         let Some(root_map) = root.as_mapping_mut() else {
             return Ok(ExpandedSubscription {
-                yaml: raw_yaml.to_string(),
+                yaml: Zeroizing::new(raw_yaml.to_string()),
                 expanded_proxy_providers: 0,
                 expanded_rule_providers: 0,
                 expanded_proxies_count: 0,
@@ -246,7 +306,7 @@ impl ConstrainedFetcher {
         let has_rule_providers = root_map.contains_key(Value::String("rule-providers".into()));
         if !has_proxy_providers && !has_rule_providers {
             return Ok(ExpandedSubscription {
-                yaml: raw_yaml.to_string(),
+                yaml: Zeroizing::new(raw_yaml.to_string()),
                 expanded_proxy_providers: 0,
                 expanded_rule_providers: 0,
                 expanded_proxies_count: 0,
@@ -260,6 +320,11 @@ impl ConstrainedFetcher {
         let mut expanded_proxies_count = 0usize;
         let mut expanded_rule_providers = 0usize;
         let mut expanded_rules_count = 0usize;
+
+        // F-23 cumulative resource budgets across all provider fetches in this expansion.
+        let mut fetched_providers = 0usize;
+        let mut total_downloaded_bytes = 0usize;
+        let total_deadline = Instant::now() + self.policy.total_timeout;
 
         // 1. Expand `proxy-providers` (type: http only; non-http providers left for config-compiler to strip).
         let mut provider_proxy_names: HashMap<String, Vec<String>> = HashMap::new();
@@ -286,6 +351,30 @@ impl ConstrainedFetcher {
                     // Non-HTTP providers (file/inline/etc.) are NOT expanded; config-compiler strips them.
                     continue;
                 }
+                if fetched_providers >= self.policy.max_providers {
+                    return Err(ServiceError::Fetch(format!(
+                        "remote HTTP provider count exceeds maximum budget ({})",
+                        self.policy.max_providers
+                    )));
+                }
+                let remaining_timeout = total_deadline.saturating_duration_since(Instant::now());
+                if remaining_timeout.is_zero() {
+                    return Err(ServiceError::Fetch(format!(
+                        "cumulative provider fetch timeout exceeded ({}s)",
+                        self.policy.total_timeout.as_secs().max(1)
+                    )));
+                }
+                let remaining_bytes = self
+                    .policy
+                    .max_total_bytes
+                    .saturating_sub(total_downloaded_bytes);
+                if remaining_bytes == 0 {
+                    return Err(ServiceError::Fetch(format!(
+                        "cumulative provider download size exceeds budget ({} bytes)",
+                        self.policy.max_total_bytes
+                    )));
+                }
+
                 let url = cfg
                     .get(Value::String("url".into()))
                     .and_then(|u| u.as_str())
@@ -295,13 +384,21 @@ impl ConstrainedFetcher {
                         ))
                     })?;
 
-                let bytes = self.fetch_bytes(url).await.map_err(|e| match e {
-                    ServiceError::Fetch(msg) => {
-                        ServiceError::Fetch(format!("proxy-provider[{idx}]: {msg}"))
-                    }
-                    other => ServiceError::Fetch(format!("proxy-provider[{idx}]: {other}")),
-                })?;
-                let parsed_proxies = parse_proxy_provider_payload(&bytes, idx)?;
+                let call_max_bytes = self.policy.max_body_bytes.min(remaining_bytes);
+                let call_timeout = self.policy.request_timeout.min(remaining_timeout);
+                let bytes = self
+                    .fetch_bytes_with_budget(url, call_max_bytes, call_timeout)
+                    .await
+                    .map_err(|e| match e {
+                        ServiceError::Fetch(msg) => {
+                            ServiceError::Fetch(format!("proxy-provider[{idx}]: {msg}"))
+                        }
+                        other => ServiceError::Fetch(format!("proxy-provider[{idx}]: {other}")),
+                    })?;
+                fetched_providers += 1;
+                total_downloaded_bytes = total_downloaded_bytes.saturating_add(bytes.len());
+                let parsed_proxies =
+                    parse_proxy_provider_payload(&bytes, idx, self.policy.max_body_bytes)?;
 
                 if expanded_proxies_count.saturating_add(parsed_proxies.len())
                     > self.policy.max_expanded_proxies
@@ -435,6 +532,30 @@ impl ConstrainedFetcher {
                 if ptype != "http" {
                     continue;
                 }
+                if fetched_providers >= self.policy.max_providers {
+                    return Err(ServiceError::Fetch(format!(
+                        "remote HTTP provider count exceeds maximum budget ({})",
+                        self.policy.max_providers
+                    )));
+                }
+                let remaining_timeout = total_deadline.saturating_duration_since(Instant::now());
+                if remaining_timeout.is_zero() {
+                    return Err(ServiceError::Fetch(format!(
+                        "cumulative provider fetch timeout exceeded ({}s)",
+                        self.policy.total_timeout.as_secs().max(1)
+                    )));
+                }
+                let remaining_bytes = self
+                    .policy
+                    .max_total_bytes
+                    .saturating_sub(total_downloaded_bytes);
+                if remaining_bytes == 0 {
+                    return Err(ServiceError::Fetch(format!(
+                        "cumulative provider download size exceeds budget ({} bytes)",
+                        self.policy.max_total_bytes
+                    )));
+                }
+
                 let url = cfg
                     .get(Value::String("url".into()))
                     .and_then(|u| u.as_str())
@@ -447,13 +568,21 @@ impl ConstrainedFetcher {
                 let behavior = parse_rule_behavior(cfg);
                 let format = parse_rule_format(cfg);
 
-                let bytes = self.fetch_bytes(url).await.map_err(|e| match e {
-                    ServiceError::Fetch(msg) => {
-                        ServiceError::Fetch(format!("rule-provider[{idx}]: {msg}"))
-                    }
-                    other => ServiceError::Fetch(format!("rule-provider[{idx}]: {other}")),
-                })?;
-                let entries = parse_rule_provider_payload(&bytes, format, idx)?;
+                let call_max_bytes = self.policy.max_body_bytes.min(remaining_bytes);
+                let call_timeout = self.policy.request_timeout.min(remaining_timeout);
+                let bytes = self
+                    .fetch_bytes_with_budget(url, call_max_bytes, call_timeout)
+                    .await
+                    .map_err(|e| match e {
+                        ServiceError::Fetch(msg) => {
+                            ServiceError::Fetch(format!("rule-provider[{idx}]: {msg}"))
+                        }
+                        other => ServiceError::Fetch(format!("rule-provider[{idx}]: {other}")),
+                    })?;
+                fetched_providers += 1;
+                total_downloaded_bytes = total_downloaded_bytes.saturating_add(bytes.len());
+                let entries =
+                    parse_rule_provider_payload(&bytes, format, idx, self.policy.max_body_bytes)?;
 
                 expanded_rule_sets.insert(
                     provider_name.to_string(),
@@ -506,8 +635,10 @@ impl ConstrainedFetcher {
             ));
         }
 
-        let serialized = serde_yaml::to_string(&root)
-            .map_err(|_| ServiceError::Fetch("failed to serialize expanded subscription".into()))?;
+        let serialized = Zeroizing::new(
+            serde_yaml::to_string(&root)
+                .map_err(|_| ServiceError::Fetch("failed to serialize expanded subscription".into()))?,
+        );
 
         Ok(ExpandedSubscription {
             yaml: serialized,
@@ -539,7 +670,15 @@ impl ConstrainedFetcher {
                 Ok((v6.to_string(), vec![SocketAddr::new(ip, port)], false))
             }
             Some(Host::Domain(domain)) => {
-                let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+                // F-1: Reject trailing/leading/empty dot labels so `resolve_to_addrs` key ALWAYS
+                // matches `url.host_str()` identically and never falls back to system DNS.
+                if domain.ends_with('.') || domain.starts_with('.') || domain.contains("..") {
+                    return Err(ServiceError::Fetch(
+                        "remote URL hostname must not contain trailing, leading, or empty dot labels"
+                            .into(),
+                    ));
+                }
+                let normalized = domain.trim().to_ascii_lowercase();
                 if normalized.is_empty() {
                     return Err(ServiceError::Fetch("remote URL has empty hostname".into()));
                 }
@@ -683,6 +822,20 @@ fn parse_and_validate_url(raw: &str) -> Result<Url, ServiceError> {
             "remote URL must not embed credentials".into(),
         ));
     }
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            if domain.ends_with('.') || domain.starts_with('.') || domain.contains("..") {
+                return Err(ServiceError::Fetch(
+                    "remote URL hostname must not contain trailing, leading, or empty dot labels"
+                        .into(),
+                ));
+            }
+        }
+        Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => {}
+        None => {
+            return Err(ServiceError::Fetch("remote URL missing host".into()));
+        }
+    }
     Ok(parsed)
 }
 
@@ -740,12 +893,22 @@ fn parse_rule_format(cfg: &Mapping) -> RuleFormat {
     }
 }
 
-fn parse_proxy_provider_payload(bytes: &[u8], idx: usize) -> Result<Vec<Value>, ServiceError> {
+fn parse_proxy_provider_payload(
+    bytes: &[u8],
+    idx: usize,
+    max_bytes: usize,
+) -> Result<Vec<Value>, ServiceError> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         ServiceError::Fetch(format!("proxy-provider[{idx}] payload is not valid UTF-8"))
     })?;
-    let val: Value = serde_yaml::from_str(text).map_err(|_| {
-        ServiceError::Fetch(format!("proxy-provider[{idx}] payload is not valid YAML"))
+    let limits = YamlSafetyLimits {
+        max_bytes,
+        ..YamlSafetyLimits::default()
+    };
+    let val: Value = parse_safe_yaml(text, limits).map_err(|reason| {
+        ServiceError::Fetch(format!(
+            "proxy-provider[{idx}] payload rejected as invalid or unsafe YAML ({reason})"
+        ))
     })?;
 
     let seq = match val {
@@ -772,6 +935,7 @@ fn parse_rule_provider_payload(
     bytes: &[u8],
     format: RuleFormat,
     idx: usize,
+    max_bytes: usize,
 ) -> Result<Vec<String>, ServiceError> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         ServiceError::Fetch(format!("rule-provider[{idx}] payload is not valid UTF-8"))
@@ -785,8 +949,14 @@ fn parse_rule_provider_payload(
             .map(str::to_string)
             .collect()),
         RuleFormat::Yaml => {
-            let val: Value = serde_yaml::from_str(text).map_err(|_| {
-                ServiceError::Fetch(format!("rule-provider[{idx}] payload is not valid YAML"))
+            let limits = YamlSafetyLimits {
+                max_bytes,
+                ..YamlSafetyLimits::default()
+            };
+            let val: Value = parse_safe_yaml(text, limits).map_err(|reason| {
+                ServiceError::Fetch(format!(
+                    "rule-provider[{idx}] payload rejected as invalid or unsafe YAML ({reason})"
+                ))
             })?;
             let seq = match val {
                 Value::Mapping(map) => match map.get(Value::String("payload".into())) {
@@ -1246,6 +1416,205 @@ rules:
         );
         assert!(!all_warnings.contains("secret-provider-token"));
         assert!(!all_warnings.contains("should-never-leak"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn f1_trailing_dot_hostnames_and_redirects_are_rejected_and_pin_key_matches_url_host() {
+        let strict_fetcher = ConstrainedFetcher::new(FetcherPolicy::strict());
+        for bad_url in [
+            "http://example.com./sub.yaml",
+            "https://foo.attacker.example./provider.yaml",
+            "http://localhost./sub.yaml",
+            "https://.example.com/sub.yaml",
+            "https://a..example.com/sub.yaml",
+        ] {
+            let err = strict_fetcher.fetch_bytes(bad_url).await.unwrap_err();
+            assert!(
+                matches!(err, ServiceError::Fetch(ref msg) if msg.contains("dot")),
+                "expected trailing/empty dot rejection for {bad_url}, got {err:?}"
+            );
+        }
+
+        // Redirect Location to trailing-dot domain must also be rejected on the redirect hop.
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/to-trailing-dot" => {
+                "HTTP/1.1 302 Found\r\nLocation: http://attacker.example./steal\r\nContent-Length: 0\r\n\r\n"
+                    .to_string()
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+        })
+        .await;
+
+        let test_fetcher = ConstrainedFetcher::new(FetcherPolicy::allow_loopback_for_tests());
+        let err = test_fetcher
+            .fetch_bytes(&format!("http://{addr}/to-trailing-dot"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::Fetch(ref msg) if msg.contains("dot")),
+            "expected redirect to trailing-dot host to fail, got {err:?}"
+        );
+
+        // Verify exact DNS pinning contract: returned override key == url.host_str().
+        let local_url = parse_and_validate_url("http://LOCALHOST:8080/sub.yaml").unwrap();
+        let (pin_host, addrs, is_domain) = test_fetcher
+            .resolve_and_validate_target(&local_url)
+            .await
+            .unwrap();
+        assert!(is_domain);
+        assert!(!addrs.is_empty());
+        assert_eq!(local_url.host_str(), Some(pin_host.as_str()));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn f23_cumulative_provider_count_total_bytes_and_timeout_budgets_enforced() {
+        let (addr, server) = spawn_mock_http(|path| match path {
+            "/p1.yaml" | "/p2.yaml" | "/p3.yaml" => {
+                let body = "proxies:\n  - name: \"Node\"\n    type: ss\n    server: 198.51.100.41\n    port: 8388\n    cipher: aes-256-gcm\n    password: pass\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+            "/big-p.yaml" => {
+                let pad = "a".repeat(300);
+                let body = format!(
+                    "proxies:\n  - name: \"Node-{pad}\"\n    type: ss\n    server: 198.51.100.41\n    port: 8388\n    cipher: aes-256-gcm\n    password: pass\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+        })
+        .await;
+
+        // 1. Exceeding max_providers budget.
+        let mut policy_count = FetcherPolicy::allow_loopback_for_tests();
+        policy_count.max_providers = 2;
+        let fetcher_count = ConstrainedFetcher::new(policy_count);
+        let sub_three = format!(
+            r#"
+proxy-providers:
+  p1:
+    type: http
+    url: http://{addr}/p1.yaml
+  p2:
+    type: http
+    url: http://{addr}/p2.yaml
+  p3:
+    type: http
+    url: http://{addr}/p3.yaml
+"#
+        );
+        let err = fetcher_count
+            .expand_personal_subscription(&sub_three)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("provider count"), "got {err}");
+
+        // 2. Exceeding max_total_bytes cumulative budget across two valid individual responses.
+        let mut policy_bytes = FetcherPolicy::allow_loopback_for_tests();
+        policy_bytes.max_body_bytes = 1024;
+        policy_bytes.max_total_bytes = 500;
+        let fetcher_bytes = ConstrainedFetcher::new(policy_bytes);
+        let sub_two_big = format!(
+            r#"
+proxy-providers:
+  p1:
+    type: http
+    url: http://{addr}/big-p.yaml
+  p2:
+    type: http
+    url: http://{addr}/big-p.yaml
+"#
+        );
+        let err = fetcher_bytes
+            .expand_personal_subscription(&sub_two_big)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("size") || err.to_string().contains("budget"),
+            "got {err}"
+        );
+
+        // 3. Cumulative timeout budget exhausted by a slow server.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = slow_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        });
+        let mut policy_timeout = FetcherPolicy::allow_loopback_for_tests();
+        policy_timeout.request_timeout = Duration::from_secs(5);
+        policy_timeout.total_timeout = Duration::from_millis(120);
+        let fetcher_timeout = ConstrainedFetcher::new(policy_timeout);
+        let sub_slow = format!(
+            r#"
+proxy-providers:
+  slow:
+    type: http
+    url: http://{slow_addr}/slow.yaml
+"#
+        );
+        let err = fetcher_timeout
+            .expand_personal_subscription(&sub_slow)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "got {err}");
+
+        slow_srv.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn yaml_alias_bomb_in_subscription_and_remote_provider_is_rejected() {
+        let bomb = r#"
+a: &a ["x", "x", "x", "x"]
+b: &b [*a, *a, *a, *a]
+c: &c [*b, *b, *b, *b]
+proxies: *c
+"#;
+        let fetcher = ConstrainedFetcher::new(FetcherPolicy::allow_loopback_for_tests());
+        let err = fetcher
+            .expand_personal_subscription(bomb)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsafe personal subscription YAML"));
+
+        let bomb_body = bomb.to_string();
+        let (addr, server) = spawn_mock_http(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                bomb_body.len(),
+                bomb_body
+            )
+        })
+        .await;
+
+        let sub = format!(
+            r#"
+proxy-providers:
+  evil:
+    type: http
+    url: http://{addr}/bomb.yaml
+"#
+        );
+        let err = fetcher
+            .expand_personal_subscription(&sub)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsafe YAML"), "got {err}");
 
         server.abort();
     }

@@ -8,8 +8,10 @@ use shared_types::{
     REQUIRED_CORE_CLAUDE_DOMAINS, TEAM_EXIT_PROXY_NAME,
 };
 use url::{Host, Url};
+use zeroize::Zeroize;
 
 use crate::error::CompileError;
+use crate::yaml_guard::{parse_safe_yaml, YamlSafetyLimits};
 
 const BUILTIN_GLOBAL_GROUP: &str = "GLOBAL";
 const BUILTIN_DEFAULT_RESERVED: &str = "DEFAULT";
@@ -249,6 +251,12 @@ impl fmt::Debug for CompileOptions {
     }
 }
 
+impl Drop for CompileOptions {
+    fn drop(&mut self) {
+        self.controller_secret.zeroize();
+    }
+}
+
 /// Output of `compile_runtime_config`.
 ///
 /// `runtime_yaml` is redacted in `Debug` because it contains relay credentials, session controller secret,
@@ -302,6 +310,12 @@ impl fmt::Debug for CompileReport {
             .field("rejected_proxies_count", &self.rejected_proxies_count)
             .field("warnings", &self.warnings)
             .finish()
+    }
+}
+
+impl Drop for CompileReport {
+    fn drop(&mut self) {
+        self.runtime_yaml.zeroize();
     }
 }
 
@@ -627,17 +641,8 @@ fn sanitize_personal_subscription(
     probe_hosts: &[String],
     allow_documentation_ips: bool,
 ) -> Result<SanitizedPersonal, CompileError> {
-    let parsed: Value = serde_yaml::from_str(raw_yaml).map_err(|e| {
-        if let Some(loc) = e.location() {
-            CompileError::InvalidPersonalYaml(format!(
-                "YAML parse error at line {}, column {}",
-                loc.line(),
-                loc.column()
-            ))
-        } else {
-            CompileError::InvalidPersonalYaml("YAML parse error".into())
-        }
-    })?;
+    let parsed: Value = parse_safe_yaml(raw_yaml, YamlSafetyLimits::default())
+        .map_err(CompileError::InvalidPersonalYaml)?;
 
     let top_map = match parsed {
         Value::Null => return Ok(SanitizedPersonal::default()),

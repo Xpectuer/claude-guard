@@ -1,5 +1,6 @@
 use std::fs;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,16 +33,24 @@ use crate::probe::{
 };
 
 const MAX_TEAMKEY_IMPORT_B64_BYTES: usize = 64 * 1024;
-const MAX_PERSONAL_YAML_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum decoded `personal_yaml` byte size (8 MiB).
+/// Note (F-19): `IpcConfig::default().max_frame_bytes` is 16 MiB + 64 KiB so JSON string
+/// escaping + JSON-RPC envelope overhead never blocks a valid <= 8 MiB YAML payload.
+pub const MAX_PERSONAL_YAML_BYTES: usize = 8 * 1024 * 1024;
 
 struct RuntimeState {
     state: ServiceState,
     tun_up: bool,
+    /// Monotonic session generation incremented on every tunnel start, stop, or crash reap (F-6).
+    session_generation: u64,
     active_teamkey: Option<TeamKey>,
-    personal_yaml: Option<String>,
+    /// Personal subscription stored in `Zeroizing<String>` to minimize lingering proxy secrets (F-20).
+    personal_yaml: Option<Zeroizing<String>>,
     running: Option<RunningMihomo>,
     probe_tracker: ProbeTracker,
     last_error: Option<String>,
+    /// Bounded, redacted stderr snapshot preserved from the most recent crashed `mihomo` process (F-23).
+    last_mihomo_stderr: Vec<String>,
     patrol_cancel: Option<watch::Sender<bool>>,
 }
 
@@ -84,11 +93,13 @@ impl GuardService {
             runtime: Arc::new(Mutex::new(RuntimeState {
                 state: ServiceState::Stopped,
                 tun_up: false,
+                session_generation: 0,
                 active_teamkey,
                 personal_yaml: None,
                 running: None,
                 probe_tracker,
                 last_error: None,
+                last_mihomo_stderr: Vec::new(),
                 patrol_cancel: None,
             })),
             fetcher,
@@ -168,11 +179,34 @@ impl GuardService {
     }
 
     /// `teamkey.import` (SPEC Section 3.2): verify Ed25519 signature, decrypt, validate, persist with 0600/DACL.
+    ///
+    /// F-11: Refuses silent hot-swap of `.teamkey` while a tunnel is active (`Verifying`/`Ready`/`Alert`
+    /// or `mihomo` running) so service status, patrol targets, and running `mihomo` never diverge.
     pub async fn teamkey_import(
         &self,
         params: TeamKeyImportParams,
     ) -> Result<TeamKeyImportResult, ServiceError> {
         let _op_guard = self.operation_lock.lock().await;
+
+        {
+            let mut rt = self.runtime.lock().await;
+            reap_crashed_mihomo_locked(&mut rt);
+            if rt.running.is_some()
+                || matches!(
+                    rt.state,
+                    ServiceState::Precheck
+                        | ServiceState::Starting
+                        | ServiceState::Verifying
+                        | ServiceState::Ready
+                        | ServiceState::Alert
+                )
+            {
+                return Err(ServiceError::ConflictDetected(
+                    "专线正在运行中，禁止热替换 .teamkey；请先调用 tunnel.stop 停止专线后再导入新凭证"
+                        .into(),
+                ));
+            }
+        }
 
         if params.raw_bytes_b64.len() > MAX_TEAMKEY_IMPORT_B64_BYTES {
             return Err(ServiceError::InvalidParams(
@@ -180,17 +214,19 @@ impl GuardService {
             ));
         }
 
-        let raw_bytes = BASE64
-            .decode(params.raw_bytes_b64.trim())
-            .map_err(|_| ServiceError::InvalidParams("raw_bytes_b64 is not valid base64".into()))?;
+        let raw_bytes = Zeroizing::new(
+            BASE64
+                .decode(params.raw_bytes_b64.trim())
+                .map_err(|_| ServiceError::InvalidParams("raw_bytes_b64 is not valid base64".into()))?,
+        );
 
         let teamkey = open_teamkey_from_bytes_with_policy(
-            &raw_bytes,
+            raw_bytes.as_slice(),
             &self.config.verifying_key,
             self.config.validation_policy,
         )?;
 
-        atomic_write_protected_file(&self.config.teamkey_path, &raw_bytes)?;
+        atomic_write_protected_file(&self.config.teamkey_path, raw_bytes.as_slice())?;
 
         let result = TeamKeyImportResult {
             ok: true,
@@ -227,34 +263,39 @@ impl GuardService {
                 .clone()
                 .ok_or(ServiceError::NoActiveTeamKey)?;
 
-            // Stop any previously running instance cleanly before starting fresh.
+            // Stop any previously running instance cleanly and advance session generation
+            // so any in-flight patrol from the previous session is invalidated (F-6).
             stop_running_locked(&mut rt, false, self.config.mihomo_stop_grace_period).await?;
 
             if let Some(ref yaml) = params.personal_yaml_opt {
                 if yaml.trim().is_empty() {
                     rt.personal_yaml = None;
                 } else {
-                    rt.personal_yaml = Some(yaml.clone());
+                    rt.personal_yaml = Some(Zeroizing::new(yaml.clone()));
                 }
             }
             rt.state = ServiceState::Precheck;
             rt.last_error = None;
+            rt.last_mihomo_stderr.clear();
             (tk, rt.personal_yaml.clone())
         };
 
-        // 1. Precheck conflicts (conflict processes / legacy sing-box).
+        // 1. Precheck conflicts (F-14: fail-closed if process enumeration fails).
         if self.config.enforce_precheck_conflicts {
-            let env = self.env_ops.inspect(
-                None,
-                self.config.legacy_singbox_port,
-                &self.config.shell_profile_paths,
-            );
-            if !env.conflict_processes.is_empty() {
-                let names: Vec<&str> = env
-                    .conflict_processes
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect();
+            let conflicts = match self.env_ops.detect_conflicts(None) {
+                Ok(list) => list,
+                Err(enum_err) => {
+                    let msg = format!(
+                        "启动预检失败：冲突代理进程枚举异常（fail-closed）：{enum_err}"
+                    );
+                    let mut rt = self.runtime.lock().await;
+                    rt.state = ServiceState::Alert;
+                    rt.last_error = Some(msg.clone());
+                    return Err(ServiceError::ConflictDetected(msg));
+                }
+            };
+            if !conflicts.is_empty() {
+                let names: Vec<&str> = conflicts.iter().map(|c| c.name.as_str()).collect();
                 let msg = format!(
                     "检测到冲突代理软件正在运行（{}），请先关闭后再启动新加坡固定出口专线",
                     names.join(", ")
@@ -285,22 +326,27 @@ impl GuardService {
 
         // 3. Pre-fetch & expand remote HTTP providers into static YAML (never pass HTTP providers to mihomo).
         let mut warnings = Vec::new();
-        let expanded_yaml = if let Some(ref raw_personal) = effective_personal_yaml {
-            match self.fetcher.expand_personal_subscription(raw_personal).await {
-                Ok(exp) => {
-                    warnings.extend(exp.warnings);
-                    Some(exp.yaml)
+        let expanded_yaml: Option<Zeroizing<String>> =
+            if let Some(ref raw_personal) = effective_personal_yaml {
+                match self
+                    .fetcher
+                    .expand_personal_subscription(raw_personal.as_str())
+                    .await
+                {
+                    Ok(exp) => {
+                        warnings.extend(exp.warnings);
+                        Some(exp.yaml)
+                    }
+                    Err(err) => {
+                        let mut rt = self.runtime.lock().await;
+                        rt.state = ServiceState::Stopped;
+                        rt.last_error = Some(err.to_string());
+                        return Err(err);
+                    }
                 }
-                Err(err) => {
-                    let mut rt = self.runtime.lock().await;
-                    rt.state = ServiceState::Stopped;
-                    rt.last_error = Some(err.to_string());
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         // 4. Generate ephemeral loopback controller port + high-entropy Zeroizing secret.
         let controller_port = allocate_random_loopback_port()?;
@@ -314,8 +360,11 @@ impl GuardService {
         };
 
         // 5. Compile & `mihomo -t` validate + atomic write runtime.yaml.
-        let report = match compile_runtime_config(&teamkey, expanded_yaml.as_deref(), &compile_opts)
-        {
+        let report = match compile_runtime_config(
+            &teamkey,
+            expanded_yaml.as_deref().map(String::as_str),
+            &compile_opts,
+        ) {
             Ok(r) => r,
             Err(err) => {
                 let svc_err = ServiceError::ConfigCompile(err);
@@ -325,7 +374,7 @@ impl GuardService {
                 return Err(svc_err);
             }
         };
-        warnings.extend(report.warnings);
+        warnings.extend(report.warnings.clone());
 
         if let Err(err) = validate_and_atomic_write(
             &self.config.mihomo_bin,
@@ -361,13 +410,16 @@ impl GuardService {
             }
         };
 
-        {
+        // F-6: Allocate a fresh monotonic session generation for this new mihomo instance.
+        let session_gen = {
             let mut rt = self.runtime.lock().await;
+            rt.session_generation = rt.session_generation.wrapping_add(1);
             rt.running = Some(running);
             rt.tun_up = true;
             rt.state = ServiceState::Verifying;
             rt.probe_tracker.reset();
-        }
+            rt.session_generation
+        };
 
         // 7. Initial exit-IP probe verification (SPEC Section 6.1: VERIFYING -> READY or ALERT).
         let final_state = if self.config.probe.enabled {
@@ -402,8 +454,8 @@ impl GuardService {
             ServiceState::Ready
         };
 
-        // 8. Spawn background crash-watcher & periodic exit-IP patrol task.
-        self.spawn_patrol_task().await;
+        // 8. Spawn background crash-watcher & periodic exit-IP patrol task bound to `session_gen` (F-6).
+        self.spawn_patrol_task(session_gen).await;
 
         Ok(TunnelStartResult {
             ok: final_state == ServiceState::Ready,
@@ -432,7 +484,7 @@ impl GuardService {
     }
 
     /// `subscription.apply` (SPEC Section 3.2): pre-fetch remote providers -> compile -> `-t` validate ->
-    /// hot-reload running mihomo (with full rollback to previous `runtime.yaml` on reload failure).
+    /// hot-reload running mihomo (with strict snapshot requirement and fail-closed rollback handling, F-7).
     pub async fn subscription_apply(
         &self,
         params: SubscriptionApplyParams,
@@ -444,6 +496,8 @@ impl GuardService {
                 "personal_yaml exceeds maximum allowed size".into(),
             ));
         }
+
+        let personal_yaml_zero = Zeroizing::new(params.personal_yaml);
 
         let (teamkey, controller_info) = {
             let mut rt = self.runtime.lock().await;
@@ -465,7 +519,7 @@ impl GuardService {
         // 1. Expand remote HTTP providers through constrained fetcher.
         let expanded = self
             .fetcher
-            .expand_personal_subscription(&params.personal_yaml)
+            .expand_personal_subscription(personal_yaml_zero.as_str())
             .await?;
         let mut warnings = expanded.warnings;
 
@@ -486,22 +540,20 @@ impl GuardService {
             allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
         };
 
-        let report = compile_runtime_config(&teamkey, Some(&expanded.yaml), &compile_opts)?;
-        warnings.extend(report.warnings);
+        let report =
+            compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &compile_opts)?;
+        warnings.extend(report.warnings.clone());
+
+        // Verify mihomo & Geo integrity before running `mihomo -t` (both running and stopped paths, F-12).
+        verify_integrity_manifest(
+            &self.config.mihomo_bin,
+            &self.config.data_dir,
+            &self.config.integrity,
+        )?;
 
         if let Some(controller) = controller_opt {
-            // Verify mihomo & Geo integrity before running `mihomo -t` and reloading.
-            verify_integrity_manifest(
-                &self.config.mihomo_bin,
-                &self.config.data_dir,
-                &self.config.integrity,
-            )?;
-
-            // Snapshot previous runtime.yaml for rollback if hot-reload fails.
-            let previous_backup: Option<Zeroizing<Vec<u8>>> =
-                fs::read(&self.config.runtime_yaml_path)
-                    .ok()
-                    .map(Zeroizing::new);
+            // F-7: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
+            let previous_backup = read_protected_snapshot(&self.config.runtime_yaml_path)?;
 
             // `validate_and_atomic_write` preserves the previous runtime.yaml untouched if `-t` fails.
             validate_and_atomic_write(
@@ -514,20 +566,39 @@ impl GuardService {
             // Trigger hot-reload via local loopback controller API.
             if let Err(reload_err) = controller.reload_config(&self.config.runtime_yaml_path).await
             {
-                // Roll back runtime.yaml on disk to last known good config and keep running state intact!
-                if let Some(prev_bytes) = previous_backup {
-                    let _ = atomic_write_protected_file(
-                        &self.config.runtime_yaml_path,
-                        prev_bytes.as_slice(),
-                    );
+                // F-7: Explicitly check rollback write result; NEVER silently discard rollback errors!
+                if let Err(rollback_err) = atomic_write_protected_file(
+                    &self.config.runtime_yaml_path,
+                    previous_backup.as_slice(),
+                ) {
+                    let alert_msg = "mihomo 热重载失败且回滚上一版本 runtime.yaml 失败，磁盘配置与运行中内核已不一致，已退出 READY 并进入告警".to_string();
+                    let mut rt = self.runtime.lock().await;
+                    rt.state = ServiceState::Alert;
+                    rt.last_error = Some(alert_msg);
+                    return Err(ServiceError::MihomoOperation(format!(
+                        "{reload_err}; rollback of previous runtime.yaml failed: {rollback_err}"
+                    )));
                 }
                 return Err(reload_err);
             }
+        } else {
+            // F-12: Even when tunnel is stopped, validate with `mihomo -t` and write cleanly so
+            // invalid personal subscriptions fail immediately rather than deferring to next start.
+            validate_and_atomic_write(
+                &self.config.mihomo_bin,
+                &self.config.data_dir,
+                &self.config.runtime_yaml_path,
+                &report.runtime_yaml,
+            )?;
+            warnings.push(
+                "隧道当前未运行，已通过 mihomo -t 配置校验并缓存个人订阅，将在下次启动专线时生效"
+                    .into(),
+            );
         }
 
         {
             let mut rt = self.runtime.lock().await;
-            rt.personal_yaml = Some(params.personal_yaml);
+            rt.personal_yaml = Some(personal_yaml_zero);
         }
 
         Ok(SubscriptionApplyResult {
@@ -560,10 +631,11 @@ impl GuardService {
             reap_crashed_mihomo_locked(&mut rt);
             rt.running.as_ref().map(RunningMihomo::pid)
         };
+        let shell_profiles = self.config.effective_shell_profile_paths();
         self.env_ops.inspect(
             managed_pid,
             self.config.legacy_singbox_port,
-            &self.config.shell_profile_paths,
+            &shell_profiles,
         )
     }
 
@@ -575,7 +647,9 @@ impl GuardService {
 
     /// `env.stop_legacy_singbox` (SPEC Section 3.2).
     pub async fn env_stop_legacy_singbox(&self) -> Result<StopLegacySingboxResult, ServiceError> {
-        let stopped_pids = self.env_ops.stop_legacy_singbox()?;
+        let stopped_pids = self
+            .env_ops
+            .stop_legacy_singbox(self.config.legacy_singbox_port)?;
         Ok(StopLegacySingboxResult {
             ok: true,
             stopped_pids,
@@ -597,9 +671,16 @@ impl GuardService {
             last_observed_ip,
             last_probe_host,
             last_error,
+            stderr_lines,
         ) = {
             let mut rt = self.runtime.lock().await;
             reap_crashed_mihomo_locked(&mut rt);
+            let stderr_snap = rt
+                .running
+                .as_ref()
+                .map(RunningMihomo::stderr_snapshot)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| rt.last_mihomo_stderr.clone());
             (
                 rt.state,
                 rt.tun_up,
@@ -610,13 +691,15 @@ impl GuardService {
                 rt.probe_tracker.last_observed_ip(),
                 rt.probe_tracker.last_probe_host().map(str::to_string),
                 rt.last_error.clone(),
+                stderr_snap,
             )
         };
 
+        let shell_profiles = self.config.effective_shell_profile_paths();
         let env = self.env_ops.inspect(
             mihomo_pid,
             self.config.legacy_singbox_port,
-            &self.config.shell_profile_paths,
+            &shell_profiles,
         );
 
         let integrity_ok = verify_integrity_manifest(
@@ -683,16 +766,11 @@ impl GuardService {
             ),
         });
 
-        // 5. System proxy check
-        checks.push(DiagnosticCheck {
-            name: "system_proxy".into(),
-            ok: !env.system_proxy_enabled,
-            detail: if env.system_proxy_enabled {
-                "检测到 OS 系统代理已开启，可能导致 Claude 绕过新加坡固定出口专线".into()
-            } else {
-                "未检测到冲突系统代理".into()
-            },
-        });
+        // 5. System proxy check (F-15: never report false ok=true on Windows where UI owns HKCU)
+        checks.push(build_system_proxy_diagnostic_check(
+            cfg!(windows),
+            env.system_proxy_enabled,
+        ));
 
         // 6. Conflict processes check
         checks.push(DiagnosticCheck {
@@ -730,6 +808,21 @@ impl GuardService {
             },
         });
 
+        // 8. Bounded redacted mihomo stderr ring buffer (F-23)
+        checks.push(DiagnosticCheck {
+            name: "mihomo_stderr".into(),
+            ok: stderr_lines.is_empty(),
+            detail: if stderr_lines.is_empty() {
+                "无最近 mihomo stderr 告警输出".into()
+            } else {
+                format!(
+                    "最近 {} 条脱敏 stderr：{}",
+                    stderr_lines.len(),
+                    stderr_lines.join(" | ")
+                )
+            },
+        });
+
         let member_label = teamkey_summary
             .as_ref()
             .map(|s| s.member_name.as_str())
@@ -754,7 +847,7 @@ impl GuardService {
 
     /// Execute one exit-IP patrol round against the active `TeamKey` and fold into service state.
     pub async fn run_probe_patrol_once(&self) -> Result<ProbeDecision, ServiceError> {
-        let (probe_urls, expected_ip) = {
+        let (expected_gen, probe_urls, expected_ip) = {
             let mut rt = self.runtime.lock().await;
             reap_crashed_mihomo_locked(&mut rt);
             if rt.running.is_none() {
@@ -771,16 +864,17 @@ impl GuardService {
                 .expected_exit_ip
                 .parse()
                 .map_err(|_| ServiceError::Internal("invalid expected_exit_ip".into()))?;
-            (tk.constraints.probe_urls.clone(), ip)
+            (rt.session_generation, tk.constraints.probe_urls.clone(), ip)
         };
 
         let outcome: ProbeRoundOutcome = self.probe_runner.run_round(&probe_urls, expected_ip).await;
 
         let mut rt = self.runtime.lock().await;
         reap_crashed_mihomo_locked(&mut rt);
-        if rt.running.is_none() {
+        // F-6: Reject stale probe result if session was restarted or stopped while probe was in flight.
+        if rt.session_generation != expected_gen || rt.running.is_none() {
             return Err(ServiceError::MihomoOperation(
-                "tunnel stopped during probe round".into(),
+                "tunnel stopped or restarted during probe round (stale probe discarded)".into(),
             ));
         }
 
@@ -812,7 +906,7 @@ impl GuardService {
             })
     }
 
-    async fn spawn_patrol_task(&self) {
+    async fn spawn_patrol_task(&self, expected_gen: u64) {
         let (tx, mut rx) = watch::channel(false);
         {
             let mut rt = self.runtime.lock().await;
@@ -829,7 +923,8 @@ impl GuardService {
 
         tokio::spawn(async move {
             let mut crash_tick = tokio::time::interval(Duration::from_millis(200));
-            let mut probe_tick = tokio::time::interval(patrol_interval.max(Duration::from_millis(250)));
+            let mut probe_tick =
+                tokio::time::interval(patrol_interval.max(Duration::from_millis(250)));
             // Consume initial immediate ticks.
             crash_tick.tick().await;
             probe_tick.tick().await;
@@ -843,14 +938,20 @@ impl GuardService {
                     }
                     _ = crash_tick.tick() => {
                         let mut rt = runtime.lock().await;
-                        if reap_crashed_mihomo_locked(&mut rt) || rt.running.is_none() {
+                        if rt.session_generation != expected_gen
+                            || reap_crashed_mihomo_locked(&mut rt)
+                            || rt.running.is_none()
+                        {
                             break;
                         }
                     }
                     _ = probe_tick.tick(), if probe_enabled => {
                         let target = {
                             let mut rt = runtime.lock().await;
-                            if reap_crashed_mihomo_locked(&mut rt) || rt.running.is_none() {
+                            if rt.session_generation != expected_gen
+                                || reap_crashed_mihomo_locked(&mut rt)
+                                || rt.running.is_none()
+                            {
                                 break;
                             }
                             rt.active_teamkey.as_ref().and_then(|tk| {
@@ -862,9 +963,21 @@ impl GuardService {
                         let Some((urls, expected_ip)) = target else {
                             continue;
                         };
-                        let outcome = probe_runner.run_round(&urls, expected_ip).await;
+
+                        // F-6: Abort slow probe immediately if cancellation fires, AND verify
+                        // `session_generation` under lock before applying any outcome.
+                        let outcome = tokio::select! {
+                            changed = rx.changed() => {
+                                if changed.is_err() || *rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = probe_runner.run_round(&urls, expected_ip) => res,
+                        };
+
                         let mut rt = runtime.lock().await;
-                        if rt.running.is_none() {
+                        if rt.session_generation != expected_gen || rt.running.is_none() {
                             break;
                         }
                         match rt.probe_tracker.record_outcome(&outcome) {
@@ -887,12 +1000,58 @@ impl GuardService {
     }
 }
 
+/// Build the `system_proxy` diagnostic entry (F-15):
+/// on Windows, `guard-service` runs as `LocalSystem` and cannot inspect interactive `HKCU`
+/// system proxy settings, so it MUST NOT emit a misleading `ok: true` ("未检测到冲突系统代理").
+pub fn build_system_proxy_diagnostic_check(
+    is_windows: bool,
+    system_proxy_enabled: bool,
+) -> DiagnosticCheck {
+    if is_windows {
+        DiagnosticCheck {
+            name: "system_proxy".into(),
+            ok: false,
+            detail: "不适用（Windows 侧 HKCU 系统代理需由桌面 UI 进程在当前交互用户上下文检测，guard-service 无法代查）".into(),
+        }
+    } else {
+        DiagnosticCheck {
+            name: "system_proxy".into(),
+            ok: !system_proxy_enabled,
+            detail: if system_proxy_enabled {
+                "检测到 OS 系统代理已开启，可能导致 Claude 绕过新加坡固定出口专线".into()
+            } else {
+                "未检测到冲突系统代理".into()
+            },
+        }
+    }
+}
+
+fn read_protected_snapshot(path: &Path) -> Result<Zeroizing<Vec<u8>>, ServiceError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| ServiceError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ServiceError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: "runtime.yaml snapshot target must be a regular file (not a symlink)".into(),
+        });
+    }
+    let bytes = fs::read(path).map_err(|source| ServiceError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(Zeroizing::new(bytes))
+}
+
 fn to_json_val<T: serde::Serialize>(val: T) -> Result<serde_json::Value, ServiceError> {
     serde_json::to_value(val)
         .map_err(|_| ServiceError::Internal("failed to serialize RPC response".into()))
 }
 
-fn load_persisted_teamkey_if_present(config: &ServiceConfig) -> Result<Option<TeamKey>, ServiceError> {
+fn load_persisted_teamkey_if_present(
+    config: &ServiceConfig,
+) -> Result<Option<TeamKey>, ServiceError> {
     let meta = match fs::symlink_metadata(&config.teamkey_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -909,12 +1068,27 @@ fn load_persisted_teamkey_if_present(config: &ServiceConfig) -> Result<Option<Te
             reason: "persisted teamkey path must be a regular file (not a symlink)".into(),
         });
     }
-    let bytes = fs::read(&config.teamkey_path).map_err(|source| ServiceError::Io {
-        path: config.teamkey_path.clone(),
-        source,
-    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            return Err(ServiceError::SecurityBoundary {
+                path: config.teamkey_path.clone(),
+                reason: format!(
+                    "persisted teamkey file must not be group- or world-writable (mode {mode:04o})"
+                ),
+            });
+        }
+    }
+    let bytes = Zeroizing::new(fs::read(&config.teamkey_path).map_err(|source| {
+        ServiceError::Io {
+            path: config.teamkey_path.clone(),
+            source,
+        }
+    })?);
     let tk = open_teamkey_from_bytes_with_policy(
-        &bytes,
+        bytes.as_slice(),
         &config.verifying_key,
         config.validation_policy,
     )?;
@@ -929,11 +1103,19 @@ fn reap_crashed_mihomo_locked(rt: &mut RuntimeState) -> bool {
     };
 
     if let Some(status) = exited {
-        rt.running = None;
+        if let Some(running) = rt.running.take() {
+            rt.last_mihomo_stderr = running.stderr_snapshot();
+        }
+        rt.session_generation = rt.session_generation.wrapping_add(1);
         rt.tun_up = false;
         rt.state = ServiceState::Alert;
+        let stderr_note = if rt.last_mihomo_stderr.is_empty() {
+            String::new()
+        } else {
+            format!("；stderr: {}", rt.last_mihomo_stderr.join(" | "))
+        };
         rt.last_error = Some(format!(
-            "mihomo 内核异常退出（exit_code={:?}），已释放会话状态并进入告警",
+            "mihomo 内核异常退出（exit_code={:?}），已释放会话状态并进入告警{stderr_note}",
             status.code()
         ));
         if let Some(cancel) = rt.patrol_cancel.take() {
@@ -949,6 +1131,8 @@ async fn stop_running_locked(
     force: bool,
     grace_period: Duration,
 ) -> Result<(), ServiceError> {
+    // Advance generation before stopping so any concurrent patrol result is immediately stale (F-6).
+    rt.session_generation = rt.session_generation.wrapping_add(1);
     if let Some(cancel) = rt.patrol_cancel.take() {
         let _ = cancel.send(true);
     }
@@ -957,4 +1141,24 @@ async fn stop_running_locked(
     }
     rt.tun_up = false;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f15_windows_system_proxy_diagnostic_is_not_misleading_ok_true() {
+        let win_check = build_system_proxy_diagnostic_check(true, false);
+        assert_eq!(win_check.name, "system_proxy");
+        assert!(!win_check.ok);
+        assert!(win_check.detail.contains("不适用"));
+        assert!(win_check.detail.contains("HKCU"));
+        assert!(!win_check.detail.contains("未检测到冲突系统代理"));
+
+        let mac_clean = build_system_proxy_diagnostic_check(false, false);
+        assert!(mac_clean.ok);
+        let mac_dirty = build_system_proxy_diagnostic_check(false, true);
+        assert!(!mac_dirty.ok);
+    }
 }

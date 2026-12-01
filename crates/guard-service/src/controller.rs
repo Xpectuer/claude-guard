@@ -79,6 +79,11 @@ fn encode_path_segment(input: &str) -> String {
 }
 
 #[derive(Debug, Deserialize)]
+struct MihomoVersionResponse {
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct MihomoProxiesResponse {
     proxies: HashMap<String, MihomoProxyEntry>,
 }
@@ -148,7 +153,7 @@ impl MihomoControllerClient {
         Zeroizing::new(format!("Bearer {}", self.secret.as_str()))
     }
 
-    /// Check controller liveness (`GET /version`).
+    /// Check controller liveness (`GET /version`) and verify a valid mihomo JSON version payload (F-13).
     pub async fn health_check(&self) -> Result<(), ServiceError> {
         let url = format!("{}/version", self.base_url());
         let auth = self.auth_header_value();
@@ -161,14 +166,23 @@ impl MihomoControllerClient {
             .map_err(|_| {
                 ServiceError::MihomoOperation("controller health check request failed".into())
             })?;
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(ServiceError::MihomoOperation(format!(
+        if !resp.status().is_success() {
+            return Err(ServiceError::MihomoOperation(format!(
                 "controller health check returned HTTP {}",
                 resp.status().as_u16()
-            )))
+            )));
         }
+        let parsed: MihomoVersionResponse = resp.json().await.map_err(|_| {
+            ServiceError::MihomoOperation(
+                "controller /version returned unexpected non-mihomo payload".into(),
+            )
+        })?;
+        if parsed.version.trim().is_empty() {
+            return Err(ServiceError::MihomoOperation(
+                "controller /version returned empty version string".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Hot-reload `mihomo` configuration from `runtime_yaml_path` (`PUT /configs?force=true`).
