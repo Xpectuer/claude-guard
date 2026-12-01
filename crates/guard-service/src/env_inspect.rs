@@ -189,6 +189,21 @@ pub trait EnvOperations: Send + Sync {
     fn cleanup_stale_tun_routes(&self) -> Result<Vec<String>, ServiceError> {
         Ok(Vec::new())
     }
+
+    /// Verify OS-level active TUN interface AND route takeover evidence after `mihomo` starts (DEF-NP-01).
+    ///
+    /// Returns `true` ONLY when both an active TUN interface and routing evidence exist so a
+    /// bare `/version` HTTP 200 without working TUN routing can NEVER promote the tunnel to `READY`.
+    fn verify_tun_and_route_evidence(
+        &self,
+        managed_mihomo_pid: Option<u32>,
+        legacy_port: u16,
+    ) -> bool {
+        !self
+            .inspect(managed_mihomo_pid, legacy_port, &[])
+            .tun_interfaces
+            .is_empty()
+    }
 }
 
 /// Kill-switch fallback terminator for managed Claude Desktop and isolated Chrome processes (P0-1).
@@ -317,6 +332,18 @@ impl EnvOperations for SystemEnvOperations {
 
     fn cleanup_stale_tun_routes(&self) -> Result<Vec<String>, ServiceError> {
         cleanup_stale_tun_routes_os()
+    }
+
+    fn verify_tun_and_route_evidence(
+        &self,
+        _managed_mihomo_pid: Option<u32>,
+        _legacy_port: u16,
+    ) -> bool {
+        let ifaces = detect_active_tun_interfaces();
+        if ifaces.is_empty() {
+            return false;
+        }
+        detect_tun_route_evidence_os(&ifaces)
     }
 }
 
@@ -1228,6 +1255,135 @@ pub fn parse_stale_windows_wintun_routes(json_str: &str) -> Vec<(String, String)
         .collect()
 }
 
+/// Cross-platform parser checking macOS `netstat -rn -f inet` output for active TUN route takeover
+/// (`default`, `0/1`, `128.0/1`, or `198.18`) bound to one of `active_tun_ifaces` (DEF-NP-01).
+pub fn parse_macos_netstat_tun_routes(output: &str, active_tun_ifaces: &[String]) -> bool {
+    if active_tun_ifaces.is_empty() {
+        return false;
+    }
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let dest = cols[0];
+        let is_tun_dest = dest == "default"
+            || dest == "0/1"
+            || dest == "128.0/1"
+            || dest.starts_with("198.18");
+        if !is_tun_dest {
+            continue;
+        }
+        if cols
+            .iter()
+            .skip(1)
+            .any(|col| active_tun_ifaces.iter().any(|iface| iface == col))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cross-platform parser checking Windows PowerShell `Get-NetRoute` JSON output for active TUN
+/// takeover routes bound to one of `active_tun_ifaces` (DEF-NP-01).
+pub fn parse_windows_tun_route_evidence(json_str: &str, active_tun_ifaces: &[String]) -> bool {
+    if active_tun_ifaces.is_empty() {
+        return false;
+    }
+    let trimmed = json_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let records: Vec<WindowsNetRouteRecord> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).unwrap_or_default()
+    } else if trimmed.starts_with('{') {
+        serde_json::from_str::<WindowsNetRouteRecord>(trimmed)
+            .map(|r| vec![r])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    records.iter().any(|r| {
+        let is_tun_dest = matches!(
+            r.destination_prefix.trim(),
+            "0.0.0.0/0" | "0.0.0.0/1" | "128.0.0.0/1" | "198.18.0.0/15" | "::/0" | "::/1" | "8000::/1"
+        );
+        is_tun_dest
+            && active_tun_ifaces
+                .iter()
+                .any(|iface| iface.eq_ignore_ascii_case(r.interface_alias.trim()))
+    })
+}
+
+fn detect_tun_route_evidence_os(active_tun_ifaces: &[String]) -> bool {
+    if active_tun_ifaces.is_empty() {
+        return false;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match run_command_with_timeout(
+            "netstat",
+            &["-rn", "-f", "inet"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                parse_macos_netstat_tun_routes(&text, active_tun_ifaces)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match run_command_with_timeout(
+            "ip",
+            &["-4", "route", "show"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines().any(|line| {
+                    active_tun_ifaces
+                        .iter()
+                        .any(|iface| line.contains(&format!("dev {iface}")))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let ps_script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+            Get-NetRoute -ErrorAction SilentlyContinue | \
+            Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','198.18.0.0/15','::/0','::/1','8000::/1') } | \
+            Select-Object InterfaceAlias, DestinationPrefix | \
+            ConvertTo-Json -Compress";
+        match run_command_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                parse_windows_tun_route_evidence(&text, active_tun_ifaces)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
 fn cleanup_stale_tun_routes_os() -> Result<Vec<String>, ServiceError> {
     #[cfg(windows)]
     {
@@ -2022,5 +2178,37 @@ Thunderbolt Bridge
             "must only target uid 501 Claude Desktop and isolated ClaudeGuard chrome-profile"
         );
         assert!(parse_managed_claude_app_candidates(ps_out, None, 9999).is_empty());
+
+        // DEF-NP-01 route evidence parsers (macOS netstat & Windows Get-NetRoute JSON).
+        let mac_netstat = "\
+Routing tables
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+0/1                utun9              USc                 utun9
+198.18/15          utun9              USc                 utun9
+";
+        assert!(parse_macos_netstat_tun_routes(
+            mac_netstat,
+            &["utun9".to_string()]
+        ));
+        assert!(!parse_macos_netstat_tun_routes(
+            mac_netstat,
+            &["utun4".to_string()]
+        ));
+        assert!(!parse_macos_netstat_tun_routes(mac_netstat, &[]));
+
+        let win_routes = r#"[
+            {"InterfaceAlias":"Ethernet","DestinationPrefix":"0.0.0.0/0"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"198.18.0.0/15"}
+        ]"#;
+        assert!(parse_windows_tun_route_evidence(
+            win_routes,
+            &["Claude Guard Wintun".to_string()]
+        ));
+        assert!(!parse_windows_tun_route_evidence(
+            win_routes,
+            &["Other TUN".to_string()]
+        ));
     }
 }

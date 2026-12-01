@@ -153,6 +153,8 @@ struct MockEnvOps {
     conflicts: Vec<ConflictProcess>,
     fail_conflict_enumeration: bool,
     conflict_detection_unknown: bool,
+    tun_interfaces: Vec<String>,
+    tun_route_confirmed: bool,
     dns_flush_calls: AtomicUsize,
 }
 
@@ -165,6 +167,8 @@ impl MockEnvOps {
             conflicts: Vec::new(),
             fail_conflict_enumeration: false,
             conflict_detection_unknown: false,
+            tun_interfaces: vec!["utun9".into()],
+            tun_route_confirmed: true,
             dns_flush_calls: AtomicUsize::new(0),
         }
     }
@@ -213,7 +217,7 @@ impl EnvOperations for MockEnvOps {
             system_proxy_state,
             conflict_detection_state,
             conflict_processes: self.conflicts.clone(),
-            tun_interfaces: vec!["utun9".into()],
+            tun_interfaces: self.tun_interfaces.clone(),
             legacy_rollout_findings: legacy,
         }
     }
@@ -242,6 +246,14 @@ impl EnvOperations for MockEnvOps {
     fn flush_dns_cache(&self) -> Result<(), ServiceError> {
         self.dns_flush_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn verify_tun_and_route_evidence(
+        &self,
+        _managed_mihomo_pid: Option<u32>,
+        _legacy_port: u16,
+    ) -> bool {
+        !self.tun_interfaces.is_empty() && self.tun_route_confirmed
     }
 }
 
@@ -1549,16 +1561,12 @@ async fn unix_socket_trust_boundaries_conflict_precheck_and_teamkey_reload() {
     let cfg_clone = cfg.clone();
 
     let conflict_env = Arc::new(MockEnvOps {
-        system_proxy_enabled: AtomicBool::new(false),
-        system_proxy_unknown: AtomicBool::new(false),
         conflicts: vec![ConflictProcess {
             pid: 55555,
             name: "clash-verge".into(),
             detail: Some("Clash Verge".into()),
         }],
-        fail_conflict_enumeration: false,
-        conflict_detection_unknown: false,
-        dns_flush_calls: AtomicUsize::new(0),
+        ..MockEnvOps::clean()
     });
     let svc1 = GuardService::with_hooks(
         cfg,
@@ -2495,12 +2503,8 @@ async fn f14_conflict_enumeration_failure_blocks_tunnel_start_fail_closed() {
 
     let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
     let failing_env = Arc::new(MockEnvOps {
-        system_proxy_enabled: AtomicBool::new(false),
-        system_proxy_unknown: AtomicBool::new(false),
-        conflicts: Vec::new(),
         fail_conflict_enumeration: true,
-        conflict_detection_unknown: false,
-        dns_flush_calls: AtomicUsize::new(0),
+        ..MockEnvOps::clean()
     });
     let svc = GuardService::with_hooks(
         cfg,
@@ -3515,12 +3519,22 @@ async fn n08_cancelled_stop_retains_supervisor_ownership_and_final_stop_confirms
     stop_task.abort();
     let _ = stop_task.await;
 
-    // N-08: Supervisor MUST still own `rt.running` (same PID, NOT silently dropped)!
+    // N-08 + DEF-NP-02: Supervisor MUST still own `rt.running` (same PID, NOT silently dropped),
+    // MUST immediately revoke `Ready` into `Alert` with `stop_unconfirmed == true`!
     let mid_status = svc.service_status().await;
     assert_eq!(
         mid_status.mihomo_pid,
         Some(pid),
         "cancelling stop future must not lose supervisor ownership of RunningMihomo"
+    );
+    assert_eq!(
+        mid_status.state,
+        ServiceState::Alert,
+        "cancelled stop with unconfirmed exit must never remain Ready or report Stopped"
+    );
+    assert!(
+        mid_status.stop_unconfirmed,
+        "cancelled stop must expose stop_unconfirmed=true"
     );
 
     // Final forced stop affirmatively confirms exit and clears ownership.
@@ -4304,6 +4318,254 @@ rules:
     svc.tunnel_stop(TunnelStopParams { force: false })
         .await
         .unwrap();
+}
+
+/// DEF-NP-01: When mihomo controller `/version` returns HTTP 200 AND even if exit probe returns
+/// `Matched`, missing TUN interface or missing TUN route takeover evidence MUST prevent entering
+/// `Ready`, MUST keep `tun_up == false` and `tun_interface_confirmed == false`, and MUST surface
+/// explicit missing TUN/route diagnostics in both `service.status` and `diagnostics.bundle`.
+#[cfg(unix)]
+#[tokio::test]
+async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_never_reports_ready_or_tun_up()
+{
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    // Case A: No active TUN interface (`tun_interfaces = []`) despite live `/version` 200 + matching probe!
+    {
+        let dir = TempDir::new().unwrap();
+        let mut no_tun_env = MockEnvOps::clean();
+        no_tun_env.tun_interfaces = Vec::new();
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let svc = GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(expected)),
+            Arc::new(no_tun_env),
+        )
+        .unwrap();
+
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+
+        let res = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert!(!res.ok, "tunnel.start must not report ok=true without TUN evidence");
+        assert_eq!(
+            res.state,
+            ServiceState::Alert,
+            "missing TUN interface must fail closed into Alert, never Ready"
+        );
+
+        let st = svc.service_status().await;
+        assert_ne!(st.state, ServiceState::Ready);
+        assert_eq!(st.state, ServiceState::Alert);
+        assert!(!st.tun_up, "tun_up MUST be false when TUN interface is absent");
+        assert!(!st.tun_interface_confirmed);
+        assert!(
+            st.last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("TUN") && m.contains("tun_interface_confirmed=false")),
+            "status last_error must explicitly identify missing TUN/route evidence: {:?}",
+            st.last_error
+        );
+
+        let bundle = svc.diagnostics_bundle().await;
+        let tun_check = bundle
+            .checks
+            .iter()
+            .find(|c| c.name == "tun_interface")
+            .expect("diagnostics.bundle must include tun_interface check");
+        assert!(!tun_check.ok);
+        assert!(
+            tun_check.detail.contains("缺少活跃 TUN"),
+            "unexpected tun_interface detail: {}",
+            tun_check.detail
+        );
+        let state_check = bundle
+            .checks
+            .iter()
+            .find(|c| c.name == "tunnel_state")
+            .unwrap();
+        assert!(!state_check.ok);
+    }
+
+    // Case B: TUN interface exists (`utun9`) BUT route takeover evidence is absent (`tun_route_confirmed = false`)!
+    {
+        let dir = TempDir::new().unwrap();
+        let mut no_route_env = MockEnvOps::clean();
+        no_route_env.tun_interfaces = vec!["utun9".into()];
+        no_route_env.tun_route_confirmed = false;
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let svc = GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(expected)),
+            Arc::new(no_route_env),
+        )
+        .unwrap();
+
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+
+        let res = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.state, ServiceState::Alert);
+        let st = svc.service_status().await;
+        assert_eq!(st.state, ServiceState::Alert);
+        assert!(!st.tun_up);
+        assert!(!st.tun_interface_confirmed);
+    }
+}
+
+/// DEF-NP-02: Cancelling an in-flight `tunnel.stop` future while managed `mihomo` has not yet
+/// exited MUST immediately revoke `Ready` into `Alert` with `stop_unconfirmed == true` (NEVER
+/// `Ready` or `Stopped`), expose a failing `stop_confirmation` check in `diagnostics.bundle`,
+/// block any new `tunnel.start`, and only recover to `Stopped` once a follow-up `tunnel.stop`
+/// affirmatively confirms process exit.
+#[cfg(unix)]
+#[tokio::test]
+async fn def_np_02_cancelled_tunnel_stop_revokes_ready_latches_stop_unconfirmed_blocks_start_and_recovers_after_confirmed_stop()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.mihomo_stop_grace_period = Duration::from_secs(2);
+
+    // Patch mock mihomo to ignore SIGTERM so graceful stop waits in-flight while we abort it.
+    let slow_stop_bin = dir.path().join("bin").join("def-np-02-slow-stop-mihomo");
+    let orig_script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
+    let wrapper = orig_script.replace(
+        "signal.signal(signal.SIGTERM, handle_term)",
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    );
+    assert_ne!(wrapper, orig_script);
+    fs::write(&slow_stop_bin, wrapper).unwrap();
+    fs::set_permissions(&slow_stop_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&slow_stop_bin, "mihomo").unwrap();
+    cfg.mihomo_bin = slow_stop_bin;
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    let pid = svc.service_status().await.mihomo_pid.unwrap();
+
+    // Launch graceful stop and cancel it mid-await!
+    let svc_clone = Arc::clone(&svc);
+    let stop_handle = tokio::spawn(async move {
+        svc_clone
+            .tunnel_stop(TunnelStopParams { force: false })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    stop_handle.abort();
+    let _ = stop_handle.await;
+
+    // 1. Immediately inspect `service.status`: MUST NOT be Ready and MUST NOT be Stopped!
+    let mid_status = svc.service_status().await;
+    assert_ne!(
+        mid_status.state,
+        ServiceState::Ready,
+        "cancelled stop MUST immediately revoke Ready"
+    );
+    assert_ne!(
+        mid_status.state,
+        ServiceState::Stopped,
+        "unconfirmed stop MUST NOT report Stopped"
+    );
+    assert_eq!(mid_status.state, ServiceState::Alert);
+    assert!(
+        mid_status.stop_unconfirmed,
+        "cancelled stop MUST latch stop_unconfirmed=true"
+    );
+    assert_eq!(mid_status.mihomo_pid, Some(pid));
+    assert!(mid_status.process_alive);
+
+    // 2. Immediately inspect `diagnostics.bundle`: MUST flag `stop_confirmation` ok=false!
+    let bundle = svc.diagnostics_bundle().await;
+    let stop_check = bundle
+        .checks
+        .iter()
+        .find(|c| c.name == "stop_confirmation")
+        .expect("diagnostics.bundle must include explicit stop_confirmation check when stop_unconfirmed=true");
+    assert!(!stop_check.ok);
+    let state_check = bundle
+        .checks
+        .iter()
+        .find(|c| c.name == "tunnel_state")
+        .unwrap();
+    assert!(!state_check.ok);
+    assert!(state_check.detail.contains("stop_unconfirmed=true"));
+
+    // 3. Attempting a new `tunnel.start` while `stop_unconfirmed == true` MUST be rejected fail-closed!
+    let start_blocked = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(start_blocked, ServiceError::ConflictDetected(ref m) if m.contains("stop_unconfirmed=true")),
+        "new tunnel.start must be blocked while stop_unconfirmed=true, got {start_blocked:?}"
+    );
+
+    // 4. Follow-up forced `tunnel.stop` confirms exit and cleanly restores `Stopped`!
+    let confirmed = svc
+        .tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    assert!(confirmed.ok);
+    assert_eq!(confirmed.state, ServiceState::Stopped);
+
+    let after = svc.service_status().await;
+    assert_eq!(after.state, ServiceState::Stopped);
+    assert!(!after.stop_unconfirmed);
+    assert!(!after.process_alive);
+    assert_eq!(after.mihomo_pid, None);
 }
 
 /// P1-1: Real Windows Named Pipe CI smoke test exercising `GuardService` + `run_ipc_server` +

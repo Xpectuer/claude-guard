@@ -28,11 +28,12 @@ pub use controller::{
 pub use env_inspect::{
     check_legacy_port_listening, cmdline_matches_legacy_rollout,
     detect_conflict_processes_with_command, inspect_shell_profile_for_legacy_rollout,
-    parse_ifconfig_tun_interfaces, parse_managed_claude_app_candidates,
-    parse_networksetup_services, parse_ps_conflicts, parse_scutil_proxy_output,
-    parse_stale_windows_wintun_routes, parse_unix_legacy_singbox_candidates,
-    parse_windows_netadapter_json, parse_windows_netsh_tun_interfaces,
-    parse_windows_tasklist_conflicts, EnvOperations, ManagedProcessTerminator,
+    parse_ifconfig_tun_interfaces, parse_macos_netstat_tun_routes,
+    parse_managed_claude_app_candidates, parse_networksetup_services, parse_ps_conflicts,
+    parse_scutil_proxy_output, parse_stale_windows_wintun_routes,
+    parse_unix_legacy_singbox_candidates, parse_windows_netadapter_json,
+    parse_windows_netsh_tun_interfaces, parse_windows_tasklist_conflicts,
+    parse_windows_tun_route_evidence, EnvOperations, ManagedProcessTerminator,
     NoopProcessTerminator, SystemEnvOperations, SystemProcessTerminator,
 };
 pub use error::ServiceError;

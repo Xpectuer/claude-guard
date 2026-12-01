@@ -533,6 +533,13 @@ impl GuardService {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         let (teamkey, effective_personal_yaml, personal_yaml_override_provided) = {
             let mut rt = self.runtime.lock().await;
+            // DEF-NP-02: Refuse starting a new tunnel while a prior stop has not confirmed exit.
+            if rt.stop_unconfirmed {
+                return Err(ServiceError::ConflictDetected(
+                    "上一轮停止流程尚未确认受管 mihomo 退出（stop_unconfirmed=true），禁止启动新隧道；请先调用 tunnel.stop 确认受管内核已退出"
+                        .into(),
+                ));
+            }
             let tk = rt
                 .active_teamkey
                 .clone()
@@ -766,20 +773,60 @@ impl GuardService {
             ));
         }
 
-        // Review P1-#2: Inspect OS TUN interfaces after spawn to record honest `tun_interface_confirmed`.
-        let env_ops_tun = Arc::clone(&self.env_ops);
-        let legacy_port = self.config.legacy_singbox_port;
-        let tun_confirmed = tokio::task::spawn_blocking(move || {
-            !env_ops_tun
-                .inspect(Some(spawned_pid), legacy_port, &[])
-                .tun_interfaces
-                .is_empty()
-        })
-        .await
-        .unwrap_or(false);
+        // DEF-NP-01: Verify REAL OS TUN interface AND route takeover evidence after `mihomo`
+        // controller responds on `/version`. Bare `/version` 200 without TUN + route evidence
+        // MUST NEVER set `tun_up = true` or promote the tunnel to `READY`!
+        let mut tun_confirmed = false;
+        for attempt in 0..5 {
+            let env_ops_tun = Arc::clone(&self.env_ops);
+            let legacy_port = self.config.legacy_singbox_port;
+            let ok = tokio::task::spawn_blocking(move || {
+                env_ops_tun.verify_tun_and_route_evidence(Some(spawned_pid), legacy_port)
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                tun_confirmed = true;
+                break;
+            }
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+
+        if !tun_confirmed {
+            let missing_tun_msg = "mihomo 控制器虽已应答 /version，但未检测到活跃 TUN 虚拟网卡与路由接管证据（tun_interface_confirmed=false），拒绝进入 READY 状态".to_string();
+            let mut rt = self.runtime.lock().await;
+            rt.running = Some(running);
+            let stop_res = stop_running_locked(
+                &mut rt,
+                false,
+                self.config.mihomo_stop_grace_period,
+                &state_path,
+            )
+            .await;
+            rt.tun_up = false;
+            rt.tun_interface_confirmed = false;
+            rt.killswitch_active = true;
+            rt.state = ServiceState::Alert;
+            rt.exit_probe_generation = 0;
+            rt.last_error = Some(match stop_res {
+                Ok(()) => missing_tun_msg.clone(),
+                Err(e) => {
+                    rt.stop_unconfirmed = true;
+                    format!("{missing_tun_msg}；且停止未确认受管内核失败：{e}")
+                }
+            });
+            warnings.push(missing_tun_msg);
+            return Ok(TunnelStartResult {
+                ok: false,
+                state: ServiceState::Alert,
+                warnings,
+            });
+        }
 
         // F-6 / R-06: Allocate a fresh monotonic session generation for this new mihomo instance.
-        // Commit `rt.personal_yaml` ONLY now that expand + compile + validate + spawn succeeded!
+        // Commit `rt.personal_yaml` ONLY now that expand + compile + validate + spawn + TUN evidence succeeded!
         let session_gen = {
             let mut rt = self.runtime.lock().await;
             rt.session_generation = rt.session_generation.wrapping_add(1);
@@ -787,7 +834,7 @@ impl GuardService {
             rt.killswitch_active = false;
             rt.running = Some(running);
             rt.tun_up = true;
-            rt.tun_interface_confirmed = tun_confirmed;
+            rt.tun_interface_confirmed = true;
             rt.state = ServiceState::Verifying;
             rt.probe_tracker.reset();
             if personal_yaml_override_provided {
@@ -1546,6 +1593,7 @@ impl GuardService {
             name: "tunnel_state".into(),
             ok: state == ServiceState::Ready
                 && tun_up
+                && tun_interface_confirmed
                 && !stop_unconfirmed
                 && !killswitch_active,
             detail: format!(
@@ -1557,6 +1605,22 @@ impl GuardService {
                     "none"
                 }
             ),
+        });
+        // DEF-NP-01: Explicit TUN interface & route takeover evidence check.
+        checks.push(DiagnosticCheck {
+            name: "tun_interface".into(),
+            ok: tun_up && tun_interface_confirmed && !env.tun_interfaces.is_empty(),
+            detail: if tun_up && tun_interface_confirmed && !env.tun_interfaces.is_empty() {
+                format!(
+                    "已确认活跃 TUN 虚拟网卡与路由接管证据：[{}]",
+                    env.tun_interfaces.join(", ")
+                )
+            } else {
+                format!(
+                    "缺少活跃 TUN 虚拟网卡或路由接管证据（tun_up={tun_up}, tun_interface_confirmed={tun_interface_confirmed}, detected_interfaces={:?}）",
+                    env.tun_interfaces
+                )
+            },
         });
         if stop_unconfirmed {
             checks.push(DiagnosticCheck {
@@ -2134,11 +2198,11 @@ async fn run_crash_killswitch_fallback_inner(
     rt.last_error = Some(format!("{base}{term_note}"));
 }
 
-/// Apply a patrol probe decision while respecting `config_desync_locked` (R-04) AND
-/// `killswitch_active` (P0-1): a healthy exit IP MUST NEVER clear a latched configuration-desync
-/// or Kill-Switch Alert back to `Ready`!
+/// Apply a patrol probe decision while respecting `config_desync_locked` (R-04),
+/// `killswitch_active` (P0-1), and `tun_interface_confirmed` (DEF-NP-01): a healthy exit IP MUST
+/// NEVER clear a latched configuration-desync / Kill-Switch Alert or unconfirmed TUN back to `Ready`!
 fn apply_probe_decision_locked(rt: &mut RuntimeState, decision: &ProbeDecision) {
-    if rt.config_desync_locked || rt.killswitch_active {
+    if rt.config_desync_locked || rt.killswitch_active || !rt.tun_interface_confirmed {
         rt.state = ServiceState::Alert;
         return;
     }
@@ -2289,6 +2353,7 @@ fn reap_crashed_mihomo_locked(rt: &mut RuntimeState, state_path: &Path) -> bool 
         rt.session_generation = rt.session_generation.wrapping_add(1);
         rt.tun_up = false;
         rt.tun_interface_confirmed = false;
+        rt.stop_unconfirmed = false;
         rt.killswitch_active = true;
         rt.state = ServiceState::Alert;
         let stderr_note = if rt.last_mihomo_stderr.is_empty() {
@@ -2325,9 +2390,23 @@ async fn stop_running_locked(
     if let Some(cancel) = rt.patrol_cancel.take() {
         let _ = cancel.send(true);
     }
+    if rt.running.is_some() {
+        // DEF-NP-02: Immediately revoke `Ready` and mark `stop_unconfirmed = true` BEFORE
+        // awaiting child exit! If this stop future is cancelled mid-await (e.g. `abort()`),
+        // subsequent `service.status` and `diagnostics.bundle` MUST immediately reflect `Alert`
+        // + `stop_unconfirmed = true` (NEVER `Ready` or `Stopped`), and `tunnel.start` MUST stay
+        // blocked until a follow-up `tunnel.stop` affirmatively confirms exit!
+        rt.state = ServiceState::Alert;
+        rt.stop_unconfirmed = true;
+        rt.last_error = Some(
+            "停止受管 mihomo 内核进行中或被取消，子进程退出尚未确认（stop_unconfirmed=true）；请再次调用 tunnel.stop 确认退出"
+                .into(),
+        );
+    }
     if let Some(running) = rt.running.as_mut() {
         if let Err(stop_err) = running.stop(force, grace_period).await {
             rt.stop_unconfirmed = true;
+            rt.state = ServiceState::Alert;
             return Err(stop_err);
         }
     }
