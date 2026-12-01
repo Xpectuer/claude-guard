@@ -14,27 +14,33 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 #[cfg(unix)]
-use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 #[cfg(unix)]
 use base64::Engine;
 #[cfg(unix)]
+use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult};
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 use shared_types::ipc::{
-    error_codes, methods, ConflictProcess, DetectionState, DiagnosticsBundleResult,
-    EnvInspectResult, ProxiesListResult, ProxiesSelectParams, RpcId, RpcRequest, ServiceState,
-    ServiceStatusResult, SubscriptionApplyParams, SubscriptionApplyResult, TeamKeyImportParams,
-    TeamKeyImportResult, TunnelStartParams, TunnelStartResult, TunnelStopParams, TunnelStopResult,
+    error_codes, methods, DiagnosticsBundleResult, ProxiesListResult, ProxiesSelectParams, RpcId,
+    RpcRequest, ServiceState, ServiceStatusResult, SubscriptionApplyParams,
+    SubscriptionApplyResult, TeamKeyImportParams, TeamKeyImportResult, TunnelStartParams,
+    TunnelStartResult, TunnelStopParams, TunnelStopResult,
 };
 #[cfg(unix)]
+use shared_types::{generate_keypair, ValidationPolicy};
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 use shared_types::{
-    generate_keypair, seal_teamkey_to_json_with_policy, DnsProfile, RelayConfig, TeamConstraints,
-    TeamKey, ValidationPolicy, DEFAULT_CLAUDE_DOMAINS, TEAMKEY_SCHEMA_VERSION,
+    seal_teamkey_to_json_with_policy, DnsProfile, RelayConfig, TeamConstraints, TeamKey,
+    DEFAULT_CLAUDE_DOMAINS, TEAMKEY_SCHEMA_VERSION,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::sync::watch;
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -49,14 +55,17 @@ use guard_service::{
 
 #[cfg(unix)]
 use guard_service::{
-    bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
-    send_unix_rpc_with_handshake, serve_unix_listener, serve_unix_listener_with_session_watch,
-    EnvOperations, ExitProbeRunner, GuardService, IpcConfig, PeerAuthConfig, ProbeConfig,
-    ServiceConfig, SessionEpochState, DEFAULT_MAX_IPC_FRAME_BYTES,
-    DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
+    bind_unix_listener_with_options, bind_unix_socket_guarded, EnvOperations, ExitProbeRunner,
+    GuardService, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
+    DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
+};
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+use guard_service::{
+    bind_unix_listener, send_unix_rpc, send_unix_rpc_with_handshake, serve_unix_listener,
+    serve_unix_listener_with_session_watch, SessionEpochState, MAX_TEAMKEY_FILE_BYTES,
 };
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 fn synthetic_reality_pubkey() -> String {
     let mut bytes = [0u8; 32];
     for (i, b) in bytes.iter_mut().enumerate() {
@@ -65,7 +74,7 @@ fn synthetic_reality_pubkey() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 fn sample_teamkey() -> TeamKey {
     TeamKey {
         schema_version: TEAMKEY_SCHEMA_VERSION,
@@ -113,6 +122,7 @@ impl ScriptedProbeRunner {
         }
     }
 
+    #[cfg(not(feature = "release-trust-root"))]
     fn sequence(mut seq: Vec<ProbeRoundOutcome>) -> Self {
         seq.reverse();
         Self {
@@ -177,10 +187,12 @@ impl MockEnvOps {
         }
     }
 
+    #[cfg(not(feature = "release-trust-root"))]
     fn set_system_proxy_enabled(&self, enabled: bool) {
         self.system_proxy_enabled.store(enabled, Ordering::SeqCst);
     }
 
+    #[cfg(not(feature = "release-trust-root"))]
     fn dns_flush_count(&self) -> usize {
         self.dns_flush_calls.load(Ordering::SeqCst)
     }
@@ -274,12 +286,12 @@ impl EnvOperations for MockEnvOps {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 struct MockProcessTerminator {
     calls: AtomicUsize,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 impl MockProcessTerminator {
     fn new() -> Self {
         Self {
@@ -292,7 +304,7 @@ impl MockProcessTerminator {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 impl guard_service::ManagedProcessTerminator for MockProcessTerminator {
     fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -599,7 +611,7 @@ fn build_test_service_config(
 /// - `subscription.apply` hot-reload success & reload-failure rollback preserving runtime.yaml
 /// - `diagnostics.bundle` strict secret redaction & 「新加坡固定出口」 copy check
 /// - `tunnel.stop` graceful termination & unexpected crash cleanup
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn e2e_unix_socket_ipc_peer_auth_lifecycle_reload_rollback_crash_and_redaction() {
     use std::os::unix::fs::PermissionsExt;
@@ -1358,7 +1370,7 @@ async fn exit_ip_probe_failover_consecutive_alert_and_ip_mismatch() {
 
 /// DoD 5 (service state machine): verify `GuardService::run_probe_patrol_once` transitions
 /// Ready -> (1st fail keeps Ready) -> (2nd fail switches to Alert) -> (recovery returns Ready).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn service_probe_patrol_two_round_hysteresis_and_recovery() {
     let dir = TempDir::new().unwrap();
@@ -1563,7 +1575,7 @@ rules:
 
 /// Security boundary tests: Unix socket refuses symlink parent, world-writable parent, and non-socket overwrite;
 /// precheck blocks startup when conflicting proxy processes exist; persisted teamkey reloads on restart.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn unix_socket_trust_boundaries_conflict_precheck_and_teamkey_reload() {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -1740,7 +1752,7 @@ async fn f2_unix_socket_mode_and_group_permissions_contract() {
 
 /// F-4: Peer UID mismatch and pre-RPC handshake mismatch are rejected over real Unix socket
 /// even when the peer executable path matches the allowlist.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f4_peer_uid_mismatch_and_handshake_token_rejected_over_unix_socket() {
     let dir = TempDir::new().unwrap();
@@ -1844,7 +1856,7 @@ async fn f4_peer_uid_mismatch_and_handshake_token_rejected_over_unix_socket() {
 
 /// F-5 + F-10: Real `claude-guard-service` binary rejects invalid/basepoint verifying key fail-closed,
 /// and handles `SIGTERM` with clean shutdown (removing Unix socket and exiting code 0).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection() {
     use std::os::unix::fs::PermissionsExt;
@@ -2082,7 +2094,7 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
 
 /// F-6: Stale slow patrol probe from session 1 returning AFTER session 2 starts MUST NOT
 /// pollute session 2's state (neither flipping READY -> ALERT nor flipping ALERT -> READY).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
     struct ControllableProbeRunner {
@@ -2284,7 +2296,7 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
 
 /// F-7: Hot-reload snapshot read failure aborts immediately, and rollback write failure
 /// exits READY into ALERT without swallowing errors.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f7_hot_reload_snapshot_failure_and_rollback_failure_fault_injection() {
     let dir = TempDir::new().unwrap();
@@ -2437,7 +2449,7 @@ fn f8_shell_profile_resolution_independent_of_home_env() {
 }
 
 /// F-11: Importing a new `.teamkey` while tunnel is active is rejected; allowed after `tunnel.stop`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f11_teamkey_import_rejected_while_tunnel_active_and_allowed_after_stop() {
     let dir = TempDir::new().unwrap();
@@ -2511,7 +2523,7 @@ async fn f11_teamkey_import_rejected_while_tunnel_active_and_allowed_after_stop(
 }
 
 /// F-12: `subscription.apply` while tunnel is STOPPED still executes `mihomo -t` validation.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f12_subscription_apply_while_stopped_runs_mihomo_validation() {
     let dir = TempDir::new().unwrap();
@@ -2570,7 +2582,7 @@ rules:
 }
 
 /// F-14: Conflict process enumeration failure in `tunnel.start` precheck fails closed (ALERT).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f14_conflict_enumeration_failure_blocks_tunnel_start_fail_closed() {
     let dir = TempDir::new().unwrap();
@@ -2613,7 +2625,7 @@ async fn f14_conflict_enumeration_failure_blocks_tunnel_start_fail_closed() {
 }
 
 /// F-17: IPC server enforces `max_concurrent_connections` semaphore and per-frame `read_timeout`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f17_ipc_max_concurrent_connections_and_idle_read_timeout() {
     let dir = TempDir::new().unwrap();
@@ -2677,7 +2689,7 @@ async fn f17_ipc_max_concurrent_connections_and_idle_read_timeout() {
 
 /// F-19: Default IPC frame limit accommodates a valid near-8 MiB `personal_yaml` even after
 /// JSON escaping expands the wire frame above 8 MiB.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f19_ipc_frame_limit_accepts_large_escaped_personal_yaml_near_8mib() {
     let dir = TempDir::new().unwrap();
@@ -2746,7 +2758,7 @@ async fn f19_ipc_frame_limit_accepts_large_escaped_personal_yaml_near_8mib() {
 
 /// F-23: Redacted `mihomo` stderr lines are captured on startup failure and exposed safely
 /// without leaking embedded UUIDs, IPv4s, or URL tokens.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn f23_mihomo_stderr_redacted_in_startup_failure() {
     use std::os::unix::fs::PermissionsExt;
@@ -2816,7 +2828,7 @@ sys.exit(2)
 
 /// R-03: Startup `load_persisted_teamkey` rejects permissive file modes (`0644`),
 /// oversized files (> `MAX_TEAMKEY_FILE_BYTES`), and group/world-writable intermediate ancestors.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[test]
 fn r03_startup_persisted_teamkey_rejects_bad_mode_oversized_and_writable_ancestor() {
     use std::os::unix::fs::PermissionsExt;
@@ -2907,7 +2919,7 @@ fn r03_startup_persisted_teamkey_rejects_bad_mode_oversized_and_writable_ancesto
 /// R-04: Indeterminate hot-reload (TCP drop after apply) restores disk AND re-applies old config
 /// to running `mihomo`; rollback failure locks `config_desync_locked` so healthy probes CANNOT
 /// silently clear `Alert` back to `Ready`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r04_hot_reload_indeterminate_commit_reapplies_old_config_and_desync_lock_survives_healthy_probe()
 {
@@ -3052,7 +3064,7 @@ rules:
 
 /// R-05: Once shutdown is latched (`begin_shutdown`), mutating RPCs (`tunnel.start`,
 /// `subscription.apply`, `teamkey.import`) are immediately rejected and spawn no orphan mihomo.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r05_shutdown_latch_rejects_inflight_tunnel_start_and_prevents_orphan_mihomo() {
     let dir = TempDir::new().unwrap();
@@ -3112,7 +3124,7 @@ async fn r05_shutdown_latch_rejects_inflight_tunnel_start_and_prevents_orphan_mi
 /// R-06: If managed `mihomo` crashes during `tunnel.start`'s initial probe and is concurrently
 /// reaped by `service.status`, `tunnel.start` MUST discard the stale `Matched` probe result,
 /// preserve `Alert` + crash reason, and NEVER report `Ready`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r06_initial_probe_reaps_crashed_mihomo_and_never_commits_ready() {
     struct BlockingInitialProbe {
@@ -3241,7 +3253,7 @@ async fn r08_guarded_unix_socket_prevents_second_instance_and_verifies_inode_on_
 
 /// R-11: Global aggregate in-flight frame byte budget rejects oversized requests cleanly and
 /// releases reservation afterward so subsequent requests succeed.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r11_ipc_global_inflight_byte_budget_enforced_and_released() {
     let dir = TempDir::new().unwrap();
@@ -3314,7 +3326,7 @@ async fn r14_fetcher_rejects_yaml_scalar_amplification_without_fallback() {
 
 /// N-01: Mutual v2 IPC handshake rejects missing `hello` timeout AND forged `client_proof` on
 /// server side while accepting legitimate v2 mutual handshake.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn n01_mutual_v2_handshake_rejects_missing_hello_timeout_and_bad_client_proof() {
     use tokio::io::AsyncBufReadExt;
@@ -3401,7 +3413,7 @@ async fn n01_mutual_v2_handshake_rejects_missing_hello_timeout_and_bad_client_pr
 /// N-04: Advancing `SessionEpochState` (even switching away and switching BACK to the SAME UID!)
 /// immediately revokes an existing idle IPC connection; subsequent RPCs on that connection fail
 /// while a fresh connection on the new epoch succeeds.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn n04_session_epoch_bump_immediately_revokes_idle_connection_even_after_switch_back() {
     use tokio::io::AsyncBufReadExt;
@@ -3497,7 +3509,7 @@ async fn n04_session_epoch_bump_immediately_revokes_idle_connection_even_after_s
 
 /// N-06: Handle-level permission tampering (`0644`) on `runtime.yaml` with IDENTICAL bytes MUST
 /// NOT be bypassed during `subscription.apply` failure/snapshot verification.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn n06_runtime_yaml_permission_tampering_not_bypassed_by_byte_equality() {
     use std::os::unix::fs::PermissionsExt;
@@ -3558,7 +3570,7 @@ async fn n06_runtime_yaml_permission_tampering_not_bypassed_by_byte_equality() {
 /// N-08: Cancelling an in-flight `tunnel.stop` future mid-await does NOT drop supervisor ownership
 /// of `RunningMihomo`; a subsequent `tunnel.stop(force=true)` still holds the child handle and
 /// affirmatively confirms process exit.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn n08_cancelled_stop_retains_supervisor_ownership_and_final_stop_confirms_exit() {
     use std::os::unix::fs::PermissionsExt;
@@ -3651,7 +3663,7 @@ async fn n08_cancelled_stop_retains_supervisor_ownership_and_final_stop_confirms
 /// R3-03: If online handshake token rotation fails (e.g., symlink trap or unwritable path),
 /// `GuardService` MUST fail closed by wiping the active in-memory secret and suspending new
 /// handshakes (NEVER continuing to trust the stale secret), and recover cleanly once retried!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_03_rotation_failure_suspends_handshakes_fail_closed_and_recovers_on_retry() {
     use std::os::unix::fs::symlink;
@@ -3737,7 +3749,7 @@ async fn r3_03_rotation_failure_suspends_handshakes_fail_closed_and_recovers_on_
 /// R3-04: When an active user session epoch advances while a slow mutating RPC (`tunnel.start`)
 /// is mid-flight, the RPC MUST abort cleanly at its pre-commit revocation checkpoint, stop any
 /// spawned `mihomo` child, NOT commit `Ready`, and return `UNAUTHORIZED_PEER`!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_04_inflight_rpc_revoked_before_commit_on_session_epoch_change() {
     use tokio::sync::Notify;
@@ -3860,7 +3872,7 @@ async fn r3_04_inflight_rpc_revoked_before_commit_on_session_epoch_change() {
 
 /// R3-07: An oversized `runtime.yaml` (`> MAX_RUNTIME_YAML_BYTES`) MUST cause `read_protected_snapshot`
 /// to fail closed with `SecurityBoundary` (locking `Alert`) instead of silently truncating rollback data!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_07_oversized_runtime_yaml_snapshot_rejected_not_truncated() {
     use config_compiler::MAX_RUNTIME_YAML_BYTES;
@@ -3923,7 +3935,7 @@ async fn r3_07_oversized_runtime_yaml_snapshot_rejected_not_truncated() {
 /// system proxy enabled during active tunnel, and `mihomo` crash) — hot-reloading a minimal REJECT
 /// config when mihomo is alive, never auto-clearing on healthy probes, and invoking the fallback
 /// `ManagedProcessTerminator` when mihomo crashes or reload fails.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p0_1_killswitch_triggers_on_ip_mismatch_all_failed_sysproxy_and_mihomo_crash() {
     let dir = TempDir::new().unwrap();
@@ -4114,7 +4126,7 @@ async fn p0_1_killswitch_triggers_on_ip_mismatch_all_failed_sysproxy_and_mihomo_
 
 /// P0-2 + Review P1-#2: `tunnel.start` and `tunnel.stop` invoke DNS cache flush and expose
 /// honest `process_alive`, `tun_interface_confirmed`, `exit_probe_generation`, and `stop_unconfirmed`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p0_2_tunnel_start_and_stop_flush_dns_cache_and_report_honest_status_fields() {
     let dir = TempDir::new().unwrap();
@@ -4179,7 +4191,7 @@ async fn p0_2_tunnel_start_and_stop_flush_dns_cache_and_report_honest_status_fie
 
 /// P1-3 + TeamKey switch cleanup: cold-start bad `personal_yaml_opt` MUST NOT pollute
 /// `rt.personal_yaml`, and importing a new `.teamkey` MUST clear previously stored `personal_yaml`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p1_3_cold_start_bad_personal_yaml_does_not_pollute_state_and_teamkey_switch_clears_personal_yaml()
 {
@@ -4283,7 +4295,7 @@ rules:
 
 /// Review P1-#2: Tri-state `DetectionState::Unknown` (for conflicts) and `DetectionState::Enabled`
 /// (for system proxy) MUST block `tunnel.start` fail-closed.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn review_p1_2_unknown_env_and_enabled_sysproxy_block_tunnel_start_fail_closed() {
     let dir = TempDir::new().unwrap();
@@ -4350,7 +4362,7 @@ async fn review_p1_2_unknown_env_and_enabled_sysproxy_block_tunnel_start_fail_cl
 
 /// Zero-secret regression test for `diagnostics.bundle`: MUST NEVER leak relay IP, UUID, Reality
 /// public_key, short_id, personal subscription URL, or personal proxy password.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p1_4_diagnostics_bundle_never_leaks_relay_ip_uuid_sub_url_or_proxy_password() {
     let dir = TempDir::new().unwrap();
@@ -4433,7 +4445,7 @@ rules:
 /// `Matched`, missing TUN interface or missing TUN route takeover evidence MUST prevent entering
 /// `Ready`, MUST keep `tun_up == false` and `tun_interface_confirmed == false`, and MUST surface
 /// explicit missing TUN/route diagnostics in both `service.status` and `diagnostics.bundle`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_never_reports_ready_or_tun_up()
 {
@@ -4549,7 +4561,7 @@ async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_neve
 /// `Ready` or `Stopped`), expose a failing `stop_confirmation` check in `diagnostics.bundle`,
 /// block any new `tunnel.start`, and only recover to `Stopped` once a follow-up `tunnel.stop`
 /// affirmatively confirms process exit.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn def_np_02_cancelled_tunnel_stop_revokes_ready_latches_stop_unconfirmed_blocks_start_and_recovers_after_confirmed_stop()
 {
@@ -4681,7 +4693,7 @@ async fn def_np_02_cancelled_tunnel_stop_revokes_ready_latches_stop_unconfirmed_
 /// `send_windows_pipe_rpc_with_handshake` over `\\.\pipe\claude-guard-ci-smoke-<id>` with real
 /// v2 mutual-auth HMAC-SHA256 handshake, `service.status`, `teamkey.import`, `env.inspect`,
 /// `tunnel.stop`, and wrong-token rejection.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
     use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
@@ -4895,7 +4907,7 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
 /// P0-B: Kill-Switch transaction arbitration MUST serialize against `subscription.apply` via the
 /// shared `operation_lock` AND abort an in-flight `subscription.apply` at its secondary checkpoint
 /// so normal subscription config can NEVER overwrite Kill-Switch `runtime.yaml`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p0_b_killswitch_transaction_arbitration_blocks_concurrent_subscription_apply_overwrite() {
     let dir = TempDir::new().unwrap();
@@ -5007,7 +5019,7 @@ rules:
 /// (terminating all queued `PUT /configs` and all in-flight unregistered TCP/UDP dials) and spawn
 /// a brand-new clean Kill-Switch `mihomo` instance; if spawning the new Kill-Switch kernel fails,
 /// it MUST immediately invoke `ManagedProcessTerminator` fallback.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_kernel_and_falls_back_on_spawn_failure()
 {
@@ -5151,7 +5163,7 @@ async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_
 /// P0-D: Even when `subscription.apply` is the VERY FIRST caller to observe a crashed `mihomo`
 /// (and immediately returns `Err(ConflictDetected)` due to `killswitch_active == true`), the
 /// crash Kill-Switch fallback `ManagedProcessTerminator` MUST STILL execute without ever being skipped!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p0_d_subscription_apply_first_to_detect_mihomo_crash_still_invokes_process_terminator() {
     let dir = TempDir::new().unwrap();
@@ -5219,7 +5231,7 @@ async fn p0_d_subscription_apply_first_to_detect_mihomo_crash_still_invokes_proc
 /// P1-B: While `stop_unconfirmed == true` (cancelled/unconfirmed stop), `subscription.apply` AND
 /// `proxies.select` MUST be rejected fail-closed with `ConflictDetected` (never modifying
 /// `runtime.yaml` or hot-reloading an unconfirmed `mihomo`).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p1_b_stop_unconfirmed_blocks_subscription_apply_and_proxies_select() {
     use std::os::unix::fs::PermissionsExt;
@@ -5322,7 +5334,7 @@ async fn p1_b_stop_unconfirmed_blocks_subscription_apply_and_proxies_select() {
 /// or unreadable live PID identity), `GuardService` MUST preserve `mihomo.state.json`, enter
 /// `Alert` (`orphan_unconfirmed`), expose `orphan_recovery` ok=false in diagnostics, and block
 /// both `tunnel.start` and `subscription.apply` until the orphan exit is affirmatively confirmed!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_start() {
     use guard_service::{
@@ -5451,7 +5463,7 @@ async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_sta
 /// `ManagedProcessTerminator` rather than silently clearing the crashed handle; (2) a late-arriving
 /// slow crash fallback task MUST check `crash_generation` and NEVER overwrite an explicit `Stopped`
 /// or newer `Ready` session!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation()
 {
@@ -5594,7 +5606,7 @@ async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_lat
 
 /// P1-B: Concurrent `tunnel.stop` and `proxies.select` MUST be serialized via `operation_lock`
 /// so a `proxies.select` arriving mid-stop can NEVER bypass `stop_unconfirmed` and mutate the node!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn p1_b_concurrent_tunnel_stop_and_proxies_select_serialized_by_operation_lock() {
     use std::os::unix::fs::PermissionsExt;
@@ -5697,7 +5709,7 @@ async fn p1_b_concurrent_tunnel_stop_and_proxies_select_serialized_by_operation_
 ///    `operation_lock`: `old_pid` is confirmed dead, `state == Alert`, `killswitch_active == true`,
 ///    `ManagedProcessTerminator` runs, and any surviving process is ONLY a brand-new Kill-Switch
 ///    replacement PID (`proxies: []`), never `old_pid`.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_p0_b_indeterminate_put_with_concurrent_killswitch_latch_always_runs_terminator() {
     let dir = TempDir::new().unwrap();
@@ -5878,7 +5890,7 @@ rules:
 ///    force-stop the replacement kernel and keep `tun_up = false, tun_interface_confirmed = false`.
 /// 3. Attach a background crash watcher to the confirmed Kill-Switch replacement so a later
 ///    `SIGKILL` with ZERO incoming RPCs auto-reaps and runs `ManagedProcessTerminator` within <1s!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_p0_c_killswitch_replacement_tun_failure_stops_new_kernel_and_replacement_crash_auto_reaps_within_1s()
 {
@@ -6023,7 +6035,7 @@ async fn r3_p0_c_killswitch_replacement_tun_failure_stops_new_kernel_and_replace
 /// misclassify the intentional stop as a crash (`terminator.call_count() == 0`), whereas if the
 /// previous `mihomo` had ALREADY crashed before `tunnel.start` entered, the implicit stop MUST
 /// detect `StopOutcome::AlreadyExited` and synchronously invoke `ManagedProcessTerminator`!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_p0_d_implicit_restart_live_vs_already_exited_mihomo_distinguishes_crash_fallback() {
     let dir = TempDir::new().unwrap();
@@ -6104,7 +6116,7 @@ async fn r3_p0_d_implicit_restart_live_vs_already_exited_mihomo_distinguishes_cr
 
 /// r3 P1-A: If pre-spawn host interface baseline collection fails (`Err`), `tunnel.start` MUST
 /// fail closed (`Alert`, `!tun_up`, `!process_alive`) and NEVER silently fall back to an empty set!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r3_p1_a_pre_spawn_baseline_failure_blocks_tunnel_start_fail_closed() {
     let dir = TempDir::new().unwrap();
@@ -6164,7 +6176,7 @@ async fn r3_p1_a_pre_spawn_baseline_failure_blocks_tunnel_start_fail_closed() {
 /// INSIDE the terminator callback!). When the terminator returns `Err`, it MUST FIRST attempt
 /// in-place Kill-Switch `PUT /configs` + `DELETE /connections` on the still-alive old kernel, and
 /// THEN force-stop the old kernel to close indeterminate `PUT` tail work with an explicit warning!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r4_p0_b_desync_teardown_runs_terminator_strictly_before_stopping_old_tun_and_attempts_inplace_ks_on_term_err()
 {
@@ -6361,7 +6373,7 @@ rules:
 /// 2. Only if in-place blocking ALSO fails (e.g. `DELETE /connections` returns 500), force-stop
 ///    the old kernel and remain in `Alert` with an explicit unconfirmed-protection warning
 ///    (never falsely claiming clean replacement succeeded!).
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on_inplace_failure() {
     use std::sync::atomic::AtomicU32;
@@ -6575,7 +6587,7 @@ async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on
 /// an un-reaped zombie `Z` receiving `SIGTERM` `rc == 0` and returning `code=23, signal=None` from
 /// `wait()`), implicit `tunnel.start` MUST conservatively classify the stop as `AlreadyExited` and
 /// dispatch `ManagedProcessTerminator` rather than swallowing it as `TerminatedByService`!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits_without_sigterm_signal()
 {
@@ -6658,7 +6670,7 @@ async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits
 /// AND the old `mihomo` kernel exits BEFORE the 200ms crash watcher can be registered, the handover
 /// lock MUST reap the crash AND immediately dispatch `run_crash_killswitch_fallback_inner` so the
 /// terminator is retried within 900ms with consistent session generation and Alert writeback!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r6_p0_b_desync_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms()
 {
@@ -6783,7 +6795,7 @@ rules:
 /// old `mihomo` kernel exits BEFORE the 200ms crash watcher can be registered, `engage_killswitch_inner`
 /// MUST reap the crash AND immediately dispatch `run_crash_killswitch_fallback_inner` inside the
 /// same `runtime` lock so the terminator is retried within 900ms!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms()
 {
@@ -6899,7 +6911,7 @@ async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatche
 /// escalates to `SIGKILL`, `StopOutcome::ForceKilledUnconfirmedOrigin` MUST conservatively invoke
 /// `ManagedProcessTerminator` (because POSIX cannot prove `SIGKILL` did not originate externally
 /// between final `try_wait()` and `kill(SIGKILL)`)!
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn r7_p0_d_implicit_tunnel_start_sigkill_escalation_conservatively_invokes_terminator() {
     use std::os::unix::fs::PermissionsExt;
@@ -6975,4 +6987,426 @@ async fn r7_p0_d_implicit_tunnel_start_sigkill_escalation_conservatively_invokes
     svc.tunnel_stop(TunnelStopParams { force: true })
         .await
         .unwrap();
+}
+
+/// Step 5 SCM integration: `SERVICE_CONTROL_SESSIONCHANGE` (`WTS_SESSION_LOGOFF`) delivered to
+/// `ScmRuntimeBridge` MUST immediately wake the IPC server via `SessionRefreshSignal`, rotate
+/// the handshake token, advance `SessionEpochState`, and revoke open epoch-0 IPC connections in
+/// <400ms (without waiting for the 2s fallback poll), and `SERVICE_CONTROL_SHUTDOWN` MUST
+/// immediately latch `GuardService::begin_shutdown()` and exit the IPC server cleanly.
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
+    use guard_service::windows_scm::{
+        ScmLifecycleState, ScmRuntimeBridge, ScmStatusReport, DEFAULT_SCM_WAIT_HINT_MS, NO_ERROR,
+        SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, WTS_SESSION_LOGOFF,
+    };
+    use guard_service::{serve_unix_listener_with_session_and_refresh, SessionRefreshSignal};
+    use tokio::io::AsyncBufReadExt;
+
+    let dir = TempDir::new().unwrap();
+    let (_, vk) = generate_keypair().unwrap();
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let token_path = dir.path().join("ipc-handshake.token");
+    let initial_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    fs::write(&token_path, initial_tok).unwrap();
+    cfg.peer_auth.handshake_token = Some(Zeroizing::new(initial_tok.to_string()));
+    cfg.peer_auth.handshake_token_path = Some(token_path.clone());
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let session_refresh = SessionRefreshSignal::new();
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<ScmStatusReport>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let bridge = Arc::new(ScmRuntimeBridge::new(
+        shutdown_tx,
+        session_refresh.clone(),
+        Box::new(move |st| {
+            recorded_clone.lock().unwrap().push(st);
+        }),
+    ));
+    bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+    bridge.attach_service(Arc::clone(&svc));
+    bridge.report_running().unwrap();
+
+    let initial_session = SessionEpochState::snapshot_live(0);
+    let (session_tx, session_rx) = watch::channel(initial_session);
+    let srv = tokio::spawn(serve_unix_listener_with_session_and_refresh(
+        listener,
+        Arc::clone(&svc),
+        shutdown_rx,
+        session_tx,
+        session_rx,
+        session_refresh,
+    ));
+
+    // Open persistent epoch-0 connection and complete v2 mutual handshake + one RPC.
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(r);
+
+    let c_nonce = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hello = format!("{{\"type\":\"hello\",\"v\":2,\"client_nonce\":\"{c_nonce}\"}}\n");
+    w.write_all(hello.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut challenge_line = String::new();
+    reader.read_line(&mut challenge_line).await.unwrap();
+    let challenge: serde_json::Value = serde_json::from_str(challenge_line.trim()).unwrap();
+    let s_nonce = challenge["server_nonce"].as_str().unwrap();
+    let s_proof = challenge["server_proof"].as_str().unwrap();
+    assert!(guard_service::verify_server_handshake_proof(
+        initial_tok,
+        c_nonce,
+        s_nonce,
+        s_proof
+    ));
+    let proof =
+        guard_service::compute_client_handshake_proof(initial_tok, s_nonce, c_nonce).unwrap();
+    let auth = format!("{{\"type\":\"auth\",\"v\":2,\"client_proof\":\"{proof}\"}}\n");
+    w.write_all(auth.as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+
+    let req1 = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+    let mut p1 = serde_json::to_vec(&req1).unwrap();
+    p1.push(b'\n');
+    w.write_all(&p1).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).await.unwrap();
+    let r1: shared_types::ipc::RpcResponse = serde_json::from_str(line1.trim()).unwrap();
+    assert!(r1.is_success());
+
+    // Deliver WTS_SESSION_LOGOFF via ScmRuntimeBridge -> MUST revoke epoch-0 connection immediately!
+    let rc = bridge.handle_control(SERVICE_CONTROL_SESSIONCHANGE, WTS_SESSION_LOGOFF);
+    assert_eq!(rc, NO_ERROR);
+
+    let mut rev_line = String::new();
+    let rev_n = tokio::time::timeout(Duration::from_millis(400), reader.read_line(&mut rev_line))
+        .await
+        .expect("WTS_SESSION_LOGOFF must immediately revoke open connection without 2s poll")
+        .unwrap();
+    assert!(rev_n > 0);
+    let rev_resp: shared_types::ipc::RpcResponse = serde_json::from_str(rev_line.trim()).unwrap();
+    assert_eq!(
+        rev_resp.error().unwrap().code,
+        error_codes::UNAUTHORIZED_PEER
+    );
+
+    // Handshake token on disk MUST also have rotated immediately.
+    let rotated_tok = fs::read_to_string(&token_path).unwrap();
+    assert_ne!(rotated_tok.trim(), initial_tok);
+
+    // Deliver SERVICE_CONTROL_SHUTDOWN -> latches shutting_down & terminates IPC server promptly.
+    assert_eq!(bridge.handle_control(SERVICE_CONTROL_SHUTDOWN, 0), NO_ERROR);
+    assert!(svc.is_shutting_down());
+    assert_eq!(bridge.current_state(), ScmLifecycleState::StopPending);
+    tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("IPC server must exit promptly on SERVICE_CONTROL_SHUTDOWN")
+        .unwrap();
+    bridge.report_stopped(NO_ERROR, 0).unwrap();
+    assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
+}
+
+/// P1-03 regression: If the spawned IPC server task panics while a managed `mihomo` child is
+/// running, `run_service_with_bounded_cleanup()` MUST still execute `force_shutdown_stop()`,
+/// terminate & clean up the `mihomo` child/state, and map the IPC panic to
+/// `SERVICE_EXIT_CODE_IPC_FAILED` (never `INIT_FAILED` or a lingering orphan child).
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn p1_03_ipc_task_panic_still_runs_bounded_force_shutdown_stop_and_cleans_mihomo() {
+    use guard_service::windows_scm::{
+        compute_stopped_exit_codes, ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_IPC_FAILED,
+    };
+    use guard_service::{mihomo_state_file_path, run_service_with_bounded_cleanup};
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let data_dir = cfg.data_dir.clone();
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    let before = svc.service_status().await;
+    assert!(before.process_alive);
+    let _child_pid = before.mihomo_pid.expect("mock mihomo PID should be active");
+    assert!(mihomo_state_file_path(&data_dir).exists());
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (server_res, stop_res) = run_service_with_bounded_cleanup(
+        Arc::clone(&svc),
+        async move {
+            panic!("injected IPC server panic for P1-03 cleanup regression");
+            #[allow(unreachable_code)]
+            Ok(())
+        },
+        shutdown_rx,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let server_err = server_res.as_ref().expect_err("IPC panic must surface as Err");
+    assert!(
+        server_err.to_string().contains("panicked"),
+        "unexpected IPC error: {server_err}"
+    );
+    assert!(
+        stop_res.is_ok(),
+        "force_shutdown_stop must succeed after IPC panic: {stop_res:?}"
+    );
+    assert_eq!(
+        compute_stopped_exit_codes(true, server_res.is_ok(), stop_res.is_ok()),
+        (ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_IPC_FAILED)
+    );
+
+    let after = svc.service_status().await;
+    assert_eq!(after.state, ServiceState::Stopped);
+    assert!(!after.process_alive);
+    assert_eq!(after.mihomo_pid, None);
+    assert!(
+        !mihomo_state_file_path(&data_dir).exists(),
+        "mihomo.state.json must be removed after bounded cleanup"
+    );
+}
+
+/// R2-P1-03 regression: When SCM `STOP` fires while an IPC server task hangs indefinitely
+/// ignoring shutdown, `run_service_with_bounded_cleanup()` aborts the hung IPC task within the
+/// bounded grace deadline and completes `force_shutdown_stop()` within total STOP budget.
+#[cfg(unix)]
+#[tokio::test]
+async fn r2_p1_03_stop_signal_aborts_hung_ipc_within_budget_and_runs_bounded_cleanup() {
+    use guard_service::{default_builtin_verifying_key, run_service_with_bounded_cleanup};
+
+    let dir = TempDir::new().unwrap();
+    let vk = default_builtin_verifying_key().unwrap();
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let started = std::time::Instant::now();
+    let (server_res, stop_res) = run_service_with_bounded_cleanup(
+        Arc::clone(&svc),
+        async move {
+            // Deliberately wedge forever ignoring shutdown_rx.
+            std::future::pending::<Result<(), ServiceError>>().await
+        },
+        shutdown_rx,
+        Duration::from_millis(250),
+        Duration::from_secs(2),
+    )
+    .await;
+    killer.await.unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "hung IPC must abort within bounded grace + stop budget, elapsed={:?}",
+        started.elapsed()
+    );
+    let err = server_res.expect_err("aborted hung IPC task must report grace-period error");
+    assert!(err.to_string().contains("STOP grace period"), "got {err}");
+    assert!(stop_res.is_ok(), "bounded stop cleanup must succeed: {stop_res:?}");
+    assert!(svc.is_shutting_down());
+}
+
+/// P1-05 regression: `claude-guard-service --print-build-info` runs standalone without daemon
+/// asset flags and prints valid machine-readable build & trust-root JSON.
+#[test]
+fn p1_05_cli_binary_print_build_info_emits_valid_json() {
+    let bin = env!("CARGO_BIN_EXE_claude-guard-service");
+    let out = std::process::Command::new(bin)
+        .arg("--print-build-info")
+        .output()
+        .expect("spawn claude-guard-service --print-build-info");
+    assert!(
+        out.status.success(),
+        "--print-build-info exited with {}: stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(
+        parsed["release_trust_root"].as_bool(),
+        Some(cfg!(feature = "release-trust-root"))
+    );
+    assert_eq!(
+        parsed["trust_root_mode"].as_str(),
+        Some(if cfg!(feature = "release-trust-root") {
+            "release"
+        } else {
+            "dev"
+        })
+    );
+    assert_eq!(
+        parsed["pubkey_sha256"].as_str().map(|s| s.len()),
+        Some(64)
+    );
+    assert!(!parsed["builtin_pubkey_b64"].as_str().unwrap().is_empty());
+}
+
+/// R2-P2-02 (1): In `release-trust-root` builds, `ServiceConfig::validate()` MUST reject any
+/// foreign Ed25519 `VerifyingKey` that does not match the compile-time trust root, while
+/// accepting the embedded compile-time key without relaxing any gate.
+#[cfg(all(unix, feature = "release-trust-root"))]
+#[test]
+fn r2_p2_02_release_service_config_validate_rejects_foreign_verifying_key() {
+    use guard_service::default_builtin_verifying_key;
+
+    let dir = TempDir::new().unwrap();
+    let (_, foreign_vk) = generate_keypair().unwrap();
+    let foreign_cfg =
+        build_test_service_config(&dir, foreign_vk, vec![std::env::current_exe().unwrap()]);
+    let err = foreign_cfg
+        .validate()
+        .expect_err("release build MUST reject non-embedded VerifyingKey");
+    assert!(
+        err.to_string().contains("compiled-in trust root"),
+        "unexpected validation error: {err}"
+    );
+
+    let builtin_vk = default_builtin_verifying_key().unwrap();
+    let builtin_cfg =
+        build_test_service_config(&dir, builtin_vk, vec![std::env::current_exe().unwrap()]);
+    assert!(
+        builtin_cfg.validate().is_ok(),
+        "release build must accept compiled-in VerifyingKey"
+    );
+}
+
+/// R2-P2-02 (2): In `release-trust-root` builds, the binary CLI MUST fail closed on
+/// `--verifying-key-b64`, `--verifying-key-file`, and `CLAUDE_GUARD_ADMIN_PUBKEY_B64`.
+#[cfg(all(unix, feature = "release-trust-root"))]
+#[test]
+fn r2_p2_02_release_cli_and_env_pubkey_overrides_fail_closed() {
+    use guard_service::default_builtin_verifying_key;
+
+    let bin = env!("CARGO_BIN_EXE_claude-guard-service");
+    let dir = TempDir::new().unwrap();
+    let builtin_vk = default_builtin_verifying_key().unwrap();
+    let cfg = build_test_service_config(&dir, builtin_vk, vec![std::env::current_exe().unwrap()]);
+
+    let (_, foreign_vk) = generate_keypair().unwrap();
+    let foreign_b64 = BASE64.encode(foreign_vk.to_bytes());
+    let key_file = dir.path().join("foreign.pub");
+    fs::write(&key_file, &foreign_b64).unwrap();
+
+    let common_args = [
+        "--endpoint",
+        &cfg.ipc.endpoint,
+        "--mihomo-bin",
+        cfg.mihomo_bin.to_str().unwrap(),
+        "--mihomo-sha256",
+        &cfg.integrity.mihomo_sha256,
+        "--data-dir",
+        cfg.data_dir.to_str().unwrap(),
+        "--geoip-sha256",
+        &cfg.integrity.geoip_metadb_sha256,
+        "--geosite-sha256",
+        cfg.integrity.geosite_dat_sha256.as_deref().unwrap(),
+        "--runtime-yaml",
+        cfg.runtime_yaml_path.to_str().unwrap(),
+        "--teamkey-path",
+        cfg.teamkey_path.to_str().unwrap(),
+    ];
+
+    let out_b64 = std::process::Command::new(bin)
+        .args(common_args)
+        .args(["--verifying-key-b64", &foreign_b64])
+        .output()
+        .unwrap();
+    assert!(!out_b64.status.success());
+
+    let out_file = std::process::Command::new(bin)
+        .args(common_args)
+        .args(["--verifying-key-file", key_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_file.status.success());
+
+    let out_env = std::process::Command::new(bin)
+        .args(common_args)
+        .env("CLAUDE_GUARD_ADMIN_PUBKEY_B64", &foreign_b64)
+        .output()
+        .unwrap();
+    assert!(!out_env.status.success());
+}
+
+/// R2-P2-02 (3): In `release-trust-root` builds, `--print-build-info` MUST report
+/// `trust_root_mode = "release"` and a `pubkey_sha256` matching the compiled-in trust root.
+#[cfg(feature = "release-trust-root")]
+#[test]
+fn r2_p2_02_release_print_build_info_reports_release_mode_and_compiled_pubkey_hash() {
+    use guard_service::default_builtin_verifying_key;
+    use sha2::{Digest, Sha256};
+
+    let bin = env!("CARGO_BIN_EXE_claude-guard-service");
+    let out = std::process::Command::new(bin)
+        .arg("--print-build-info")
+        .output()
+        .expect("spawn --print-build-info");
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["trust_root_mode"].as_str(), Some("release"));
+    assert_eq!(parsed["release_trust_root"].as_bool(), Some(true));
+    assert_eq!(parsed["is_placeholder_pubkey"].as_bool(), Some(false));
+
+    let expected_sha = hex::encode(Sha256::digest(
+        default_builtin_verifying_key().unwrap().as_bytes(),
+    ));
+    assert_eq!(
+        parsed["pubkey_sha256"].as_str(),
+        Some(expected_sha.as_str())
+    );
 }

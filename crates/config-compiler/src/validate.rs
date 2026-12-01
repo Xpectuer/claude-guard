@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -36,15 +37,47 @@ impl fmt::Debug for MihomoValidationResult {
     }
 }
 
-/// Locate a `mihomo` binary via `MIHOMO_BIN` env var or system `PATH`.
-///
-/// NOTE: Privileged callers (`guard-service`) MUST NOT rely on `PATH`/`MIHOMO_BIN` lookup;
-/// they must pass a SHA-256 verified absolute binary path directly to `validate_and_atomic_write`.
-pub fn find_mihomo_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("MIHOMO_BIN") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
+/// Returns `true` when `CLAUDE_GUARD_REQUIRE_REAL_MIHOMO` explicitly demands running live
+/// `mihomo -t` + offline Geo validation (fail-closed if binary or Geo assets are missing).
+pub fn require_real_mihomo_enabled() -> bool {
+    parse_truthy_env(env::var("CLAUDE_GUARD_REQUIRE_REAL_MIHOMO").ok().as_deref())
+}
+
+fn parse_truthy_env(raw: Option<&str>) -> bool {
+    let Some(val) = raw else {
+        return false;
+    };
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_valid_mihomo_file(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() => meta.is_file(),
+        _ => path.is_file(),
+    }
+}
+
+fn resolve_test_mihomo_binary_from_inputs(
+    explicit_bin: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    require_real: bool,
+) -> Result<Option<PathBuf>, CompileError> {
+    if let Some(raw) = explicit_bin {
+        let trimmed = raw.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            let path = PathBuf::from(raw);
+            let canonical = fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
+            if !canonical {
+                return Err(CompileError::SecurityBoundary {
+                    path,
+                    reason: "MIHOMO_BIN is explicitly set to a missing or non-file path (no PATH fallback)"
+                        .into(),
+                });
+            }
+            return Ok(Some(path));
         }
     }
 
@@ -54,14 +87,211 @@ pub fn find_mihomo_binary() -> Option<PathBuf> {
         "mihomo"
     };
 
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Some(paths) = path_env {
+        for dir in env::split_paths(paths) {
+            let candidate = dir.join(bin_name);
+            if is_valid_mihomo_file(&candidate) {
+                return Ok(Some(candidate));
+            }
         }
     }
-    None
+
+    if require_real {
+        return Err(CompileError::SecurityBoundary {
+            path: PathBuf::from(bin_name),
+            reason: "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 is set but no usable mihomo binary was found"
+                .into(),
+        });
+    }
+
+    Ok(None)
+}
+
+/// Locate a `mihomo` binary via `MIHOMO_BIN` env var or system `PATH`.
+///
+/// If `MIHOMO_BIN` is set and non-empty but does NOT point to a valid file, returns `None`
+/// immediately without silently falling back to `PATH` (P2-03).
+///
+/// NOTE: Privileged callers (`guard-service`) MUST NOT rely on `PATH`/`MIHOMO_BIN` lookup;
+/// they must pass a SHA-256 verified absolute binary path directly to `validate_and_atomic_write`.
+pub fn find_mihomo_binary() -> Option<PathBuf> {
+    resolve_test_mihomo_binary_from_inputs(
+        env::var_os("MIHOMO_BIN").as_deref(),
+        env::var_os("PATH").as_deref(),
+        false,
+    )
+    .ok()
+    .flatten()
+}
+
+/// Fail-closed test resolver honoring `CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1` and disallowing
+/// `PATH` fallback whenever `MIHOMO_BIN` is explicitly configured (P2-03).
+pub fn resolve_test_mihomo_binary() -> Result<Option<PathBuf>, CompileError> {
+    resolve_test_mihomo_binary_from_inputs(
+        env::var_os("MIHOMO_BIN").as_deref(),
+        env::var_os("PATH").as_deref(),
+        require_real_mihomo_enabled(),
+    )
+}
+
+/// Locate a directory containing offline `geoip.metadb` and `geosite.dat` for test validation.
+///
+/// Checks `CLAUDE_GUARD_TEST_GEO_DIR` first (failing loudly if explicitly configured to an
+/// incomplete directory), then falls back to `mihomo_bin.parent()` if both Geo assets exist there.
+///
+/// NOTE: Privileged callers (`guard-service`) MUST NOT use this helper; they enforce pinned
+/// SHA-256 verification on their own locked `data_dir` via `integrity::verify_integrity_manifest`.
+pub fn find_test_geo_dir(mihomo_bin: Option<&Path>) -> Result<Option<PathBuf>, CompileError> {
+    if let Some(raw) = env::var_os("CLAUDE_GUARD_TEST_GEO_DIR") {
+        let trimmed = raw.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            let dir = PathBuf::from(raw);
+            if !dir.join("geoip.metadb").is_file() || !dir.join("geosite.dat").is_file() {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir,
+                    reason: "CLAUDE_GUARD_TEST_GEO_DIR must contain both geoip.metadb and geosite.dat"
+                        .into(),
+                });
+            }
+            return Ok(Some(dir));
+        }
+    }
+
+    if let Some(parent) = mihomo_bin.and_then(Path::parent) {
+        if parent.join("geoip.metadb").is_file() && parent.join("geosite.dat").is_file() {
+            return Ok(Some(parent.to_path_buf()));
+        }
+    }
+
+    Ok(None)
+}
+
+fn open_verified_regular_source(src: &Path) -> Result<fs::File, CompileError> {
+    let meta = fs::symlink_metadata(src).map_err(|source| CompileError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CompileError::SecurityBoundary {
+            path: src.to_path_buf(),
+            reason: "geo asset source must be a regular file, not a symlink or directory".into(),
+        });
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(src).map_err(|source| CompileError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let fd_meta = file.metadata().map_err(|source| CompileError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    if !fd_meta.is_file() {
+        return Err(CompileError::SecurityBoundary {
+            path: src.to_path_buf(),
+            reason: "opened geo asset source is not a regular file".into(),
+        });
+    }
+    Ok(file)
+}
+
+fn create_new_geo_dest(dst: &Path) -> Result<fs::File, CompileError> {
+    if let Ok(existing) = fs::symlink_metadata(dst) {
+        let kind = if existing.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "existing entry"
+        };
+        return Err(CompileError::SecurityBoundary {
+            path: dst.to_path_buf(),
+            reason: format!("refusing to overwrite pre-existing geo asset {kind}"),
+        });
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(dst).map_err(|source| CompileError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })
+}
+
+/// Safely copy `geoip.metadb` and `geosite.dat` from `geo_dir` into `data_dir` for offline
+/// `mihomo -t` test runs so `mihomo` does not attempt network downloads when validating Geo rules.
+///
+/// Enforces: canonical `src != dst`, regular non-symlink sources (`O_NOFOLLOW`), no overwrite of
+/// pre-existing destinations (`create_new(true)`), and full rollback of partial copies on failure.
+pub fn copy_test_geo_assets_from_dir(
+    geo_dir: &Path,
+    data_dir: &Path,
+) -> Result<(), CompileError> {
+    let src_canon = fs::canonicalize(geo_dir).map_err(|source| CompileError::Io {
+        path: geo_dir.to_path_buf(),
+        source,
+    })?;
+    let dst_canon = fs::canonicalize(data_dir).map_err(|source| CompileError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    if src_canon == dst_canon {
+        return Err(CompileError::SecurityBoundary {
+            path: data_dir.to_path_buf(),
+            reason: "geo_dir and data_dir resolve to the same canonical directory".into(),
+        });
+    }
+
+    let mut copied: Vec<PathBuf> = Vec::with_capacity(2);
+    for asset in ["geoip.metadb", "geosite.dat"] {
+        let src = geo_dir.join(asset);
+        let dst = data_dir.join(asset);
+        let res = (|| -> Result<(), CompileError> {
+            let mut src_file = open_verified_regular_source(&src)?;
+            let mut dst_file = create_new_geo_dest(&dst)?;
+            copied.push(dst.clone());
+            std::io::copy(&mut src_file, &mut dst_file).map_err(|source| CompileError::Io {
+                path: dst.clone(),
+                source,
+            })?;
+            dst_file.sync_all().map_err(|source| CompileError::Io {
+                path: dst.clone(),
+                source,
+            })?;
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            for partial in copied.drain(..) {
+                let _ = fs::remove_file(partial);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Discover and stage offline `geoip.metadb` / `geosite.dat` into `data_dir` for `case7` tests.
+/// Returns `Ok(true)` when offline Geo databases were staged, or `Ok(false)` if none were found.
+pub fn stage_test_geo_assets(
+    data_dir: &Path,
+    mihomo_bin: Option<&Path>,
+) -> Result<bool, CompileError> {
+    if let Some(geo_dir) = find_test_geo_dir(mihomo_bin)? {
+        copy_test_geo_assets_from_dir(&geo_dir, data_dir)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Validate a YAML configuration file using `mihomo -t -d <data_dir> -f <yaml_path>`
@@ -953,6 +1183,96 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "process-group kill + bounded recv must return promptly, elapsed={:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_geo_asset_staging_copies_both_geo_databases() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("geo-src");
+        let dst_dir = dir.path().join("data");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("geoip.metadb"), b"synthetic-geoip").unwrap();
+        fs::write(src_dir.join("geosite.dat"), b"synthetic-geosite").unwrap();
+
+        copy_test_geo_assets_from_dir(&src_dir, &dst_dir).unwrap();
+        assert_eq!(
+            fs::read(dst_dir.join("geoip.metadb")).unwrap(),
+            b"synthetic-geoip"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("geosite.dat")).unwrap(),
+            b"synthetic-geosite"
+        );
+    }
+
+    #[test]
+    fn p2_03_mihomo_bin_rejects_path_fallback_and_geo_copy_rejects_symlinks_existing_and_rolls_back() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let path_dir = dir.path().join("path-bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_mihomo = path_dir.join("mihomo");
+        fs::write(&path_mihomo, b"dummy").unwrap();
+        fs::set_permissions(&path_mihomo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Explicit missing MIHOMO_BIN MUST error rather than falling back to PATH.
+        let missing = dir.path().join("does-not-exist-mihomo");
+        let err = resolve_test_mihomo_binary_from_inputs(
+            Some(missing.as_os_str()),
+            Some(path_dir.as_os_str()),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CompileError::SecurityBoundary { .. }));
+
+        // CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 with empty PATH and no MIHOMO_BIN MUST error.
+        let err_req =
+            resolve_test_mihomo_binary_from_inputs(None, Some(OsStr::new("")), true).unwrap_err();
+        assert!(matches!(err_req, CompileError::SecurityBoundary { .. }));
+
+        // geo_dir == data_dir rejected cleanly.
+        let same_dir = dir.path().join("same");
+        fs::create_dir_all(&same_dir).unwrap();
+        fs::write(same_dir.join("geoip.metadb"), b"a").unwrap();
+        fs::write(same_dir.join("geosite.dat"), b"b").unwrap();
+        assert!(matches!(
+            copy_test_geo_assets_from_dir(&same_dir, &same_dir),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+
+        // Partial copy rolls back first asset when second asset is a symlink!
+        let src_bad = dir.path().join("src-bad");
+        let dst_partial = dir.path().join("dst-partial");
+        fs::create_dir_all(&src_bad).unwrap();
+        fs::create_dir_all(&dst_partial).unwrap();
+        let real_geosite = dir.path().join("outside-geosite.dat");
+        fs::write(&real_geosite, b"evil").unwrap();
+        fs::write(src_bad.join("geoip.metadb"), b"ok-geoip").unwrap();
+        symlink(&real_geosite, src_bad.join("geosite.dat")).unwrap();
+        let err_sym = copy_test_geo_assets_from_dir(&src_bad, &dst_partial).unwrap_err();
+        assert!(matches!(err_sym, CompileError::SecurityBoundary { .. }));
+        assert!(
+            !dst_partial.join("geoip.metadb").exists(),
+            "first copied asset must be rolled back when second asset fails"
+        );
+
+        // Pre-existing destination refuses overwrite and rolls back cleanly.
+        let src_good = dir.path().join("src-good");
+        fs::create_dir_all(&src_good).unwrap();
+        fs::write(src_good.join("geoip.metadb"), b"ok1").unwrap();
+        fs::write(src_good.join("geosite.dat"), b"ok2").unwrap();
+        let dst_existing = dir.path().join("dst-existing");
+        fs::create_dir_all(&dst_existing).unwrap();
+        fs::write(dst_existing.join("geosite.dat"), b"keep-me").unwrap();
+        let err_exist = copy_test_geo_assets_from_dir(&src_good, &dst_existing).unwrap_err();
+        assert!(matches!(err_exist, CompileError::SecurityBoundary { .. }));
+        assert!(!dst_existing.join("geoip.metadb").exists());
+        assert_eq!(
+            fs::read(dst_existing.join("geosite.dat")).unwrap(),
+            b"keep-me"
         );
     }
 }

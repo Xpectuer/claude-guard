@@ -1,0 +1,450 @@
+#!/bin/bash
+set -euo pipefail
+
+# Claude Guard macOS pkg preinstall script (runs as root BEFORE payload extraction).
+# - R2-P2-01: Validates full ancestor, target dir/file, ACL, gid, and existing .app subtree BEFORE unpacking.
+# - R2-P0-01 + P1-07: Enumerates running binaries using `lsof -a` intersection + executable path &
+#   start-time verification (`ps -o lstart=`), stopping LaunchDaemons & exiting processes BEFORE upgrade.
+
+SUPPORT_DIR="/Library/Application Support/ClaudeGuard"
+BIN_DIR="${SUPPORT_DIR}/bin"
+DATA_DIR="${SUPPORT_DIR}/data"
+LOG_DIR="/Library/Logs/ClaudeGuard"
+PLIST_PATH="/Library/LaunchDaemons/com.claudeguard.service.plist"
+LEGACY_PLIST_PATH="/Library/LaunchDaemons/com.team.claude-guard.plist"
+LEGACY_HELPER_PATH="/Library/PrivilegedHelperTools/com.team.claude-guard"
+APP_PATH="/Applications/Claude Guard.app"
+RUN_DIR="/private/var/run"
+SOCKET_PATH="${RUN_DIR}/claude-guard.sock"
+SOCKET_LOCK_PATH="${RUN_DIR}/claude-guard.sock.lock"
+SERVICE_LABEL="com.claudeguard.service"
+LEGACY_LABEL="com.team.claude-guard"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: preinstall must run as root" >&2
+    exit 1
+fi
+
+verify_no_symlink_if_exists() {
+    local target="$1"
+    if [ -L "${target}" ]; then
+        echo "ERROR: security boundary violation: symlink not permitted at ${target}" >&2
+        exit 1
+    fi
+}
+
+check_no_allow_acl() {
+    local target="$1"
+    local acl_out acl_rc
+    set +e
+    acl_out="$(/bin/ls -lde "${target}" 2>&1)"
+    acl_rc=$?
+    set -e
+    if [ "${acl_rc}" -ne 0 ]; then
+        echo "ERROR: security boundary violation: failed inspecting ACL on ${target} (rc=${acl_rc}): ${acl_out}" >&2
+        exit 1
+    fi
+    if printf '%s\n' "${acl_out}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
+        echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
+        exit 1
+    fi
+}
+
+verify_root_dir_component() {
+    local dir_path="$1"
+    local allowed_gid_regex="$2"
+    local allow_group_write="$3"
+    verify_no_symlink_if_exists "${dir_path}"
+    if [ ! -e "${dir_path}" ]; then
+        return 0
+    fi
+    if [ ! -d "${dir_path}" ]; then
+        echo "ERROR: expected directory at ${dir_path}, found non-directory" >&2
+        exit 1
+    fi
+    local uid gid mode_oct mode_dec
+    uid="$(/usr/bin/stat -f '%u' "${dir_path}")"
+    gid="$(/usr/bin/stat -f '%g' "${dir_path}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${dir_path}")"
+    if [ "${uid}" -ne 0 ]; then
+        echo "ERROR: untrusted owner uid=${uid} at ${dir_path} (expected root)" >&2
+        exit 1
+    fi
+    if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        echo "ERROR: untrusted group gid=${gid} at ${dir_path}" >&2
+        exit 1
+    fi
+    mode_dec=$((8#${mode_oct}))
+    if [ $((mode_dec & 0002)) -ne 0 ]; then
+        echo "ERROR: world-writable directory ${dir_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+    if [ "${allow_group_write}" -eq 0 ] && [ $((mode_dec & 0020)) -ne 0 ]; then
+        echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+    check_no_allow_acl "${dir_path}"
+}
+
+verify_root_file_if_exists() {
+    local file_path="$1"
+    local allowed_gid_regex="$2"
+    verify_no_symlink_if_exists "${file_path}"
+    if [ ! -e "${file_path}" ]; then
+        return 0
+    fi
+    if [ ! -f "${file_path}" ]; then
+        echo "ERROR: expected regular file at ${file_path}" >&2
+        exit 1
+    fi
+    local uid gid mode_oct mode_dec
+    uid="$(/usr/bin/stat -f '%u' "${file_path}")"
+    gid="$(/usr/bin/stat -f '%g' "${file_path}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${file_path}")"
+    if [ "${uid}" -ne 0 ]; then
+        echo "ERROR: untrusted file owner uid=${uid} at ${file_path}" >&2
+        exit 1
+    fi
+    if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        echo "ERROR: untrusted file group gid=${gid} at ${file_path}" >&2
+        exit 1
+    fi
+    mode_dec=$((8#${mode_oct}))
+    if [ $((mode_dec & 0022)) -ne 0 ]; then
+        echo "ERROR: group/world-writable file ${file_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
+    check_no_allow_acl "${file_path}"
+}
+
+verify_dir_files_if_exists() {
+    local dir_path="$1"
+    if [ ! -d "${dir_path}" ]; then
+        return 0
+    fi
+    local scan_list scan_err=""
+    scan_list="$(mktemp /tmp/cg-pre-scan.XXXXXX)"
+    if ! find "${dir_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating directory tree ${dir_path}" >&2
+        exit 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="ERROR: unexpected symlink inside protected tree: ${entry}"
+            break
+        fi
+        if [ -d "${entry}" ]; then
+            verify_root_dir_component "${entry}" '^0$' 0
+        elif [ -f "${entry}" ]; then
+            verify_root_file_if_exists "${entry}" '^0$'
+        else
+            scan_err="ERROR: unexpected non-regular entry in protected tree: ${entry}"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
+}
+
+verify_existing_app_bundle() {
+    local app_path="$1"
+    verify_no_symlink_if_exists "${app_path}"
+    if [ ! -e "${app_path}" ]; then
+        return 0
+    fi
+    if [ ! -d "${app_path}" ]; then
+        echo "ERROR: ${app_path} exists and is not a directory" >&2
+        exit 1
+    fi
+    verify_root_dir_component "${app_path}" '^(0|80)$' 0
+    local app_real scan_list scan_err=""
+    app_real="$(cd "${app_path}" && pwd -P)"
+    scan_list="$(mktemp /tmp/cg-pre-app-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${app_path}" >&2
+        exit 1
+    fi
+    while IFS= read -r -d '' entry; do
+        local uid gid mode_oct mode_dec
+        uid="$(/usr/bin/stat -f '%u' "${entry}")"
+        gid="$(/usr/bin/stat -f '%g' "${entry}")"
+        if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq '^(0|80)$'; then
+            scan_err="ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}"
+            break
+        fi
+        if [ -L "${entry}" ]; then
+            local link_dir link_dest dest_parent resolved_parent
+            link_dir="$(dirname "${entry}")"
+            link_dest="$(readlink "${entry}")"
+            case "${link_dest}" in
+                /*)
+                    scan_err="ERROR: absolute symlink inside ${app_path} is forbidden: ${entry} -> ${link_dest}"
+                    break
+                    ;;
+            esac
+            dest_parent="$(dirname -- "${link_dest}")"
+            resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
+            if [ -z "${resolved_parent}" ]; then
+                scan_err="ERROR: invalid or broken symlink inside ${app_path}: ${entry} -> ${link_dest}"
+                break
+            fi
+            case "${resolved_parent}" in
+                "${app_real}"|"${app_real}/"*) ;;
+                *)
+                    scan_err="ERROR: escaping symlink inside ${app_path}: ${entry} -> ${resolved_parent}"
+                    break
+                    ;;
+            esac
+        elif [ -d "${entry}" ] || [ -f "${entry}" ]; then
+            mode_oct="$(/usr/bin/stat -f '%OLp' "${entry}")"
+            mode_dec=$((8#${mode_oct}))
+            if [ $((mode_dec & 0022)) -ne 0 ]; then
+                scan_err="ERROR: writable entry inside ${app_path} (mode=${mode_oct}): ${entry}"
+                break
+            fi
+            check_no_allow_acl "${entry}"
+        else
+            scan_err="ERROR: special file type inside ${app_path}: ${entry}"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
+}
+
+verify_existing_install_tree() {
+    # Note: on macOS /var -> private/var, so validate /private, /private/var, /private/var/run directly.
+    verify_root_dir_component "/Library" '^0$' 0
+    verify_root_dir_component "/Library/Application Support" '^(0|80)$' 0
+    verify_root_dir_component "${SUPPORT_DIR}" '^0$' 0
+    verify_root_dir_component "${BIN_DIR}" '^0$' 0
+    verify_root_dir_component "${DATA_DIR}" '^0$' 0
+    verify_root_dir_component "/Library/Logs" '^(0|80)$' 0
+    verify_root_dir_component "${LOG_DIR}" '^0$' 0
+    verify_root_dir_component "/Library/LaunchDaemons" '^0$' 0
+    verify_root_dir_component "/Applications" '^(0|80)$' 1
+    verify_root_dir_component "/private" '^0$' 0
+    verify_root_dir_component "/private/var" '^0$' 0
+    verify_root_dir_component "${RUN_DIR}" '^(0|1|80)$' 1
+
+    verify_root_file_if_exists "${PLIST_PATH}" '^0$'
+    verify_root_file_if_exists "${LEGACY_PLIST_PATH}" '^0$'
+    verify_dir_files_if_exists "${SUPPORT_DIR}"
+    verify_dir_files_if_exists "${LOG_DIR}"
+    verify_existing_app_bundle "${APP_PATH}"
+    verify_no_symlink_if_exists "${SOCKET_PATH}"
+    verify_no_symlink_if_exists "${SOCKET_LOCK_PATH}"
+}
+
+resolve_real_path() {
+    local p="$1"
+    local d base
+    d="$(dirname "${p}")"
+    base="$(basename "${p}")"
+    if [ -d "${d}" ]; then
+        printf '%s/%s\n' "$(cd "${d}" && pwd -P)" "${base}"
+    else
+        printf '%s\n' "${p}"
+    fi
+}
+
+pid_matches_exact_binary() {
+    local pid="$1"
+    local target_path="$2"
+    local target_real="$3"
+    local err_file out_text rc
+    err_file="$(mktemp /tmp/cg-lsof-pid-err.XXXXXX)"
+    set +e
+    out_text="$(/usr/sbin/lsof -a -nP -p "${pid}" -d txt -F n 2>"${err_file}")"
+    rc=$?
+    set -e
+    rm -f "${err_file}"
+    if [ "${rc}" -ne 0 ]; then
+        return 1
+    fi
+    while IFS= read -r line; do
+        case "${line}" in
+            n*)
+                local mapped="${line#n}"
+                if [ "${mapped}" = "${target_path}" ] || [ "${mapped}" = "${target_real}" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    done <<< "${out_text}"
+    return 1
+}
+
+pids_for_exact_binary() {
+    local target_path="$1"
+    if [ ! -e "${target_path}" ]; then
+        return 0
+    fi
+    if [ ! -x /usr/sbin/lsof ]; then
+        echo "ERROR: /usr/sbin/lsof unavailable to enumerate exact binary processes" >&2
+        exit 1
+    fi
+    local target_real err_file out_text rc
+    target_real="$(resolve_real_path "${target_path}")"
+    err_file="$(mktemp /tmp/cg-lsof-err.XXXXXX)"
+    set +e
+    out_text="$(/usr/sbin/lsof -a -nP -d txt -F pn -- "${target_path}" 2>"${err_file}")"
+    rc=$?
+    set -e
+    local err_text
+    err_text="$(cat "${err_file}")"
+    rm -f "${err_file}"
+
+    if [ "${rc}" -eq 1 ] && [ -z "${out_text}" ] && [ -z "${err_text}" ]; then
+        return 0
+    fi
+    if [ "${rc}" -ne 0 ]; then
+        echo "ERROR: lsof enumeration failed for ${target_path} (rc=${rc}): ${err_text}" >&2
+        exit 1
+    fi
+
+    local cur_pid=""
+    while IFS= read -r line; do
+        case "${line}" in
+            p*)
+                cur_pid="${line#p}"
+                ;;
+            n*)
+                local mapped="${line#n}"
+                if [ -n "${cur_pid}" ] && { [ "${mapped}" = "${target_path}" ] || [ "${mapped}" = "${target_real}" ]; }; then
+                    printf '%s\n' "${cur_pid}"
+                fi
+                ;;
+        esac
+    done <<< "${out_text}" | sort -u
+}
+
+pid_lstart() {
+    local pid="$1"
+    /bin/ps -p "${pid}" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true
+}
+
+signal_if_identity_matches() {
+    local sig="$1"
+    local pid="$2"
+    local expected_lstart="$3"
+    local target_path="$4"
+    local target_real="$5"
+    local current_lstart
+    current_lstart="$(pid_lstart "${pid}")"
+    if [ -z "${current_lstart}" ] || [ "${current_lstart}" != "${expected_lstart}" ]; then
+        return 0
+    fi
+    if ! pid_matches_exact_binary "${pid}" "${target_path}" "${target_real}"; then
+        return 0
+    fi
+    kill "-${sig}" "${pid}" >/dev/null 2>&1 || true
+}
+
+wait_launchd_unloaded() {
+    local label="$1"
+    local i=0
+    while [ "${i}" -lt 25 ]; do
+        if ! launchctl print "system/${label}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    echo "ERROR: LaunchDaemon system/${label} remained loaded after bootout; aborting before replacing binaries" >&2
+    exit 1
+}
+
+terminate_and_confirm_binary_exit() {
+    local target_path="$1"
+    local target_real
+    target_real="$(resolve_real_path "${target_path}")"
+
+    local pids
+    pids="$(pids_for_exact_binary "${target_path}")"
+    if [ -z "${pids}" ]; then
+        return 0
+    fi
+
+    local tracked_pairs=""
+    local pid lstart
+    for pid in ${pids}; do
+        lstart="$(pid_lstart "${pid}")"
+        if [ -n "${lstart}" ] && pid_matches_exact_binary "${pid}" "${target_path}" "${target_real}"; then
+            tracked_pairs="${tracked_pairs}${pid}|${lstart}"$'\n'
+        fi
+    done
+
+    if [ -z "${tracked_pairs}" ]; then
+        return 0
+    fi
+
+    echo "==> Stopping active process(es) executing ${target_path}..."
+    while IFS='|' read -r pid lstart; do
+        [ -z "${pid}" ] && continue
+        signal_if_identity_matches "TERM" "${pid}" "${lstart}" "${target_path}" "${target_real}"
+    done <<< "${tracked_pairs}"
+
+    local i=0
+    while [ "${i}" -lt 25 ]; do
+        pids="$(pids_for_exact_binary "${target_path}")"
+        if [ -z "${pids}" ]; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+
+    echo "==> Sending SIGKILL to remaining process(es) executing ${target_path}..."
+    while IFS='|' read -r pid lstart; do
+        [ -z "${pid}" ] && continue
+        signal_if_identity_matches "KILL" "${pid}" "${lstart}" "${target_path}" "${target_real}"
+    done <<< "${tracked_pairs}"
+
+    i=0
+    while [ "${i}" -lt 15 ]; do
+        pids="$(pids_for_exact_binary "${target_path}")"
+        if [ -z "${pids}" ]; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+
+    echo "ERROR: failed confirming exit of process(es) running ${target_path} (remaining pids: ${pids})" >&2
+    exit 1
+}
+
+verify_existing_install_tree
+
+if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
+    echo "==> Booting out existing ${SERVICE_LABEL} prior to upgrade..."
+    launchctl bootout "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
+    wait_launchd_unloaded "${SERVICE_LABEL}"
+fi
+
+if launchctl print "system/${LEGACY_LABEL}" >/dev/null 2>&1; then
+    echo "==> Booting out legacy ${LEGACY_LABEL} prior to upgrade..."
+    launchctl bootout "system/${LEGACY_LABEL}" >/dev/null 2>&1 || true
+    launchctl disable "system/${LEGACY_LABEL}" >/dev/null 2>&1 || true
+    wait_launchd_unloaded "${LEGACY_LABEL}"
+fi
+
+terminate_and_confirm_binary_exit "${BIN_DIR}/claude-guard-service"
+terminate_and_confirm_binary_exit "${BIN_DIR}/mihomo"
+terminate_and_confirm_binary_exit "${LEGACY_HELPER_PATH}"
+
+if [ -e "${LEGACY_PLIST_PATH}" ]; then
+    rm -f "${LEGACY_PLIST_PATH}"
+fi
+rm -f "${SOCKET_PATH}" "${SOCKET_LOCK_PATH}"
+
+exit 0

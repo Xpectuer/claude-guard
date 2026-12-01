@@ -3,12 +3,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
-use shared_types::{decode_verifying_key, ValidationPolicy};
+use shared_types::ValidationPolicy;
 use zeroize::Zeroizing;
 
 use crate::error::ServiceError;
 use crate::fetcher::FetcherPolicy;
 use crate::platform_user;
+pub use crate::trust_root_validation::{
+    validate_ed25519_verifying_key_b64, validate_release_trust_root_bytes,
+    validate_release_trust_root_env, DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64,
+    ED25519_CANONICAL_BASEPOINT_BYTES, ED25519_NEGATIVE_BASEPOINT_BYTES,
+};
 
 /// Default Unix Domain Socket path per SPEC Section 3.1.
 pub const DEFAULT_UNIX_SOCKET_PATH: &str = "/var/run/claude-guard.sock";
@@ -53,44 +58,16 @@ pub const DEFAULT_MACOS_RUNTIME_YAML_PATH: &str =
 pub const DEFAULT_MACOS_TEAMKEY_PATH: &str =
     "/Library/Application Support/ClaudeGuard/teamkey.bin";
 
-/// Canonical Ed25519 basepoint B (compressed y = 4/5 mod p).
-///
-/// Because `B = 1 * B` has trivial discrete logarithm 1, it MUST NEVER be accepted as an
-/// administrator verifying key (F-10).
-const ED25519_CANONICAL_BASEPOINT_BYTES: [u8; 32] = [
-    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-];
-
-/// Compile-time injectable administrator Ed25519 verifying key (base64, 32 bytes).
-///
-/// Release builds MUST set `CLAUDE_GUARD_ADMIN_PUBKEY_B64` at compile time or pass
-/// `--verifying-key-b64` / `--verifying-key-file` at service startup.
-/// The default placeholder is a non-basepoint synthetic curve point; if overridden with an
-/// invalid, empty, weak, or basepoint value, startup fails closed (F-10).
-pub const BUILTIN_ADMIN_VERIFYING_KEY_B64: &str =
-    match option_env!("CLAUDE_GUARD_ADMIN_PUBKEY_B64") {
-        Some(v) => v,
-        None => "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=",
-    };
+include!(concat!(env!("OUT_DIR"), "/release_trust_root.rs"));
 
 /// Decode and validate an Ed25519 administrator verifying key strictly fail-closed (F-10).
 ///
 /// Rejects empty strings, malformed base64/curve encodings, small-order weak points,
-/// and the canonical Ed25519 basepoint `B` (whose discrete log is 1).
+/// the canonical Ed25519 basepoint `B` (whose discrete log is 1), and (in
+/// `release-trust-root` builds) `DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64`.
 pub fn parse_verifying_key_b64(raw: &str) -> Result<VerifyingKey, ServiceError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ServiceError::InvalidParams(
-            "Ed25519 verifying key must be non-empty".into(),
-        ));
-    }
-    let vk = decode_verifying_key(trimmed)?;
-    if vk.is_weak() || vk.to_bytes() == ED25519_CANONICAL_BASEPOINT_BYTES {
-        return Err(ServiceError::InvalidParams(
-            "Ed25519 verifying key is a forbidden weak point or canonical basepoint".into(),
-        ));
-    }
+    let (vk, _) = validate_ed25519_verifying_key_b64(raw, cfg!(feature = "release-trust-root"))
+        .map_err(ServiceError::InvalidParams)?;
     Ok(vk)
 }
 
@@ -523,13 +500,30 @@ impl ServiceConfig {
             ));
         }
 
-        // F-10: Reject weak or basepoint verifying keys even if constructed programmatically.
+        // F-10 + P1-04/P1-05: Reject weak or basepoint (+/-B) verifying keys even if constructed
+        // programmatically. In `release-trust-root` builds, enforce that `verifying_key` is
+        // strictly the compiled-in trust root and satisfies full canonical/torsion-free validation.
         if self.verifying_key.is_weak()
             || self.verifying_key.to_bytes() == ED25519_CANONICAL_BASEPOINT_BYTES
+            || self.verifying_key.to_bytes() == ED25519_NEGATIVE_BASEPOINT_BYTES
         {
             return Err(ServiceError::InvalidParams(
-                "configured verifying_key is a forbidden weak point or canonical basepoint".into(),
+                "configured verifying_key is a forbidden weak point or canonical basepoint (+/-B)"
+                    .into(),
             ));
+        }
+
+        #[cfg(feature = "release-trust-root")]
+        {
+            validate_release_trust_root_bytes(&self.verifying_key.to_bytes())
+                .map_err(ServiceError::InvalidParams)?;
+            let embedded = default_builtin_verifying_key()?;
+            if self.verifying_key.to_bytes() != embedded.to_bytes() {
+                return Err(ServiceError::SecurityBoundary {
+                    path: self.teamkey_path.clone(),
+                    reason: "release-trust-root build requires verifying_key to match compiled-in trust root".into(),
+                });
+            }
         }
 
         Ok(())
@@ -636,6 +630,55 @@ mod tests {
             validate_protected_teamkey_path_separation(bad_user_path, false, Some(user_home))
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "release-trust-root")]
+    #[test]
+    fn p1_05_release_service_config_validate_rejects_non_embedded_verifying_key() {
+        let embedded = default_builtin_verifying_key().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let other_sk = ed25519_dalek::SigningKey::from_bytes(&[0x59u8; 32]);
+        let other_vk = other_sk.verifying_key();
+        assert_ne!(embedded.to_bytes(), other_vk.to_bytes());
+
+        let base_dir = dir.path();
+        let make_cfg = |vk| ServiceConfig {
+            ipc: IpcConfig {
+                endpoint: base_dir.join("guard.sock").to_string_lossy().into_owned(),
+                ..IpcConfig::default()
+            },
+            peer_auth: PeerAuthConfig::default(),
+            verifying_key: vk,
+            validation_policy: ValidationPolicy::strict(),
+            allow_documentation_ips_in_compiler: false,
+            mihomo_bin: base_dir.join("bin").join("mihomo"),
+            data_dir: base_dir.join("data"),
+            runtime_yaml_path: base_dir.join("data").join("runtime.yaml"),
+            teamkey_path: base_dir.join("teamkey.bin"),
+            integrity: IntegrityManifest {
+                mihomo_sha256: "a".repeat(64),
+                geoip_metadb_sha256: "b".repeat(64),
+                geosite_dat_sha256: Some("c".repeat(64)),
+                require_geosite_dat: true,
+                wintun_dll_sha256: None,
+                require_wintun_dll: false,
+                enforce_unix_permissions: true,
+            },
+            fetcher_policy: FetcherPolicy::strict(),
+            probe: ProbeConfig::default(),
+            mihomo_startup_timeout: Duration::from_secs(5),
+            mihomo_stop_grace_period: Duration::from_secs(3),
+            legacy_singbox_port: DEFAULT_LEGACY_SINGBOX_PORT,
+            shell_profile_paths: Vec::new(),
+            resolve_console_user_profiles: false,
+            enforce_precheck_conflicts: true,
+        };
+
+        assert!(make_cfg(embedded).validate().is_ok());
+        assert!(matches!(
+            make_cfg(other_vk).validate(),
+            Err(ServiceError::SecurityBoundary { .. })
+        ));
     }
 
     #[test]

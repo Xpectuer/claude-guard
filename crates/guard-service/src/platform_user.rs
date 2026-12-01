@@ -297,8 +297,8 @@ pub fn resolve_target_user_home_dir() -> Option<PathBuf> {
 #[cfg(windows)]
 pub use windows_user::{
     is_local_system_sid, resolve_active_console_session_id, resolve_current_process_user_sid,
-    resolve_interactive_console_auth_id, resolve_interactive_console_user_sid,
-    resolve_target_user_home_dir,
+    resolve_interactive_console_auth_id, resolve_interactive_console_session_snapshot,
+    resolve_interactive_console_user_sid, resolve_target_user_home_dir,
 };
 #[cfg(windows)]
 pub(crate) use windows_user::{
@@ -699,23 +699,38 @@ mod windows_user {
         }
     }
 
-    pub fn resolve_interactive_console_user_sid() -> Option<String> {
-        let token = open_active_console_user_token()?;
-        let sid = token_user_sid_from_token_handle(token.0)?;
-        if is_local_system_sid(&sid) {
-            None
-        } else {
-            Some(sid)
+    /// Atomically query `(session_id, user_sid, authentication_id)` from ONE single
+    /// `WTSQueryUserToken` handle so fast user switches can never mix fields from two
+    /// different logon sessions (P1-01).
+    pub fn resolve_interactive_console_session_snapshot() -> Option<(u32, String, u64)> {
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == INVALID_SESSION_ID {
+            return None;
         }
-    }
-
-    pub fn resolve_interactive_console_auth_id() -> Option<u64> {
-        let token = open_active_console_user_token()?;
+        let mut raw_token: *mut c_void = ptr::null_mut();
+        let ok = unsafe { WTSQueryUserToken(session_id, &mut raw_token) };
+        if ok == 0 || raw_token.is_null() {
+            return None;
+        }
+        let token = HandleGuard(raw_token);
         let sid = token_user_sid_from_token_handle(token.0)?;
         if is_local_system_sid(&sid) {
             return None;
         }
-        token_authentication_id_from_token_handle(token.0)
+        let token_session_id = token_session_id_from_token_handle(token.0)?;
+        if token_session_id != session_id {
+            return None;
+        }
+        let auth_id = token_authentication_id_from_token_handle(token.0)?;
+        Some((session_id, sid, auth_id))
+    }
+
+    pub fn resolve_interactive_console_user_sid() -> Option<String> {
+        resolve_interactive_console_session_snapshot().map(|(_, sid, _)| sid)
+    }
+
+    pub fn resolve_interactive_console_auth_id() -> Option<u64> {
+        resolve_interactive_console_session_snapshot().map(|(_, _, auth_id)| auth_id)
     }
 
     /// Query user SID, `TokenSessionId`, AND 64-bit `AuthenticationId` from ONE already-open

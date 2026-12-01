@@ -1,13 +1,14 @@
+use std::collections::VecDeque;
 #[cfg(unix)]
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use shared_types::ipc::{error_codes, RpcRequest, RpcResponse};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch, Notify};
 #[cfg(unix)]
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -18,6 +19,7 @@ use crate::peer_auth::{
     compute_client_handshake_proof, compute_server_handshake_proof, generate_handshake_nonce,
     is_valid_handshake_nonce, verify_client_handshake_proof, verify_peer_session_still_active,
     verify_server_handshake_proof, PeerIdentity, RpcSessionContext, SessionEpochState,
+    WindowsSessionCoordinator,
 };
 use crate::service::GuardService;
 
@@ -28,6 +30,248 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CLIENT_IPC_HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_IPC_FAST_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_IPC_SLOW_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_IPC_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+pub const DEFAULT_FORCE_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+
+const MAX_QUEUED_SESSION_NOTICES: usize = 64;
+
+/// Classification of an interactive session transition event (P1-01, R2-P1-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionChangeKind {
+    ConsoleConnect,
+    ConsoleDisconnect,
+    SessionLogon,
+    SessionLogoff,
+}
+
+impl SessionChangeKind {
+    pub fn is_teardown(self) -> bool {
+        matches!(self, Self::ConsoleDisconnect | Self::SessionLogoff)
+    }
+}
+
+/// Exact SCM/session change notification including `WTSSESSION_NOTIFICATION.dwSessionId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionChangeNotice {
+    pub kind: SessionChangeKind,
+    pub wts_session_id: Option<u32>,
+}
+
+#[derive(Clone)]
+struct ImmediateSessionRevocationHook {
+    session_tx: watch::Sender<SessionEpochState>,
+    coordinator: WindowsSessionCoordinator,
+    service: Weak<GuardService>,
+}
+
+/// Cross-platform wakeup signal used by Windows SCM (`SERVICE_CONTROL_SESSIONCHANGE`) and
+/// tests to immediately invalidate revoked sessions, advance `SessionEpochState`, revoke old
+/// session connections, rotate the handshake token, and refresh Named Pipe DACLs without waiting
+/// for the 2s poll tick (P1-01).
+#[derive(Clone, Default)]
+pub struct SessionRefreshSignal {
+    notify: Arc<Notify>,
+    pending_notices: Arc<Mutex<VecDeque<SessionChangeNotice>>>,
+    immediate_hook: Arc<Mutex<Option<ImmediateSessionRevocationHook>>>,
+    trigger_count: Arc<AtomicU64>,
+}
+
+impl SessionRefreshSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach the live IPC server session state so `WTS_CONSOLE_DISCONNECT` / `WTS_SESSION_LOGOFF`
+    /// can immediately invalidate the matching active session epoch and suspend handshakes
+    /// synchronously inside `HandlerEx` before the async pipe loop even runs its next iteration.
+    pub fn attach_windows_session_hook(
+        &self,
+        session_tx: watch::Sender<SessionEpochState>,
+        coordinator: WindowsSessionCoordinator,
+        service: Weak<GuardService>,
+    ) {
+        if let Ok(mut guard) = self.immediate_hook.lock() {
+            *guard = Some(ImmediateSessionRevocationHook {
+                session_tx,
+                coordinator,
+                service,
+            });
+        }
+    }
+
+    /// Clear the live hook when the IPC server exits.
+    pub fn clear_windows_session_hook(&self) {
+        if let Ok(mut guard) = self.immediate_hook.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Deliver an exact SCM session change notice (non-blocking).
+    pub fn notify_session_change(&self, notice: SessionChangeNotice) {
+        if notice.kind.is_teardown() {
+            let hook_opt = self
+                .immediate_hook
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(hook) = hook_opt {
+                let cleared_opt = match notice.kind {
+                    SessionChangeKind::ConsoleDisconnect => {
+                        hook.coordinator.on_scm_disconnect(notice.wts_session_id)
+                    }
+                    SessionChangeKind::SessionLogoff => {
+                        hook.coordinator.on_scm_logoff(notice.wts_session_id)
+                    }
+                    _ => None,
+                };
+                if let Some(cleared) = cleared_opt {
+                    if let Some(svc) = hook.service.upgrade() {
+                        svc.suspend_handshakes_immediately();
+                    }
+                    let _ = hook.session_tx.send(cleared);
+                }
+            }
+        }
+
+        if let Ok(mut queue) = self.pending_notices.lock() {
+            if queue.len() >= MAX_QUEUED_SESSION_NOTICES {
+                queue.pop_front();
+            }
+            queue.push_back(notice);
+        }
+        self.trigger_count.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Convenience trigger preserving legacy boolean signature (`force_epoch_bump`).
+    pub fn trigger(&self, force_epoch_bump: bool) {
+        let kind = if force_epoch_bump {
+            SessionChangeKind::SessionLogoff
+        } else {
+            SessionChangeKind::SessionLogon
+        };
+        self.notify_session_change(SessionChangeNotice {
+            kind,
+            wts_session_id: None,
+        });
+    }
+
+    /// Total number of refresh triggers delivered since construction.
+    pub fn trigger_count(&self) -> u64 {
+        self.trigger_count.load(Ordering::SeqCst)
+    }
+
+    /// Wait until at least one refresh notice arrives, returning all queued notices.
+    pub async fn wait_for_notices(&self) -> Vec<SessionChangeNotice> {
+        self.notify.notified().await;
+        self.drain_notices()
+    }
+
+    /// Drain all currently queued notices synchronously.
+    pub fn drain_notices(&self) -> Vec<SessionChangeNotice> {
+        if let Ok(mut queue) = self.pending_notices.lock() {
+            queue.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Wait until a refresh trigger arrives, returning `true` if any queued notice is a teardown.
+    pub async fn wait_for_refresh(&self) -> bool {
+        let notices = self.wait_for_notices().await;
+        notices.iter().any(|n| n.kind.is_teardown())
+    }
+}
+
+async fn wait_optional_session_notices(
+    signal: &Option<SessionRefreshSignal>,
+) -> Vec<SessionChangeNotice> {
+    match signal {
+        Some(sig) => sig.wait_for_notices().await,
+        None => std::future::pending::<Vec<SessionChangeNotice>>().await,
+    }
+}
+
+fn map_ipc_join_result(
+    service: &GuardService,
+    joined: Result<Result<(), ServiceError>, tokio::task::JoinError>,
+) -> Result<(), ServiceError> {
+    match joined {
+        Ok(res) => res,
+        Err(join_err) => {
+            service.begin_shutdown();
+            if join_err.is_panic() {
+                Err(ServiceError::Internal("IPC server task panicked".into()))
+            } else {
+                Err(ServiceError::Internal("IPC server task cancelled".into()))
+            }
+        }
+    }
+}
+
+async fn wait_until_shutdown_true(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow_and_update() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Run an IPC server future inside an isolated spawned Tokio task alongside unified STOP budgets
+/// (`ipc_shutdown_grace` for graceful IPC teardown once `shutdown_rx` signals, followed by
+/// `stop_timeout` for `force_shutdown_stop()`). Guarantees that even a hung or panicking IPC task
+/// NEVER skips or outlives the SCM stop budget (P1-03, R2-P1-03).
+pub async fn run_service_with_bounded_cleanup<F>(
+    service: Arc<GuardService>,
+    server_future: F,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ipc_shutdown_grace: Duration,
+    stop_timeout: Duration,
+) -> (Result<(), ServiceError>, Result<(), ServiceError>)
+where
+    F: std::future::Future<Output = Result<(), ServiceError>> + Send + 'static,
+{
+    let mut server_handle = tokio::spawn(server_future);
+
+    let abort_reap = if ipc_shutdown_grace >= Duration::from_millis(500) {
+        Duration::from_millis(250)
+    } else {
+        ipc_shutdown_grace / 2
+    };
+    let wait_budget = ipc_shutdown_grace.saturating_sub(abort_reap);
+
+    let server_res = tokio::select! {
+        joined = &mut server_handle => map_ipc_join_result(&service, joined),
+        _ = wait_until_shutdown_true(&mut shutdown_rx) => {
+            service.begin_shutdown();
+            match tokio::time::timeout(wait_budget, &mut server_handle).await {
+                Ok(joined) => map_ipc_join_result(&service, joined),
+                Err(_) => {
+                    server_handle.abort();
+                    let _ = tokio::time::timeout(abort_reap, server_handle).await;
+                    Err(ServiceError::Internal(format!(
+                        "IPC server task did not exit within {}s STOP grace period and was aborted",
+                        ipc_shutdown_grace.as_secs().max(1)
+                    )))
+                }
+            }
+        }
+    };
+
+    service.begin_shutdown();
+    let stop_res = match tokio::time::timeout(stop_timeout, service.force_shutdown_stop()).await {
+        Ok(res) => res,
+        Err(_) => Err(ServiceError::MihomoOperation(format!(
+            "timed out waiting {}s for force_shutdown_stop()",
+            stop_timeout.as_secs().max(1)
+        ))),
+    };
+
+    (server_res, stop_res)
+}
 
 /// Method-aware client RPC response timeout (R4-05): slow mutating operations (`tunnel.start`,
 /// `subscription.apply`, `env.stop_legacy_singbox`) allow up to 120s for remote provider fetches,
@@ -313,8 +557,13 @@ async fn serve_rpc_connection_stream<S>(
     let read_timeout = service.config().ipc.read_timeout;
     let write_timeout = service.config().ipc.write_timeout;
 
-    // R3-03: Fail closed if online handshake secret rotation failed and handshakes are suspended.
-    if service.is_handshake_suspended() {
+    // R3-03 + P1-01: Fail closed if handshakes are suspended or token is temporarily unavailable
+    // when handshake authentication is configured.
+    let expected_token_opt = service.current_handshake_token();
+    if service.is_handshake_suspended()
+        || (expected_token_opt.is_none()
+            && service.config().peer_auth.handshake_token_path.is_some())
+    {
         let resp = RpcResponse::failure(
             None,
             error_codes::UNAUTHORIZED_PEER,
@@ -327,7 +576,7 @@ async fn serve_rpc_connection_stream<S>(
 
     let mut pending_rpc_line: Option<Vec<u8>> = None;
 
-    if let Some(expected_token) = service.current_handshake_token() {
+    if let Some(expected_token) = expected_token_opt {
         if let Err(err) = run_server_v2_mutual_handshake(
             &mut stream,
             expected_token.as_str(),
@@ -655,14 +904,40 @@ pub async fn run_ipc_server_with_initial_session(
     shutdown_rx: watch::Receiver<bool>,
     initial_session: SessionEpochState,
 ) -> Result<(), ServiceError> {
+    run_ipc_server_with_options(service, shutdown_rx, initial_session, None, None).await
+}
+
+/// Run the local IPC server with an optional external `SessionRefreshSignal` (used by Windows SCM
+/// `SERVICE_CONTROL_SESSIONCHANGE`) and a one-shot listener readiness notification.
+pub async fn run_ipc_server_with_options(
+    service: Arc<GuardService>,
+    shutdown_rx: watch::Receiver<bool>,
+    initial_session: SessionEpochState,
+    session_refresh: Option<SessionRefreshSignal>,
+    ready_tx: Option<oneshot::Sender<()>>,
+) -> Result<(), ServiceError> {
     #[cfg(unix)]
     {
-        unix_ipc::run_unix_server(service, shutdown_rx, initial_session).await
+        unix_ipc::run_unix_server(
+            service,
+            shutdown_rx,
+            initial_session,
+            session_refresh,
+            ready_tx,
+        )
+        .await
     }
 
     #[cfg(windows)]
     {
-        windows_ipc::run_windows_pipe_server(service, shutdown_rx, initial_session).await
+        windows_ipc::run_windows_pipe_server(
+            service,
+            shutdown_rx,
+            initial_session,
+            session_refresh,
+            ready_tx,
+        )
+        .await
     }
 }
 
@@ -967,6 +1242,8 @@ mod unix_ipc {
         service: Arc<GuardService>,
         shutdown_rx: watch::Receiver<bool>,
         initial_session: SessionEpochState,
+        session_refresh: Option<super::SessionRefreshSignal>,
+        ready_tx: Option<super::oneshot::Sender<()>>,
     ) -> Result<(), ServiceError> {
         let ipc_cfg = &service.config().ipc;
         let socket_path = PathBuf::from(&ipc_cfg.endpoint);
@@ -976,6 +1253,9 @@ mod unix_ipc {
             ipc_cfg.unix_socket_owner_uid,
             ipc_cfg.unix_socket_group.as_deref(),
         )?;
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(());
+        }
         let (session_tx, session_rx) = watch::channel(initial_session);
         super::serve_unix_listener_ref_with_session(
             &bound.listener,
@@ -983,6 +1263,7 @@ mod unix_ipc {
             shutdown_rx,
             Some(session_tx),
             session_rx,
+            session_refresh,
         )
         .await;
         bound.cleanup_if_owned();
@@ -1003,8 +1284,15 @@ pub async fn serve_unix_listener(
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let (session_tx, session_rx) = watch::channel(SessionEpochState::snapshot_live(0));
-    serve_unix_listener_ref_with_session(&listener, service, shutdown_rx, Some(session_tx), session_rx)
-        .await;
+    serve_unix_listener_ref_with_session(
+        &listener,
+        service,
+        shutdown_rx,
+        Some(session_tx),
+        session_rx,
+        None,
+    )
+    .await;
 }
 
 /// Serve a Unix listener using an externally driven `SessionEpochState` watch channel so tests
@@ -1016,7 +1304,49 @@ pub async fn serve_unix_listener_with_session_watch(
     shutdown_rx: watch::Receiver<bool>,
     session_rx: watch::Receiver<SessionEpochState>,
 ) {
-    serve_unix_listener_ref_with_session(&listener, service, shutdown_rx, None, session_rx).await;
+    serve_unix_listener_ref_with_session(&listener, service, shutdown_rx, None, session_rx, None)
+        .await;
+}
+
+/// Serve a Unix listener driven by an internal `SessionEpochState` watch plus an immediate
+/// external `SessionRefreshSignal` wakeup (useful for cross-platform session-refresh tests).
+#[cfg(unix)]
+pub async fn serve_unix_listener_with_session_and_refresh(
+    listener: tokio::net::UnixListener,
+    service: Arc<GuardService>,
+    shutdown_rx: watch::Receiver<bool>,
+    session_tx: watch::Sender<SessionEpochState>,
+    session_rx: watch::Receiver<SessionEpochState>,
+    session_refresh: SessionRefreshSignal,
+) {
+    serve_unix_listener_ref_with_session(
+        &listener,
+        service,
+        shutdown_rx,
+        Some(session_tx),
+        session_rx,
+        Some(session_refresh),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn refresh_unix_session_epoch(
+    service: &GuardService,
+    tx: &watch::Sender<SessionEpochState>,
+    force_epoch_bump: bool,
+    token_rotation_dirty: &mut bool,
+) {
+    let prev = tx.borrow().clone();
+    let next_live = SessionEpochState::snapshot_live(prev.epoch.saturating_add(1));
+    let session_changed = !prev.same_session(&next_live) || force_epoch_bump;
+    if session_changed || *token_rotation_dirty {
+        let rotated_ok = service.rotate_handshake_token_for_session(&next_live);
+        *token_rotation_dirty = !rotated_ok;
+        if session_changed {
+            let _ = tx.send(next_live);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1026,6 +1356,7 @@ async fn serve_unix_listener_ref_with_session(
     mut shutdown_rx: watch::Receiver<bool>,
     session_tx: Option<watch::Sender<SessionEpochState>>,
     session_rx: watch::Receiver<SessionEpochState>,
+    session_refresh: Option<SessionRefreshSignal>,
 ) {
     let write_timeout = service.config().ipc.write_timeout;
     let conn_semaphore = Arc::new(Semaphore::new(
@@ -1047,18 +1378,25 @@ async fn serve_unix_listener_ref_with_session(
                     break;
                 }
             }
-            _ = session_tick.tick(), if session_tx.is_some() => {
+            notices = wait_optional_session_notices(&session_refresh), if session_tx.is_some() => {
+                if service.is_shutting_down() || *shutdown_rx.borrow() {
+                    service.begin_shutdown();
+                    break;
+                }
+                let force_bump = notices
+                    .iter()
+                    .any(|n| n.kind.is_teardown());
                 if let Some(ref tx) = session_tx {
-                    let prev = tx.borrow().clone();
-                    let next_live = SessionEpochState::snapshot_live(prev.epoch.saturating_add(1));
-                    let session_changed = !prev.same_session(&next_live);
-                    if session_changed || token_rotation_dirty {
-                        let rotated_ok = service.rotate_handshake_token_on_session_change();
-                        token_rotation_dirty = !rotated_ok;
-                        if session_changed {
-                            let _ = tx.send(next_live);
-                        }
-                    }
+                    refresh_unix_session_epoch(&service, tx, force_bump, &mut token_rotation_dirty);
+                }
+            }
+            _ = session_tick.tick(), if session_tx.is_some() => {
+                if service.is_shutting_down() || *shutdown_rx.borrow() {
+                    service.begin_shutdown();
+                    break;
+                }
+                if let Some(ref tx) = session_tx {
+                    refresh_unix_session_epoch(&service, tx, false, &mut token_rotation_dirty);
                 }
             }
             accepted = listener.accept() => {
@@ -1133,11 +1471,12 @@ mod windows_ipc {
     use crate::ipc::{
         drain_active_connections, read_line_with_session_and_timeout, serve_rpc_connection_stream,
         write_json_line_timeout, BoundedLine, InflightByteBudget, InflightByteReservation,
-        ReadOrRevoked, MAX_HANDSHAKE_FRAME_BYTES, SESSION_POLL_INTERVAL,
+        ReadOrRevoked, SessionChangeKind, SessionChangeNotice, MAX_HANDSHAKE_FRAME_BYTES,
+        SESSION_POLL_INTERVAL,
     };
     use crate::peer_auth::{
-        build_windows_pipe_sddl, build_windows_pipe_sddl_for_session, verify_peer_identity,
-        windows_pipe_peer_identity, SessionEpochState,
+        build_windows_pipe_sddl_for_session, verify_peer_identity, windows_pipe_peer_identity,
+        SessionEpochState, WindowsSessionCoordinator,
     };
     use crate::platform_user;
     use crate::service::GuardService;
@@ -1190,12 +1529,6 @@ mod windows_ipc {
             p_dacl: *mut c_void,
             p_sacl: *mut c_void,
         ) -> u32;
-    }
-
-    fn current_pipe_sddl() -> String {
-        let console_sid = platform_user::resolve_interactive_console_user_sid();
-        let current_sid = platform_user::resolve_current_process_user_sid();
-        build_windows_pipe_sddl(console_sid.as_deref(), current_sid.as_deref())
     }
 
     fn apply_pipe_dacl_to_handle(handle: *mut c_void, sddl: &str) -> Result<(), ServiceError> {
@@ -1299,10 +1632,145 @@ mod windows_ipc {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_windows_pipe_sddl_update(
+        pipe_name: &str,
+        latest_sddl: String,
+        server: &mut NamedPipeServer,
+        active_sddl: &mut String,
+        pipe_dacl_dirty: &mut bool,
+    ) {
+        if latest_sddl != *active_sddl || *pipe_dacl_dirty {
+            // Create replacement instance FIRST so the pipe object NEVER loses reservation,
+            // and explicitly update the kernel pipe object DACL via SetSecurityInfo!
+            match create_secure_pipe_instance(pipe_name, false, &latest_sddl) {
+                Ok(replacement) => {
+                    match apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl) {
+                        Ok(()) => {
+                            *active_sddl = latest_sddl;
+                            *pipe_dacl_dirty = false;
+                            let old_waiting = std::mem::replace(server, replacement);
+                            drop(old_waiting);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Windows Named Pipe DACL update failed; keeping existing reserved instance and suspending client accepts until retry succeeds: {err}"
+                            );
+                            drop(replacement);
+                            *pipe_dacl_dirty = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed creating replacement Windows Named Pipe instance for DACL update; keeping existing reserved instance and retrying next event/tick: {err}"
+                    );
+                    *pipe_dacl_dirty = true;
+                }
+            }
+        }
+    }
+
+    const ISOLATION_REJECT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_windows_session_and_pipe(
+        service: &GuardService,
+        pipe_name: &str,
+        current_sid: Option<&str>,
+        coordinator: &WindowsSessionCoordinator,
+        session_tx: &watch::Sender<SessionEpochState>,
+        server: &mut NamedPipeServer,
+        active_sddl: &mut String,
+        token_rotation_dirty: &mut bool,
+        pipe_dacl_dirty: &mut bool,
+        notices: &[SessionChangeNotice],
+    ) {
+        let mut saw_teardown = false;
+        let mut force_refresh = false;
+        for notice in notices {
+            match notice.kind {
+                SessionChangeKind::ConsoleDisconnect => {
+                    saw_teardown = true;
+                    if let Some(cleared) = coordinator.on_scm_disconnect(notice.wts_session_id) {
+                        service.suspend_handshakes_immediately();
+                        let _ = session_tx.send(cleared);
+                    }
+                }
+                SessionChangeKind::SessionLogoff => {
+                    saw_teardown = true;
+                    if let Some(cleared) = coordinator.on_scm_logoff(notice.wts_session_id) {
+                        service.suspend_handshakes_immediately();
+                        let _ = session_tx.send(cleared);
+                    }
+                }
+                SessionChangeKind::ConsoleConnect => {
+                    force_refresh = true;
+                    coordinator.on_scm_console_connect(notice.wts_session_id);
+                }
+                SessionChangeKind::SessionLogon => {
+                    force_refresh = true;
+                }
+            }
+        }
+
+        // Tighten pipe DACL to `SYSTEM`-only immediately on disconnect/logoff even before WTS query settles.
+        if coordinator.is_isolated() || saw_teardown {
+            let isolated_sddl = build_windows_pipe_sddl_for_session(
+                &coordinator.current_effective(),
+                current_sid,
+            );
+            apply_windows_pipe_sddl_update(
+                pipe_name,
+                isolated_sddl,
+                server,
+                active_sddl,
+                pipe_dacl_dirty,
+            );
+        }
+
+        let seed_epoch = coordinator.current_effective().epoch.saturating_add(1);
+        let live = SessionEpochState::snapshot_live(seed_epoch);
+        let update = coordinator.evaluate_live_snapshot(live, force_refresh);
+
+        if update.isolated {
+            service.suspend_handshakes_immediately();
+            let rotated_ok = service
+                .rotate_handshake_token_for_session_with_isolation(&update.effective, true);
+            *token_rotation_dirty = !rotated_ok;
+            session_tx.send_if_modified(|cur| {
+                if *cur != update.effective {
+                    *cur = update.effective.clone();
+                    true
+                } else {
+                    false
+                }
+            });
+        } else if update.session_changed || *token_rotation_dirty {
+            let rotated_ok = service
+                .rotate_handshake_token_for_session_with_isolation(&update.effective, false);
+            *token_rotation_dirty = !rotated_ok;
+            if update.session_changed {
+                let _ = session_tx.send(update.effective.clone());
+            }
+        }
+
+        let latest_sddl = build_windows_pipe_sddl_for_session(&update.effective, current_sid);
+        apply_windows_pipe_sddl_update(
+            pipe_name,
+            latest_sddl,
+            server,
+            active_sddl,
+            pipe_dacl_dirty,
+        );
+    }
+
     pub(super) async fn run_windows_pipe_server(
         service: Arc<GuardService>,
         mut shutdown_rx: watch::Receiver<bool>,
         initial_session: SessionEpochState,
+        session_refresh: Option<super::SessionRefreshSignal>,
+        ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), ServiceError> {
         let pipe_name = service.config().ipc.endpoint.clone();
         let read_timeout = service.config().ipc.read_timeout;
@@ -1315,12 +1783,44 @@ mod windows_ipc {
             InflightByteBudget::new(service.config().ipc.max_total_inflight_bytes);
         let mut active_tasks: JoinSet<()> = JoinSet::new();
 
-        // R4-01: Seed the initial pipe SDDL and session epoch from the SAME pre-captured startup snapshot.
+        // R4-01 + P1-01: Seed the initial pipe SDDL, coordinator, and session epoch from the SAME
+        // pre-captured single-WTS-token startup snapshot.
         let current_sid = platform_user::resolve_current_process_user_sid();
         let mut active_sddl =
             build_windows_pipe_sddl_for_session(&initial_session, current_sid.as_deref());
+        let coordinator = WindowsSessionCoordinator::new(initial_session.clone());
         let (session_tx, session_rx) = watch::channel(initial_session);
         let mut server = create_secure_pipe_instance(&pipe_name, true, &active_sddl)?;
+
+        if let Some(ref signal) = session_refresh {
+            signal.attach_windows_session_hook(
+                session_tx.clone(),
+                coordinator.clone(),
+                Arc::downgrade(&service),
+            );
+            // Catch any disconnect/logon notices queued during startup before loop entry.
+            let queued = signal.drain_notices();
+            if !queued.is_empty() {
+                let mut init_tok_dirty = false;
+                let mut init_dacl_dirty = false;
+                refresh_windows_session_and_pipe(
+                    &service,
+                    &pipe_name,
+                    current_sid.as_deref(),
+                    &coordinator,
+                    &session_tx,
+                    &mut server,
+                    &mut active_sddl,
+                    &mut init_tok_dirty,
+                    &mut init_dacl_dirty,
+                    &queued,
+                );
+            }
+        }
+
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(());
+        }
 
         // Persistent interval outside the loop so accepts do not starve session-switch detection (N-04).
         let mut session_tick = tokio::time::interval(SESSION_POLL_INTERVAL);
@@ -1331,6 +1831,11 @@ mod windows_ipc {
         loop {
             while active_tasks.try_join_next().is_some() {}
 
+            if service.is_shutting_down() || *shutdown_rx.borrow() {
+                service.begin_shutdown();
+                break;
+            }
+
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -1338,55 +1843,52 @@ mod windows_ipc {
                         break;
                     }
                 }
-                // N-04 + R3-03 + R3-05: Continuously monitor active interactive session changes,
-                // bump epoch to actively revoke existing connections, rotate handshake token
-                // (fail-closed + retry on failure), AND update the pipe object DACL via
-                // `SetSecurityInfo` with strict error handling (never ignoring failures or
-                // dropping the last reserved server handle).
+                // Immediate wakeup from Windows SCM `SERVICE_CONTROL_SESSIONCHANGE` (`WTS_*`),
+                // bypassing the 2s fallback poll interval so old sessions revoke and pipe DACLs
+                // tighten instantaneously.
+                notices = super::wait_optional_session_notices(&session_refresh) => {
+                    if service.is_shutting_down() || *shutdown_rx.borrow() {
+                        service.begin_shutdown();
+                        break;
+                    }
+                    refresh_windows_session_and_pipe(
+                        &service,
+                        &pipe_name,
+                        current_sid.as_deref(),
+                        &coordinator,
+                        &session_tx,
+                        &mut server,
+                        &mut active_sddl,
+                        &mut token_rotation_dirty,
+                        &mut pipe_dacl_dirty,
+                        &notices,
+                    );
+                }
+                // N-04 + R3-03 + R3-05: Periodic safety-net poll for interactive session changes,
+                // token rotation, and Named Pipe kernel DACL updates.
                 _ = session_tick.tick() => {
-                    let prev = session_tx.borrow().clone();
-                    let next_live = SessionEpochState::snapshot_live(prev.epoch.saturating_add(1));
-                    let latest_sddl = current_pipe_sddl();
-                    let session_changed = !prev.same_session(&next_live);
-                    if session_changed || token_rotation_dirty {
-                        let rotated_ok = service.rotate_handshake_token_on_session_change();
-                        token_rotation_dirty = !rotated_ok;
-                        if session_changed {
-                            let _ = session_tx.send(next_live);
-                        }
+                    if service.is_shutting_down() || *shutdown_rx.borrow() {
+                        service.begin_shutdown();
+                        break;
                     }
-                    if latest_sddl != active_sddl || pipe_dacl_dirty {
-                        // Create replacement instance FIRST so the pipe object NEVER loses reservation,
-                        // and explicitly update the kernel pipe object DACL via SetSecurityInfo!
-                        match create_secure_pipe_instance(&pipe_name, false, &latest_sddl) {
-                            Ok(replacement) => {
-                                match apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl) {
-                                    Ok(()) => {
-                                        active_sddl = latest_sddl;
-                                        pipe_dacl_dirty = false;
-                                        let old_waiting = std::mem::replace(&mut server, replacement);
-                                        drop(old_waiting);
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            "Windows Named Pipe DACL update failed; keeping existing reserved instance and suspending client accepts until retry succeeds: {err}"
-                                        );
-                                        drop(replacement);
-                                        pipe_dacl_dirty = true;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Failed creating replacement Windows Named Pipe instance for DACL update; keeping existing reserved instance and retrying next tick: {err}"
-                                );
-                                pipe_dacl_dirty = true;
-                            }
-                        }
-                    }
+                    refresh_windows_session_and_pipe(
+                        &service,
+                        &pipe_name,
+                        current_sid.as_deref(),
+                        &coordinator,
+                        &session_tx,
+                        &mut server,
+                        &mut active_sddl,
+                        &mut token_rotation_dirty,
+                        &mut pipe_dacl_dirty,
+                        &[],
+                    );
                 }
                 res = server.connect() => {
-                    let latest_sddl = current_pipe_sddl();
+                    let latest_sddl = build_windows_pipe_sddl_for_session(
+                        &coordinator.current_effective(),
+                        current_sid.as_deref(),
+                    );
                     // R4-04: Create replacement instance FIRST before releasing `server`.
                     // If transient replacement creation fails, NEVER `?` out of the accept loop
                     // (which would drop the last handle and allow pipe-name squatting); keep the
@@ -1399,7 +1901,15 @@ mod windows_ipc {
                             );
                             pipe_dacl_dirty = true;
                             let _ = server.disconnect();
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        service.begin_shutdown();
+                                        break;
+                                    }
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                            }
                             continue;
                         }
                     };
@@ -1422,29 +1932,52 @@ mod windows_ipc {
                         continue;
                     }
 
-                    if pipe_dacl_dirty {
+                    if service.is_shutting_down() || *shutdown_rx.borrow() {
+                        service.begin_shutdown();
+                        drop(connected);
+                        break;
+                    }
+
+                    if pipe_dacl_dirty
+                        || coordinator.is_isolated()
+                        || service.is_handshake_suspended()
+                    {
                         let resp = RpcResponse::failure(
                             None,
                             error_codes::UNAUTHORIZED_PEER,
-                            "IPC pipe DACL update pending retry; client connections temporarily suspended",
+                            "IPC session isolated or pipe DACL update pending; client connections temporarily suspended",
                             None,
                         );
-                        let _ = write_json_line_timeout(&mut connected, &resp, write_timeout).await;
-                        let _ = connected.shutdown().await;
-                        continue;
-                    }
-
-                    if service.is_shutting_down() {
-                        let _ = connected.shutdown().await;
+                        tokio::select! {
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    service.begin_shutdown();
+                                    drop(connected);
+                                    break;
+                                }
+                            }
+                            _ = async {
+                                let _ = write_json_line_timeout(
+                                    &mut connected,
+                                    &resp,
+                                    ISOLATION_REJECT_WRITE_TIMEOUT,
+                                ).await;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(200),
+                                    connected.shutdown(),
+                                ).await;
+                            } => {}
+                        }
                         continue;
                     }
 
                     let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
-                        let _ = connected.shutdown().await;
+                        drop(connected);
                         continue;
                     };
 
                     let svc = Arc::clone(&service);
+                    let coord = coordinator.clone();
                     let budget = inflight_budget.clone();
                     let mut conn_session_rx = session_rx.clone();
                     let conn_epoch = conn_session_rx.borrow_and_update().epoch;
@@ -1459,7 +1992,9 @@ mod windows_ipc {
                         //    held across any `.await` point!
                         let mut buffered_conn = BufReader::new(connected);
                         let mut first_buf = Vec::new();
-                        let first_limit = if svc.current_handshake_token().is_some() {
+                        let first_limit = if svc.current_handshake_token().is_some()
+                            || svc.config().peer_auth.handshake_token_path.is_some()
+                        {
                             MAX_HANDSHAKE_FRAME_BYTES
                         } else {
                             max_frame_bytes
@@ -1505,6 +2040,14 @@ mod windows_ipc {
                             let raw_handle = buffered_conn.get_ref().as_raw_handle();
                             windows_pipe_peer_identity(raw_handle).and_then(|peer| {
                                 verify_peer_identity(&peer, &svc.config().peer_auth)?;
+                                if coord
+                                    .revoked_barrier()
+                                    .is_some_and(|b| b.matches_peer(&peer))
+                                {
+                                    return Err(ServiceError::UnauthorizedPeer(
+                                        "peer belongs to a revoked Windows logon session (quarantine barrier)".into(),
+                                    ));
+                                }
                                 Ok(peer)
                             })
                         };
@@ -1542,6 +2085,9 @@ mod windows_ipc {
             }
         }
 
+        if let Some(ref signal) = session_refresh {
+            signal.clear_windows_session_hook();
+        }
         drop(server);
         drain_active_connections(&mut active_tasks).await;
         Ok(())
