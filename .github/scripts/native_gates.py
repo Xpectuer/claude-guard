@@ -26,8 +26,28 @@ KEY = "CLAUDE_GUARD_ADMIN_PUBKEY_B64"
 DIGEST = "CLAUDE_GUARD_SERVICE_SHA256"
 SVC = ["-p", "guard-service", "--features", "release-trust-root"]
 UI = ["-p", "claude-guard-ui", "--features", "release-service-identity"]
-SKIP = ["--skip", "t7_"]
+EXCLUDED_TESTS = (
+    "ipc_client::tests::t7_forged_server_proof_rejected_without_sending_auth_or_rpc",
+    "ipc_client::tests::t7_unix_rogue_same_user_server_holding_valid_token_rejected_with_zero_frames",
+    "ipc_client::tests::t7_windows_rogue_same_user_pipe_holding_valid_token_rejected_with_zero_frames",
+)
+SKIP = ["--exact"]
+for excluded in EXCLUDED_TESTS:
+    SKIP.extend(["--skip", excluded])
+REQUIRED_UI = (
+    "ipc_client::tests::t7_in_memory_untrusted_peer_verifier_rejects_with_zero_bytes_written",
+    "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
+)
+if os.name == "nt":
+    REQUIRED_UI += (
+        "chrome_launcher::tests::prelaunch_always_resets_tampered_doh_and_proxy_and_builds_required_args",
+        "user_storage::tests::roundtrip_save_load_clear_and_rejects_oversized_or_teamkey",
+        "user_storage::tests::load_rejects_invalid_utf8_and_oversized_on_disk",
+        "fs_guard::tests::windows_write_atomic_enforces_strict_leaf_name_and_handles_existing_target",
+        "win_proxy::tests::native_windows_hkcu_read_returns_known_state",
+    )
 CASE7 = "tests::case7_validation_atomic_write_permissions_redaction_drain_and_real_mihomo_t"
+JOB_OBJECT = "mihomo::tests::windows_job_object_kill_on_close_terminates_child_within_3s"
 
 
 def run(argv, env=None):
@@ -36,7 +56,7 @@ def run(argv, env=None):
     return result.returncode, log
 
 
-def tests(label, options, filters=(), env=None, expected=None):
+def tests(label, options, filters=(), env=None, expected=()):
     argv = ["cargo", "test", *options, "--", "--test-threads=1", *filters]
     print("Running", " ".join(argv), flush=True)
     code, log = run(argv, env)
@@ -61,8 +81,11 @@ def tests(label, options, filters=(), env=None, expected=None):
             print(line.split(" due to ")[0])
     count = len(re.findall(r"^test [\w:]+ \.\.\. ok$", log, re.M))
     print(f"{label} cargo_exit={code} named_passed={count}")
-    if expected and f"test {expected} ... ok" not in log:
-        return code or 1
+    lines = set(log.splitlines())
+    for name in expected:
+        if f"test {name} ... ok" not in lines:
+            print(f"missing named pass: {name}")
+            return code or 1
     return code
 
 
@@ -124,7 +147,7 @@ def standard_user_probe(action):
     import ctypes
 
     if not ctypes.windll.shell32.IsUserAnAdmin():
-        print("Kernel probe administrative_token=False", flush=True)
+        print(f"probe={action} administrative_token=False", flush=True)
         return main(action)
     # Use the built-in Normal User trust level. runas returns after launching
     # the child, so wait for its own exit record before publishing the outcome.
@@ -163,10 +186,10 @@ def standard_child(action, result):
     log = StringIO()
     with redirect_stdout(log):
         if ctypes.windll.shell32.IsUserAnAdmin():
-            print("Administrative token still active; kernel probe skipped")
+            print("Administrative token still active; probe skipped")
             code = 1
         else:
-            print("Kernel probe administrative_token=False")
+            print(f"probe={action} administrative_token=False")
             try:
                 os.chdir(Path(__file__).resolve().parents[2])
                 code = main(action)
@@ -185,22 +208,27 @@ def main(action):
     if action == "negative":
         return negative()
     if action == "workspace":
-        return tests(action, ["--no-fail-fast", "--workspace", "--all-targets", "--locked"], SKIP)
+        return tests(action, ["--no-fail-fast", "--workspace", "--all-targets", "--locked"], SKIP,
+                     expected=REQUIRED_UI)
     if action == "guard-windows":
         return tests(action, ["--no-fail-fast", "-p", "guard-service", "--all-targets", "--locked"],
-                     expected="p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs")
+                     expected=("p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs",))
+    if action == "job-object":
+        return tests(action, ["-p", "guard-service", "--lib", "--locked", JOB_OBJECT], ["--exact"],
+                     expected=(JOB_OBJECT,))
     if action == "doc":
         return tests(action, ["--workspace", "--doc", "--locked"])
     if action == "case7":
         env = {**os.environ, "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO": "1", "MIHOMO_BIN": str(BINARY),
                "CLAUDE_GUARD_TEST_GEO_DIR": str(STAGE)}
-        return tests(action, ["-p", "config-compiler", "--lib", "--locked", CASE7], ["--exact"], env, CASE7)
+        return tests(action, ["-p", "config-compiler", "--lib", "--locked", CASE7], ["--exact"], env, (CASE7,))
     if action == "kernel-log":
         return config_test()
     env = release_env()
     if action in ("service-positive", "ui-positive"):
         args, filters = (SVC, []) if action == "service-positive" else (UI, SKIP)
-        return tests(action, ["--no-fail-fast", "--all-targets", "--locked", *args], filters, env)
+        return tests(action, ["--no-fail-fast", "--all-targets", "--locked", *args], filters, env,
+                     REQUIRED_UI if action == "ui-positive" else ())
     if action == "dual":
         return subprocess.call(["cargo", "check", "--workspace", "--all-targets", "--locked", "--features",
                                 "guard-service/release-trust-root,claude-guard-ui/release-service-identity"], env=env)
@@ -217,7 +245,7 @@ def main(action):
 
 if __name__ == "__main__":
     action = sys.argv[1]
-    if os.name == "nt" and action in ("kernel-log", "case7"):
+    if os.name == "nt" and action in ("kernel-log", "case7", "job-object"):
         if len(sys.argv) == 4 and sys.argv[2] == "--standard-child":
             sys.exit(standard_child(action, Path(sys.argv[3])))
         status = standard_user_probe(action)

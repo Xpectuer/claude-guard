@@ -496,6 +496,7 @@ impl IpcClient {
 
         #[cfg(unix)]
         {
+            use std::os::fd::AsRawFd;
             let sock_path = Path::new(&self.config.endpoint);
             let stream = tokio::net::UnixStream::connect(sock_path)
                 .await
@@ -504,24 +505,9 @@ impl IpcClient {
                     source,
                 })?;
 
-            // P1-5 / T7 CRITICAL ORDERING:
-            // Verify server OS process identity on the connected kernel descriptor BEFORE
-            // writing `hello`, `auth`, or any JSON-RPC frame!
-            {
-                use std::os::fd::AsRawFd;
-                let fd = stream.as_raw_fd();
-                let _verified =
-                    verify_unix_server_identity(fd, &self.config.identity_policy)?;
-            }
-
-            exchange_over_stream(
-                stream,
-                &self.config.endpoint,
-                token_ref,
-                request,
-                HANDSHAKE_IO_TIMEOUT,
-                rpc_timeout_for_method(&request.method),
-            )
+            send_over_verified_stream(stream, &self.config.endpoint, token_ref, request, |s| {
+                verify_unix_server_identity(s.as_raw_fd(), &self.config.identity_policy)
+            })
             .await
         }
 
@@ -538,26 +524,54 @@ impl IpcClient {
                     source,
                 })?;
 
-            // P1-5 / T7 CRITICAL ORDERING:
-            // Verify server PID, LocalSystem SID, image path, and SHA-256 on the opened pipe
-            // handle synchronously BEFORE sending `hello`, `auth`, or any JSON-RPC frame!
-            // Zero `.await` while holding the raw handle keeps the future strictly `Send`.
-            {
-                let _verified =
-                    verify_windows_pipe_handle_server_identity(&client, &self.config.identity_policy)?;
-            }
-
-            exchange_over_stream(
-                client,
-                &pipe_name,
-                token_ref,
-                request,
-                HANDSHAKE_IO_TIMEOUT,
-                rpc_timeout_for_method(&request.method),
-            )
+            send_over_verified_stream(client, &pipe_name, token_ref, request, |s| {
+                verify_windows_pipe_handle_server_identity(s, &self.config.identity_policy)
+            })
             .await
         }
     }
+}
+
+/// Core T7 pre-write identity gate shared by Unix and Windows transports (plus in-memory tests).
+///
+/// Executes `verify_peer` synchronously on the stream BEFORE serializing or writing byte 0 of
+/// `hello`, `auth`, or any JSON-RPC frame, ensuring an untrusted peer receives zero bytes.
+async fn send_over_verified_stream<S, F>(
+    stream: S,
+    endpoint: &str,
+    token_ref: Option<&str>,
+    request: &RpcRequest,
+    verify_peer: F,
+) -> Result<RpcResponse, IpcClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&S) -> Result<VerifiedServerIdentity, IpcClientError>,
+{
+    let _verified = verify_peer(&stream)?;
+    exchange_over_stream(
+        stream,
+        endpoint,
+        token_ref,
+        request,
+        HANDSHAKE_IO_TIMEOUT,
+        rpc_timeout_for_method(&request.method),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn send_over_verified_stream_for_test<S, F>(
+    stream: S,
+    endpoint: &str,
+    token_ref: Option<&str>,
+    request: &RpcRequest,
+    verify_peer: F,
+) -> Result<RpcResponse, IpcClientError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&S) -> Result<VerifiedServerIdentity, IpcClientError>,
+{
+    send_over_verified_stream(stream, endpoint, token_ref, request, verify_peer).await
 }
 
 #[cfg(windows)]
@@ -2397,5 +2411,125 @@ mod tests {
             s
         };
         Some(sid)
+    }
+
+    #[tokio::test]
+    async fn t7_in_memory_untrusted_peer_verifier_rejects_with_zero_bytes_written() {
+        use tokio::io::AsyncReadExt;
+
+        struct RejectSig;
+        impl ServiceCodeSignatureVerifier for RejectSig {
+            fn verify_executable(&self, _exe_path: &Path) -> Result<(), IpcClientError> {
+                Err(IpcClientError::ServerIdentityRejected(
+                    "code signature check failed".into(),
+                ))
+            }
+        }
+
+        let current_exe = std::env::current_exe().unwrap();
+        let current_sha = compute_executable_sha256(&current_exe).unwrap();
+        let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        async fn run_case<F>(token: &str, verify_peer: F) -> (Result<RpcResponse, IpcClientError>, usize)
+        where
+            F: FnOnce(&tokio::io::DuplexStream) -> Result<VerifiedServerIdentity, IpcClientError>,
+        {
+            let (client_stream, mut server_stream) = tokio::io::duplex(8192);
+            let bytes_received = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&bytes_received);
+            let srv = tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = server_stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    counter.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+
+            let req = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+            let res = send_over_verified_stream(
+                client_stream,
+                "in-memory-t7-duplex",
+                Some(token),
+                &req,
+                verify_peer,
+            )
+            .await;
+            let _ = srv.await;
+            (res, bytes_received.load(Ordering::SeqCst))
+        }
+
+        // Case 1: Injected peer UID / SID mismatch MUST reject before writing byte 0.
+        let (res_uid, bytes_uid) = run_case(valid_token, |_| {
+            Err(IpcClientError::ServerIdentityRejected(
+                "injected peer UID/SID mismatch".into(),
+            ))
+        })
+        .await;
+        assert!(matches!(res_uid, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert_eq!(bytes_uid, 0, "UID/SID mismatch must transmit 0 bytes");
+
+        // Case 2: Executable path not in allowlist via real `verify_server_executable_policy`.
+        let mut path_policy = ServiceIdentityPolicy::production_default_for_profile(false);
+        path_policy.allowed_executables = vec![PathBuf::from(if cfg!(windows) {
+            r"C:\ProgramData\ClaudeGuard\bin\nonexistent-service.exe"
+        } else {
+            "/Library/Application Support/ClaudeGuard/bin/nonexistent-service"
+        })];
+        path_policy.expected_sha256 = Some(current_sha.clone());
+        path_policy.require_sha256 = true;
+        path_policy.enforce_binary_permissions = false;
+        let (res_path, bytes_path) = run_case(valid_token, |_| {
+            verify_server_executable_policy(&current_exe, None, &path_policy)?;
+            unreachable!("path mismatch must reject")
+        })
+        .await;
+        assert!(matches!(res_path, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert_eq!(bytes_path, 0, "executable path mismatch must transmit 0 bytes");
+
+        // Case 3: SHA-256 digest mismatch via real `verify_server_executable_policy`.
+        let mut sha_policy = ServiceIdentityPolicy::production_default_for_profile(false);
+        sha_policy.allowed_executables = vec![current_exe.clone()];
+        sha_policy.expected_sha256 = Some("f".repeat(64));
+        sha_policy.require_sha256 = true;
+        sha_policy.enforce_binary_permissions = false;
+        let (res_sha, bytes_sha) = run_case(valid_token, |_| {
+            verify_server_executable_policy(&current_exe, None, &sha_policy)?;
+            unreachable!("SHA-256 mismatch must reject")
+        })
+        .await;
+        assert!(matches!(res_sha, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert_eq!(bytes_sha, 0, "SHA-256 mismatch must transmit 0 bytes");
+
+        // Case 4: Code signature verifier failure via real `verify_server_executable_policy`.
+        let mut sig_policy = ServiceIdentityPolicy::production_default_for_profile(false);
+        sig_policy.allowed_executables = vec![current_exe.clone()];
+        sig_policy.expected_sha256 = Some(current_sha);
+        sig_policy.require_sha256 = true;
+        sig_policy.enforce_binary_permissions = false;
+        sig_policy.code_sig_verifier = Some(Arc::new(RejectSig));
+        let (res_sig, bytes_sig) = run_case(valid_token, |_| {
+            verify_server_executable_policy(&current_exe, None, &sig_policy)?;
+            unreachable!("code signature failure must reject")
+        })
+        .await;
+        assert!(matches!(res_sig, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert_eq!(bytes_sig, 0, "signature failure must transmit 0 bytes");
+
+        // Case 5: `production_default_for_profile(true)` fail-closed with missing pin & sig verifier.
+        let mut strict_policy = ServiceIdentityPolicy::production_default_for_profile(true);
+        assert!(strict_policy.require_sha256);
+        strict_policy.expected_sha256 = None;
+        strict_policy.code_sig_verifier = None;
+        strict_policy.allowed_executables = vec![current_exe.clone()];
+        strict_policy.enforce_binary_permissions = false;
+        let (res_strict, bytes_strict) = run_case(valid_token, |_| {
+            verify_server_executable_policy(&current_exe, None, &strict_policy)?;
+            unreachable!("strict release profile without pin/sig must reject")
+        })
+        .await;
+        assert!(matches!(res_strict, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert_eq!(bytes_strict, 0, "missing release identity pin must transmit 0 bytes");
     }
 }

@@ -3115,4 +3115,91 @@ mod tests {
         );
         assert_eq!(sub_gen.load(Ordering::SeqCst), 4);
     }
+
+    #[tokio::test]
+    async fn t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let bytes_received = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&bytes_received);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok(n) = server_stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                counter.fetch_add(n, Ordering::SeqCst);
+            }
+        });
+
+        let req = shared_types::ipc::RpcRequest::new(
+            shared_types::ipc::RpcId::Number(1),
+            shared_types::ipc::methods::SERVICE_STATUS,
+            None,
+        );
+        let err = ipc_client::send_over_verified_stream_for_test(
+            client_stream,
+            "in-memory-ui-t7",
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            &req,
+            |_| {
+                Err(IpcClientError::ServerIdentityRejected(
+                    "rogue peer rejected before handshake".into(),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        let _ = srv.await;
+
+        assert_eq!(
+            bytes_received.load(Ordering::SeqCst),
+            0,
+            "rejected peer must receive 0 bytes from UI IPC client"
+        );
+        let id_err = match err {
+            IpcClientError::ServerIdentityRejected(msg) => msg,
+            other => panic!("expected ServerIdentityRejected, got {other:?}"),
+        };
+
+        let mut commit_state = SnapshotCommitState::default();
+        let mut tray = TrayHolder::<tauri::Wry>::default();
+        let snap = commit_snapshot_if_latest(
+            &mut commit_state,
+            SnapshotRawInputs {
+                capture_seq: 1,
+                status: None,
+                ipc_identity_error: Some(id_err),
+                ipc_error: None,
+                env_res: None,
+                win_proxy: WinProxyStatus {
+                    applicable: cfg!(windows),
+                    state: DetectionState::Disabled,
+                    proxy_enable: None,
+                    proxy_server_set: false,
+                    auto_config_url_set: false,
+                    detail: String::new(),
+                },
+                scanned_claude_desktop: None,
+                has_personal_yaml: false,
+                personal_yaml_bytes: 0,
+                proxy_groups: vec![],
+                proxy_map: HashMap::new(),
+                claude_install_path: None,
+            },
+        )
+        .expect("latest identity rejection snapshot must commit fail-closed");
+
+        assert!(tray.apply_snapshot(snap.snapshot_seq, snap.traffic_light, snap.ready_for_launch));
+        assert_eq!(snap.traffic_light, TrafficLight::Red);
+        assert_eq!(tray.sync_state.last_light, Some(TrafficLight::Red));
+        assert!(!tray.sync_state.ready_for_launch);
+        assert!(!snap.ready_for_launch);
+        assert!(!snap.ipc_connected);
+        assert!(commit_state.last_status.is_none());
+        assert!(commit_state.proxy_token_map.is_empty());
+        assert!(snap.alerts.iter().any(|a| a.code == "ipc_identity_rejected"));
+    }
 }

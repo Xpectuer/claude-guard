@@ -115,6 +115,17 @@ pub fn normalize_os_alias_path(path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    #[cfg(windows)]
+    if path
+        .to_string_lossy()
+        .split(['\\', '/'])
+        .any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "path `{}` must not contain `..` components",
+            path.display()
+        ));
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -157,7 +168,13 @@ pub fn normalize_os_alias_path(path: &Path) -> Result<PathBuf, String> {
 
     #[cfg(windows)]
     {
-        Ok(clean_curdir_components(path))
+        let cleaned = clean_curdir_components(path);
+        if let Some(raw) = cleaned.to_str() {
+            if let Some(stripped) = strip_windows_verbatim_prefix(raw) {
+                return Ok(PathBuf::from(stripped));
+            }
+        }
+        Ok(cleaned)
     }
 }
 
@@ -281,8 +298,8 @@ pub fn verify_existing_dir_chain(
     }
     #[cfg(windows)]
     {
-        walk_or_create_dir_windows(&normalized, false)?;
-        Ok(normalized)
+        let verified = walk_or_create_dir_windows(&normalized, false)?;
+        Ok(verified.final_path)
     }
 }
 
@@ -300,8 +317,8 @@ pub fn ensure_verified_dir_chain(
     }
     #[cfg(windows)]
     {
-        walk_or_create_dir_windows(&normalized, true)?;
-        Ok(normalized)
+        let verified = walk_or_create_dir_windows(&normalized, true)?;
+        Ok(verified.final_path)
     }
 }
 
@@ -423,31 +440,84 @@ pub fn write_verified_private_file_atomic(
     {
         use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
-        let _pinned_ancestors = walk_or_create_dir_windows(parent, true)?;
+        let verified_parent = walk_or_create_dir_windows(parent, true)?;
+        let leaf_str = leaf.to_str().ok_or_else(|| {
+            format!(
+                "invalid UTF-16 file name in path `{}`",
+                normalized.display()
+            )
+        })?;
 
-        let mut verified_target = parent.to_path_buf();
-        verified_target.push(leaf);
-        if let Ok(meta) = fs::symlink_metadata(&verified_target) {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            {
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let verified_target = verified_parent.final_path.join(leaf);
+        match fs::symlink_metadata(&verified_target) {
+            Ok(meta) => {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(format!(
+                        "target `{}` exists and is a directory, symlink, or reparse point",
+                        verified_target.display()
+                    ));
+                }
+                match fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .share_mode(0x7)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&verified_target)
+                {
+                    Ok(existing_file) => {
+                        let existing_info =
+                            query_windows_handle_info(&existing_file, &verified_target)?;
+                        if (existing_info.dw_file_attributes
+                            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                            != 0
+                        {
+                            return Err(format!(
+                                "target `{}` exists and is a directory, symlink, or reparse point",
+                                verified_target.display()
+                            ));
+                        }
+                        let _verified_existing = verify_windows_leaf_final_path(
+                            &existing_file,
+                            &verified_parent.parts,
+                            leaf_str,
+                        )?;
+                        drop(existing_file);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "failed opening existing target `{}` for leaf verification: {}",
+                            verified_target.display(),
+                            e.kind()
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return Err(format!(
-                    "target `{}` exists and is a directory, symlink, or reparse point",
-                    verified_target.display()
+                    "cannot inspect target `{}`: {}",
+                    verified_target.display(),
+                    e.kind()
                 ));
             }
         }
 
-        let tmp_path = parent.join(format!(
+        let tmp_name = format!(
             ".tmp.{}.{}.{}",
-            leaf.to_string_lossy(),
+            leaf_str,
             std::process::id(),
             rand::random::<u32>()
-        ));
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        );
+        let tmp_path = verified_parent.final_path.join(&tmp_name);
         let mut tmp_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -460,8 +530,26 @@ pub fn write_verified_private_file_atomic(
                     e.kind()
                 )
             })?;
-        verify_windows_final_path_matches(&tmp_file, &tmp_path)?;
+        let tmp_info = query_windows_handle_info(&tmp_file, &tmp_path)?;
+        if (tmp_info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+            != 0
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "staged file `{}` resolved to a Windows reparse point or directory",
+                tmp_path.display()
+            ));
+        }
+        if let Err(err) =
+            verify_windows_leaf_final_path(&tmp_file, &verified_parent.parts, &tmp_name)
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+            drop(tmp_file);
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
                 "failed writing staged file `{}`: {}",
@@ -616,8 +704,14 @@ pub fn remove_verified_regular_file(
             ) -> i32;
         }
 
-        let _pinned_ancestors = walk_or_create_dir_windows(parent, false)?;
-        let target = parent.join(leaf);
+        let verified_parent = walk_or_create_dir_windows(parent, false)?;
+        let leaf_str = leaf.to_str().ok_or_else(|| {
+            format!(
+                "invalid UTF-16 file name in path `{}`",
+                normalized.display()
+            )
+        })?;
+        let target = verified_parent.final_path.join(leaf);
         let file = match fs::OpenOptions::new()
             .access_mode(DELETE_ACCESS | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
             .share_mode(0x7)
@@ -643,7 +737,8 @@ pub fn remove_verified_regular_file(
                 target.display()
             ));
         }
-        verify_windows_final_path_matches(&file, &target)?;
+        let _verified_leaf =
+            verify_windows_leaf_final_path(&file, &verified_parent.parts, leaf_str)?;
 
         let disp = FileDispositionInfo { delete_file: 1 };
         let ok = unsafe {
@@ -1070,8 +1165,334 @@ fn open_windows_dir_handle_nofollow(dir: &Path, lock_delete: bool) -> std::io::R
         .open(dir)
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsPathParts {
+    root_key: String,
+    display_root: String,
+    segments: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsPathParts {
+    fn to_clean_path_string(&self) -> String {
+        if self.segments.is_empty() {
+            self.display_root.clone()
+        } else if self.display_root.ends_with('\\') {
+            format!("{}{}", self.display_root, self.segments.join("\\"))
+        } else {
+            format!("{}\\{}", self.display_root, self.segments.join("\\"))
+        }
+    }
+
+    fn join_display(&self, child: &str) -> String {
+        if self.segments.is_empty() && self.display_root.ends_with('\\') {
+            format!("{}{}", self.display_root, child)
+        } else {
+            format!("{}\\{}", self.to_clean_path_string(), child)
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(raw: &str) -> Option<String> {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, br"\\?\UNC\") {
+        if !rest.is_empty() && !rest.split(['\\', '/']).any(|seg| seg == "..") {
+            return Some(format!(r"\\{rest}"));
+        }
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b[2] == b'\\'
+            && !rest.split(['\\', '/']).any(|seg| seg == "..")
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn is_possible_windows_8_3_short_name(seg: &str) -> bool {
+    if seg.is_empty() || !seg.is_ascii() {
+        return false;
+    }
+    if seg.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b < 0x20
+            || matches!(
+                b,
+                b'"' | b'/'
+                    | b'\\'
+                    | b'['
+                    | b']'
+                    | b':'
+                    | b';'
+                    | b'='
+                    | b','
+                    | b'+'
+                    | b'*'
+                    | b'?'
+                    | b'<'
+                    | b'>'
+                    | b'|'
+            )
+    }) {
+        return false;
+    }
+
+    let (stem, ext) = match seg.split_once('.') {
+        Some((s, e)) => {
+            if e.is_empty() || e.len() > 3 || e.contains('.') {
+                return false;
+            }
+            (s, Some(e))
+        }
+        None => (seg, None),
+    };
+    let _ = ext;
+
+    if stem.is_empty() || stem.len() > 8 {
+        return false;
+    }
+    let Some((prefix, digits)) = stem.rsplit_once('~') else {
+        return false;
+    };
+    !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_segments(
+    rest: &str,
+    allow_forward_slash: bool,
+    reject_curdir: bool,
+) -> Result<Vec<String>, String> {
+    let mut segments = Vec::new();
+    for part in rest.split(|c| c == '\\' || (allow_forward_slash && c == '/')) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == ".." || (reject_curdir && part == ".") {
+            return Err(format!(
+                "Windows path `{rest}` contains forbidden `{part}` segment"
+            ));
+        }
+        if part == "." {
+            continue;
+        }
+        segments.push(part.to_string());
+    }
+    Ok(segments)
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_path_parts(raw: &str) -> Result<WindowsPathParts, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Windows path cannot be empty or contain NUL".into());
+    }
+
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, br"\\?\UNC\") {
+        let mut iter = rest.split('\\');
+        let Some(server) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
+            return Err(format!("malformed Windows UNC verbatim path `{raw}`"));
+        };
+        let Some(share) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..") else {
+            return Err(format!("malformed Windows UNC verbatim path `{raw}`"));
+        };
+        let mut segments = Vec::new();
+        for seg in iter {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "." || seg == ".." {
+                return Err(format!(
+                    "Windows path `{raw}` contains forbidden `{seg}` segment"
+                ));
+            }
+            segments.push(seg.to_string());
+        }
+        return Ok(WindowsPathParts {
+            root_key: format!(
+                r"\\{}\{}",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ),
+            display_root: format!(r"\\{server}\{share}"),
+            segments,
+        });
+    }
+
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            let drive = b[0] as char;
+            let segments = split_windows_segments(&rest[3..], false, true)?;
+            return Ok(WindowsPathParts {
+                root_key: format!("{}:\\", drive.to_ascii_lowercase()),
+                display_root: format!("{}:\\", drive.to_ascii_uppercase()),
+                segments,
+            });
+        }
+        return Err(format!("unsupported Windows verbatim path `{raw}`"));
+    }
+
+    if raw.starts_with(r"\\.\") || raw.starts_with("//./") {
+        return Err(format!(
+            "Windows device namespace path `{raw}` is rejected"
+        ));
+    }
+
+    if let Some(rest) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+        let mut iter = rest.split(['\\', '/']);
+        let Some(server) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
+            return Err(format!("malformed Windows UNC path `{raw}`"));
+        };
+        let Some(share) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..") else {
+            return Err(format!("malformed Windows UNC path `{raw}`"));
+        };
+        let tail = iter.collect::<Vec<_>>().join("\\");
+        let segments = split_windows_segments(&tail, false, false)?;
+        return Ok(WindowsPathParts {
+            root_key: format!(
+                r"\\{}\{}",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ),
+            display_root: format!(r"\\{server}\{share}"),
+            segments,
+        });
+    }
+
+    let b = raw.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+    {
+        let drive = b[0] as char;
+        let segments = split_windows_segments(&raw[3..], true, false)?;
+        return Ok(WindowsPathParts {
+            root_key: format!("{}:\\", drive.to_ascii_lowercase()),
+            display_root: format!("{}:\\", drive.to_ascii_uppercase()),
+            segments,
+        });
+    }
+
+    Err(format!(
+        "Windows path `{raw}` must have an anchored drive or UNC root"
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn verify_windows_dir_step_parts(
+    prev: &WindowsPathParts,
+    expected_seg: &str,
+    actual_final_raw: &str,
+) -> Result<WindowsPathParts, String> {
+    let actual = parse_windows_path_parts(actual_final_raw)?;
+    let expected_display = prev.join_display(expected_seg);
+
+    if actual.root_key != prev.root_key || actual.segments.len() != prev.segments.len() + 1 {
+        return Err(format!(
+            "Windows handle final path `{}` diverged from verified target `{expected_display}`",
+            actual.to_clean_path_string()
+        ));
+    }
+
+    let parent_matches = prev
+        .segments
+        .iter()
+        .zip(actual.segments.iter())
+        .all(|(p, a)| p.eq_ignore_ascii_case(a));
+    if !parent_matches {
+        return Err(format!(
+            "Windows handle final path `{}` diverged from verified target `{expected_display}`",
+            actual.to_clean_path_string()
+        ));
+    }
+
+    let actual_seg = actual
+        .segments
+        .last()
+        .expect("verified non-empty child segment");
+    if actual_seg.eq_ignore_ascii_case(expected_seg)
+        || is_possible_windows_8_3_short_name(expected_seg)
+    {
+        Ok(actual)
+    } else {
+        Err(format!(
+            "Windows handle final path `{}` diverged from verified target `{expected_display}`",
+            actual.to_clean_path_string()
+        ))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn verify_windows_leaf_against_parent_parts(
+    parent_final: &WindowsPathParts,
+    expected_leaf: &str,
+    actual_final_raw: &str,
+) -> Result<WindowsPathParts, String> {
+    if expected_leaf.is_empty()
+        || expected_leaf == "."
+        || expected_leaf == ".."
+        || expected_leaf.contains(['\\', '/'])
+    {
+        return Err(format!("invalid Windows leaf name `{expected_leaf}`"));
+    }
+
+    let actual = parse_windows_path_parts(actual_final_raw)?;
+    let expected_display = parent_final.join_display(expected_leaf);
+
+    if actual.root_key != parent_final.root_key
+        || actual.segments.len() != parent_final.segments.len() + 1
+    {
+        return Err(format!(
+            "Windows handle final path `{}` diverged from verified target `{expected_display}`",
+            actual.to_clean_path_string()
+        ));
+    }
+
+    let parent_matches = parent_final
+        .segments
+        .iter()
+        .zip(actual.segments.iter())
+        .all(|(p, a)| p.eq_ignore_ascii_case(a));
+    let leaf_matches = actual
+        .segments
+        .last()
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(expected_leaf));
+    if !parent_matches || !leaf_matches {
+        return Err(format!(
+            "Windows handle final path `{}` diverged from verified target `{expected_display}`",
+            actual.to_clean_path_string()
+        ));
+    }
+
+    Ok(actual)
+}
+
 #[cfg(windows)]
-fn verify_windows_final_path_matches(file: &File, expected_path: &Path) -> Result<(), String> {
+struct VerifiedWindowsDir {
+    _pinned: Vec<File>,
+    final_path: PathBuf,
+    parts: WindowsPathParts,
+}
+
+#[cfg(windows)]
+fn query_windows_final_path_raw(file: &File, path_hint: &Path) -> Result<String, String> {
     use std::ffi::{c_void, OsString};
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
@@ -1093,48 +1514,49 @@ fn verify_windows_final_path_matches(file: &File, expected_path: &Path) -> Resul
     if len == 0 || (len as usize) >= buf.len() {
         return Err(format!(
             "GetFinalPathNameByHandleW failed for `{}`",
-            expected_path.display()
+            path_hint.display()
         ));
     }
-    let final_raw = OsString::from_wide(&buf[..len as usize])
+    Ok(OsString::from_wide(&buf[..len as usize])
         .to_string_lossy()
-        .to_string();
-    let final_clean = final_raw
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .or_else(|| final_raw.strip_prefix(r"\\?\").map(|s| s.to_string()))
-        .unwrap_or(final_raw);
-
-    let norm = |s: &str| {
-        s.trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    };
-    let expected_str = expected_path.to_string_lossy().to_string();
-    if norm(&final_clean) != norm(&expected_str) {
-        return Err(format!(
-            "Windows handle final path `{final_clean}` diverged from verified target `{expected_str}`"
-        ));
-    }
-    Ok(())
+        .to_string())
 }
 
 #[cfg(windows)]
-fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<Vec<File>, String> {
+fn verify_windows_leaf_final_path(
+    file: &File,
+    parent_parts: &WindowsPathParts,
+    expected_leaf: &str,
+) -> Result<PathBuf, String> {
+    let hint = PathBuf::from(parent_parts.join_display(expected_leaf));
+    let actual_raw = query_windows_final_path_raw(file, &hint)?;
+    let actual_parts =
+        verify_windows_leaf_against_parent_parts(parent_parts, expected_leaf, &actual_raw)?;
+    Ok(PathBuf::from(actual_parts.to_clean_path_string()))
+}
+
+#[cfg(windows)]
+fn walk_or_create_dir_windows(
+    dir: &Path,
+    create_missing: bool,
+) -> Result<VerifiedWindowsDir, String> {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let mut pinned = Vec::new();
-    let mut cur = PathBuf::new();
+    let mut cur_prefix = PathBuf::new();
+    let mut verified_parts: Option<WindowsPathParts> = None;
     let comps: Vec<Component<'_>> = dir.components().collect();
     let total = comps.len();
 
     for (idx, comp) in comps.into_iter().enumerate() {
         let is_deep = idx + 1 >= total.saturating_sub(1);
         match comp {
-            Component::Prefix(p) => cur.push(p.as_os_str()),
-            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::Prefix(p) => cur_prefix.push(p.as_os_str()),
+            Component::RootDir => {
+                cur_prefix.push(comp.as_os_str());
+                verified_parts = Some(parse_windows_path_parts(&cur_prefix.to_string_lossy())?);
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(format!(
@@ -1143,21 +1565,35 @@ fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<Vec<Fi
                 ));
             }
             Component::Normal(seg) => {
-                cur.push(seg);
-                let handle = match open_windows_dir_handle_nofollow(&cur, is_deep) {
+                let prev_parts = verified_parts.as_ref().ok_or_else(|| {
+                    format!(
+                        "path `{}` must have a root directory before `{}`",
+                        dir.display(),
+                        seg.to_string_lossy()
+                    )
+                })?;
+                let seg_str = seg.to_str().ok_or_else(|| {
+                    format!("invalid UTF-16 path component in `{}`", dir.display())
+                })?;
+                let candidate = PathBuf::from(prev_parts.to_clean_path_string()).join(seg);
+                let handle = match open_windows_dir_handle_nofollow(&candidate, is_deep) {
                     Ok(h) => h,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_missing => {
-                        fs::create_dir(&cur).map_err(|ce| {
-                            format!(
-                                "failed creating directory `{}`: {}",
-                                cur.display(),
-                                ce.kind()
-                            )
-                        })?;
-                        open_windows_dir_handle_nofollow(&cur, is_deep).map_err(|re| {
+                        match fs::create_dir(&candidate) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(ce) => {
+                                return Err(format!(
+                                    "failed creating directory `{}`: {}",
+                                    candidate.display(),
+                                    ce.kind()
+                                ));
+                            }
+                        }
+                        open_windows_dir_handle_nofollow(&candidate, is_deep).map_err(|re| {
                             format!(
                                 "failed opening created directory `{}`: {}",
-                                cur.display(),
+                                candidate.display(),
                                 re.kind()
                             )
                         })?
@@ -1165,48 +1601,71 @@ fn walk_or_create_dir_windows(dir: &Path, create_missing: bool) -> Result<Vec<Fi
                     Err(e) => {
                         return Err(format!(
                             "cannot open ancestor directory `{}`: {}",
-                            cur.display(),
+                            candidate.display(),
                             e.kind()
                         ));
                     }
                 };
-                let info = query_windows_handle_info(&handle, &cur)?;
+                let info = query_windows_handle_info(&handle, &candidate)?;
                 if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                     return Err(format!(
                         "Windows reparse point / junction rejected in directory chain: `{}`",
-                        cur.display()
+                        candidate.display()
                     ));
                 }
                 if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
                     return Err(format!(
                         "ancestor `{}` is not a directory",
-                        cur.display()
+                        candidate.display()
                     ));
                 }
+                let actual_final_raw = query_windows_final_path_raw(&handle, &candidate)?;
+                let next_parts =
+                    verify_windows_dir_step_parts(prev_parts, seg_str, &actual_final_raw)?;
+                verified_parts = Some(next_parts);
                 pinned.push(handle);
             }
         }
     }
-    Ok(pinned)
+
+    let final_parts = verified_parts.ok_or_else(|| {
+        format!(
+            "path `{}` is missing an anchored Windows volume root",
+            dir.display()
+        )
+    })?;
+    let final_path = PathBuf::from(final_parts.to_clean_path_string());
+    Ok(VerifiedWindowsDir {
+        _pinned: pinned,
+        final_path,
+        parts: final_parts,
+    })
 }
 
 #[cfg(windows)]
 fn open_verified_regular_file_windows(
     full_path: &Path,
     parent: &Path,
-    _leaf_name: &std::ffi::OsStr,
+    leaf_name: &std::ffi::OsStr,
     _policy: &TrustChainPolicy,
 ) -> Result<VerifiedOpenFile, String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-    let _pinned_ancestors = walk_or_create_dir_windows(parent, false)?;
+    let verified_parent = walk_or_create_dir_windows(parent, false)?;
+    let leaf_str = leaf_name.to_str().ok_or_else(|| {
+        format!(
+            "invalid UTF-16 leaf file name in `{}`",
+            full_path.display()
+        )
+    })?;
+    let verified_target = verified_parent.final_path.join(leaf_name);
 
-    let lmeta = fs::symlink_metadata(full_path).map_err(|e| {
+    let lmeta = fs::symlink_metadata(&verified_target).map_err(|e| {
         format!(
             "cannot stat `{}`: {}",
-            full_path.display(),
+            verified_target.display(),
             e.kind()
         )
     })?;
@@ -1216,7 +1675,7 @@ fn open_verified_regular_file_windows(
     {
         return Err(format!(
             "`{}` must be a regular non-reparse file",
-            full_path.display()
+            verified_target.display()
         ));
     }
 
@@ -1224,20 +1683,336 @@ fn open_verified_regular_file_windows(
         .read(true)
         .share_mode(0x7)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(full_path)
+        .open(&verified_target)
         .map_err(|e| {
             format!(
                 "failed opening `{}`: {}",
-                full_path.display(),
+                verified_target.display(),
                 e.kind()
             )
         })?;
-    verify_windows_final_path_matches(&file, full_path)?;
-    let identity = open_file_identity(&file, full_path)?;
+    let identity = open_file_identity(&file, &verified_target)?;
+    let verified_leaf_path =
+        verify_windows_leaf_final_path(&file, &verified_parent.parts, leaf_str)?;
 
     Ok(VerifiedOpenFile {
         file,
         identity,
-        normalized_path: full_path.to_path_buf(),
+        normalized_path: verified_leaf_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_8_3_short_ancestor_chain_expands_and_verifies_leaf() {
+        let root = parse_windows_path_parts(r"C:\").unwrap();
+        let step_users = verify_windows_dir_step_parts(&root, "Users", r"\\?\C:\Users").unwrap();
+        assert_eq!(step_users.to_clean_path_string(), r"C:\Users");
+
+        // 8.3 short directory name (`RUNNER~1`) expands to `runneradmin` under verified `C:\Users`.
+        let step_runner = verify_windows_dir_step_parts(
+            &step_users,
+            "RUNNER~1",
+            r"\\?\C:\Users\runneradmin",
+        )
+        .unwrap();
+        assert_eq!(step_runner.to_clean_path_string(), r"C:\Users\runneradmin");
+
+        let step_appdata = verify_windows_dir_step_parts(
+            &step_runner,
+            "AppData",
+            r"\\?\C:\Users\runneradmin\AppData",
+        )
+        .unwrap();
+        let step_local = verify_windows_dir_step_parts(
+            &step_appdata,
+            "Local",
+            r"\\?\C:\Users\runneradmin\AppData\Local",
+        )
+        .unwrap();
+        let step_temp = verify_windows_dir_step_parts(
+            &step_local,
+            "Temp",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp",
+        )
+        .unwrap();
+        let step_foo = verify_windows_dir_step_parts(
+            &step_temp,
+            "foo",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo",
+        )
+        .unwrap();
+        assert_eq!(
+            step_foo.to_clean_path_string(),
+            r"C:\Users\runneradmin\AppData\Local\Temp\foo"
+        );
+
+        let leaf_ok = verify_windows_leaf_against_parent_parts(
+            &step_foo,
+            "personal.yaml",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo\personal.yaml",
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_ok.to_clean_path_string(),
+            r"C:\Users\runneradmin\AppData\Local\Temp\foo\personal.yaml"
+        );
+
+        // Windows case-insensitivity on verified parent and exact leaf name must pass.
+        let leaf_case_ok = verify_windows_leaf_against_parent_parts(
+            &step_foo,
+            "Personal.YAML",
+            r"\\?\c:\users\RUNNERADMIN\appdata\local\temp\foo\personal.yaml",
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_case_ok.segments.last().map(String::as_str),
+            Some("personal.yaml")
+        );
+
+        // Other standard 8.3 directory shapes (`PROGRA~1`, `JDOE~1.COR`) also verify cleanly.
+        let step_pf =
+            verify_windows_dir_step_parts(&root, "PROGRA~1", r"\\?\C:\Program Files").unwrap();
+        assert_eq!(step_pf.to_clean_path_string(), r"C:\Program Files");
+        let step_domain = verify_windows_dir_step_parts(
+            &step_users,
+            "JDOE~1.COR",
+            r"\\?\C:\Users\jdoe.corp",
+        )
+        .unwrap();
+        assert_eq!(step_domain.to_clean_path_string(), r"C:\Users\jdoe.corp");
+    }
+
+    #[test]
+    fn windows_path_verification_rejects_reparse_redirect_different_leaf_extra_depth_and_8_3_leaf() {
+        let verified_parent =
+            parse_windows_path_parts(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo").unwrap();
+
+        // Cross-directory redirect on leaf handle -> MUST fail with `diverged from verified target`.
+        let err_cross_dir = verify_windows_leaf_against_parent_parts(
+            &verified_parent,
+            "personal.yaml",
+            r"\\?\C:\Users\attacker\AppData\Local\Temp\foo\personal.yaml",
+        )
+        .unwrap_err();
+        assert!(err_cross_dir.contains("diverged from verified target"));
+
+        // Different leaf filename (hardlink/rename redirect) -> MUST reject.
+        let err_diff_leaf = verify_windows_leaf_against_parent_parts(
+            &verified_parent,
+            "personal.yaml",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo\evil.yaml",
+        )
+        .unwrap_err();
+        assert!(err_diff_leaf.contains("diverged from verified target"));
+
+        // Extra subdirectory depth -> MUST reject.
+        let err_extra_depth = verify_windows_leaf_against_parent_parts(
+            &verified_parent,
+            "personal.yaml",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo\nested\personal.yaml",
+        )
+        .unwrap_err();
+        assert!(err_extra_depth.contains("diverged from verified target"));
+
+        // Cross-volume redirect -> MUST reject.
+        let err_cross_vol = verify_windows_leaf_against_parent_parts(
+            &verified_parent,
+            "personal.yaml",
+            r"\\?\D:\Users\runneradmin\AppData\Local\Temp\foo\personal.yaml",
+        )
+        .unwrap_err();
+        assert!(err_cross_vol.contains("diverged from verified target"));
+
+        // Leaf name itself in 8.3 shape MUST NOT be relaxed to match a different long leaf name.
+        let err_leaf_8_3 = verify_windows_leaf_against_parent_parts(
+            &verified_parent,
+            "PERSON~1.YAM",
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo\personal.yaml",
+        )
+        .unwrap_err();
+        assert!(err_leaf_8_3.contains("diverged from verified target"));
+
+        // Ancestor redirect to extra depth, different volume, or non-8.3 alias MUST reject.
+        let users = parse_windows_path_parts(r"\\?\C:\Users").unwrap();
+        let err_anc_depth = verify_windows_dir_step_parts(
+            &users,
+            "RUNNER~1",
+            r"\\?\C:\Users\attacker\nested",
+        )
+        .unwrap_err();
+        assert!(err_anc_depth.contains("diverged from verified target"));
+
+        let err_anc_vol = verify_windows_dir_step_parts(
+            &users,
+            "RUNNER~1",
+            r"\\?\D:\Users\runneradmin",
+        )
+        .unwrap_err();
+        assert!(err_anc_vol.contains("diverged from verified target"));
+
+        let err_non_8_3 =
+            verify_windows_dir_step_parts(&users, "victim", r"\\?\C:\Users\attacker").unwrap_err();
+        assert!(err_non_8_3.contains("diverged from verified target"));
+
+        let err_trailing_space =
+            verify_windows_dir_step_parts(&users, "foo ", r"\\?\C:\Users\foo").unwrap_err();
+        assert!(err_trailing_space.contains("diverged from verified target"));
+    }
+
+    #[test]
+    fn windows_verbatim_and_unc_normalization_rejects_traversal_and_device_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\runneradmin\service.exe").as_deref(),
+            Some(r"C:\Users\runneradmin\service.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\filesrv\share\ClaudeGuard").as_deref(),
+            Some(r"\\filesrv\share\ClaudeGuard")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\Volume{1234}\ClaudeGuard"),
+            None
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\foo\..\bar"),
+            None
+        );
+
+        let unc_parent = parse_windows_path_parts(r"\\filesrv\share\ClaudeGuard").unwrap();
+        let unc_leaf = verify_windows_leaf_against_parent_parts(
+            &unc_parent,
+            "personal.yaml",
+            r"\\?\UNC\FILESRV\Share\ClaudeGuard\personal.yaml",
+        )
+        .unwrap();
+        assert_eq!(
+            unc_leaf.to_clean_path_string(),
+            r"\\FILESRV\Share\ClaudeGuard\personal.yaml"
+        );
+
+        assert!(parse_windows_path_parts(r"C:relative\foo").is_err());
+        assert!(parse_windows_path_parts(r"\root_relative\foo").is_err());
+        assert!(parse_windows_path_parts(r"\\.\pipe\claude-guard").is_err());
+        assert!(parse_windows_path_parts(r"\\?\C:\foo\..\bar").is_err());
+    }
+
+    #[test]
+    fn windows_unicode_paths_do_not_panic_and_handle_supported_vs_unsupported_prefixes() {
+        // Byte index 8 falls inside multibyte Chinese character `'户'` in `C:\用户\personal.yaml`.
+        let ordinary_cn = r"C:\用户\personal.yaml";
+        assert!(!ordinary_cn.is_char_boundary(8));
+        assert_eq!(strip_windows_verbatim_prefix(ordinary_cn), None);
+        let parsed_cn = parse_windows_path_parts(ordinary_cn).unwrap();
+        assert_eq!(parsed_cn.root_key, r"c:\");
+        assert_eq!(parsed_cn.segments, vec!["用户", "personal.yaml"]);
+        assert_eq!(parsed_cn.to_clean_path_string(), ordinary_cn);
+
+        let verbatim_cn = r"\\?\C:\用户\personal.yaml";
+        assert_eq!(
+            strip_windows_verbatim_prefix(verbatim_cn).as_deref(),
+            Some(ordinary_cn)
+        );
+        let parsed_verbatim_cn = parse_windows_path_parts(verbatim_cn).unwrap();
+        assert_eq!(parsed_verbatim_cn.segments, vec!["用户", "personal.yaml"]);
+
+        let root = parse_windows_path_parts(r"C:\").unwrap();
+        let step_cn_dir = verify_windows_dir_step_parts(&root, "用户", r"\\?\C:\用户").unwrap();
+        let leaf_cn =
+            verify_windows_leaf_against_parent_parts(&step_cn_dir, "personal.yaml", verbatim_cn)
+                .unwrap();
+        assert_eq!(leaf_cn.to_clean_path_string(), ordinary_cn);
+
+        // UNC verbatim path with multibyte Chinese share name.
+        let unc_cn = r"\\?\UNC\server\共享\personal.yaml";
+        assert_eq!(
+            strip_windows_verbatim_prefix(unc_cn).as_deref(),
+            Some(r"\\server\共享\personal.yaml")
+        );
+        let parsed_unc_cn = parse_windows_path_parts(unc_cn).unwrap();
+        assert_eq!(parsed_unc_cn.root_key, r"\\server\共享");
+        assert_eq!(parsed_unc_cn.segments, vec!["personal.yaml"]);
+
+        // Unsupported verbatim prefixes (Volume GUID and multibyte non-drive verbatim) must
+        // return `None` / `Err` cleanly without panicking on byte offsets.
+        let vol_cn = r"\\?\Volume{1234}\用户\file";
+        assert_eq!(strip_windows_verbatim_prefix(vol_cn), None);
+        let err_vol = parse_windows_path_parts(vol_cn).unwrap_err();
+        assert!(
+            err_vol.contains("unsupported Windows verbatim path"),
+            "unexpected error for Volume GUID verbatim path: {err_vol}"
+        );
+
+        let non_drive_cn = r"\\?\用户目录\file";
+        assert_eq!(strip_windows_verbatim_prefix(non_drive_cn), None);
+        let err_non_drive = parse_windows_path_parts(non_drive_cn).unwrap_err();
+        assert!(
+            err_non_drive.contains("unsupported Windows verbatim path"),
+            "unexpected error for multibyte verbatim path: {err_non_drive}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_atomic_enforces_strict_leaf_name_and_handles_existing_target() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetShortPathNameW(
+                lpsz_long_path: *const u16,
+                lpsz_short_path: *mut u16,
+                cch_buffer: u32,
+            ) -> u32;
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let long_path = dir.path().join("personal.yaml");
+        let policy = TrustChainPolicy::current_user_private();
+
+        write_verified_private_file_atomic(&long_path, b"first", &policy).unwrap();
+        // Overwriting an existing regular target must verify its leaf handle and succeed.
+        write_verified_private_file_atomic(&long_path, b"second", &policy).unwrap();
+        assert_eq!(fs::read(&long_path).unwrap(), b"second");
+
+        // If the volume generated an 8.3 short alias for `personal.yaml` (e.g. `PERSON~1.YAM`),
+        // atomic replacement via that short leaf alias MUST be rejected with `diverged from verified target`.
+        let wide_long: Vec<u16> = long_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut short_buf = vec![0u16; 4096];
+        let short_len = unsafe {
+            GetShortPathNameW(
+                wide_long.as_ptr(),
+                short_buf.as_mut_ptr(),
+                short_buf.len() as u32,
+            )
+        };
+        if short_len > 0 && (short_len as usize) < short_buf.len() {
+            let short_path = PathBuf::from(OsString::from_wide(&short_buf[..short_len as usize]));
+            if short_path
+                .file_name()
+                .is_some_and(|n| !n.to_string_lossy().eq_ignore_ascii_case("personal.yaml"))
+            {
+                let err = write_verified_private_file_atomic(&short_path, b"hijack", &policy)
+                    .unwrap_err();
+                assert!(
+                    err.contains("diverged from verified target"),
+                    "writing via 8.3 short leaf alias must fail strict leaf verification, got: {err}"
+                );
+                assert_eq!(fs::read(&long_path).unwrap(), b"second");
+            }
+        }
+
+        let opened = open_verified_regular_file(&long_path, &policy).unwrap();
+        drop(opened);
+        remove_verified_regular_file(&long_path, &policy).unwrap();
+        assert!(!long_path.exists());
+    }
 }

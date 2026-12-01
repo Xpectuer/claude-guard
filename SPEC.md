@@ -446,18 +446,20 @@ rules:
 ## 8. 安装、提权与分发方案
 
 ### 8.1 macOS 分发（`.pkg` 安装包，推荐）
-- 使用 `.pkg` 封装（区分 Apple Silicon `arm64` 与 Intel `x86_64` 的 `mihomo` 二进制及各自 SHA-256）：
+- 使用 `.pkg` 封装（区分 Apple Silicon `arm64` 与 Intel `x86_64` 的 `mihomo` 二进制及各自 SHA-256；默认打包桌面端应用，仅服务调试包须显式传 `--service-only`）：
   1. 将 `Claude Guard.app` 安装至 `/Applications/`；
-  2. 将 `claude-guard-service`、锁定 SHA-256 的 `mihomo`、以及离线 `geoip.metadb`（及必要时 `geosite.dat`）安装至 `/Library/Application Support/ClaudeGuard/bin/`；
-  3. 写入 `/Library/LaunchDaemons/com.team.claude-guard.plist` 并 `launchctl bootstrap system` 启动。
-- **未签名提示处理**：内部 5 人阶段若暂不购买 Apple Developer 证书，首次安装由管理员指引右键打开或运行 `xattr -dr com.apple.quarantine` 一次即可；安装完成后日常开关 0 密码弹窗。
+  2. 将 `claude-guard-service` 与锁定 SHA-256 的 `mihomo` 安装至 `/Library/Application Support/ClaudeGuard/bin/`，将离线 `geoip.metadb` 与 `geosite.dat` 安装至 `/Library/Application Support/ClaudeGuard/data/`（与 `mihomo v1.19.34` `IsSafePath`、`ServiceConfig::validate()` 及 `packaging/macos/build-pkg.sh` / `com.claudeguard.service.plist` 一致）；
+  3. 写入 `/Library/LaunchDaemons/com.claudeguard.service.plist`（服务标签 `system/com.claudeguard.service`，安装/卸载脚本同时兼容清理旧版遗留 `com.team.claude-guard`）并由 `launchctl bootstrap system` 启动；卸载脚本 `packaging/macos/uninstall.sh` 仅在 `/Library/Application Support/ClaudeGuard/data/managed-network-state.json` 存在经完整校验的代理归属记录时恢复前值（当前非提权版尚不在运行时自动写入该记录，缺记录时安全跳过并保留第三方系统代理配置）。
+- **未签名提示处理**：内部 5 人阶段若暂不购买 Apple Developer 证书，首次安装由管理员指引右键打开或运行 `xattr -dr com.apple.quarantine` 一次即可；安装完成后日常开关 0 密码弹窗（Intel `x86_64` 包须先通过第 10 节全部 10 项物理真机验收后方可对外放行）。
 
 ### 8.2 Windows 分发（NSIS `.exe` 安装包）
-- 安装包请求一次 UAC 管理员权限，完成：
-  1. 安装 Tauri UI 至 `%ProgramFiles%\ClaudeGuard\`；
-  2. 安装 `claude-guard-service.exe`、锁定 SHA-256 的 `mihomo.exe`（经 `sing-tun` `go:embed` 内嵌 Wintun，无需外置 `wintun.dll`）至 `%ProgramData%\ClaudeGuard\bin\`，并安装离线 `geoip.metadb` 与 `geosite.dat` 至 `%ProgramData%\ClaudeGuard\data\`；
-  3. 通过 `sc.exe create ClaudeGuardService` 注册为 `auto` 或 `demand`（配合非管理员可交互 IPC 控制）Windows 服务；
-  4. 创建桌面快捷方式，并提示移除原版 Claude 快捷方式与旧版 `team-rollout` 遗留。
+- 安装包请求一次 UAC 管理员权限，经管理员独占暂存区与全路径/DACL 校验后完成：
+  1. 安装 Tauri UI（`claude-guard-ui.exe`）与 `Uninstall.exe` 至 `%ProgramFiles%\ClaudeGuard\`，并写入系统「已安装的应用（ARP）」卸载注册表项；
+  2. 安装 `claude-guard-service.exe` 与锁定 SHA-256 的 `mihomo.exe`（经 `sing-tun v0.4.29` `go:embed` 内嵌 Wintun，无需外置 `wintun.dll`）至 `%ProgramData%\ClaudeGuard\bin\`，安装离线 `geoip.metadb` 与 `geosite.dat` 至 `%ProgramData%\ClaudeGuard\data\`，并安装 `uninstall-cleanup.ps1` 至 `%ProgramData%\ClaudeGuard\scripts\`；
+  3. 通过 `packaging/windows/install-service.ps1`（`New-Service` + `sc.exe config ClaudeGuardService start= auto obj= LocalSystem` 及故障恢复策略）注册并启动 `LocalSystem` 自动启动 Windows 服务 `ClaudeGuardService`（配合非管理员可交互 Named Pipe IPC 控制）；
+  4. 创建桌面与开始菜单快捷方式，并区分两条卸载/清理路径（同时指引成员使用隔离桌面入口并清理旧版 `team-rollout` 遗留）：
+     - **完整 NSIS 卸载**（`%ProgramFiles%\ClaudeGuard\Uninstall.exe` / 系统「已安装的应用」）：先通过管理员独占暂存区调用 `uninstall-cleanup.ps1` 停止并删除 `ClaudeGuardService`、确认进程退出并清理 `%ProgramData%\ClaudeGuard`（仅当 `%ProgramData%\ClaudeGuard\data\managed-network-state.json` 存在经完整校验的归属记录时清理对应受管 TUN 路由；当前非提权版尚不在运行时自动写入该记录，缺记录时安全跳过并保留现有第三方 VPN/TUN 与路由配置），再移除 `%ProgramFiles%\ClaudeGuard\claude-guard-ui.exe`、`Uninstall.exe`、桌面与开始菜单快捷方式以及 `HKLM` / ARP 卸载注册表项；
+     - **手动后台清理脚本**（`%ProgramData%\ClaudeGuard\scripts\uninstall-cleanup.ps1`）：仅以管理员权限停止并删除 `ClaudeGuardService`、确认相关进程退出、按上述 `managed-network-state.json` 归属条件回收受管路由并清理 `%ProgramData%\ClaudeGuard`，**不**移除 `%ProgramFiles%\ClaudeGuard\claude-guard-ui.exe`、`Uninstall.exe`、快捷方式或 ARP 卸载注册表项。
 - **SmartScreen 提示处理**：内部未签名阶段首次运行安装器点「更多信息 → 仍要运行」。
 
 ---
