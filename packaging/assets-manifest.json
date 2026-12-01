@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "mihomo": {
+    "version": "v1.19.34",
+    "release_url": "https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34",
+    "published_at": "2026-11-11T07:01:35Z",
+    "targets": {
+      "darwin-arm64": {
+        "os": "macos",
+        "arch": "arm64",
+        "archive_name": "mihomo-darwin-arm64-v1.19.34.gz",
+        "archive_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz",
+        "archive_size": 20649699,
+        "archive_sha256": "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
+        "stage_binary_names": ["mihomo", "mihomo-darwin-arm64"],
+        "install_binary_name": "mihomo",
+        "binary_size": 56698738,
+        "binary_sha256": "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+        "release_gate": "standard"
+      },
+      "darwin-amd64": {
+        "os": "macos",
+        "arch": "x86_64",
+        "archive_name": "mihomo-darwin-amd64-v1.19.34.gz",
+        "archive_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-amd64-v1.19.34.gz",
+        "archive_size": 22185002,
+        "archive_sha256": "089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927",
+        "stage_binary_names": ["mihomo-darwin-amd64", "mihomo-x86_64"],
+        "install_binary_name": "mihomo",
+        "binary_size": 60782304,
+        "binary_sha256": "47e7907accf265c611d7a16ff1e922b25c080bb18f42de7d51f6714ac52065f9",
+        "release_gate": "requires_intel_mac_10_item_physical_acceptance"
+      },
+      "windows-amd64": {
+        "os": "windows",
+        "arch": "x86_64",
+        "archive_name": "mihomo-windows-amd64-v1.19.34.zip",
+        "archive_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-v1.19.34.zip",
+        "archive_size": 22386201,
+        "archive_sha256": "f6b855de8722781caea62686f0301f89625fc558d48c1103ffdd98dad7f7f488",
+        "stage_binary_names": ["mihomo-windows-amd64.exe", "mihomo.exe"],
+        "install_binary_name": "mihomo.exe",
+        "binary_size": 61136384,
+        "binary_sha256": "3252ed9449c0e904fd07452b18366b90da77e14a5696e567de11d7839d6cf4b6",
+        "wintun_embedding": "embedded via sing-tun v0.4.29 go:embed + memmod.LoadLibrary inside mihomo.exe; locked by binary_sha256 (no external wintun.dll)",
+        "release_gate": "standard"
+      }
+    }
+  },
+  "geo_databases": {
+    "source_repo": "MetaCubeX/meta-rules-dat",
+    "release_tag": "latest",
+    "release_id": 464646261,
+    "release_name": "Release 2026-12-01 19:00",
+    "published_at": "2026-12-01T11:03:55Z",
+    "commit": "4178770badec",
+    "assets": {
+      "geoip.metadb": {
+        "filename": "geoip.metadb",
+        "url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+        "checksum_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb.sha256sum",
+        "size": 8505514,
+        "sha256": "5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
+      },
+      "geosite.dat": {
+        "filename": "geosite.dat",
+        "url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
+        "checksum_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat.sha256sum",
+        "size": 4354462,
+        "sha256": "914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
+      }
+    }
+  }
+}

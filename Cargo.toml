@@ -5,6 +5,7 @@ members = [
     "crates/teamkey-gen",
     "crates/config-compiler",
     "crates/guard-service",
+    "apps/desktop/src-tauri",
 ]
 
 [workspace.package]

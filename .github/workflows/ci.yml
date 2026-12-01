@@ -13,59 +13,183 @@ jobs:
   rust:
     name: Rust / ${{ matrix.os }} / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+            assets: darwin-arm64
+            python: python3
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+            assets: windows-amd64
+            python: python
     defaults:
       run:
         shell: bash
     env:
-      # Match the Rust release used to verify the 70e42b6 local baseline.
       RUSTUP_TOOLCHAIN: 1.94.0-${{ matrix.target }}
       CARGO_BUILD_TARGET: ${{ matrix.target }}
-      CARGO_TERM_COLOR: always
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PY: ${{ matrix.python }}
+      ASSET_TARGET: ${{ matrix.assets }}
     steps:
-      - name: Check out source
+      - name: Check out exact event head
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Install and verify native Rust toolchain
-        id: toolchain
+      - name: Verify product tree and PR head
+        id: source
+        env:
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          product=51214f45eebaaebfc50de3f2992307e40f9b0d21
+          test "$(git rev-parse HEAD)" = "$EVENT_HEAD"
+          git merge-base --is-ancestor "$product" HEAD
+          git diff --exit-code "$product" HEAD -- . ':!.github/workflows/ci.yml' ':!.github/scripts/**'
+          git diff --exit-code HEAD --
+          git show -s --format='checkout=%H tree=%T' HEAD
+          git show -s --format='product=%H parents=%P tree=%T' "$product"
+
+      - name: Verify native Rust toolchain
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        id: rust
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
           rustc -vV
           cargo -V
-          rustup show active-toolchain
           host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
           test "$host" = "$CARGO_BUILD_TARGET"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            test "$host" = "x86_64-pc-windows-msvc"
-          fi
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            python3 --version
-          fi
+          if [ "$RUNNER_OS" = macOS ]; then test "$(uname -m)" = arm64; fi
 
-      # Run all gates even when an earlier gate fails. A failure still
-      # fails the job; the other platform also completes independently.
+      - name: Build desktop assets
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        working-directory: apps/desktop
+        run: |
+          npm run build
+
+      - name: Test desktop frontend
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        working-directory: apps/desktop
+        run: |
+          npm test
+
+      - name: Verify fixed release assets
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        id: assets
+        run: |
+          "$PY" .github/scripts/pinned_assets.py "$ASSET_TARGET"
+
+      - name: Verify product assets manifest
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' }}
+        id: manifest
+        run: |
+          "$PY" packaging/scripts/verify-assets-manifest.py --target "$ASSET_TARGET" --stage-dir "$RUNNER_TEMP/cg-pinned-assets"
+
+      - name: Lint macOS package scripts
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          plutil -lint packaging/macos/com.claudeguard.service.plist
+          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh})
+          for f in "${files[@]}"; do bash -n "$f"; echo "bash -n $f exit=0"; done
+          if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
+          shellcheck -s bash "${files[@]}"
+          echo 'shellcheck exit=0'
+
+      - name: Validate macOS package payload
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          bash packaging/macos/build-pkg.sh --arch arm64 --stage-dir "$RUNNER_TEMP/cg-pinned-assets" --validate-only
+
+      - name: Parse Windows packaging scripts
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          ./.github/scripts/windows-package.ps1 -Mode Parse
+
+      - name: Run pinned kernel configuration check
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py kernel-log
+
       - name: Check all workspace targets
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo check --workspace --all-targets --locked
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: |
+          cargo check --workspace --all-targets --locked
 
       - name: Clippy without warnings
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test workspace
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo test --workspace --all-targets --locked
+      - name: Test workspace serially
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py workspace
 
       - name: Test workspace documentation
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo test --workspace --doc --locked
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py doc
+
+      - name: Run required offline case7
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py case7
+
+      - name: Test all Windows guard-service targets
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && runner.os == 'Windows' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py guard-windows
+
+      - name: Check four negative release gates
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py negative
+
+      - name: Generate job-local public build inputs
+        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        id: inputs
+        run: |
+          "$PY" .github/scripts/native_gates.py inputs
+
+      - name: Test service release trust root
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && steps.inputs.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py service-positive
+
+      - name: Test UI release service identity
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && steps.inputs.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py ui-positive
+
+      - name: Check workspace with both release features
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && steps.inputs.outcome == 'success' }}
+        run: |
+          "$PY" .github/scripts/native_gates.py dual
+
+      - name: Cross-check Intel macOS target
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --target x86_64-apple-darwin --workspace --all-targets --locked
+
+      - name: Build Windows packaging inputs
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && steps.inputs.outcome == 'success' && runner.os == 'Windows' }}
+        id: bins
+        run: |
+          "$PY" .github/scripts/native_gates.py package-binaries
+
+      - name: Compile unsigned Windows installer
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'Windows' && steps.bins.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          ./.github/scripts/windows-package.ps1 -Mode Build

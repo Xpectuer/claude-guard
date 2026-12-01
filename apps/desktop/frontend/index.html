@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Claude Guard · 新加坡固定出口</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 区块 1：顶部状态卡（红/黄/绿/灰灯 + 新加坡固定出口 + 主开关 + 异常告警与一键修复） -->
+    <section class="card status-card" id="status-section">
+      <div class="status-header">
+        <div class="traffic-light light-gray" id="traffic-light" aria-label="连接状态灯"></div>
+        <div class="status-copy">
+          <h1 id="status-headline">正在连接后台服务 · 新加坡固定出口</h1>
+          <p id="status-subline">正在读取专线状态...</p>
+        </div>
+        <button class="btn btn-primary" id="primary-switch-btn" type="button" disabled>正在初始化</button>
+      </div>
+      <div class="status-flags" id="status-flags" hidden></div>
+      <div class="alerts-list" id="alerts-list" hidden></div>
+    </section>
+
+    <!-- 区块 2：核心工作区（2 个大号按钮，仅绿灯且无告警/环境未确认时可点） -->
+    <section class="card workspace-card" id="workspace-section">
+      <h2>核心工作区 · 新加坡固定出口</h2>
+      <div class="launch-grid">
+        <button class="btn btn-launch" id="launch-chrome-btn" type="button" disabled>
+          打开 Claude 网页版（隔离 Chrome）
+          <span class="btn-sub">零代理直连虚拟网卡 · claude.ai</span>
+        </button>
+        <button class="btn btn-launch" id="launch-claude-btn" type="button" disabled>
+          打开 Claude 桌面端
+          <span class="btn-sub" id="claude-install-hint">检测安装状态中...</span>
+        </button>
+      </div>
+      <div class="inline-feedback" id="action-feedback" hidden></div>
+    </section>
+
+    <!-- 区块 3：日常上网区（可折叠：国内同事可同步个人机场订阅与选节点，海外同事留空） -->
+    <section class="card" id="daily-section">
+      <details id="subscription-details">
+        <summary class="details-summary">
+          <span>日常上网（可选 · 海外留空）</span>
+          <span class="badge" id="sub-status-badge">未配置</span>
+        </summary>
+        <div class="details-body">
+          <p class="helper-text">
+            国内同事可填入个人机场订阅 URL 一键同步或导入本地 YAML 配置，日常网站节点选择互不影响；Claude 流量始终锁定走新加坡固定出口。
+          </p>
+          <div class="url-sync-row">
+            <input
+              type="url"
+              id="sub-url-input"
+              class="text-input"
+              placeholder="粘贴个人机场订阅链接 (https://...)"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button class="btn btn-secondary btn-sm" id="sync-sub-btn" type="button">同步订阅</button>
+          </div>
+          <div class="proxy-selector-box" id="proxy-selector-box" hidden>
+            <div class="proxy-header">
+              <span class="proxy-title">日常代理组节点切换</span>
+              <span class="proxy-hint">仅作用于非 Claude 网站</span>
+            </div>
+            <div class="proxy-groups" id="proxy-groups"></div>
+          </div>
+          <details class="nested-details" id="yaml-advanced-details">
+            <summary class="nested-summary">或手动粘贴 / 导入本地 YAML 文件</summary>
+            <div class="nested-body">
+              <textarea
+                id="personal-yaml-input"
+                rows="4"
+                placeholder="粘贴个人 YAML 配置内容，或点击下方读取本地 .yaml 文件（留空则为全部直连）"
+                spellcheck="false"
+              ></textarea>
+              <div class="btn-row">
+                <label class="btn btn-ghost btn-sm file-btn">
+                  读取 YAML 文件
+                  <input type="file" id="yaml-file-input" accept=".yaml,.yml,.txt" hidden />
+                </label>
+                <button class="btn btn-ghost btn-sm" id="clear-sub-btn" type="button">清空配置</button>
+                <button class="btn btn-secondary btn-sm" id="apply-sub-btn" type="button">保存并应用</button>
+              </div>
+            </div>
+          </details>
+          <div class="inline-feedback" id="sub-feedback" hidden></div>
+        </div>
+      </details>
+    </section>
+
+    <!-- 区块 4：底部工具栏（当前成员名 + 导入团队密钥 + 一键诊断并复制报告） -->
+    <footer class="card footer-card" id="footer-section">
+      <div class="section-row">
+        <div class="section-title-group">
+          <span class="footer-label">当前成员与团队凭证</span>
+          <div class="member-meta" id="member-meta">尚未导入团队凭证</div>
+        </div>
+        <label class="btn btn-secondary btn-sm file-btn" id="teamkey-label">
+          导入团队密钥
+          <input type="file" id="teamkey-input" accept=".teamkey,.json" hidden />
+        </label>
+      </div>
+      <div class="util-row">
+        <button class="btn btn-ghost btn-sm" id="disable-proxy-btn" type="button">关闭冲突系统代理</button>
+        <button class="btn btn-ghost btn-sm" id="copy-diag-btn" type="button">一键诊断并复制报告</button>
+      </div>
+      <div class="inline-feedback" id="teamkey-feedback" hidden></div>
+    </footer>
+  </div>
+
+  <!-- 托盘退出联动二次确认弹窗 -->
+  <div class="modal-backdrop" id="exit-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="exit-modal-title">
+      <h3 id="exit-modal-title">确认退出 Claude Guard</h3>
+      <p class="modal-desc" id="exit-modal-message"></p>
+      <ul class="exit-detail-list" id="exit-modal-list"></ul>
+      <div class="inline-feedback" id="exit-modal-error" hidden></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="exit-cancel-btn" type="button">取消（留在托盘）</button>
+        <button class="btn btn-danger" id="exit-confirm-btn" type="button">关闭关联应用并停止专线</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
