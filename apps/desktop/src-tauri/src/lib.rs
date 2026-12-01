@@ -2891,6 +2891,70 @@ mod tests {
         .await;
         assert!(res_node_dash.is_err());
         assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+
+        // R6 P1-1 exit-gate regression: Deno optional `=` flags (`--lock`, `--env-file`) without
+        // `=` and Node `--debug-port 9229` must also block confirmed exit (`tunnel.stop` == 0).
+        let r6_cases: Vec<(u32, &str, Vec<String>)> = vec![
+            (
+                705,
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno".into(),
+                    "run".into(),
+                    "--cached-only".into(),
+                    "--lock".into(),
+                    "--config".into(),
+                    "/tmp/deno.json".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+            (
+                706,
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno".into(),
+                    "run".into(),
+                    "--cached-only".into(),
+                    "--env-file".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+            (
+                707,
+                "/opt/homebrew/bin/node",
+                vec![
+                    "node".into(),
+                    "--debug-port".into(),
+                    "9229".into(),
+                    "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                ],
+            ),
+        ];
+        for (pid, exe, argv) in r6_cases {
+            let detected = claude_launcher::classify_unix_claude_cli_exe_and_argv(exe, &argv);
+            assert!(detected, "expected Claude CLI detection for {exe} {argv:?}");
+            let stop_c = Arc::clone(&stop_called);
+            let res = execute_confirmed_exit_with(
+                false,
+                || async { Ok(ready.clone()) },
+                || async move { Ok(if detected { vec![pid] } else { vec![] }) },
+                || async { Ok((vec![], vec![])) },
+                || async { Ok(()) },
+                move |_| {
+                    let c = Arc::clone(&stop_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(TunnelStopResult {
+                            ok: true,
+                            state: ServiceState::Stopped,
+                        })
+                    }
+                },
+            )
+            .await;
+            assert!(res.is_err(), "expected exit blocked for pid {pid}");
+            assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

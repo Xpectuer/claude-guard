@@ -978,7 +978,7 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
             if !tok.contains('=') {
                 if matches!(tok, "--inspect" | "--inspect-brk" | "--inspect-wait") {
                     if let Some(next_tok) = argv.get(idx + 1) {
-                        if looks_like_inspect_endpoint(next_tok) {
+                        if !next_tok.starts_with('-') && looks_like_inspect_endpoint(next_tok) {
                             idx += 2;
                             continue;
                         }
@@ -987,6 +987,10 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
                     continue;
                 }
 
+                // Only include options that ALWAYS consume the following separate argv token
+                // when written without `=`. Optional-value (`--opt[=val]`) flags like Deno's
+                // `--lock` / `--env-file` / `--v8-flags` or `--inspect*` must never swallow a
+                // following flag or script path when `=` is omitted.
                 let takes_value = if is_bun {
                     matches!(
                         tok,
@@ -995,6 +999,10 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
                             | "-d"
                             | "--origin"
                             | "--filter"
+                            | "-F"
+                            | "--shell"
+                            | "--elide-lines"
+                            | "--install"
                             | "--extension-order"
                             | "--main-fields"
                             | "--jsx-factory"
@@ -1012,9 +1020,26 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
                             | "--conditions"
                             | "--package"
                             | "--loader"
+                            | "-l"
                             | "--import"
                             | "--require"
                             | "-C"
+                            | "--fetch-preconnect"
+                            | "--max-http-header-size"
+                            | "--dns-result-order"
+                            | "--title"
+                            | "--unhandled-rejections"
+                            | "--console-depth"
+                            | "--user-agent"
+                            | "--cron-title"
+                            | "--cron-period"
+                            | "--drop"
+                            | "--feature"
+                            | "--cpu-prof-name"
+                            | "--cpu-prof-dir"
+                            | "--cpu-prof-interval"
+                            | "--heap-prof-name"
+                            | "--heap-prof-dir"
                     )
                 } else if is_deno {
                     matches!(
@@ -1022,13 +1047,10 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
                         "--config"
                             | "-c"
                             | "--import-map"
-                            | "--lock"
                             | "--location"
                             | "--seed"
-                            | "--v8-flags"
                             | "--cert"
                             | "--ext"
-                            | "--env-file"
                     )
                 } else if is_node {
                     matches!(
@@ -1051,13 +1073,59 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
                             | "--heap-prof-name"
                             | "--heap-prof-interval"
                             | "--inspect-port"
+                            | "--debug-port"
                             | "--max-http-header-size"
                             | "--heapsnapshot-near-heap-limit"
+                            | "--heapsnapshot-signal"
                             | "--input-type"
                             | "--test-name-pattern"
                             | "--test-reporter"
                             | "--test-reporter-destination"
+                            | "--test-concurrency"
+                            | "--test-coverage-branches"
+                            | "--test-coverage-exclude"
+                            | "--test-coverage-functions"
+                            | "--test-coverage-include"
+                            | "--test-coverage-lines"
+                            | "--test-global-setup"
+                            | "--test-isolation"
+                            | "--test-random-seed"
+                            | "--test-rerun-failures"
+                            | "--test-shard"
+                            | "--test-skip-pattern"
+                            | "--test-timeout"
                             | "--watch-path"
+                            | "--watch-kill-signal"
+                            | "--openssl-config"
+                            | "--icu-data-dir"
+                            | "--secure-heap"
+                            | "--secure-heap-min"
+                            | "--trace-event-categories"
+                            | "--trace-event-file-pattern"
+                            | "--trace-require-module"
+                            | "--report-directory"
+                            | "--report-dir"
+                            | "--report-filename"
+                            | "--report-signal"
+                            | "--build-snapshot-config"
+                            | "--snapshot-blob"
+                            | "--experimental-config-file"
+                            | "--experimental-sea-config"
+                            | "--disable-proto"
+                            | "--disable-warning"
+                            | "--dns-result-order"
+                            | "--inspect-publish-uid"
+                            | "--localstorage-file"
+                            | "--max-old-space-size-percentage"
+                            | "--network-family-autoselection-attempt-timeout"
+                            | "--run"
+                            | "--tls-cipher-list"
+                            | "--tls-keylog"
+                            | "--unhandled-rejections"
+                            | "--use-largepages"
+                            | "--v8-pool-size"
+                            | "--allow-fs-read"
+                            | "--allow-fs-write"
                     )
                 } else {
                     false
@@ -2554,6 +2622,156 @@ mod tests {
                 r"C:\Program Files\nodejs\node.exe",
                 Some(
                     r#""C:\Program Files\nodejs\node.exe" -- "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn r6_p1_1_deno_optional_lock_env_file_and_node_debug_port() {
+        let layout = TrustedWindowsClaudeLayout::from_msix_target(
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            None,
+        );
+        let cli_js = "/path/to/@anthropic-ai/claude-code/cli.js";
+
+        // 1. Deno optional-value `=` flags (`--lock`, `--env-file`, `--v8-flags`) never swallow
+        // a following flag or entrypoint when written without `=`.
+        let positive_unix: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "/opt/homebrew/bin/deno",
+                vec!["deno", "run", "--cached-only", "--lock", "--config", "/tmp/deno.json", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/deno",
+                vec!["deno", "run", "--cached-only", "--env-file", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/deno",
+                vec!["deno", "run", "--cached-only", "--v8-flags=--max-old-space-size=4096", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/deno",
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock=/tmp/deno.lock",
+                    "--config",
+                    "/tmp/deno.json",
+                    cli_js,
+                ],
+            ),
+            (
+                "/opt/homebrew/bin/deno",
+                vec!["deno", "run", "--cached-only", "--env-file=/tmp/.env", cli_js],
+            ),
+            // 2. Node mandatory separate-value flags (`--debug-port`, `--report-directory`, etc.)
+            (
+                "/opt/homebrew/bin/node",
+                vec!["node", "--debug-port", "9229", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/node",
+                vec!["node", "--debug-port=9229", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/node",
+                vec!["node", "--report-directory", "/tmp/reports", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/node",
+                vec!["node", "--icu-data-dir", "/tmp/icu", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/node",
+                vec!["node", "--openssl-config", "/tmp/openssl.cnf", cli_js],
+            ),
+            // 3. Bun mandatory separate-value flags and defensive `--inspect` handling
+            (
+                "/opt/homebrew/bin/bun",
+                vec!["bun", "run", "--shell", "bun", "--elide-lines", "10", "-F", "@anthropic-ai/app", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/node",
+                vec!["node", "--inspect", cli_js],
+            ),
+            (
+                "/opt/homebrew/bin/bun",
+                vec!["bun", "--inspect", "-unknown", cli_js],
+            ),
+        ];
+
+        for (exe, raw_argv) in positive_unix {
+            let argv: Vec<String> = raw_argv.into_iter().map(str::to_string).collect();
+            assert!(
+                classify_unix_claude_cli_exe_and_argv(exe, &argv),
+                "expected positive classification for {exe} {argv:?}"
+            );
+        }
+
+        // Non-Claude entrypoints and post-entrypoint flags remain negative.
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/deno",
+            &[
+                "deno".into(),
+                "run".into(),
+                "--cached-only".into(),
+                "--lock".into(),
+                "--config".into(),
+                "/tmp/deno.json".into(),
+                "/tmp/unrelated.js".into(),
+            ]
+        ));
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/node",
+            &[
+                "node".into(),
+                "--debug-port".into(),
+                "9229".into(),
+                "/tmp/unrelated.js".into(),
+            ]
+        ));
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/node",
+            &[
+                "node".into(),
+                "/tmp/unrelated.js".into(),
+                "--debug-port".into(),
+                "9229".into(),
+                cli_js.into(),
+            ]
+        ));
+
+        // Windows CommandLine equivalents via shared `find_js_runtime_entrypoint_arg`.
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Users\Alice\.deno\bin\deno.exe",
+                Some(
+                    r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --lock --config C:\tmp\deno.json "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Users\Alice\.deno\bin\deno.exe",
+                Some(
+                    r#""C:\Users\Alice\.deno\bin\deno.exe" run --cached-only --env-file "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Program Files\nodejs\node.exe",
+                Some(
+                    r#""C:\Program Files\nodejs\node.exe" --debug-port 9229 "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#
                 ),
                 &layout
             )
