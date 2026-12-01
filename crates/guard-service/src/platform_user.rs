@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use crate::error::ServiceError;
 
 /// Build standard shell profile paths for a resolved user home directory (SPEC §6.2 #3).
@@ -295,12 +296,15 @@ pub fn resolve_target_user_home_dir() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub use windows_user::{
-    is_local_system_sid, open_active_console_user_token_raw, resolve_active_console_session_id,
-    resolve_current_process_user_sid, resolve_interactive_console_auth_id,
-    resolve_interactive_console_user_sid, resolve_process_user_sid_and_session_from_handle,
-    resolve_process_user_sid_from_handle, resolve_process_user_sid_session_and_auth_id_from_handle,
-    resolve_target_user_home_dir, token_authentication_id_from_token_handle,
-    token_session_id_from_token_handle, token_user_sid_from_token_handle,
+    is_local_system_sid, resolve_active_console_session_id, resolve_current_process_user_sid,
+    resolve_interactive_console_auth_id, resolve_interactive_console_user_sid,
+    resolve_target_user_home_dir,
+};
+#[cfg(windows)]
+pub(crate) use windows_user::{
+    open_active_console_user_token_raw, resolve_process_user_sid_session_and_auth_id_from_handle,
+    token_authentication_id_from_token_handle, token_session_id_from_token_handle,
+    token_user_sid_from_token_handle,
 };
 
 #[cfg(windows)]
@@ -327,6 +331,7 @@ mod windows_user {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct TokenStatistics {
         token_id: Luid,
         authentication_id: Luid,
@@ -357,6 +362,7 @@ mod windows_user {
     };
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct SidAndAttributes {
         sid: *mut c_void,
         attributes: u32,
@@ -460,7 +466,7 @@ mod windows_user {
 
     /// Extract the `TokenUser` SID string from an open Windows access token using a properly
     /// pointer-aligned buffer (`Vec<usize>`) and explicit returned-length check (R-02).
-    pub fn token_user_sid_from_token_handle(token: *mut c_void) -> Option<String> {
+    pub(crate) fn token_user_sid_from_token_handle(token: *mut c_void) -> Option<String> {
         let mut needed: u32 = 0;
         unsafe {
             GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
@@ -501,7 +507,7 @@ mod windows_user {
     }
 
     /// Extract the Windows login session ID (`TokenSessionId`) from an open access token (N-04).
-    pub fn token_session_id_from_token_handle(token: *mut c_void) -> Option<u32> {
+    pub(crate) fn token_session_id_from_token_handle(token: *mut c_void) -> Option<u32> {
         let mut session_id: u32 = 0;
         let mut returned: u32 = 0;
         let ok = unsafe {
@@ -522,7 +528,7 @@ mod windows_user {
 
     /// Extract the 64-bit Windows logon `AuthenticationId` LUID (`TokenStatistics`) from an open
     /// access token — uniquely identifies each interactive logon session even for the same SID/SessionId (R3-04).
-    pub fn token_authentication_id_from_token_handle(token: *mut c_void) -> Option<u64> {
+    pub(crate) fn token_authentication_id_from_token_handle(token: *mut c_void) -> Option<u64> {
         let mut stats = TokenStatistics::default();
         let mut returned: u32 = 0;
         let ok = unsafe {
@@ -556,7 +562,7 @@ mod windows_user {
 
     /// Open and return a raw token handle for the active interactive console user (caller MUST
     /// close via `CloseHandle`). Used for impersonated profile reads (R3-14).
-    pub fn open_active_console_user_token_raw() -> Option<*mut c_void> {
+    pub(crate) fn open_active_console_user_token_raw() -> Option<*mut c_void> {
         let session_id = unsafe { WTSGetActiveConsoleSessionId() };
         if session_id == INVALID_SESSION_ID {
             return None;
@@ -656,7 +662,7 @@ mod windows_user {
 
     /// Query user SID, `TokenSessionId`, AND 64-bit `AuthenticationId` from ONE already-open
     /// Windows process handle (R-02, N-04, R3-04).
-    pub fn resolve_process_user_sid_session_and_auth_id_from_handle(
+    pub(crate) fn resolve_process_user_sid_session_and_auth_id_from_handle(
         proc_handle: *mut c_void,
         pid: u32,
     ) -> Result<(String, u32, u64), ServiceError> {
@@ -683,21 +689,6 @@ mod windows_user {
             ))
         })?;
         Ok((sid, session_id, auth_id))
-    }
-
-    pub fn resolve_process_user_sid_and_session_from_handle(
-        proc_handle: *mut c_void,
-        pid: u32,
-    ) -> Result<(String, u32), ServiceError> {
-        resolve_process_user_sid_session_and_auth_id_from_handle(proc_handle, pid)
-            .map(|(sid, sess, _)| (sid, sess))
-    }
-
-    pub fn resolve_process_user_sid_from_handle(
-        proc_handle: *mut c_void,
-        pid: u32,
-    ) -> Result<String, ServiceError> {
-        resolve_process_user_sid_and_session_from_handle(proc_handle, pid).map(|(sid, _)| sid)
     }
 
     /// Resolve the interactive user's `Documents` folder via `SHGetKnownFolderPath(FOLDERID_Documents)`

@@ -796,7 +796,7 @@ fn read_windows_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
     use std::ffi::c_void;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Component, PathBuf};
+    use std::path::Component;
     use std::ptr;
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
@@ -808,6 +808,7 @@ fn read_windows_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct FileTime {
         dw_low_date_time: u32,
         dw_high_date_time: u32,
@@ -815,6 +816,7 @@ fn read_windows_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct ByHandleFileInformation {
         dw_file_attributes: u32,
         ft_creation_time: FileTime,
@@ -864,10 +866,8 @@ fn read_windows_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
 
     impl Drop for ThreadImpersonationGuard {
         fn drop(&mut self) {
-            if self.active {
-                if unsafe { RevertToSelf() } == 0 {
-                    std::process::abort();
-                }
+            if self.active && unsafe { RevertToSelf() } == 0 {
+                std::process::abort();
             }
             if !self.token.is_null() {
                 unsafe {

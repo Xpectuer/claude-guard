@@ -871,7 +871,7 @@ fn unix_peer_identity_from_fd(_fd: std::os::fd::RawFd) -> Result<PeerIdentity, S
 /// - Cross-checks BOTH user SID AND `TokenSessionId` between the impersonated pipe client token
 ///   and the single `OpenProcess` handle used to read `QueryFullProcessImageNameW`.
 #[cfg(windows)]
-pub fn windows_pipe_peer_identity(
+pub(crate) fn windows_pipe_peer_identity(
     handle: *mut std::ffi::c_void,
 ) -> Result<PeerIdentity, ServiceError> {
     use std::ffi::{c_void, OsString};

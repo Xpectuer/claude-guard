@@ -7,7 +7,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use shared_types::ipc::{error_codes, RpcRequest, RpcResponse};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
+#[cfg(unix)]
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::config::DEFAULT_MAX_IPC_FRAME_BYTES;

@@ -1,21 +1,28 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+#[cfg(unix)]
 use base64::Engine;
+#[cfg(unix)]
 use shared_types::ipc::{
     error_codes, methods, ConflictProcess, DiagnosticsBundleResult, EnvInspectResult,
     ProxiesListResult, ProxiesSelectParams, RpcId, RpcRequest, ServiceState, ServiceStatusResult,
     SubscriptionApplyParams, SubscriptionApplyResult, TeamKeyImportParams, TeamKeyImportResult,
     TunnelStartParams, TunnelStartResult, TunnelStopParams, TunnelStopResult,
 };
+#[cfg(unix)]
 use shared_types::{
     generate_keypair, seal_teamkey_to_json_with_policy, DnsProfile, RelayConfig, TeamConstraints,
     TeamKey, ValidationPolicy, DEFAULT_CLAUDE_DOMAINS, TEAMKEY_SCHEMA_VERSION,
@@ -23,7 +30,9 @@ use shared_types::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio::sync::watch;
+#[cfg(unix)]
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -31,19 +40,21 @@ use guard_service::{
     check_legacy_port_listening, compute_file_sha256, inspect_shell_profile_for_legacy_rollout,
     parse_ifconfig_tun_interfaces, parse_networksetup_services, parse_ps_conflicts,
     parse_scutil_proxy_output, parse_windows_tasklist_conflicts, resolve_default_shell_profile_paths,
-    shell_profile_paths_for_home, verify_integrity_manifest, ConstrainedFetcher, EnvOperations,
-    ExitProbeRunner, FetcherPolicy, GuardService, HttpExitProbeRunner, IntegrityManifest,
-    IpcConfig, MihomoControllerClient, PeerAuthConfig, ProbeConfig, ProbeDecision,
-    ProbeRoundOutcome, ProbeTracker, ServiceConfig, ServiceError, SessionEpochState,
-    DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
+    shell_profile_paths_for_home, verify_integrity_manifest, ConstrainedFetcher, FetcherPolicy,
+    HttpExitProbeRunner, IntegrityManifest, MihomoControllerClient, ProbeDecision,
+    ProbeRoundOutcome, ProbeTracker, ServiceError,
 };
 
 #[cfg(unix)]
 use guard_service::{
     bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
     send_unix_rpc_with_handshake, serve_unix_listener, serve_unix_listener_with_session_watch,
+    EnvOperations, ExitProbeRunner, GuardService, IpcConfig, PeerAuthConfig, ProbeConfig,
+    ServiceConfig, SessionEpochState, DEFAULT_MAX_IPC_FRAME_BYTES,
+    DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };
 
+#[cfg(unix)]
 fn synthetic_reality_pubkey() -> String {
     let mut bytes = [0u8; 32];
     for (i, b) in bytes.iter_mut().enumerate() {
@@ -52,6 +63,7 @@ fn synthetic_reality_pubkey() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[cfg(unix)]
 fn sample_teamkey() -> TeamKey {
     TeamKey {
         schema_version: TEAMKEY_SCHEMA_VERSION,
@@ -83,10 +95,12 @@ fn sample_teamkey() -> TeamKey {
 }
 
 /// Scripted deterministic probe runner for service lifecycle tests.
+#[cfg(unix)]
 struct ScriptedProbeRunner {
     outcomes: StdMutex<Vec<ProbeRoundOutcome>>,
 }
 
+#[cfg(unix)]
 impl ScriptedProbeRunner {
     fn always_match(ip: Ipv4Addr) -> Self {
         Self {
@@ -105,6 +119,7 @@ impl ScriptedProbeRunner {
     }
 }
 
+#[cfg(unix)]
 impl ExitProbeRunner for ScriptedProbeRunner {
     fn run_round<'a>(
         &'a self,
@@ -129,12 +144,14 @@ impl ExitProbeRunner for ScriptedProbeRunner {
 }
 
 /// Deterministic environment operations mock so tests never flake on host proxy apps.
+#[cfg(unix)]
 struct MockEnvOps {
     system_proxy_enabled: bool,
     conflicts: Vec<ConflictProcess>,
     fail_conflict_enumeration: bool,
 }
 
+#[cfg(unix)]
 impl MockEnvOps {
     fn clean() -> Self {
         Self {
@@ -145,6 +162,7 @@ impl MockEnvOps {
     }
 }
 
+#[cfg(unix)]
 impl EnvOperations for MockEnvOps {
     fn inspect(
         &self,

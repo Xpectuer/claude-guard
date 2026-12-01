@@ -608,6 +608,7 @@ mod windows_proc {
     }
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct StartupInfoW {
         cb: u32,
         lp_reserved: *mut u16,
@@ -630,6 +631,7 @@ mod windows_proc {
     }
 
     #[repr(C)]
+    #[allow(dead_code)]
     struct ProcessInformation {
         h_process: *mut c_void,
         h_thread: *mut c_void,
@@ -639,6 +641,7 @@ mod windows_proc {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct JobObjectBasicLimitInformation {
         per_process_user_time_limit: i64,
         per_job_user_time_limit: i64,
@@ -653,6 +656,7 @@ mod windows_proc {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct IoCounters {
         read_operation_count: u64,
         write_operation_count: u64,
@@ -664,6 +668,7 @@ mod windows_proc {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct JobObjectExtendedLimitInformation {
         basic_limit_information: JobObjectBasicLimitInformation,
         io_info: IoCounters,
@@ -758,7 +763,9 @@ mod windows_proc {
         }
     }
 
-    pub(super) struct JobObjectGuard(OwnedHandle);
+    pub(super) struct JobObjectGuard {
+        _handle: OwnedHandle,
+    }
 
     impl JobObjectGuard {
         pub(super) fn attach_to_process(proc_handle: *mut c_void) -> Result<Self, ()> {
@@ -781,7 +788,7 @@ mod windows_proc {
             if assigned == 0 {
                 return Err(());
             }
-            Ok(Self(job))
+            Ok(Self { _handle: job })
         }
     }
 
