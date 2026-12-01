@@ -64,4 +64,4 @@ jobs:
 
       - name: Test workspace
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --all-targets --locked

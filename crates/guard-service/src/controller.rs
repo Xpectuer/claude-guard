@@ -4,11 +4,16 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST};
+use http::{HeaderValue, Method, Request};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::client::conn::http1 as hyper_http1;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::json;
 use shared_types::ipc::{ProxiesListResult, ProxyGroupInfo};
 use shared_types::TEAM_EXIT_PROXY_NAME;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -618,7 +623,7 @@ impl MihomoControllerClient {
     ) -> Result<ControllerHttpResponse, ServiceError> {
         let deadline = Instant::now() + CONTROLLER_IO_TIMEOUT;
 
-        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
             .await
             .map_err(|_| {
                 ServiceError::MihomoOperation(format!("controller {op_label} connect timed out"))
@@ -662,41 +667,95 @@ impl MihomoControllerClient {
             }
         }
 
-        // Build HTTP/1.1 request in a Zeroizing buffer so Bearer secret is scrubbed on drop.
-        let mut req_buf = Zeroizing::new(Vec::with_capacity(256 + json_body.map_or(0, |b| b.len())));
-        let host_header = format!("127.0.0.1:{}", self.addr.port());
-        req_buf.extend_from_slice(format!("{method} {path_and_query} HTTP/1.1\r\n").as_bytes());
-        req_buf.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
-        req_buf.extend_from_slice(b"Authorization: Bearer ");
-        req_buf.extend_from_slice(self.secret.as_bytes());
-        req_buf.extend_from_slice(b"\r\nConnection: close\r\n");
-        if let Some(body) = json_body {
-            req_buf.extend_from_slice(b"Content-Type: application/json\r\n");
-            req_buf.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-        }
-        req_buf.extend_from_slice(b"\r\n");
-        if let Some(body) = json_body {
-            req_buf.extend_from_slice(body);
-        }
+        // R3-12: Drive the EXACT already-verified TCP stream through `hyper` HTTP/1.1 client
+        // parser (full RFC 9112 compliance: rejects duplicate Content-Length, handles arbitrary
+        // chunk fragmentation and literal `0\r\n\r\n` inside chunk payloads, strict header/body caps).
+        let (mut sender, conn) = tokio::time::timeout_at(
+            deadline,
+            hyper_http1::Builder::new()
+                .max_buf_size(MAX_CONTROLLER_HEADER_BYTES)
+                .handshake::<_, Full<Bytes>>(TokioIo::new(stream)),
+        )
+        .await
+        .map_err(|_| {
+            ServiceError::MihomoOperation(format!("controller {op_label} handshake timed out"))
+        })?
+        .map_err(|_| {
+            ServiceError::MihomoOperation(format!("controller {op_label} HTTP handshake failed"))
+        })?;
 
-        tokio::time::timeout_at(deadline, stream.write_all(&req_buf))
-            .await
-            .map_err(|_| {
-                ServiceError::MihomoOperation(format!("controller {op_label} write timed out"))
-            })?
-            .map_err(|_| {
-                ServiceError::MihomoOperation(format!("controller {op_label} request failed"))
-            })?;
-        drop(req_buf);
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
-        tokio::time::timeout_at(deadline, read_http1_response(&mut stream))
-            .await
-            .map_err(|_| {
-                ServiceError::MihomoOperation(format!("controller {op_label} read timed out"))
-            })?
-            .map_err(|_| {
-                ServiceError::MihomoOperation(format!("controller {op_label} request failed"))
-            })
+        let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| {
+            ServiceError::MihomoOperation("invalid controller HTTP method".into())
+        })?;
+        let auth_raw = Zeroizing::new(format!("Bearer {}", self.secret.as_str()));
+        let mut auth_val = HeaderValue::from_str(auth_raw.as_str()).map_err(|_| {
+            ServiceError::MihomoOperation("invalid controller authorization header".into())
+        })?;
+        auth_val.set_sensitive(true);
+        let host_val = HeaderValue::from_str(&format!("127.0.0.1:{}", self.addr.port()))
+            .map_err(|_| ServiceError::MihomoOperation("invalid controller host header".into()))?;
+
+        let mut req_builder = Request::builder()
+            .method(http_method)
+            .uri(path_and_query)
+            .header(HOST, host_val)
+            .header(AUTHORIZATION, auth_val)
+            .header(CONNECTION, HeaderValue::from_static("close"));
+
+        let body_bytes = match json_body {
+            Some(b) => {
+                req_builder = req_builder
+                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                Bytes::copy_from_slice(b)
+            }
+            None => Bytes::new(),
+        };
+
+        let request = req_builder.body(Full::new(body_bytes)).map_err(|_| {
+            ServiceError::MihomoOperation(format!("failed building controller {op_label} request"))
+        })?;
+
+        let resp_res = tokio::time::timeout_at(deadline, sender.send_request(request)).await;
+        let resp = match resp_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => {
+                conn_task.abort();
+                return Err(ServiceError::MihomoOperation(format!(
+                    "controller {op_label} request failed"
+                )));
+            }
+            Err(_) => {
+                conn_task.abort();
+                return Err(ServiceError::MihomoOperation(format!(
+                    "controller {op_label} request timed out"
+                )));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let limited = Limited::new(resp.into_body(), MAX_CONTROLLER_BODY_BYTES);
+        let collected = tokio::time::timeout_at(deadline, limited.collect()).await;
+        conn_task.abort();
+
+        let body = match collected {
+            Ok(Ok(c)) => c.to_bytes().to_vec(),
+            Ok(Err(_)) => {
+                return Err(ServiceError::MihomoOperation(format!(
+                    "controller {op_label} response body invalid or exceeded {MAX_CONTROLLER_BODY_BYTES} bytes"
+                )));
+            }
+            Err(_) => {
+                return Err(ServiceError::MihomoOperation(format!(
+                    "controller {op_label} response body read timed out"
+                )));
+            }
+        };
+
+        Ok(ControllerHttpResponse { status, body })
     }
 
     /// Check controller liveness (`GET /version`), verifying exact connected TCP 4-tuple PID
@@ -854,191 +913,6 @@ impl MihomoControllerClient {
     }
 }
 
-async fn read_http1_response(stream: &mut TcpStream) -> std::io::Result<ControllerHttpResponse> {
-    let mut raw = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 4096];
-
-    let header_end = loop {
-        if let Some(pos) = find_crlfcrlf(&raw) {
-            break pos;
-        }
-        if raw.len() >= MAX_CONTROLLER_HEADER_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "controller HTTP header too large",
-            ));
-        }
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "controller closed before completing HTTP headers",
-            ));
-        }
-        raw.extend_from_slice(&chunk[..n]);
-    };
-
-    let header_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "controller HTTP headers not UTF-8",
-        )
-    })?;
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing HTTP status line")
-    })?;
-    let mut parts = status_line.split_whitespace();
-    let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/1.") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unsupported HTTP response version",
-        ));
-    }
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP status code")
-        })?;
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = Some(val.parse::<usize>().map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "invalid Content-Length header",
-                    )
-                })?);
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-        }
-    }
-
-    let mut body_buf = raw.split_off(header_end + 4);
-
-    if status == 204 || status == 304 {
-        return Ok(ControllerHttpResponse {
-            status,
-            body: Vec::new(),
-        });
-    }
-
-    if is_chunked {
-        while !chunked_complete(&body_buf) {
-            if body_buf.len() >= MAX_CONTROLLER_BODY_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "chunked controller response exceeds limit",
-                ));
-            }
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            body_buf.extend_from_slice(&chunk[..n]);
-        }
-        let decoded = decode_chunked_body(&body_buf)?;
-        return Ok(ControllerHttpResponse {
-            status,
-            body: decoded,
-        });
-    }
-
-    if let Some(expected_len) = content_length {
-        if expected_len > MAX_CONTROLLER_BODY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "controller Content-Length exceeds limit",
-            ));
-        }
-        while body_buf.len() < expected_len {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "controller closed before Content-Length",
-                ));
-            }
-            body_buf.extend_from_slice(&chunk[..n]);
-        }
-        body_buf.truncate(expected_len);
-        return Ok(ControllerHttpResponse {
-            status,
-            body: body_buf,
-        });
-    }
-
-    // No Content-Length and not chunked: read until EOF (we sent `Connection: close`).
-    loop {
-        if body_buf.len() > MAX_CONTROLLER_BODY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "controller response body exceeds limit",
-            ));
-        }
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        body_buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(ControllerHttpResponse {
-        status,
-        body: body_buf,
-    })
-}
-
-fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn chunked_complete(buf: &[u8]) -> bool {
-    buf.windows(5).any(|w| w == b"0\r\n\r\n")
-}
-
-fn decode_chunked_body(raw: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "malformed chunked response length line",
-            ));
-        };
-        let len_line = std::str::from_utf8(&raw[pos..pos + rel_end]).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk length UTF-8")
-        })?;
-        let hex_len = len_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk hex size")
-        })?;
-        pos += rel_end + 2;
-        if chunk_len == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_len) > MAX_CONTROLLER_BODY_BYTES
-            || pos.saturating_add(chunk_len + 2) > raw.len()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "chunked response truncated or exceeds limit",
-            ));
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,5 +996,78 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn r3_12_hyper_client_decodes_fragmented_chunked_body_with_literal_zero_marker_and_rejects_bad_headers() {
+        // 1. Chunked body containing literal bytes `0\r\n\r\n` inside a JSON string (which broke
+        //    naive substring termination checks!), streamed 1 byte per write across TCP.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let srv1 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener1.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let payload = b"{\"version\":\"v1.18\x200\r\n\r\n-after\"}";
+                // Wait: raw CR/LF inside JSON string is invalid JSON, so wrap with JSON-valid
+                // whitespace containing `0\r\n\r\n` in a trailing comment-free JSON field or use
+                // exact JSON with escaped/unquoted whitespace: `{"version":"v1.18","pad":0\r\n\r\n}`.
+                let _ = payload;
+                let json_body = b"{\"version\":\"v1.18\",\"marker\":0\r\n\r\n}";
+                let mut wire = Vec::new();
+                wire.extend_from_slice(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                wire.extend_from_slice(format!("{:x}\r\n", json_body.len()).as_bytes());
+                wire.extend_from_slice(json_body);
+                wire.extend_from_slice(b"\r\n0\r\n\r\n");
+                // Stream 1 byte at a time to test arbitrary TCP fragmentation!
+                for byte in &wire {
+                    let _ = s.write_all(&[*byte]).await;
+                    let _ = s.flush().await;
+                }
+            }
+        });
+
+        let client1 = MihomoControllerClient::new_for_pid(
+            port1,
+            Zeroizing::new("synthetic-secret".into()),
+            Some(std::process::id()),
+        )
+        .unwrap();
+        client1
+            .health_check()
+            .await
+            .expect("hyper must decode 1-byte fragmented chunked JSON containing literal 0\\r\\n\\r\\n");
+        let _ = srv1.await;
+
+        // 2. Conflicting duplicate Content-Length headers MUST be rejected by hyper RFC 9112 parser!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener2.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let body = r#"{"version":"v1.18"}"#;
+                let bad_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(bad_resp.as_bytes()).await;
+            }
+        });
+
+        let client2 = MihomoControllerClient::new_for_pid(
+            port2,
+            Zeroizing::new("synthetic-secret".into()),
+            Some(std::process::id()),
+        )
+        .unwrap();
+        assert!(
+            client2.health_check().await.is_err(),
+            "duplicate conflicting Content-Length headers must be rejected"
+        );
+        let _ = srv2.await;
     }
 }

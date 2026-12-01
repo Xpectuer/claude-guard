@@ -170,6 +170,32 @@ pub fn apply_protected_dir_acl(dir: &Path) -> Result<(), CompileError> {
     Ok(())
 }
 
+/// Apply traversable-by-client service directory permissions/DACL for directories holding the
+/// cross-privilege IPC handshake token file (R3-03):
+/// - Unix root (`euid == 0`): `0o711` (`rwx--x--x`) so the interactive desktop user can traverse
+///   to `ipc-handshake.token` without listing directory entries or touching `0600` secrets.
+/// - Unix non-root (dev/test): `0o700` (owned by current `euid`).
+/// - Windows: protected service DACL (`SY`/`BA` Full Control; standard users retain Windows
+///   `SeChangeNotifyPrivilege` bypass-traverse to reach files explicitly granting them read).
+pub fn apply_traversable_service_dir_acl(dir: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if unix_geteuid() == 0 { 0o711 } else { 0o700 };
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(|source| {
+            CompileError::Io {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
+    }
+    Ok(())
+}
+
 /// Guarded temporary file created with explicit handle permissions (`WRITE_DAC | DELETE` on Windows,
 /// `O_NOFOLLOW` + `0600` on Unix) so handle-anchored ACL hardening succeeds BEFORE writing any
 /// secret bytes (N-02). Automatically unlinks on `Drop` if not persisted.
@@ -251,6 +277,20 @@ impl ProtectedTempFile {
         })?;
         file.sync_all()
             .map_err(|source| CompileError::Io { path, source })?;
+        Ok(())
+    }
+
+    /// Flush and close the open write handle BEFORE spawning an external validator (`mihomo -t`)
+    /// so Windows processes opening the file via Go `os.ReadFile` never hit a sharing violation
+    /// (R3-02). `Drop` still deletes the temporary file unless `persist_to` succeeds.
+    pub fn close_handle(&mut self) -> Result<(), CompileError> {
+        if let Some(f) = self.file.take() {
+            f.sync_all().map_err(|source| CompileError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+            drop(f);
+        }
         Ok(())
     }
 
@@ -339,17 +379,19 @@ fn open_new_protected_temp(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // N-02: Request WRITE_DAC | DELETE alongside GENERIC_READ | GENERIC_WRITE so
-        // `SetSecurityInfo` on this SAME open handle succeeds without ACCESS_DENIED!
+        // N-02 + R3-02: Request GENERIC_READ | GENERIC_WRITE | WRITE_DAC (so handle-anchored
+        // `SetSecurityInfo` succeeds without ACCESS_DENIED) and explicitly OMIT unused `DELETE`
+        // while allowing `FILE_SHARE_READ` so Windows Go `mihomo -t` never hits a sharing violation!
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const WRITE_DAC: u32 = 0x0004_0000;
-        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
         OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC | DELETE)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ)
             .open(path)
     }
 
@@ -531,63 +573,85 @@ fn apply_unix_fd_acl(
                     path: path.to_path_buf(),
                     source,
                 })?;
+            #[cfg(target_os = "macos")]
+            verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
         }
         ProtectedFileAclPolicy::ReadableByPrincipal {
             unix_uid,
             unix_gid,
             ..
         } => {
-            // Tighten mode to 0600 FIRST before any ownership change so there is zero permission window.
+            // Tighten mode to 0600 FIRST before any ownership/ACL change so there is zero window.
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|source| CompileError::Io {
                     path: path.to_path_buf(),
                     source,
                 })?;
 
-            if euid == 0 {
+            // R3-03: Prioritize explicit `--socket-group` (`unix_gid`) over console UID; keep
+            // file owned by root (0) so interactive users can NEVER chmod or tamper with it!
+            if let Some(gid) = *unix_gid {
+                let uid_arg = if euid == 0 { 0 } else { libc::uid_t::MAX };
+                let rc = unsafe { libc::fchown(fd, uid_arg, gid as libc::gid_t) };
+                if rc != 0 {
+                    return Err(CompileError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::last_os_error(),
+                    });
+                }
+                file.set_permissions(fs::Permissions::from_mode(0o440))
+                    .map_err(|source| CompileError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                #[cfg(target_os = "macos")]
+                verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
+            } else if euid == 0 {
                 if let Some(uid) = *unix_uid {
-                    let rc = unsafe { libc::fchown(fd, uid as libc::uid_t, 0) };
+                    // R3-03: Keep ownership on root:0 with POSIX mode 0400 so the interactive
+                    // user cannot `chmod` or replace permissions; grant read-only access via
+                    // single-UID macOS POSIX.1e ACL (or root-only if non-macOS without group).
+                    let rc = unsafe { libc::fchown(fd, 0, 0) };
                     if rc != 0 {
                         return Err(CompileError::Io {
                             path: path.to_path_buf(),
                             source: std::io::Error::last_os_error(),
                         });
                     }
-                    // Read-only for interactive console user; root retains full access.
                     file.set_permissions(fs::Permissions::from_mode(0o400))
                         .map_err(|source| CompileError::Io {
                             path: path.to_path_buf(),
                             source,
                         })?;
-                } else if let Some(gid) = *unix_gid {
-                    let rc = unsafe { libc::fchown(fd, 0, gid as libc::gid_t) };
-                    if rc != 0 {
-                        return Err(CompileError::Io {
-                            path: path.to_path_buf(),
-                            source: std::io::Error::last_os_error(),
-                        });
+                    #[cfg(target_os = "macos")]
+                    {
+                        apply_macos_fd_single_uid_readonly_acl(fd, path, uid)?;
+                        verify_macos_fd_extended_acl(
+                            fd,
+                            path,
+                            "protected file",
+                            MacosAclPolicy::ExactSingleUidReadOnly(uid),
+                        )?;
                     }
-                    file.set_permissions(fs::Permissions::from_mode(0o640))
-                        .map_err(|source| CompileError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = uid;
+                    }
+                } else {
+                    #[cfg(target_os = "macos")]
+                    verify_macos_fd_extended_acl(
+                        fd,
+                        path,
+                        "protected file",
+                        MacosAclPolicy::ForbidAll,
+                    )?;
                 }
-            } else if let Some(gid) = *unix_gid {
-                let rc = unsafe { libc::fchown(fd, libc::uid_t::MAX, gid as libc::gid_t) };
-                if rc == 0 {
-                    file.set_permissions(fs::Permissions::from_mode(0o640))
-                        .map_err(|source| CompileError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
-                }
+            } else {
+                #[cfg(target_os = "macos")]
+                verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
             }
         }
     }
-
-    #[cfg(target_os = "macos")]
-    verify_macos_fd_extended_acl(fd, path, "protected file", false)?;
 
     Ok(())
 }
@@ -601,9 +665,11 @@ fn open_and_verify_unix_protected_file(
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
+    // R3-06: Open with O_NOFOLLOW | O_NONBLOCK so a FIFO left at a protected path NEVER blocks
+    // before `fstat` `is_file()` rejects it fail-closed!
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|source| CompileError::Io {
             path: path.to_path_buf(),
@@ -643,6 +709,8 @@ fn open_and_verify_unix_protected_file(
                     ),
                 });
             }
+            #[cfg(target_os = "macos")]
+            verify_macos_fd_extended_acl(file.as_raw_fd(), path, label, MacosAclPolicy::ForbidAll)?;
         }
         ProtectedFileAclPolicy::ReadableByPrincipal {
             unix_uid,
@@ -658,39 +726,89 @@ fn open_and_verify_unix_protected_file(
                     ),
                 });
             }
-            if (mode & 0o040) != 0 && unix_gid.is_none() {
+            // R3-03: Owner must ALWAYS be the privileged daemon (root/euid), NEVER an interactive
+            // user who could chmod the token file!
+            if owner != euid && owner != 0 {
                 return Err(CompileError::SecurityBoundary {
                     path: path.to_path_buf(),
-                    reason: format!(
-                        "{label} grants group-read (mode {mode:04o}) without an authorized socket group"
-                    ),
+                    reason: format!("{label} owned by untrusted uid {owner} (expected {euid} or root)"),
                 });
             }
+
             if let Some(expected_gid) = *unix_gid {
-                if (mode & 0o040) != 0 && fd_meta.gid() != expected_gid {
+                // Group-readable policy MUST grant group-read to the EXACT expected gid.
+                if (mode & 0o040) == 0 || fd_meta.gid() != expected_gid {
                     return Err(CompileError::SecurityBoundary {
                         path: path.to_path_buf(),
                         reason: format!(
-                            "{label} group gid {} does not match authorized group gid {expected_gid}",
+                            "{label} does not match authorized group gid {expected_gid} with group-read mode (got gid {}, mode {mode:04o})",
                             fd_meta.gid()
                         ),
                     });
                 }
-            }
-            let owner_ok = owner == euid
-                || owner == 0
-                || unix_uid.is_some_and(|allowed_uid| owner == allowed_uid);
-            if !owner_ok {
-                return Err(CompileError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: format!("{label} owned by untrusted uid {owner}"),
-                });
+                #[cfg(target_os = "macos")]
+                verify_macos_fd_extended_acl(
+                    file.as_raw_fd(),
+                    path,
+                    label,
+                    MacosAclPolicy::ForbidAll,
+                )?;
+            } else {
+                // No socket group: group bits must be zero.
+                if (mode & 0o070) != 0 {
+                    return Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label} grants group permissions (mode {mode:04o}) without an authorized socket group"
+                        ),
+                    });
+                }
+                if euid == 0 {
+                    if let Some(target_uid) = *unix_uid {
+                        if owner != 0 {
+                            return Err(CompileError::SecurityBoundary {
+                                path: path.to_path_buf(),
+                                reason: format!("{label} must be owned by root (got uid {owner})"),
+                            });
+                        }
+                        #[cfg(target_os = "macos")]
+                        verify_macos_fd_extended_acl(
+                            file.as_raw_fd(),
+                            path,
+                            label,
+                            MacosAclPolicy::ExactSingleUidReadOnly(target_uid),
+                        )?;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = target_uid;
+                        }
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        verify_macos_fd_extended_acl(
+                            file.as_raw_fd(),
+                            path,
+                            label,
+                            MacosAclPolicy::ForbidAll,
+                        )?;
+                    }
+                } else {
+                    if (mode & 0o400) == 0 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} is not readable by owner (mode {mode:04o})"),
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    verify_macos_fd_extended_acl(
+                        file.as_raw_fd(),
+                        path,
+                        label,
+                        MacosAclPolicy::ForbidAll,
+                    )?;
+                }
             }
         }
     }
-
-    #[cfg(target_os = "macos")]
-    verify_macos_fd_extended_acl(file.as_raw_fd(), path, label, false)?;
 
     Ok(file)
 }
@@ -773,17 +891,23 @@ fn verify_unix_dir_chain(dir: &Path, label: &str) -> Result<(), CompileError> {
 
         #[cfg(target_os = "macos")]
         {
-            // N-05: Reject ANY extended ACL entry on the leaf protected directory, and reject any
-            // `ACL_EXTENDED_ALLOW` grant on intermediate ancestors (preserving OS-default
+            // N-05 + R3-06: Reject ANY extended ACL entry on the leaf protected directory, and
+            // reject any `ACL_EXTENDED_ALLOW` grant on intermediate ancestors (preserving OS-default
             // `group:everyone deny delete` on `/Users/<user>`).
-            verify_macos_path_extended_acl(&current, label, !is_leaf)?;
+            let acl_policy = if is_leaf {
+                MacosAclPolicy::ForbidAll
+            } else {
+                MacosAclPolicy::AllowDenyOnly
+            };
+            verify_macos_path_extended_acl(&current, label, acl_policy)?;
         }
     }
 
     Ok(())
 }
 
-/// Inspect macOS extended ACLs (`ACL_TYPE_EXTENDED`) via `acl_get_fd_np` / `acl_get_link_np` (N-05).
+/// Inspect & manage macOS extended ACLs (`ACL_TYPE_EXTENDED`) via `acl_get_fd_np` / `acl_get_link_np`
+/// (N-05, R3-03, R3-06).
 #[cfg(target_os = "macos")]
 mod macos_acl {
     use std::ffi::{c_void, CString};
@@ -797,9 +921,51 @@ mod macos_acl {
     const ACL_FIRST_ENTRY: libc::c_int = 0;
     const ACL_NEXT_ENTRY: libc::c_int = -1;
     const ACL_EXTENDED_ALLOW: u32 = 1;
+    const ACL_READ_DATA: u32 = 2;
+    const ACL_WRITE_DATA: u32 = 4;
+    const ACL_EXECUTE: u32 = 8;
+    const ACL_DELETE: u32 = 16;
+    const ACL_APPEND_DATA: u32 = 32;
+    const ACL_DELETE_CHILD: u32 = 64;
+    const ACL_READ_ATTRIBUTES: u32 = 128;
+    const ACL_WRITE_ATTRIBUTES: u32 = 256;
+    const ACL_WRITE_EXTATTRIBUTES: u32 = 1024;
+    const ACL_WRITE_SECURITY: u32 = 4096;
+    const ACL_CHANGE_OWNER: u32 = 8192;
+    const ID_TYPE_UID: libc::c_int = 0;
+
+    const FORBIDDEN_READONLY_ACL_PERMS: &[u32] = &[
+        ACL_WRITE_DATA,
+        ACL_EXECUTE,
+        ACL_DELETE,
+        ACL_APPEND_DATA,
+        ACL_DELETE_CHILD,
+        ACL_WRITE_ATTRIBUTES,
+        ACL_WRITE_EXTATTRIBUTES,
+        ACL_WRITE_SECURITY,
+        ACL_CHANGE_OWNER,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum MacosAclPolicy {
+        /// Forbid ANY extended ACL entry (`.teamkey`, `runtime.yaml`, leaf dirs, group tokens).
+        ForbidAll,
+        /// Permit ONLY `ACL_EXTENDED_DENY` entries (macOS intermediate ancestors like `/Users/<u/>`).
+        AllowDenyOnly,
+        /// Require EXACTLY ONE `ACL_EXTENDED_ALLOW` read-only entry for the target UID (`ipc.token`
+        /// owned by `root:wheel` `0400`, R3-03).
+        ExactSingleUidReadOnly(u32),
+    }
 
     extern "C" {
+        fn acl_init(count: libc::c_int) -> *mut c_void;
+        fn acl_create_entry(acl_p: *mut *mut c_void, entry_p: *mut *mut c_void) -> libc::c_int;
         fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut c_void;
+        fn acl_set_fd_np(
+            fd: libc::c_int,
+            acl: *mut c_void,
+            acl_type: libc::c_int,
+        ) -> libc::c_int;
         fn acl_get_link_np(path_p: *const libc::c_char, acl_type: libc::c_int) -> *mut c_void;
         fn acl_get_entry(
             acl: *mut c_void,
@@ -807,7 +973,17 @@ mod macos_acl {
             entry_p: *mut *mut c_void,
         ) -> libc::c_int;
         fn acl_get_tag_type(entry_d: *mut c_void, tag_type_p: *mut u32) -> libc::c_int;
+        fn acl_set_tag_type(entry_d: *mut c_void, tag_type: u32) -> libc::c_int;
+        fn acl_get_qualifier(entry_d: *mut c_void) -> *mut c_void;
+        fn acl_set_qualifier(entry_d: *mut c_void, tag_qualifier_p: *const c_void) -> libc::c_int;
+        fn acl_get_permset(entry_d: *mut c_void, permset_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_clear_perms(permset_d: *mut c_void) -> libc::c_int;
+        fn acl_add_perm(permset_d: *mut c_void, perm: u32) -> libc::c_int;
+        fn acl_get_perm_np(permset_d: *mut c_void, perm: u32) -> libc::c_int;
         fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+        fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> libc::c_int;
+        fn mbr_uuid_to_id(uu: *const c_void, id: *mut libc::uid_t, id_type: *mut libc::c_int)
+            -> libc::c_int;
     }
 
     struct AclGuard(*mut c_void);
@@ -821,45 +997,201 @@ mod macos_acl {
         }
     }
 
+    /// Attach a single `ACL_EXTENDED_ALLOW` read-only (`ACL_READ_DATA | ACL_READ_ATTRIBUTES`)
+    /// entry for `target_uid` on a root-owned `0400` handshake token fd (R3-03).
+    pub(super) fn apply_macos_fd_single_uid_readonly_acl(
+        fd: libc::c_int,
+        path: &Path,
+        target_uid: u32,
+    ) -> Result<(), CompileError> {
+        let mut uuid = [0u8; 16];
+        if unsafe { mbr_uid_to_uuid(target_uid as libc::uid_t, uuid.as_mut_ptr()) } != 0 {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("failed resolving macOS UUID for console uid {target_uid}"),
+            });
+        }
+
+        let mut acl = unsafe { acl_init(1) };
+        if acl.is_null() {
+            return Err(CompileError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let mut entry: *mut c_void = ptr::null_mut();
+        if unsafe { acl_create_entry(&mut acl, &mut entry) } != 0 || entry.is_null() {
+            let err = std::io::Error::last_os_error();
+            let _g = AclGuard(acl);
+            return Err(CompileError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            });
+        }
+        let _acl_guard = AclGuard(acl);
+
+        let mut permset: *mut c_void = ptr::null_mut();
+        let setup_ok = unsafe {
+            acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0
+                && acl_set_qualifier(entry, uuid.as_ptr().cast::<c_void>()) == 0
+                && acl_get_permset(entry, &mut permset) == 0
+                && !permset.is_null()
+                && acl_clear_perms(permset) == 0
+                && acl_add_perm(permset, ACL_READ_DATA) == 0
+                && acl_add_perm(permset, ACL_READ_ATTRIBUTES) == 0
+                && acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) == 0
+        };
+        if !setup_ok {
+            return Err(CompileError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
     fn inspect_acl_ptr(
         acl: *mut c_void,
+        null_errno: Option<i32>,
         path: &Path,
         label: &str,
-        allow_deny_only_entries: bool,
+        policy: MacosAclPolicy,
     ) -> Result<(), CompileError> {
+        // R3-06: Distinguish `ENOENT` (Apple Libc: object has no extended ACL) from real errors
+        // (`EACCES`, `ENOMEM`, `EINVAL`, etc.) which MUST fail closed!
         if acl.is_null() {
-            return Ok(());
+            if null_errno != Some(libc::ENOENT) {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} macOS extended ACL query failed (errno={null_errno:?}, fail-closed)"
+                    ),
+                });
+            }
+            return match policy {
+                MacosAclPolicy::ForbidAll | MacosAclPolicy::AllowDenyOnly => Ok(()),
+                MacosAclPolicy::ExactSingleUidReadOnly(uid) => Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} is missing required read-only macOS ACL for uid {uid}"
+                    ),
+                }),
+            };
         }
         let _guard = AclGuard(acl);
 
         let mut entry: *mut c_void = ptr::null_mut();
         let mut entry_id = ACL_FIRST_ENTRY;
+        let mut seen_count = 0usize;
         loop {
             let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
             if rc != 0 || entry.is_null() {
                 break;
             }
             entry_id = ACL_NEXT_ENTRY;
+            seen_count += 1;
 
-            if !allow_deny_only_entries {
-                return Err(CompileError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: format!(
-                        "{label} has macOS extended ACL entries which could bypass POSIX mode restrictions"
-                    ),
-                });
+            match policy {
+                MacosAclPolicy::ForbidAll => {
+                    return Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label} has macOS extended ACL entries which could bypass POSIX mode restrictions"
+                        ),
+                    });
+                }
+                MacosAclPolicy::AllowDenyOnly => {
+                    let mut tag: u32 = 0;
+                    if unsafe { acl_get_tag_type(entry, &mut tag) } != 0
+                        || tag == ACL_EXTENDED_ALLOW
+                    {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} ancestor has macOS ACL_EXTENDED_ALLOW entry which could bypass POSIX mode restrictions"
+                            ),
+                        });
+                    }
+                }
+                MacosAclPolicy::ExactSingleUidReadOnly(expected_uid) => {
+                    if seen_count > 1 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} has unexpected extra macOS extended ACL entries"
+                            ),
+                        });
+                    }
+                    let mut tag: u32 = 0;
+                    if unsafe { acl_get_tag_type(entry, &mut tag) } != 0
+                        || tag != ACL_EXTENDED_ALLOW
+                    {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} extended ACL entry has invalid tag {tag}"),
+                        });
+                    }
+                    let qual = unsafe { acl_get_qualifier(entry) };
+                    if qual.is_null() {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} extended ACL entry missing qualifier"),
+                        });
+                    }
+                    let _qual_guard = AclGuard(qual);
+                    let mut out_uid: libc::uid_t = 0;
+                    let mut id_type: libc::c_int = -1;
+                    if unsafe { mbr_uuid_to_id(qual, &mut out_uid, &mut id_type) } != 0
+                        || id_type != ID_TYPE_UID
+                        || out_uid != expected_uid as libc::uid_t
+                    {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} extended ACL entry principal does not match uid {expected_uid}"
+                            ),
+                        });
+                    }
+                    let mut permset: *mut c_void = ptr::null_mut();
+                    if unsafe { acl_get_permset(entry, &mut permset) } != 0 || permset.is_null() {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} failed inspecting extended ACL permset"),
+                        });
+                    }
+                    if unsafe { acl_get_perm_np(permset, ACL_READ_DATA) } != 1 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} extended ACL entry missing ACL_READ_DATA for uid {expected_uid}"
+                            ),
+                        });
+                    }
+                    for &forbidden in FORBIDDEN_READONLY_ACL_PERMS {
+                        if unsafe { acl_get_perm_np(permset, forbidden) } != 0 {
+                            return Err(CompileError::SecurityBoundary {
+                                path: path.to_path_buf(),
+                                reason: format!(
+                                    "{label} extended ACL grants forbidden write/modify perm {forbidden}"
+                                ),
+                            });
+                        }
+                    }
+                }
             }
+        }
 
-            let mut tag: u32 = 0;
-            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 || tag == ACL_EXTENDED_ALLOW {
+        if let MacosAclPolicy::ExactSingleUidReadOnly(uid) = policy {
+            if seen_count != 1 {
                 return Err(CompileError::SecurityBoundary {
                     path: path.to_path_buf(),
                     reason: format!(
-                        "{label} ancestor has macOS ACL_EXTENDED_ALLOW entry which could bypass POSIX mode restrictions"
+                        "{label} is missing required single-UID read-only macOS ACL for uid {uid}"
                     ),
                 });
             }
         }
+
         Ok(())
     }
 
@@ -867,16 +1199,21 @@ mod macos_acl {
         fd: libc::c_int,
         path: &Path,
         label: &str,
-        allow_deny_only_entries: bool,
+        policy: MacosAclPolicy,
     ) -> Result<(), CompileError> {
         let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
-        inspect_acl_ptr(acl, path, label, allow_deny_only_entries)
+        let err = if acl.is_null() {
+            std::io::Error::last_os_error().raw_os_error()
+        } else {
+            None
+        };
+        inspect_acl_ptr(acl, err, path, label, policy)
     }
 
     pub(super) fn verify_macos_path_extended_acl(
         path: &Path,
         label: &str,
-        allow_deny_only_entries: bool,
+        policy: MacosAclPolicy,
     ) -> Result<(), CompileError> {
         let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
             CompileError::SecurityBoundary {
@@ -885,12 +1222,20 @@ mod macos_acl {
             }
         })?;
         let acl = unsafe { acl_get_link_np(cpath.as_ptr(), ACL_TYPE_EXTENDED) };
-        inspect_acl_ptr(acl, path, label, allow_deny_only_entries)
+        let err = if acl.is_null() {
+            std::io::Error::last_os_error().raw_os_error()
+        } else {
+            None
+        };
+        inspect_acl_ptr(acl, err, path, label, policy)
     }
 }
 
 #[cfg(target_os = "macos")]
-use macos_acl::{verify_macos_fd_extended_acl, verify_macos_path_extended_acl};
+use macos_acl::{
+    apply_macos_fd_single_uid_readonly_acl, verify_macos_fd_extended_acl,
+    verify_macos_path_extended_acl, MacosAclPolicy,
+};
 
 #[cfg(windows)]
 mod windows_trust {
@@ -1741,5 +2086,92 @@ mod tests {
         // Clean ACLs before TempDir drop.
         let _ = Command::new("/bin/chmod").arg("-N").arg(&secret_file).status();
         let _ = Command::new("/bin/chmod").arg("-N").arg(&leaf).status();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_06_protected_file_open_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let leaf = dir.path().join("fifo_leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fifo = leaf.join("teamkey.bin");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let err = open_and_verify_protected_file(
+            &fifo,
+            "persisted teamkey",
+            &ProtectedFileAclPolicy::ServiceOnly,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CompileError::SecurityBoundary { ref reason, .. } if reason.contains("not a regular file")),
+            "FIFO at protected path must be rejected immediately without blocking, got {err:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_03_macos_single_uid_readonly_acl_applied_and_verified() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let leaf = dir.path().join("tok_leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tok = leaf.join("ipc.token");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tok)
+            .unwrap();
+        let my_uid = unix_geteuid();
+
+        // Missing required ACL -> ExactSingleUidReadOnly rejects!
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ExactSingleUidReadOnly(my_uid),
+        )
+        .is_err());
+
+        // Apply single-UID read-only ACL -> matching UID passes, wrong UID fails, ForbidAll fails!
+        apply_macos_fd_single_uid_readonly_acl(file.as_raw_fd(), &tok, my_uid).unwrap();
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ExactSingleUidReadOnly(my_uid),
+        )
+        .is_ok());
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ExactSingleUidReadOnly(my_uid.wrapping_add(1)),
+        )
+        .is_err());
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ForbidAll,
+        )
+        .is_err());
+
+        let _ = Command::new("/bin/chmod").arg("-N").arg(&tok).status();
     }
 }

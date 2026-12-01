@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use config_compiler::{
     compile_runtime_config, open_and_verify_protected_file, validate_and_atomic_write,
-    CompileOptions, ProtectedFileAclPolicy,
+    CompileOptions, ProtectedFileAclPolicy, MAX_RUNTIME_YAML_BYTES,
 };
 use shared_types::ipc::{
     DiagnosticCheck, DiagnosticsBundleResult, EnvInspectResult, OkResult, ProxiesListResult,
@@ -33,6 +33,7 @@ use crate::mihomo::{
     allocate_random_loopback_port, atomic_write_protected_file, generate_controller_secret,
     spawn_mihomo, RunningMihomo,
 };
+use crate::peer_auth::RpcSessionContext;
 use crate::probe::{
     ExitProbeRunner, HttpExitProbeRunner, ProbeDecision, ProbeRoundOutcome, ProbeTracker,
 };
@@ -74,6 +75,10 @@ pub struct GuardService {
     config: ServiceConfig,
     /// Dynamic per-session IPC handshake secret (rotatable on console session switches, N-03/N-04).
     handshake_token: std::sync::RwLock<Option<Zeroizing<String>>>,
+    /// R3-03: Set `true` when online handshake token rotation fails; while true, ALL new IPC
+    /// handshakes are rejected fail-closed (never reusing stale secret or falling back to no-auth)
+    /// until a subsequent retry succeeds!
+    handshake_suspended: AtomicBool,
     /// Shutdown latch set immediately on `SIGTERM`/`SIGINT` to block all new mutating RPCs
     /// before draining active connections and running final `tunnel.stop` (R-05).
     shutting_down: AtomicBool,
@@ -112,6 +117,7 @@ impl GuardService {
         Ok(Self {
             config,
             handshake_token: std::sync::RwLock::new(initial_token),
+            handshake_suspended: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             operation_lock: Mutex::new(()),
             runtime: Arc::new(Mutex::new(RuntimeState {
@@ -138,8 +144,17 @@ impl GuardService {
         &self.config
     }
 
-    /// Return the currently active IPC handshake secret (if configured, N-01/N-03).
+    /// Return whether IPC handshakes are currently suspended fail-closed due to a failed online
+    /// handshake token rotation (R3-03).
+    pub fn is_handshake_suspended(&self) -> bool {
+        self.handshake_suspended.load(Ordering::SeqCst)
+    }
+
+    /// Return the currently active IPC handshake secret (if configured and not suspended, N-01/N-03).
     pub fn current_handshake_token(&self) -> Option<Zeroizing<String>> {
+        if self.is_handshake_suspended() {
+            return None;
+        }
         self.handshake_token
             .read()
             .ok()
@@ -147,17 +162,38 @@ impl GuardService {
     }
 
     /// Rotate the IPC handshake token file (with updated interactive user ACL) and active in-memory
-    /// secret whenever the active console session switches (N-03, N-04).
-    pub fn rotate_handshake_token_on_session_change(&self) {
+    /// secret whenever the active console session switches (N-03, N-04, R3-03).
+    ///
+    /// Returns `true` when rotation succeeded (or no token file is configured).
+    /// On failure, IMMEDIATELY invalidates the in-memory secret and latches `handshake_suspended`
+    /// so stale secrets are NEVER accepted while retries remain pending!
+    pub fn rotate_handshake_token_on_session_change(&self) -> bool {
         let Some(ref path) = self.config.peer_auth.handshake_token_path else {
-            return;
+            return true;
         };
         let policy = crate::peer_auth::handshake_token_acl_policy(
             self.config.ipc.unix_socket_group.as_deref(),
         );
-        if let Ok(fresh) = crate::peer_auth::rotate_handshake_token_file(path, &policy) {
-            if let Ok(mut guard) = self.handshake_token.write() {
-                *guard = Some(fresh);
+        match crate::peer_auth::rotate_handshake_token_file(path, &policy) {
+            Ok(fresh) => {
+                if let Ok(mut guard) = self.handshake_token.write() {
+                    *guard = Some(fresh);
+                }
+                self.handshake_suspended.store(false, Ordering::SeqCst);
+                true
+            }
+            Err(err) => {
+                // R3-03: Fail closed immediately — wipe stale secret & suspend all new handshakes
+                // until a retry succeeds!
+                self.handshake_suspended.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = self.handshake_token.write() {
+                    *guard = None;
+                }
+                tracing::warn!(
+                    error = %err,
+                    "IPC handshake token rotation failed; suspending new handshakes fail-closed until retry succeeds"
+                );
+                false
             }
         }
     }
@@ -181,8 +217,38 @@ impl GuardService {
         Ok(())
     }
 
+    fn check_session_revocation(session: Option<&RpcSessionContext>) -> Result<(), ServiceError> {
+        if let Some(ctx) = session {
+            ctx.ensure_not_revoked()?;
+        }
+        Ok(())
+    }
+
+    async fn validate_and_atomic_write_async(&self, runtime_yaml: String) -> Result<(), ServiceError> {
+        let mihomo_bin = self.config.mihomo_bin.clone();
+        let data_dir = self.config.data_dir.clone();
+        let target_path = self.config.runtime_yaml_path.clone();
+        tokio::task::spawn_blocking(move || {
+            validate_and_atomic_write(&mihomo_bin, &data_dir, &target_path, &runtime_yaml)
+        })
+        .await
+        .map_err(|_| ServiceError::Internal("mihomo validation worker task panicked".into()))?
+        .map_err(ServiceError::ConfigCompile)?;
+        Ok(())
+    }
+
     /// Dispatch a validated JSON-RPC 2.0 request to the corresponding service handler.
     pub async fn handle_rpc_request(&self, req: RpcRequest) -> RpcResponse {
+        self.handle_rpc_request_with_session(req, None).await
+    }
+
+    /// Dispatch a validated JSON-RPC 2.0 request bound to an active `RpcSessionContext` so
+    /// mutating operations enforce revocation checkpoints before committing state (R3-04).
+    pub async fn handle_rpc_request_with_session(
+        &self,
+        req: RpcRequest,
+        session: Option<&RpcSessionContext>,
+    ) -> RpcResponse {
         let id = req.id.clone();
         let typed = match req.parse_typed() {
             Ok(t) => t,
@@ -191,25 +257,50 @@ impl GuardService {
             }
         };
 
+        if let Err(err) = Self::check_session_revocation(session) {
+            let rpc_err = err.to_rpc_error();
+            return RpcResponse::failure(Some(id), rpc_err.code, rpc_err.message, rpc_err.data);
+        }
+
         let result: Result<serde_json::Value, ServiceError> = match typed {
             TypedRpcCall::ServiceStatus => to_json_val(self.service_status().await),
-            TypedRpcCall::TeamKeyImport(p) => self.teamkey_import(p).await.and_then(to_json_val),
-            TypedRpcCall::TunnelStart(p) => self.tunnel_start(p).await.and_then(to_json_val),
-            TypedRpcCall::TunnelStop(p) => self.tunnel_stop(p).await.and_then(to_json_val),
-            TypedRpcCall::SubscriptionApply(p) => {
-                self.subscription_apply(p).await.and_then(to_json_val)
-            }
+            TypedRpcCall::TeamKeyImport(p) => self
+                .teamkey_import_with_session(p, session)
+                .await
+                .and_then(to_json_val),
+            TypedRpcCall::TunnelStart(p) => self
+                .tunnel_start_with_session(p, session)
+                .await
+                .and_then(to_json_val),
+            TypedRpcCall::TunnelStop(p) => self
+                .tunnel_stop_with_session(p, session)
+                .await
+                .and_then(to_json_val),
+            TypedRpcCall::SubscriptionApply(p) => self
+                .subscription_apply_with_session(p, session)
+                .await
+                .and_then(to_json_val),
             TypedRpcCall::ProxiesList => self.proxies_list().await.and_then(to_json_val),
-            TypedRpcCall::ProxiesSelect(p) => self.proxies_select(p).await.and_then(to_json_val),
+            TypedRpcCall::ProxiesSelect(p) => self
+                .proxies_select_with_session(p, session)
+                .await
+                .and_then(to_json_val),
             TypedRpcCall::EnvInspect => to_json_val(self.env_inspect().await),
-            TypedRpcCall::EnvDisableSystemProxy => {
-                self.env_disable_system_proxy().await.and_then(to_json_val)
-            }
-            TypedRpcCall::EnvStopLegacySingbox => {
-                self.env_stop_legacy_singbox().await.and_then(to_json_val)
-            }
+            TypedRpcCall::EnvDisableSystemProxy => self
+                .env_disable_system_proxy_with_session(session)
+                .await
+                .and_then(to_json_val),
+            TypedRpcCall::EnvStopLegacySingbox => self
+                .env_stop_legacy_singbox_with_session(session)
+                .await
+                .and_then(to_json_val),
             TypedRpcCall::DiagnosticsBundle => to_json_val(self.diagnostics_bundle().await),
         };
+
+        if let Err(err) = Self::check_session_revocation(session) {
+            let rpc_err = err.to_rpc_error();
+            return RpcResponse::failure(Some(id), rpc_err.code, rpc_err.message, rpc_err.data);
+        }
 
         match result {
             Ok(val) => RpcResponse::success(id, val),
@@ -255,9 +346,19 @@ impl GuardService {
         &self,
         params: TeamKeyImportParams,
     ) -> Result<TeamKeyImportResult, ServiceError> {
+        self.teamkey_import_with_session(params, None).await
+    }
+
+    async fn teamkey_import_with_session(
+        &self,
+        params: TeamKeyImportParams,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<TeamKeyImportResult, ServiceError> {
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let _op_guard = self.operation_lock.lock().await;
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
 
         {
             let mut rt = self.runtime.lock().await;
@@ -297,6 +398,8 @@ impl GuardService {
             self.config.validation_policy,
         )?;
 
+        // R3-04: Revocation checkpoint BEFORE persisting credential to disk or committing state.
+        Self::check_session_revocation(session)?;
         atomic_write_protected_file(&self.config.teamkey_path, raw_bytes.as_slice())?;
 
         let result = TeamKeyImportResult {
@@ -317,9 +420,19 @@ impl GuardService {
         &self,
         params: TunnelStartParams,
     ) -> Result<TunnelStartResult, ServiceError> {
+        self.tunnel_start_with_session(params, None).await
+    }
+
+    async fn tunnel_start_with_session(
+        &self,
+        params: TunnelStartParams,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<TunnelStartResult, ServiceError> {
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let _op_guard = self.operation_lock.lock().await;
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
 
         if let Some(ref yaml) = params.personal_yaml_opt {
             if yaml.len() > MAX_PERSONAL_YAML_BYTES {
@@ -354,9 +467,15 @@ impl GuardService {
             (tk, rt.personal_yaml.clone())
         };
 
-        // 1. Precheck conflicts (F-14: fail-closed if process enumeration fails).
+        // 1. Precheck conflicts (F-14: fail-closed; R3-11: offload blocking OS command to spawn_blocking).
         if self.config.enforce_precheck_conflicts {
-            let conflicts = match self.env_ops.detect_conflicts(None) {
+            let env_ops = Arc::clone(&self.env_ops);
+            let detect_res = tokio::task::spawn_blocking(move || env_ops.detect_conflicts(None))
+                .await
+                .map_err(|_| {
+                    ServiceError::Internal("conflict detection worker task failed".into())
+                })?;
+            let conflicts = match detect_res {
                 Ok(list) => list,
                 Err(enum_err) => {
                     let msg = format!(
@@ -454,21 +573,23 @@ impl GuardService {
         };
         warnings.extend(report.warnings.clone());
 
-        if let Err(err) = validate_and_atomic_write(
-            &self.config.mihomo_bin,
-            &self.config.data_dir,
-            &self.config.runtime_yaml_path,
-            &report.runtime_yaml,
-        ) {
-            let svc_err = ServiceError::ConfigCompile(err);
+        if let Err(svc_err) = self
+            .validate_and_atomic_write_async(report.runtime_yaml.clone())
+            .await
+        {
             let mut rt = self.runtime.lock().await;
             rt.state = ServiceState::Stopped;
             rt.last_error = Some(svc_err.to_string());
             return Err(svc_err);
         }
 
-        // Final shutdown check right before spawning external process (R-05).
+        // Final shutdown & session revocation checkpoint right before spawning external process (R-05, R3-04).
         self.reject_if_shutting_down()?;
+        if let Err(rev_err) = Self::check_session_revocation(session) {
+            let mut rt = self.runtime.lock().await;
+            rt.state = ServiceState::Stopped;
+            return Err(rev_err);
+        }
 
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
         let running = match spawn_mihomo(
@@ -519,6 +640,13 @@ impl GuardService {
 
             let mut rt = self.runtime.lock().await;
             reap_crashed_mihomo_locked(&mut rt);
+            if let Err(rev_err) = Self::check_session_revocation(session) {
+                // R3-04: Session switched during initial probe -> cleanly stop spawned mihomo and abort!
+                let _ = stop_running_locked(&mut rt, true, self.config.mihomo_stop_grace_period)
+                    .await;
+                rt.state = ServiceState::Stopped;
+                return Err(rev_err);
+            }
             if rt.session_generation != session_gen
                 || rt.running.is_none()
                 || self.is_shutting_down()
@@ -544,6 +672,13 @@ impl GuardService {
         } else {
             let mut rt = self.runtime.lock().await;
             reap_crashed_mihomo_locked(&mut rt);
+            if let Err(rev_err) = Self::check_session_revocation(session) {
+                // R3-04: Session switched during initial probe -> cleanly stop spawned mihomo and abort!
+                let _ = stop_running_locked(&mut rt, true, self.config.mihomo_stop_grace_period)
+                    .await;
+                rt.state = ServiceState::Stopped;
+                return Err(rev_err);
+            }
             if rt.session_generation != session_gen
                 || rt.running.is_none()
                 || self.is_shutting_down()
@@ -573,7 +708,17 @@ impl GuardService {
         &self,
         params: TunnelStopParams,
     ) -> Result<TunnelStopResult, ServiceError> {
+        self.tunnel_stop_with_session(params, None).await
+    }
+
+    async fn tunnel_stop_with_session(
+        &self,
+        params: TunnelStopParams,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<TunnelStopResult, ServiceError> {
+        Self::check_session_revocation(session)?;
         let _op_guard = self.operation_lock.lock().await;
+        Self::check_session_revocation(session)?;
         let mut rt = self.runtime.lock().await;
         stop_running_locked(&mut rt, params.force, self.config.mihomo_stop_grace_period).await?;
         rt.state = ServiceState::Stopped;
@@ -588,15 +733,57 @@ impl GuardService {
         })
     }
 
+    /// Bounded daemon-shutdown stop called by `main.rs` after IPC server teardown (R3-11):
+    /// waits up to 3s for `operation_lock`; if a wedged operation still holds `operation_lock`,
+    /// bypasses it and acquires `runtime` with a bounded timeout to force-stop managed `mihomo`
+    /// so daemon exit can NEVER hang indefinitely or leave an orphaned `mihomo`.
+    pub async fn force_shutdown_stop(&self) -> Result<(), ServiceError> {
+        match tokio::time::timeout(Duration::from_secs(3), self.operation_lock.lock()).await {
+            Ok(_op_guard) => {
+                let mut rt = self.runtime.lock().await;
+                stop_running_locked(&mut rt, false, self.config.mihomo_stop_grace_period).await?;
+                rt.state = ServiceState::Stopped;
+                rt.tun_up = false;
+                rt.config_desync_locked = false;
+                rt.last_error = None;
+                rt.probe_tracker.reset();
+                Ok(())
+            }
+            Err(_) => {
+                let mut rt = tokio::time::timeout(Duration::from_secs(3), self.runtime.lock())
+                    .await
+                    .map_err(|_| {
+                        ServiceError::MihomoOperation(
+                            "timed out acquiring runtime lock during forced daemon shutdown".into(),
+                        )
+                    })?;
+                stop_running_locked(&mut rt, true, Duration::from_secs(2)).await?;
+                rt.state = ServiceState::Stopped;
+                rt.tun_up = false;
+                Ok(())
+            }
+        }
+    }
+
     /// `subscription.apply` (SPEC Section 3.2): pre-fetch remote providers -> compile -> `-t` validate ->
     /// hot-reload running mihomo with full indeterminate-commit recovery & desync fault-lock (F-7, R-04).
     pub async fn subscription_apply(
         &self,
         params: SubscriptionApplyParams,
     ) -> Result<SubscriptionApplyResult, ServiceError> {
+        self.subscription_apply_with_session(params, None).await
+    }
+
+    async fn subscription_apply_with_session(
+        &self,
+        params: SubscriptionApplyParams,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<SubscriptionApplyResult, ServiceError> {
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let _op_guard = self.operation_lock.lock().await;
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
 
         if params.personal_yaml.len() > MAX_PERSONAL_YAML_BYTES {
             return Err(ServiceError::InvalidParams(
@@ -636,6 +823,10 @@ impl GuardService {
             .await?;
         let mut warnings = expanded.warnings;
 
+        // R3-04: Revocation checkpoint after remote provider fetch, BEFORE compiling/writing disk.
+        self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
+
         // 2. Compile new runtime.yaml reusing active session port & secret when running.
         let (port, secret, controller_opt) = match controller_info {
             Some((p, s, c)) => (p, s, Some(c)),
@@ -664,9 +855,11 @@ impl GuardService {
             &self.config.integrity,
         )?;
 
+        Self::check_session_revocation(session)?;
+
         if let Some(controller) = controller_opt {
-            // F-7 + R-04: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
-            // If runtime.yaml is missing/unreadable while mihomo is running, enter config-desync fault lock!
+            // F-7 + R-04 + R3-07: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
+            // If runtime.yaml is missing/unreadable/oversized while mihomo is running, enter config-desync fault lock!
             let previous_backup = match read_protected_snapshot(&self.config.runtime_yaml_path) {
                 Ok(snap) => snap,
                 Err(snap_err) => {
@@ -680,27 +873,18 @@ impl GuardService {
                 }
             };
 
-            // `validate_and_atomic_write` validates with `mihomo -t` before replacing `runtime.yaml`.
-            if let Err(write_err) = validate_and_atomic_write(
-                &self.config.mihomo_bin,
-                &self.config.data_dir,
-                &self.config.runtime_yaml_path,
-                &report.runtime_yaml,
-            ) {
+            // R3-11: Run blocking `mihomo -t` validation + atomic write inside `spawn_blocking`.
+            if let Err(write_err) = self
+                .validate_and_atomic_write_async(report.runtime_yaml.clone())
+                .await
+            {
                 // N-06: NEVER skip security/ACL confirmation via raw byte equality! Verify the
                 // on-disk file handle ACL/permissions AND bytes; if EITHER is invalid or modified,
                 // restore `previous_backup` through `atomic_write_protected_file`.
-                let on_disk_verified_and_unchanged = open_and_verify_protected_file(
-                    &self.config.runtime_yaml_path,
-                    "runtime.yaml",
-                    &ProtectedFileAclPolicy::ServiceOnly,
-                )
-                .ok()
-                .and_then(|mut f| {
-                    let mut cur = Vec::new();
-                    f.read_to_end(&mut cur).ok().map(|_| cur)
-                })
-                .is_some_and(|cur| cur == previous_backup.as_slice());
+                let on_disk_verified_and_unchanged =
+                    read_protected_snapshot(&self.config.runtime_yaml_path)
+                        .ok()
+                        .is_some_and(|cur| cur.as_slice() == previous_backup.as_slice());
 
                 if !on_disk_verified_and_unchanged {
                     if let Err(rb_err) = atomic_write_protected_file(
@@ -721,7 +905,26 @@ impl GuardService {
                         )));
                     }
                 }
-                return Err(ServiceError::ConfigCompile(write_err));
+                return Err(write_err);
+            }
+
+            // R3-04: If session was revoked while `mihomo -t` was validating, restore previous_backup
+            // BEFORE hot-reloading running mihomo so the revoked caller leaves zero disk/kernel mutation.
+            if let Err(rev_err) = Self::check_session_revocation(session) {
+                if let Err(rb_err) = atomic_write_protected_file(
+                    &self.config.runtime_yaml_path,
+                    previous_backup.as_slice(),
+                ) {
+                    let _ = self
+                        .lock_config_desync_and_stop(
+                            "会话吊销回滚 runtime.yaml 写盘失败，已锁定告警",
+                        )
+                        .await;
+                    return Err(ServiceError::MihomoOperation(format!(
+                        "{rev_err}; rollback of previous runtime.yaml failed: {rb_err}"
+                    )));
+                }
+                return Err(rev_err);
             }
 
             // Trigger hot-reload via TCP 4-tuple PID-verified local loopback controller API (N-09).
@@ -766,15 +969,43 @@ impl GuardService {
 
                 return Err(reload_err);
             }
+
+            // R3-04: If session was revoked during hot-reload, roll back disk AND re-apply previous
+            // config to running mihomo before refusing to commit `personal_yaml`.
+            if let Err(rev_err) = Self::check_session_revocation(session) {
+                let rollback_ok = atomic_write_protected_file(
+                    &self.config.runtime_yaml_path,
+                    previous_backup.as_slice(),
+                )
+                .is_ok()
+                    && controller
+                        .reload_config(&self.config.runtime_yaml_path)
+                        .await
+                        .is_ok();
+                if !rollback_ok {
+                    let _ = self
+                        .lock_config_desync_and_stop(
+                            "会话吊销后回滚已热重载的 runtime.yaml 失败，已锁定告警",
+                        )
+                        .await;
+                }
+                return Err(rev_err);
+            }
         } else {
-            // F-12: Even when tunnel is stopped, validate with `mihomo -t` and write cleanly so
-            // invalid personal subscriptions fail immediately rather than deferring to next start.
-            validate_and_atomic_write(
-                &self.config.mihomo_bin,
-                &self.config.data_dir,
-                &self.config.runtime_yaml_path,
-                &report.runtime_yaml,
-            )?;
+            // F-12 + R3-11: Even when tunnel is stopped, validate with `mihomo -t` in `spawn_blocking`
+            // and write cleanly so invalid personal subscriptions fail immediately.
+            let previous_backup_opt = read_protected_snapshot(&self.config.runtime_yaml_path).ok();
+            self.validate_and_atomic_write_async(report.runtime_yaml.clone())
+                .await?;
+            if let Err(rev_err) = Self::check_session_revocation(session) {
+                if let Some(prev) = previous_backup_opt {
+                    let _ = atomic_write_protected_file(
+                        &self.config.runtime_yaml_path,
+                        prev.as_slice(),
+                    );
+                }
+                return Err(rev_err);
+            }
             warnings.push(
                 "隧道当前未运行，已通过 mihomo -t 配置校验并缓存个人订阅，将在下次启动专线时生效"
                     .into(),
@@ -783,6 +1014,7 @@ impl GuardService {
 
         {
             let mut rt = self.runtime.lock().await;
+            Self::check_session_revocation(session)?;
             rt.personal_yaml = Some(personal_yaml_zero);
         }
 
@@ -829,13 +1061,25 @@ impl GuardService {
         &self,
         params: ProxiesSelectParams,
     ) -> Result<OkResult, ServiceError> {
+        self.proxies_select_with_session(params, None).await
+    }
+
+    async fn proxies_select_with_session(
+        &self,
+        params: ProxiesSelectParams,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<OkResult, ServiceError> {
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let controller = self.active_controller().await?;
+        Self::check_session_revocation(session)?;
         controller.select_proxy(&params.group, &params.proxy).await?;
         Ok(OkResult { ok: true })
     }
 
     /// `env.inspect` (SPEC Section 3.2).
+    ///
+    /// R3-11: Offloads blocking OS inspection commands to `spawn_blocking`.
     pub async fn env_inspect(&self) -> EnvInspectResult {
         let managed_pid = {
             let mut rt = self.runtime.lock().await;
@@ -843,17 +1087,35 @@ impl GuardService {
             rt.running.as_ref().map(RunningMihomo::pid)
         };
         let shell_profiles = self.config.effective_shell_profile_paths();
-        self.env_ops.inspect(
-            managed_pid,
-            self.config.legacy_singbox_port,
-            &shell_profiles,
-        )
+        let env_ops = Arc::clone(&self.env_ops);
+        let legacy_port = self.config.legacy_singbox_port;
+        tokio::task::spawn_blocking(move || {
+            env_ops.inspect(managed_pid, legacy_port, &shell_profiles)
+        })
+        .await
+        .unwrap_or_else(|_| EnvInspectResult {
+            system_proxy_enabled: false,
+            conflict_processes: Vec::new(),
+            tun_interfaces: Vec::new(),
+            legacy_rollout_findings: Vec::new(),
+        })
     }
 
     /// `env.disable_system_proxy` (SPEC Section 3.2).
     pub async fn env_disable_system_proxy(&self) -> Result<OkResult, ServiceError> {
+        self.env_disable_system_proxy_with_session(None).await
+    }
+
+    async fn env_disable_system_proxy_with_session(
+        &self,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<OkResult, ServiceError> {
         self.reject_if_shutting_down()?;
-        self.env_ops.disable_system_proxy()?;
+        Self::check_session_revocation(session)?;
+        let env_ops = Arc::clone(&self.env_ops);
+        tokio::task::spawn_blocking(move || env_ops.disable_system_proxy())
+            .await
+            .map_err(|_| ServiceError::Internal("disable system proxy worker task failed".into()))??;
         Ok(OkResult { ok: true })
     }
 
@@ -862,7 +1124,15 @@ impl GuardService {
     /// N-08: Runs the blocking OS process-stop poll inside `spawn_blocking` so Tokio async
     /// worker threads and graceful shutdown timers are never stalled.
     pub async fn env_stop_legacy_singbox(&self) -> Result<StopLegacySingboxResult, ServiceError> {
+        self.env_stop_legacy_singbox_with_session(None).await
+    }
+
+    async fn env_stop_legacy_singbox_with_session(
+        &self,
+        session: Option<&RpcSessionContext>,
+    ) -> Result<StopLegacySingboxResult, ServiceError> {
         self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let env_ops = Arc::clone(&self.env_ops);
         let port = self.config.legacy_singbox_port;
         let stopped_pids = tokio::task::spawn_blocking(move || env_ops.stop_legacy_singbox(port))
@@ -916,11 +1186,18 @@ impl GuardService {
         };
 
         let shell_profiles = self.config.effective_shell_profile_paths();
-        let env = self.env_ops.inspect(
-            mihomo_pid,
-            self.config.legacy_singbox_port,
-            &shell_profiles,
-        );
+        let env_ops = Arc::clone(&self.env_ops);
+        let legacy_port = self.config.legacy_singbox_port;
+        let env = tokio::task::spawn_blocking(move || {
+            env_ops.inspect(mihomo_pid, legacy_port, &shell_profiles)
+        })
+        .await
+        .unwrap_or_else(|_| EnvInspectResult {
+            system_proxy_enabled: false,
+            conflict_processes: Vec::new(),
+            tun_interfaces: Vec::new(),
+            legacy_rollout_findings: Vec::new(),
+        });
 
         let integrity_ok = verify_integrity_manifest(
             &self.config.mihomo_bin,
@@ -1256,6 +1533,9 @@ pub fn build_system_proxy_diagnostic_check(
     }
 }
 
+/// Read an on-disk `runtime.yaml` rollback snapshot through handle-anchored trust verification
+/// with unified `MAX_RUNTIME_YAML_BYTES` enforcement (R3-07): reads at most
+/// `MAX_RUNTIME_YAML_BYTES + 1` bytes and fails closed on overflow rather than silently truncating.
 fn read_protected_snapshot(path: &Path) -> Result<Zeroizing<Vec<u8>>, ServiceError> {
     let mut file = open_and_verify_protected_file(
         path,
@@ -1265,12 +1545,20 @@ fn read_protected_snapshot(path: &Path) -> Result<Zeroizing<Vec<u8>>, ServiceErr
     .map_err(ServiceError::from_dir_trust_error)?;
     let mut bytes = Zeroizing::new(Vec::new());
     file.by_ref()
-        .take((MAX_PERSONAL_YAML_BYTES + 2 * 1024 * 1024) as u64)
+        .take((MAX_RUNTIME_YAML_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|source| ServiceError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+    if bytes.len() > MAX_RUNTIME_YAML_BYTES {
+        return Err(ServiceError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: format!(
+                "runtime.yaml snapshot exceeds MAX_RUNTIME_YAML_BYTES ({MAX_RUNTIME_YAML_BYTES} bytes); refusing silent truncation"
+            ),
+        });
+    }
     Ok(bytes)
 }
 

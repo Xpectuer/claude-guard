@@ -13,6 +13,10 @@ use zeroize::Zeroize;
 use crate::error::CompileError;
 use crate::yaml_guard::{parse_safe_yaml, YamlSafetyLimits};
 
+/// Unified maximum serialized `runtime.yaml` size shared across compilation, validation, and
+/// rollback snapshot reading (R3-07: eliminates silent truncation between producer and snapshot).
+pub const MAX_RUNTIME_YAML_BYTES: usize = 10 * 1024 * 1024;
+
 const BUILTIN_GLOBAL_GROUP: &str = "GLOBAL";
 const BUILTIN_DEFAULT_RESERVED: &str = "DEFAULT";
 const SAFE_BUILTIN_POLICIES: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS"];
@@ -468,6 +472,11 @@ pub fn compile_runtime_config(
 
     let runtime_yaml =
         serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| CompileError::YamlSerialization)?;
+    if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
+        return Err(CompileError::InvalidPersonalYaml(format!(
+            "compiled runtime.yaml exceeds maximum allowed size ({MAX_RUNTIME_YAML_BYTES} bytes)"
+        )));
+    }
 
     Ok(CompileReport {
         runtime_yaml,

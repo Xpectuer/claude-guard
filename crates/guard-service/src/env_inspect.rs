@@ -2,8 +2,9 @@ use std::fs;
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use shared_types::ipc::{ConflictProcess, EnvInspectResult, LegacyRolloutFinding};
@@ -12,6 +13,136 @@ use crate::error::ServiceError;
 use crate::platform_user;
 
 const MAX_SHELL_PROFILE_BYTES: usize = 512 * 1024;
+const DEFAULT_ENV_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ENV_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Spawn an external OS inspection/remediation command with a unified deadline, bounded
+/// stdout/stderr capture, and Unix process-group isolation so hung OS utilities (`scutil`,
+/// `networksetup`, `ps`, `lsof`, `ifconfig`, `powershell`, `netsh`, `tasklist`) can NEVER
+/// stall the service or daemon shutdown (R3-11).
+pub(crate) fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<Output, ServiceError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        ServiceError::Internal(format!(
+            "failed executing command `{program}`: {}",
+            e.kind()
+        ))
+    })?;
+    let child_pid = child.id();
+
+    let (stdout_tx, stdout_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+
+    if let Some(mut stdout) = child.stdout.take() {
+        let cap = max_output_bytes;
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.by_ref().take(cap as u64).read_to_end(&mut buf);
+            let _ = stdout_tx.send(buf);
+        });
+    } else {
+        let _ = stdout_tx.send(Vec::new());
+    }
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let cap = max_output_bytes;
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.by_ref().take(cap as u64).read_to_end(&mut buf);
+            let _ = stderr_tx.send(buf);
+        });
+    } else {
+        let _ = stderr_tx.send(Vec::new());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_child_tree(&mut child, child_pid);
+                    return Err(ServiceError::Internal(format!(
+                        "command `{program}` timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                kill_child_tree(&mut child, child_pid);
+                return Err(ServiceError::Internal(format!(
+                    "failed polling command `{program}`: {}",
+                    e.kind()
+                )));
+            }
+        }
+    };
+
+    let mut stdout_bytes = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            kill_child_tree(&mut child, child_pid);
+            stdout_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default()
+        }
+    };
+    let stderr_bytes = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            kill_child_tree(&mut child, child_pid);
+            stderr_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_default()
+        }
+    };
+    if stdout_bytes.len() > max_output_bytes {
+        stdout_bytes.truncate(max_output_bytes);
+    }
+
+    Ok(Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
+
+fn kill_child_tree(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    if pid > 0 {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 /// Known proxy / TUN software names that conflict with Claude Guard's single-kernel TUN.
 const CONFLICT_PROCESS_PATTERNS: &[(&str, &str)] = &[
@@ -551,19 +682,19 @@ pub fn parse_windows_netadapter_json(json_str: &str) -> Vec<String> {
 /// Inspect a user shell profile (e.g. `~/.zshrc`, PowerShell `$PROFILE`) for legacy `team-rollout`
 /// proxy wrappers (`127.0.0.1:17890` / `HTTP_PROXY` wrapper around `claude`).
 ///
-/// Security (R-09):
+/// Security (R-09, R3-14):
 /// - On Unix, opens directly with `O_NOFOLLOW | O_NONBLOCK` and validates `fstat` (`is_file()` and
 ///   owner) on that SAME file descriptor before reading up to `MAX_SHELL_PROFILE_BYTES`, closing
 ///   stat-then-open symlink TOCTOU and blocking-FIFO DoS.
+/// - On Windows, runs synchronously under `ImpersonateLoggedOnUser(console_user_token)` ->
+///   reparse-free open + handle-anchored owner SID verification (strictly target interactive user
+///   SID only, NEVER `SYSTEM` or `Administrators`) -> bounded read -> `RevertToSelf()`.
 /// - Never echoes raw file contents into findings to prevent leaking unrelated shell secrets.
 pub fn inspect_shell_profile_for_legacy_rollout(
     path: &Path,
     legacy_port: u16,
 ) -> Option<LegacyRolloutFinding> {
-    let mut file = open_shell_profile_safely(path)?;
-    let mut buf = Vec::new();
-    let mut limited = file.by_ref().take(MAX_SHELL_PROFILE_BYTES as u64);
-    limited.read_to_end(&mut buf).ok()?;
+    let buf = read_shell_profile_safely(path)?;
     let text = String::from_utf8_lossy(&buf);
 
     let port_str = legacy_port.to_string();
@@ -604,8 +735,9 @@ pub fn inspect_shell_profile_for_legacy_rollout(
     None
 }
 
-/// Pure policy check verifying a Windows PowerShell profile file owner SID matches the active
-/// interactive user SID or `SYSTEM` / `Administrators` (N-13).
+/// Strict policy check verifying a Windows PowerShell profile file owner SID matches ONLY the
+/// target interactive user SID (R3-14: NEVER allows `SYSTEM` `S-1-5-18` or `Administrators`
+/// `S-1-5-32-544`, blocking cross-privilege hardlink/reparse reads of system files).
 pub fn is_allowed_windows_profile_owner_sid(
     owner_sid: &str,
     target_user_sid: Option<&str>,
@@ -614,19 +746,19 @@ pub fn is_allowed_windows_profile_owner_sid(
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.eq_ignore_ascii_case("S-1-5-18") || trimmed.eq_ignore_ascii_case("S-1-5-32-544") {
-        return true;
-    }
-    target_user_sid.is_some_and(|target| trimmed.eq_ignore_ascii_case(target.trim()))
+    target_user_sid.is_some_and(|target| {
+        let t = target.trim();
+        !t.is_empty() && trimmed.eq_ignore_ascii_case(t)
+    })
 }
 
-/// Safely open a shell profile file without following symlinks/reparse points or blocking on FIFOs
-/// (R-09, N-13).
-fn open_shell_profile_safely(path: &Path) -> Option<fs::File> {
+/// Safely open and read up to `MAX_SHELL_PROFILE_BYTES` of a shell profile file without following
+/// symlinks/reparse points or blocking on FIFOs (R-09, N-13, R3-14).
+fn read_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let file = fs::OpenOptions::new()
+        let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
@@ -645,21 +777,26 @@ fn open_shell_profile_safely(path: &Path) -> Option<fs::File> {
         if !allowed_owner {
             return None;
         }
-        Some(file)
+        let mut buf = Vec::new();
+        file.by_ref()
+            .take(MAX_SHELL_PROFILE_BYTES as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        Some(buf)
     }
 
     #[cfg(windows)]
     {
-        open_windows_shell_profile_safely(path)
+        read_windows_shell_profile_safely(path)
     }
 }
 
 #[cfg(windows)]
-fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
+fn read_windows_shell_profile_safely(path: &Path) -> Option<Vec<u8>> {
     use std::ffi::c_void;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Component, PathBuf};
+    use std::path::Component;
     use std::ptr;
 
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
@@ -671,6 +808,7 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct FileTime {
         dw_low_date_time: u32,
         dw_high_date_time: u32,
@@ -678,6 +816,7 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
 
     #[repr(C)]
     #[derive(Default)]
+    #[allow(dead_code)]
     struct ByHandleFileInformation {
         dw_file_attributes: u32,
         ft_creation_time: FileTime,
@@ -698,10 +837,13 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
             lp_file_information: *mut ByHandleFileInformation,
         ) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
     #[link(name = "advapi32")]
     extern "system" {
+        fn ImpersonateLoggedOnUser(h_token: *mut c_void) -> i32;
+        fn RevertToSelf() -> i32;
         fn GetSecurityInfo(
             handle: *mut c_void,
             object_type: u32,
@@ -715,9 +857,57 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
     }
 
+    /// Synchronous RAII guard that reverts thread impersonation on exit (aborting the process
+    /// if `RevertToSelf` ever fails so an impersonated token can NEVER leak onto a worker thread).
+    struct ThreadImpersonationGuard {
+        active: bool,
+        token: *mut c_void,
+    }
+
+    impl Drop for ThreadImpersonationGuard {
+        fn drop(&mut self) {
+            if self.active && unsafe { RevertToSelf() } == 0 {
+                std::process::abort();
+            }
+            if !self.token.is_null() {
+                unsafe {
+                    CloseHandle(self.token);
+                }
+            }
+        }
+    }
+
     if !path.is_absolute() {
         return None;
     }
+
+    let current_sid = platform_user::resolve_current_process_user_sid();
+    let running_as_system = current_sid
+        .as_deref()
+        .is_none_or(platform_user::is_local_system_sid);
+    let target_sid = if running_as_system {
+        platform_user::resolve_interactive_console_user_sid()?
+    } else {
+        current_sid?
+    };
+
+    // R3-14: When running as LocalSystem, synchronously impersonate the active interactive user's
+    // primary token BEFORE touching any user-writable path or opening the profile file!
+    let _impersonation = if running_as_system {
+        let token = platform_user::open_active_console_user_token_raw()?;
+        if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+            unsafe {
+                CloseHandle(token);
+            }
+            return None;
+        }
+        Some(ThreadImpersonationGuard {
+            active: true,
+            token,
+        })
+    } else {
+        None
+    };
 
     // 1. Reject any reparse point / junction anywhere along the parent directory chain (N-13).
     let parent = path.parent()?;
@@ -739,8 +929,8 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
         }
     }
 
-    // 2. Open target with FILE_FLAG_OPEN_REPARSE_POINT so symlinks/reparse points are NOT followed.
-    let file = fs::OpenOptions::new()
+    // 2. Open target with FILE_FLAG_OPEN_REPARSE_POINT under the interactive user's security context.
+    let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
@@ -758,7 +948,7 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
         return None;
     }
 
-    // 4. Validate owner SID on THAT SAME open handle matches the interactive user (or SYSTEM/Admin).
+    // 4. Strictly require file owner SID == target interactive user SID (R3-14: NO SYSTEM/Admin!).
     let mut owner_sid: *mut c_void = ptr::null_mut();
     let mut sd: *mut c_void = ptr::null_mut();
     let rc = unsafe {
@@ -800,21 +990,16 @@ fn open_windows_shell_profile_safely(path: &Path) -> Option<fs::File> {
         s
     };
 
-    let current_sid = platform_user::resolve_current_process_user_sid();
-    let target_sid = if current_sid
-        .as_deref()
-        .is_none_or(platform_user::is_local_system_sid)
-    {
-        platform_user::resolve_interactive_console_user_sid()
-    } else {
-        current_sid
-    };
-
-    if !is_allowed_windows_profile_owner_sid(&owner_str, target_sid.as_deref()) {
+    if !is_allowed_windows_profile_owner_sid(&owner_str, Some(&target_sid)) {
         return None;
     }
 
-    Some(file)
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(MAX_SHELL_PROFILE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
 }
 
 /// Check whether a local TCP service is currently listening on `127.0.0.1:<port>`.
@@ -826,7 +1011,12 @@ pub fn check_legacy_port_listening(port: u16) -> bool {
 fn detect_system_proxy_enabled() -> bool {
     #[cfg(target_os = "macos")]
     {
-        match Command::new("scutil").arg("--proxy").output() {
+        match run_command_with_timeout(
+            "scutil",
+            &["--proxy"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 parse_scutil_proxy_output(&text)
@@ -842,8 +1032,9 @@ fn detect_system_proxy_enabled() -> bool {
     }
 }
 
-/// Run an OS process-enumeration command fail-closed (F-14): command spawn errors or non-zero
-/// exit statuses return `Err(ServiceError::Internal(_))` rather than an empty conflict list.
+/// Run an OS process-enumeration command fail-closed with a bounded timeout (F-14, R3-11):
+/// command spawn errors, timeouts, or non-zero exit statuses return `Err(ServiceError::Internal(_))`
+/// rather than an empty conflict list.
 pub fn detect_conflict_processes_with_command(
     program: &str,
     args: &[&str],
@@ -851,12 +1042,12 @@ pub fn detect_conflict_processes_with_command(
     managed_mihomo_pid: Option<u32>,
     is_windows_csv: bool,
 ) -> Result<Vec<ConflictProcess>, ServiceError> {
-    let out = Command::new(program).args(args).output().map_err(|e| {
-        ServiceError::Internal(format!(
-            "failed executing process enumeration command `{program}`: {}",
-            e.kind()
-        ))
-    })?;
+    let out = run_command_with_timeout(
+        program,
+        args,
+        DEFAULT_ENV_CMD_TIMEOUT,
+        MAX_ENV_CMD_OUTPUT_BYTES,
+    )?;
     if !out.status.success() {
         return Err(ServiceError::Internal(format!(
             "process enumeration command `{program}` exited with status {:?}",
@@ -906,7 +1097,12 @@ fn detect_conflict_processes_os(
 fn detect_active_tun_interfaces() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
-        match Command::new("ifconfig").output() {
+        match run_command_with_timeout(
+            "ifconfig",
+            &[],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 parse_ifconfig_tun_interfaces(&text)
@@ -917,7 +1113,12 @@ fn detect_active_tun_interfaces() -> Vec<String> {
 
     #[cfg(target_os = "linux")]
     {
-        match Command::new("ip").args(["-o", "link", "show"]).output() {
+        match run_command_with_timeout(
+            "ip",
+            &["-o", "link", "show"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 text.lines()
@@ -939,26 +1140,31 @@ fn detect_active_tun_interfaces() -> Vec<String> {
 
     #[cfg(windows)]
     {
-        // R-12: Prefer locale-independent `Get-NetAdapter` JSON (UTF-8 encoded) over localized `netsh` text.
+        // R-12 + R3-11: Prefer locale-independent `Get-NetAdapter` JSON (UTF-8 encoded) under
+        // strict timeout over localized `netsh` text.
         let ps_script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
                          Get-NetAdapter -ErrorAction SilentlyContinue | \
                          Where-Object { $_.Status -eq 'Up' } | \
                          Select-Object Name, InterfaceDescription, Status | \
                          ConvertTo-Json -Compress";
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-            .output()
-        {
+        if let Ok(out) = run_command_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 return parse_windows_netadapter_json(&text);
             }
         }
 
-        match Command::new("netsh")
-            .args(["interface", "show", "interface"])
-            .output()
-        {
+        match run_command_with_timeout(
+            "netsh",
+            &["interface", "show", "interface"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 parse_windows_netsh_tun_interfaces(&text)
@@ -971,15 +1177,12 @@ fn detect_active_tun_interfaces() -> Vec<String> {
 fn disable_system_proxy_os() -> Result<(), ServiceError> {
     #[cfg(target_os = "macos")]
     {
-        let list_out = Command::new("networksetup")
-            .arg("-listallnetworkservices")
-            .output()
-            .map_err(|e| {
-                ServiceError::Internal(format!(
-                    "failed to invoke networksetup -listallnetworkservices: {}",
-                    e.kind()
-                ))
-            })?;
+        let list_out = run_command_with_timeout(
+            "networksetup",
+            &["-listallnetworkservices"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
         if !list_out.status.success() {
             return Err(ServiceError::Internal(
                 "networksetup -listallnetworkservices failed".into(),
@@ -995,13 +1198,13 @@ fn disable_system_proxy_os() -> Result<(), ServiceError> {
                 "-setautoproxystate",
                 "-setproxyautodiscovery",
             ] {
-                let status = Command::new("networksetup")
-                    .args([flag, &svc, "off"])
-                    .status()
-                    .map_err(|e| {
-                        ServiceError::Internal(format!("networksetup {flag} failed: {}", e.kind()))
-                    })?;
-                if !status.success() {
+                let out = run_command_with_timeout(
+                    "networksetup",
+                    &[flag, &svc, "off"],
+                    DEFAULT_ENV_CMD_TIMEOUT,
+                    MAX_ENV_CMD_OUTPUT_BYTES,
+                )?;
+                if !out.status.success() {
                     return Err(ServiceError::Internal(format!(
                         "networksetup {flag} returned non-zero status for service `{svc}`"
                     )));
@@ -1029,10 +1232,12 @@ fn disable_system_proxy_os() -> Result<(), ServiceError> {
 #[cfg(unix)]
 fn find_unix_port_listener_pids(port: u16) -> Vec<u32> {
     let spec = format!("-iTCP:{port}");
-    let Ok(out) = Command::new("lsof")
-        .args(["-nP", &spec, "-sTCP:LISTEN", "-Fp"])
-        .output()
-    else {
+    let Ok(out) = run_command_with_timeout(
+        "lsof",
+        &["-nP", &spec, "-sTCP:LISTEN", "-Fp"],
+        DEFAULT_ENV_CMD_TIMEOUT,
+        MAX_ENV_CMD_OUTPUT_BYTES,
+    ) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -1063,10 +1268,13 @@ fn verify_unix_pid_still_legacy_singbox(
         return false;
     }
 
-    let Ok(out) = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid=,uid=,args="])
-        .output()
-    else {
+    let pid_str = pid.to_string();
+    let Ok(out) = run_command_with_timeout(
+        "ps",
+        &["-p", &pid_str, "-o", "pid=,uid=,args="],
+        DEFAULT_ENV_CMD_TIMEOUT,
+        MAX_ENV_CMD_OUTPUT_BYTES,
+    ) else {
         return false;
     };
     if !out.status.success() {
@@ -1094,15 +1302,12 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
             Some(euid)
         };
 
-        let out = Command::new("ps")
-            .args(["-axo", "pid=,uid=,args="])
-            .output()
-            .map_err(|e| {
-                ServiceError::Internal(format!(
-                    "failed executing ps for legacy sing-box scan: {}",
-                    e.kind()
-                ))
-            })?;
+        let out = run_command_with_timeout(
+            "ps",
+            &["-axo", "pid=,uid=,args="],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
         if !out.status.success() {
             return Err(ServiceError::Internal(format!(
                 "ps exited with status {:?} during legacy sing-box scan",
@@ -1193,15 +1398,12 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
                }} \
              }}"
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-            .output()
-            .map_err(|e| {
-                ServiceError::Internal(format!(
-                    "failed inspecting/stopping legacy sing-box processes on Windows: {}",
-                    e.kind()
-                ))
-            })?;
+        let out = run_command_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
         if !out.status.success() {
             return Err(ServiceError::Internal(format!(
                 "legacy sing-box remediation exited with status {:?}",
@@ -1358,14 +1560,40 @@ Thunderbolt Bridge
     }
 
     #[test]
-    fn n13_windows_profile_owner_sid_policy_restricts_to_target_user_system_or_admins() {
+    fn r3_14_windows_profile_owner_sid_strictly_requires_target_user_only() {
         let alice = "S-1-5-21-1000-2000-3000-1001";
         let bob = "S-1-5-21-1000-2000-3000-1002";
         assert!(is_allowed_windows_profile_owner_sid(alice, Some(alice)));
-        assert!(is_allowed_windows_profile_owner_sid("S-1-5-18", Some(alice)));
-        assert!(is_allowed_windows_profile_owner_sid("S-1-5-32-544", Some(alice)));
+        // R3-14: SYSTEM and Administrators MUST be rejected to block cross-privilege reads!
+        assert!(!is_allowed_windows_profile_owner_sid("S-1-5-18", Some(alice)));
+        assert!(!is_allowed_windows_profile_owner_sid(
+            "S-1-5-32-544",
+            Some(alice)
+        ));
         assert!(!is_allowed_windows_profile_owner_sid(bob, Some(alice)));
         assert!(!is_allowed_windows_profile_owner_sid(alice, None));
         assert!(!is_allowed_windows_profile_owner_sid("", Some(alice)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_11_command_with_timeout_kills_slow_command_promptly() {
+        let started = Instant::now();
+        let err = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 30"],
+            Duration::from_millis(150),
+            64 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::Internal(ref m) if m.contains("timed out")),
+            "expected timeout error, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout kill took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

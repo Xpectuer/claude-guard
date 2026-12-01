@@ -1,21 +1,28 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+#[cfg(unix)]
 use base64::Engine;
+#[cfg(unix)]
 use shared_types::ipc::{
     error_codes, methods, ConflictProcess, DiagnosticsBundleResult, EnvInspectResult,
     ProxiesListResult, ProxiesSelectParams, RpcId, RpcRequest, ServiceState, ServiceStatusResult,
     SubscriptionApplyParams, SubscriptionApplyResult, TeamKeyImportParams, TeamKeyImportResult,
     TunnelStartParams, TunnelStartResult, TunnelStopParams, TunnelStopResult,
 };
+#[cfg(unix)]
 use shared_types::{
     generate_keypair, seal_teamkey_to_json_with_policy, DnsProfile, RelayConfig, TeamConstraints,
     TeamKey, ValidationPolicy, DEFAULT_CLAUDE_DOMAINS, TEAMKEY_SCHEMA_VERSION,
@@ -23,7 +30,9 @@ use shared_types::{
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio::sync::watch;
+#[cfg(unix)]
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -31,19 +40,21 @@ use guard_service::{
     check_legacy_port_listening, compute_file_sha256, inspect_shell_profile_for_legacy_rollout,
     parse_ifconfig_tun_interfaces, parse_networksetup_services, parse_ps_conflicts,
     parse_scutil_proxy_output, parse_windows_tasklist_conflicts, resolve_default_shell_profile_paths,
-    shell_profile_paths_for_home, verify_integrity_manifest, ConstrainedFetcher, EnvOperations,
-    ExitProbeRunner, FetcherPolicy, GuardService, HttpExitProbeRunner, IntegrityManifest,
-    IpcConfig, MihomoControllerClient, PeerAuthConfig, ProbeConfig, ProbeDecision,
-    ProbeRoundOutcome, ProbeTracker, ServiceConfig, ServiceError, SessionEpochState,
-    DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
+    shell_profile_paths_for_home, verify_integrity_manifest, ConstrainedFetcher, FetcherPolicy,
+    HttpExitProbeRunner, IntegrityManifest, MihomoControllerClient, ProbeDecision,
+    ProbeRoundOutcome, ProbeTracker, ServiceError,
 };
 
 #[cfg(unix)]
 use guard_service::{
     bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
     send_unix_rpc_with_handshake, serve_unix_listener, serve_unix_listener_with_session_watch,
+    EnvOperations, ExitProbeRunner, GuardService, IpcConfig, PeerAuthConfig, ProbeConfig,
+    ServiceConfig, SessionEpochState, DEFAULT_MAX_IPC_FRAME_BYTES,
+    DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };
 
+#[cfg(unix)]
 fn synthetic_reality_pubkey() -> String {
     let mut bytes = [0u8; 32];
     for (i, b) in bytes.iter_mut().enumerate() {
@@ -52,6 +63,7 @@ fn synthetic_reality_pubkey() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[cfg(unix)]
 fn sample_teamkey() -> TeamKey {
     TeamKey {
         schema_version: TEAMKEY_SCHEMA_VERSION,
@@ -83,10 +95,12 @@ fn sample_teamkey() -> TeamKey {
 }
 
 /// Scripted deterministic probe runner for service lifecycle tests.
+#[cfg(unix)]
 struct ScriptedProbeRunner {
     outcomes: StdMutex<Vec<ProbeRoundOutcome>>,
 }
 
+#[cfg(unix)]
 impl ScriptedProbeRunner {
     fn always_match(ip: Ipv4Addr) -> Self {
         Self {
@@ -105,6 +119,7 @@ impl ScriptedProbeRunner {
     }
 }
 
+#[cfg(unix)]
 impl ExitProbeRunner for ScriptedProbeRunner {
     fn run_round<'a>(
         &'a self,
@@ -129,12 +144,14 @@ impl ExitProbeRunner for ScriptedProbeRunner {
 }
 
 /// Deterministic environment operations mock so tests never flake on host proxy apps.
+#[cfg(unix)]
 struct MockEnvOps {
     system_proxy_enabled: bool,
     conflicts: Vec<ConflictProcess>,
     fail_conflict_enumeration: bool,
 }
 
+#[cfg(unix)]
 impl MockEnvOps {
     fn clean() -> Self {
         Self {
@@ -145,6 +162,7 @@ impl MockEnvOps {
     }
 }
 
+#[cfg(unix)]
 impl EnvOperations for MockEnvOps {
     fn inspect(
         &self,
@@ -3212,8 +3230,10 @@ async fn n04_session_epoch_bump_immediately_revokes_idle_connection_even_after_s
     let (session_tx, session_rx) = watch::channel(SessionEpochState {
         epoch: 0,
         active_unix_uid: Some(my_uid),
+        active_unix_console_stamp: None,
         active_windows_sid: None,
         active_windows_session_id: None,
+        active_windows_auth_id: None,
     });
     let srv = tokio::spawn(serve_unix_listener_with_session_watch(
         listener,
@@ -3241,14 +3261,18 @@ async fn n04_session_epoch_bump_immediately_revokes_idle_connection_even_after_s
     let _ = session_tx.send(SessionEpochState {
         epoch: 1,
         active_unix_uid: Some(my_uid.wrapping_add(1)),
+        active_unix_console_stamp: None,
         active_windows_sid: None,
         active_windows_session_id: None,
+        active_windows_auth_id: None,
     });
     let _ = session_tx.send(SessionEpochState {
         epoch: 2,
         active_unix_uid: Some(my_uid),
+        active_unix_console_stamp: None,
         active_windows_sid: None,
         active_windows_session_id: None,
+        active_windows_auth_id: None,
     });
 
     // The idle epoch-0 connection MUST immediately receive UNAUTHORIZED_PEER revocation!
@@ -3415,4 +3439,275 @@ async fn n08_cancelled_stop_retains_supervisor_ownership_and_final_stop_confirms
         .unwrap();
     assert_eq!(final_stop.state, ServiceState::Stopped);
     assert_eq!(svc.service_status().await.mihomo_pid, None);
+}
+
+/// R3-03: If online handshake token rotation fails (e.g., symlink trap or unwritable path),
+/// `GuardService` MUST fail closed by wiping the active in-memory secret and suspending new
+/// handshakes (NEVER continuing to trust the stale secret), and recover cleanly once retried!
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_03_rotation_failure_suspends_handshakes_fail_closed_and_recovers_on_retry() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let (_sk, vk) = generate_keypair().unwrap();
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+
+    let token_path = dir.path().join("state").join("ipc-handshake.token");
+    let initial_tok = guard_service::load_or_create_handshake_token_file(
+        &token_path,
+        &config_compiler::ProtectedFileAclPolicy::ServiceOnly,
+    )
+    .unwrap();
+    cfg.peer_auth.handshake_token = Some(initial_tok.clone());
+    cfg.peer_auth.handshake_token_path = Some(token_path.clone());
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_unix_listener(listener, Arc::clone(&svc), shutdown_rx));
+
+    // Initial token works before rotation failure.
+    let req = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+    let ok1 = send_unix_rpc_with_handshake(&sock, Some(initial_tok.as_str()), &req)
+        .await
+        .unwrap();
+    assert!(ok1.is_success());
+
+    // Sabotage token file with a symlink so rotation fails closed!
+    fs::remove_file(&token_path).unwrap();
+    symlink("/etc/hosts", &token_path).unwrap();
+
+    assert!(
+        !svc.rotate_handshake_token_on_session_change(),
+        "rotation over a symlink must fail closed"
+    );
+    assert!(svc.is_handshake_suspended());
+    assert!(svc.current_handshake_token().is_none());
+
+    // Connecting with the OLD token MUST be rejected immediately while suspended!
+    let suspended_err = send_unix_rpc_with_handshake(&sock, Some(initial_tok.as_str()), &req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(suspended_err, ServiceError::UnauthorizedPeer(ref m) if m.contains("suspended")),
+        "old secret MUST NOT be accepted after failed rotation; got {suspended_err:?}"
+    );
+
+    // Fix the sabotage and retry rotation -> recovers with a brand-new secret!
+    fs::remove_file(&token_path).unwrap();
+    assert!(
+        svc.rotate_handshake_token_on_session_change(),
+        "retry after fixing sabotage must succeed"
+    );
+    assert!(!svc.is_handshake_suspended());
+    let rotated_tok = fs::read_to_string(&token_path).unwrap().trim().to_string();
+    assert_ne!(rotated_tok, initial_tok.as_str());
+
+    // Old token is rejected (server_proof mismatch), new token succeeds!
+    assert!(send_unix_rpc_with_handshake(&sock, Some(initial_tok.as_str()), &req)
+        .await
+        .is_err());
+    let ok2 = send_unix_rpc_with_handshake(&sock, Some(&rotated_tok), &req)
+        .await
+        .unwrap();
+    assert!(ok2.is_success());
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+}
+
+/// R3-04: When an active user session epoch advances while a slow mutating RPC (`tunnel.start`)
+/// is mid-flight, the RPC MUST abort cleanly at its pre-commit revocation checkpoint, stop any
+/// spawned `mihomo` child, NOT commit `Ready`, and return `UNAUTHORIZED_PEER`!
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_04_inflight_rpc_revoked_before_commit_on_session_epoch_change() {
+    use tokio::sync::Notify;
+
+    struct GatedProbeRunner {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        ip: Ipv4Addr,
+    }
+
+    impl ExitProbeRunner for GatedProbeRunner {
+        fn run_round<'a>(
+            &'a self,
+            _probe_urls: &'a [String],
+            _expected_ip: Ipv4Addr,
+        ) -> Pin<Box<dyn Future<Output = ProbeRoundOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                ProbeRoundOutcome::Matched {
+                    observed_ip: self.ip,
+                    host: "probe.example.test".into(),
+                }
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let sock = PathBuf::from(&cfg.ipc.endpoint);
+
+    let probe_started = Arc::new(Notify::new());
+    let probe_release = Arc::new(Notify::new());
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(GatedProbeRunner {
+                started: Arc::clone(&probe_started),
+                release: Arc::clone(&probe_release),
+                ip: "198.51.100.95".parse().unwrap(),
+            }),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let listener = bind_unix_listener(&sock, 0o600).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let my_uid = unsafe { libc::geteuid() };
+    let (session_tx, session_rx) = watch::channel(SessionEpochState {
+        epoch: 0,
+        active_unix_uid: Some(my_uid),
+        active_unix_console_stamp: None,
+        active_windows_sid: None,
+        active_windows_session_id: None,
+        active_windows_auth_id: None,
+    });
+    let srv = tokio::spawn(serve_unix_listener_with_session_watch(
+        listener,
+        Arc::clone(&svc),
+        shutdown_rx,
+        session_rx,
+    ));
+
+    // Kick off `tunnel.start` on an epoch-0 connection.
+    let sock_for_client = sock.clone();
+    let rpc_task = tokio::spawn(async move {
+        let mut params = serde_json::Map::new();
+        params.insert("personal_yaml_opt".into(), serde_json::Value::Null);
+        let req = RpcRequest::new(RpcId::Number(42), methods::TUNNEL_START, Some(params));
+        send_unix_rpc(&sock_for_client, &req).await
+    });
+
+    // Wait until `tunnel.start` has spawned `mihomo` and entered its initial exit-IP probe!
+    tokio::time::timeout(Duration::from_secs(5), probe_started.notified())
+        .await
+        .expect("tunnel.start should reach initial probe");
+
+    // Advance session epoch mid-RPC (user switched away) and release the probe gate!
+    let _ = session_tx.send(SessionEpochState {
+        epoch: 1,
+        active_unix_uid: Some(my_uid.wrapping_add(1)),
+        active_unix_console_stamp: None,
+        active_windows_sid: None,
+        active_windows_session_id: None,
+        active_windows_auth_id: None,
+    });
+    probe_release.notify_one();
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), rpc_task)
+        .await
+        .expect("in-flight tunnel.start must finish promptly after epoch revocation")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resp.error().expect("revoked in-flight tunnel.start must fail").code,
+        error_codes::UNAUTHORIZED_PEER
+    );
+
+    // Spawned mihomo MUST have been cleanly stopped and NOT committed as Ready!
+    let final_status = svc.service_status().await;
+    assert_eq!(final_status.state, ServiceState::Stopped);
+    assert_eq!(final_status.mihomo_pid, None);
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv.await;
+}
+
+/// R3-07: An oversized `runtime.yaml` (`> MAX_RUNTIME_YAML_BYTES`) MUST cause `read_protected_snapshot`
+/// to fail closed with `SecurityBoundary` (locking `Alert`) instead of silently truncating rollback data!
+#[cfg(unix)]
+#[tokio::test]
+async fn r3_07_oversized_runtime_yaml_snapshot_rejected_not_truncated() {
+    use config_compiler::MAX_RUNTIME_YAML_BYTES;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(
+            "198.51.100.95".parse().unwrap(),
+        )),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+
+    // Replace runtime.yaml with a 0600 file exceeding MAX_RUNTIME_YAML_BYTES.
+    let oversized = vec![b'#'; MAX_RUNTIME_YAML_BYTES + 128];
+    fs::write(&runtime_yaml_path, &oversized).unwrap();
+    fs::set_permissions(&runtime_yaml_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ServiceError::SecurityBoundary { ref reason, .. } if reason.contains("MAX_RUNTIME_YAML_BYTES")),
+        "oversized runtime.yaml snapshot must fail SecurityBoundary rather than silently truncating, got {err:?}"
+    );
+    assert_eq!(svc.service_status().await.state, ServiceState::Alert);
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
 }
