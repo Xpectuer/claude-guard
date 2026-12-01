@@ -1,0 +1,67 @@
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust / ${{ matrix.os }} / ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Match the Rust release used to verify the 70e42b6 local baseline.
+      RUSTUP_TOOLCHAIN: 1.94.0-${{ matrix.target }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Install and verify native Rust toolchain
+        id: toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          rustc -vV
+          cargo -V
+          rustup show active-toolchain
+          host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+          test "$host" = "$CARGO_BUILD_TARGET"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            test "$host" = "x86_64-pc-windows-msvc"
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            python3 --version
+          fi
+
+      # Run all three gates even when an earlier gate fails. A failure still
+      # fails the job; the other platform also completes independently.
+      - name: Check all workspace targets
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Clippy without warnings
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo test --workspace --locked
