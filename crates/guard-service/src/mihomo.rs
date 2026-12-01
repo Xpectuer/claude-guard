@@ -308,27 +308,24 @@ impl RunningMihomo {
 fn classify_unix_exit_status(
     status: std::process::ExitStatus,
     sent_sigterm: bool,
+    sent_sigkill: bool,
 ) -> StopOutcome {
     use std::os::unix::process::ExitStatusExt;
-    let terminated_by_expected_signal = if sent_sigterm {
-        matches!(status.signal(), Some(libc::SIGTERM) | Some(libc::SIGKILL))
-    } else {
-        status.signal() == Some(libc::SIGKILL)
-    };
-    if terminated_by_expected_signal {
+    let terminated_by_sent_signal = (sent_sigterm && status.signal() == Some(libc::SIGTERM))
+        || (sent_sigkill && status.signal() == Some(libc::SIGKILL));
+    if terminated_by_sent_signal {
         StopOutcome::TerminatedByService
     } else {
         StopOutcome::AlreadyExited(status.code())
     }
 }
 
-/// Execute the Unix stop sequence AFTER the initial `try_check_exited()` check (r5 P0-D).
+/// Execute the Unix stop sequence AFTER the initial `try_check_exited()` check (r5/r6 P0-D).
 ///
-/// Even if the child exits on its own right after `try_check_exited()` and enters un-reaped zombie
-/// state `Z` before `libc::kill(pid, SIGTERM)` runs (causing `kill(pid, SIGTERM)` to still return
-/// `0` while `wait()` returns the child's own exit code with `signal() == None`), checking the OS
-/// exit signal via `classify_unix_exit_status` ensures we NEVER misclassify that crash as
-/// `StopOutcome::TerminatedByService`!
+/// Even if the child exits on its own (or is killed by an external `SIGKILL`) right after
+/// `try_check_exited()` and enters un-reaped zombie state `Z` before `libc::kill(pid, SIGTERM)`
+/// or `SIGKILL` runs, binding classification strictly to `(sent_sigterm, sent_sigkill)` ensures
+/// we NEVER misclassify a pre-existing crash or external `SIGKILL` as `StopOutcome::TerminatedByService`!
 #[cfg(unix)]
 async fn stop_unix_after_initial_liveness_check(
     child: &mut Child,
@@ -344,7 +341,9 @@ async fn stop_unix_after_initial_liveness_check(
             sent_sigterm = true;
             match tokio::time::timeout(grace_period, child.wait()).await {
                 Ok(Ok(exit_status)) => {
-                    return Ok(classify_unix_exit_status(exit_status, true));
+                    // SIGKILL was NOT sent on this path (`sent_sigkill = false`), so an external
+                    // SIGKILL zombie or normal exit code is classified as `AlreadyExited`!
+                    return Ok(classify_unix_exit_status(exit_status, true, false));
                 }
                 Ok(Err(wait_err)) => {
                     return Err(ServiceError::MihomoOperation(format!(
@@ -396,7 +395,8 @@ async fn force_kill_and_confirm_exit_unix(
             e.kind()
         ))
     })? {
-        return Ok(classify_unix_exit_status(status, sent_sigterm));
+        // SIGKILL has NOT been sent yet (`sent_sigkill = false`).
+        return Ok(classify_unix_exit_status(status, sent_sigterm, false));
     }
 
     if pid > 0 {
@@ -410,7 +410,8 @@ async fn force_kill_and_confirm_exit_unix(
                         e.kind()
                     ))
                 })? {
-                    return Ok(classify_unix_exit_status(status, sent_sigterm));
+                    // SIGKILL did NOT succeed (`sent_sigkill = false`).
+                    return Ok(classify_unix_exit_status(status, sent_sigterm, false));
                 }
             }
             return Err(ServiceError::MihomoOperation(format!(
@@ -425,7 +426,8 @@ async fn force_kill_and_confirm_exit_unix(
                 e.kind()
             ))
         })? {
-            return Ok(classify_unix_exit_status(status, sent_sigterm));
+            // SIGKILL did NOT succeed (`sent_sigkill = false`).
+            return Ok(classify_unix_exit_status(status, sent_sigterm, false));
         }
         return Err(ServiceError::MihomoOperation(format!(
             "failed signaling termination to mihomo child PID {pid}: {}",
@@ -434,7 +436,7 @@ async fn force_kill_and_confirm_exit_unix(
     }
 
     match tokio::time::timeout(wait_timeout, child.wait()).await {
-        Ok(Ok(exit_status)) => Ok(classify_unix_exit_status(exit_status, sent_sigterm)),
+        Ok(Ok(exit_status)) => Ok(classify_unix_exit_status(exit_status, sent_sigterm, true)),
         Ok(Err(wait_err)) => Err(ServiceError::MihomoOperation(format!(
             "failed confirming mihomo child PID {pid} exit: {}",
             wait_err.kind()
@@ -2154,5 +2156,99 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(live_term_outcome, StopOutcome::TerminatedByService);
+    }
+
+    /// r6 P0-D: Child already killed by an EXTERNAL `SIGKILL` (un-reaped zombie `Z`) BEFORE
+    /// `stop_unix_after_initial_liveness_check` / `RunningMihomo::stop` sends any signal MUST be
+    /// classified as `StopOutcome::AlreadyExited(None)` under BOTH `force=false` and `force=true`!
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r6_p0_d_external_sigkill_zombie_returns_already_exited_for_both_force_false_and_true()
+    {
+        // Case A: External SIGKILL zombie -> `stop_unix_after_initial_liveness_check(..., force=false)`
+        // sends SIGTERM (`rc == 0`), `wait()` returns `signal() == Some(SIGKILL)` while `sent_sigkill == false`.
+        let mut ext_killed_graceful = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_a = ext_killed_graceful.id().unwrap();
+        assert_eq!(unsafe { libc::kill(pid_a as libc::pid_t, libc::SIGKILL) }, 0);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let out_a = stop_unix_after_initial_liveness_check(
+            &mut ext_killed_graceful,
+            pid_a,
+            false,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_a,
+            StopOutcome::AlreadyExited(None),
+            "external SIGKILL zombie under force=false MUST return AlreadyExited(None), NOT TerminatedByService"
+        );
+
+        // Case B: External SIGKILL zombie -> `stop_unix_after_initial_liveness_check(..., force=true)`
+        // observes exit in `try_wait()` BEFORE sending SIGKILL (`sent_sigkill == false`).
+        let mut ext_killed_force = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid_b = ext_killed_force.id().unwrap();
+        assert_eq!(unsafe { libc::kill(pid_b as libc::pid_t, libc::SIGKILL) }, 0);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let out_b = stop_unix_after_initial_liveness_check(
+            &mut ext_killed_force,
+            pid_b,
+            true,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_b,
+            StopOutcome::AlreadyExited(None),
+            "external SIGKILL zombie under force=true MUST return AlreadyExited(None), NOT TerminatedByService"
+        );
+
+        // Case C & D: End-to-end `RunningMihomo::stop(false)` and `RunningMihomo::stop(true)`
+        // on external SIGKILL zombies.
+        for force_flag in [false, true] {
+            let child = Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let mut handle = RunningMihomo {
+                pid,
+                controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into()))
+                    .unwrap(),
+                child,
+                stderr_buffer: StderrRingBuffer::new(4, 256),
+            };
+            let outcome = handle
+                .stop(force_flag, Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                StopOutcome::AlreadyExited(None),
+                "RunningMihomo::stop(force={force_flag}) on external SIGKILL zombie MUST return AlreadyExited(None)"
+            );
+        }
     }
 }

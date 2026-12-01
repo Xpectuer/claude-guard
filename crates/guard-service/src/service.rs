@@ -1792,7 +1792,9 @@ impl GuardService {
 
                 let preserved_gen = {
                     let mut rt = self.runtime.lock().await;
-                    let _ = reap_crashed_mihomo_locked(&mut rt, &state_path);
+                    // r6 P0-B: Advance session_generation & cancel old patrol BEFORE reaping so
+                    // any crash fallback dispatched inside this lock captures the exact final
+                    // `session_generation` without invalidation!
                     rt.session_generation = rt.session_generation.wrapping_add(1);
                     if let Some(cancel) = rt.patrol_cancel.take() {
                         let _ = cancel.send(true);
@@ -1801,6 +1803,13 @@ impl GuardService {
                     rt.killswitch_active = true;
                     rt.state = ServiceState::Alert;
                     rt.crash_fallback_dispatched = false;
+
+                    let crash_handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
+                        &mut rt,
+                        &state_path,
+                        &self.runtime,
+                        &self.process_terminator,
+                    );
                     if let Some(old_pid) = rt.running.as_ref().map(|r| r.pid()) {
                         rt.last_error = Some(format!(
                             "{reason}{pre_stop_notes}（受管应用退出未确认，严禁主动撤掉存活旧 TUN pid={old_pid}；已锁死 config_desync_locked + killswitch_active + Alert 并挂接 200ms 后台崩溃监视，需排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
@@ -1810,8 +1819,22 @@ impl GuardService {
                         rt.tun_up = false;
                         rt.tun_interface_confirmed = false;
                         rt.last_error = Some(format!(
-                            "{reason}{pre_stop_notes}（旧内核已自行退出，受管应用退出未确认；已锁死 config_desync_locked + killswitch_active + Alert）"
+                            "{reason}{pre_stop_notes}（旧内核已自行退出，受管应用退出未确认；已锁死 config_desync_locked + killswitch_active + Alert 并派发崩溃回退重试终止受管应用）"
                         ));
+                        if crash_handle.is_none() {
+                            rt.crash_fallback_dispatched = true;
+                            let crash_gen = rt.session_generation;
+                            let rt_clone = Arc::clone(&self.runtime);
+                            let term_clone = Arc::clone(&self.process_terminator);
+                            tokio::spawn(async move {
+                                run_crash_killswitch_fallback_inner(
+                                    rt_clone,
+                                    term_clone,
+                                    crash_gen,
+                                )
+                                .await;
+                            });
+                        }
                         None
                     }
                 };
@@ -2723,7 +2746,34 @@ async fn engage_killswitch_inner(
                     return;
                 }
             }
-            let _ = reap_crashed_mihomo_locked(&mut rt, &state_path);
+            // r6 P0-C: If the old kernel already died during the failing handover terminator,
+            // reap AND dispatch crash fallback INSIDE this same runtime lock (never drop the
+            // crash by ignoring `reap_crashed_mihomo_locked`'s return value!).
+            let crashed_now = reap_crashed_mihomo_locked(&mut rt, &state_path);
+            if crashed_now || rt.running.is_none() {
+                if !crashed_now {
+                    rt.session_generation = rt.session_generation.wrapping_add(1);
+                }
+                if let Some(cancel) = rt.patrol_cancel.take() {
+                    let _ = cancel.send(true);
+                }
+                rt.killswitch_active = true;
+                rt.config_desync_locked = true;
+                rt.state = ServiceState::Alert;
+                rt.tun_up = false;
+                rt.tun_interface_confirmed = false;
+                rt.crash_fallback_dispatched = true;
+                rt.last_error = Some(format!(
+                    "{reason}{pre_handover_term_note}（未确认保护告警：交接期旧内核已自行退出且受管应用终止未确认，已锁死 Alert + killswitch_active + config_desync_locked 并立即派发崩溃回退重试终止受管应用）"
+                ));
+                let crash_gen = rt.session_generation;
+                let rt_clone = Arc::clone(&runtime);
+                let term_clone = Arc::clone(&process_terminator);
+                tokio::spawn(async move {
+                    run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_gen).await;
+                });
+                return;
+            }
             rt.running.as_ref().map(|r| {
                 (
                     r.pid(),
@@ -2771,10 +2821,10 @@ async fn engage_killswitch_inner(
                 Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
             };
 
-        // Reap ONLY if old kernel died on its own; if still alive, NEVER actively tear down old TUN!
+        // Reap ONLY if old kernel died on its own (and immediately dispatch crash fallback inside
+        // the SAME lock!); if still alive, NEVER actively tear down old TUN!
         let preserved_gen = {
             let mut rt = runtime.lock().await;
-            let _ = reap_crashed_mihomo_locked(&mut rt, &state_path);
             rt.session_generation = rt.session_generation.wrapping_add(1);
             if let Some(cancel) = rt.patrol_cancel.take() {
                 let _ = cancel.send(true);
@@ -2783,6 +2833,13 @@ async fn engage_killswitch_inner(
             rt.config_desync_locked = true;
             rt.state = ServiceState::Alert;
             rt.crash_fallback_dispatched = false;
+
+            let crash_handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
+                &mut rt,
+                &state_path,
+                &runtime,
+                &process_terminator,
+            );
             if let Some(live_pid) = rt.running.as_ref().map(|r| r.pid()) {
                 rt.last_error = Some(match inplace_outcome {
                     Ok(old_pid) => format!(
@@ -2801,8 +2858,17 @@ async fn engage_killswitch_inner(
                     Err(e) => format!("；{e}"),
                 };
                 rt.last_error = Some(format!(
-                    "{reason}{pre_handover_term_note}{extra}（未确认保护告警：旧内核已自行退出且受管应用终止未确认，请立即排查受管应用并显式 tunnel.stop / 重新 tunnel.start）"
+                    "{reason}{pre_handover_term_note}{extra}（未确认保护告警：旧内核已自行退出且受管应用终止未确认，已立即派发崩溃回退重试终止受管应用，请立即排查受管应用并显式 tunnel.stop / 重新 tunnel.start）"
                 ));
+                if crash_handle.is_none() {
+                    rt.crash_fallback_dispatched = true;
+                    let crash_gen = rt.session_generation;
+                    let rt_clone = Arc::clone(&runtime);
+                    let term_clone = Arc::clone(&process_terminator);
+                    tokio::spawn(async move {
+                        run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_gen).await;
+                    });
+                }
                 None
             }
         };
