@@ -806,6 +806,23 @@ impl MihomoControllerClient {
         }
     }
 
+    /// Force-close ALL active proxied/direct connections inside `mihomo` (`DELETE /connections`)
+    /// after Kill-Switch config reload (P0-C: `mihomo v1.19.34` `PUT /configs` does not sever
+    /// already-established TCP/QUIC forwarding sessions).
+    pub async fn close_all_connections(&self) -> Result<(), ServiceError> {
+        let resp = self
+            .send_bound_request("DELETE", "/connections", None, "connections close")
+            .await?;
+        if (200..300).contains(&resp.status) {
+            Ok(())
+        } else {
+            Err(ServiceError::MihomoOperation(format!(
+                "mihomo DELETE /connections rejected with HTTP {}",
+                resp.status
+            )))
+        }
+    }
+
     /// Query `GET /proxies` and hard-filter out `TEAM-CLAUDE-EXIT`, `GLOBAL`, `DIRECT`,
     /// `REJECT`, `REJECT-DROP`, `PASS`, `COMPATIBLE`, `DEFAULT`, and non-selectable entries.
     pub async fn list_filtered_proxies(&self) -> Result<ProxiesListResult, ServiceError> {

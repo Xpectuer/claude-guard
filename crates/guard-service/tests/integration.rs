@@ -300,6 +300,7 @@ import os
 import re
 import signal
 import sys
+import time
 import urllib.parse
 
 args = sys.argv[1:]
@@ -317,6 +318,8 @@ with open(cfg_path, "r", encoding="utf-8") as fh:
     content = fh.read()
 
 if is_test:
+    if "SlowNode" in content:
+        time.sleep(0.25)
     if "MOCK_FAIL_VALIDATE" in content:
         sys.stderr.write("level=error msg=\"mock validation failed\"\n")
         sys.exit(1)
@@ -445,6 +448,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
+    def do_DELETE(self):
+        if not self.check_auth():
+            return
+        if self.path == "/connections" or self.path.startswith("/connections/"):
+            conn_log = cfg_path + ".connections.log"
+            with open(conn_log, "a", encoding="utf-8") as cfh:
+                cfh.write(f"DELETE {self.path}\n")
+            if os.path.exists(cfg_path + ".fail_close_connections"):
+                self.send_response(500)
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 def handle_term(signum, frame):
@@ -525,6 +545,7 @@ fn build_test_service_config(
             geosite_dat_sha256: Some(geosite_sha256),
             require_geosite_dat: true,
             wintun_dll_sha256: None,
+            require_wintun_dll: false,
             enforce_unix_permissions: true,
         },
         fetcher_policy: FetcherPolicy::strict(),
@@ -1149,6 +1170,7 @@ fn integrity_manifest_verifies_valid_files_and_rejects_tampering_and_symlinks() 
         geosite_dat_sha256: Some(compute_file_sha256(&geosite, "geosite").unwrap()),
         require_geosite_dat: true,
         wintun_dll_sha256: None,
+        require_wintun_dll: false,
         enforce_unix_permissions: true,
     };
 
@@ -1839,10 +1861,38 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
         );
     }
 
-    // 2. F-5: Launch real daemon binary, verify IPC works over 0666 default socket,
-    //    then send SIGTERM and assert exit 0 + socket cleanup.
-    let sock_path = PathBuf::from(&cfg.ipc.endpoint);
+    // 1b. P1-E: Omitting `--geosite-sha256` in production mode MUST fail closed at CLI startup!
     let vk_b64 = BASE64.encode(vk.to_bytes());
+    let missing_geosite_out = std::process::Command::new(bin)
+        .args([
+            "--endpoint",
+            &cfg.ipc.endpoint,
+            "--mihomo-bin",
+            cfg.mihomo_bin.to_str().unwrap(),
+            "--mihomo-sha256",
+            &cfg.integrity.mihomo_sha256,
+            "--data-dir",
+            cfg.data_dir.to_str().unwrap(),
+            "--geoip-sha256",
+            &cfg.integrity.geoip_metadb_sha256,
+            "--runtime-yaml",
+            cfg.runtime_yaml_path.to_str().unwrap(),
+            "--teamkey-path",
+            cfg.teamkey_path.to_str().unwrap(),
+            "--verifying-key-b64",
+            &vk_b64,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !missing_geosite_out.status.success(),
+        "production daemon must fail closed when --geosite-sha256 is omitted"
+    );
+
+    // 2. F-5: Launch real daemon binary with all production asset pins, verify IPC works over 0666
+    //    default socket, then send SIGTERM and assert exit 0 + socket cleanup.
+    let sock_path = PathBuf::from(&cfg.ipc.endpoint);
+    let geosite_sha = cfg.integrity.geosite_dat_sha256.as_deref().unwrap();
     let mut child = tokio::process::Command::new(bin)
         .args([
             "--endpoint",
@@ -1855,6 +1905,8 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
             cfg.data_dir.to_str().unwrap(),
             "--geoip-sha256",
             &cfg.integrity.geoip_metadb_sha256,
+            "--geosite-sha256",
+            geosite_sha,
             "--runtime-yaml",
             cfg.runtime_yaml_path.to_str().unwrap(),
             "--teamkey-path",
@@ -4676,6 +4728,7 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
             geosite_dat_sha256: Some(compute_file_sha256(&geosite_path, "geosite").unwrap()),
             require_geosite_dat: true,
             wintun_dll_sha256: None,
+            require_wintun_dll: false,
             enforce_unix_permissions: false,
         },
         fetcher_policy: FetcherPolicy::strict(),
@@ -4730,16 +4783,21 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
     assert!(imported.ok);
     assert_eq!(imported.member_name, "windows-ci-smoke-member");
 
-    // 3. env.inspect over Named Pipe.
+    // 3. env.inspect over Named Pipe (P0-D: real Windows read-only registry inspection no longer
+    //    reports unconditional Unknown on interactive sessions).
     let env_req = RpcRequest::new(RpcId::Number(3), methods::ENV_INSPECT, None);
     let env_resp = send_windows_pipe_rpc_with_handshake(&pipe_name, Some(valid_token), &env_req)
         .await
         .unwrap();
     let env_res: EnvInspectResult =
         serde_json::from_value(env_resp.result().unwrap().clone()).unwrap();
-    assert_eq!(
-        env_res.system_proxy_state,
-        shared_types::ipc::DetectionState::Unknown
+    assert!(
+        matches!(
+            env_res.system_proxy_state,
+            shared_types::ipc::DetectionState::Disabled | shared_types::ipc::DetectionState::Enabled
+        ),
+        "Windows env.inspect must resolve real proxy state from registry, got {:?}",
+        env_res.system_proxy_state
     );
 
     // 4. tunnel.stop over Named Pipe.
@@ -4775,4 +4833,535 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
     // Clean shutdown.
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap().unwrap();
+}
+
+/// P0-B: Kill-Switch transaction arbitration MUST serialize against `subscription.apply` via the
+/// shared `operation_lock` AND abort an in-flight `subscription.apply` at its secondary checkpoint
+/// so normal subscription config can NEVER overwrite Kill-Switch `runtime.yaml`.
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_b_killswitch_transaction_arbitration_blocks_concurrent_subscription_apply_overwrite() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+    let leaked: Ipv4Addr = "203.0.113.250".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+
+    let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe.example.test".into(),
+        },
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: leaked,
+            expected_ip: expected,
+            host: "probe.example.test".into(),
+        },
+    ]));
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = Arc::new(
+        GuardService::with_hooks_and_terminator(
+            cfg,
+            probe,
+            Arc::new(MockEnvOps::clean()),
+            Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+        )
+        .unwrap(),
+    );
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+
+    // `SlowNode` pauses 250ms inside `mihomo -t` while `subscription.apply` holds `operation_lock`.
+    let personal_yaml = r#"
+proxies:
+  - name: SlowNode
+    type: ss
+    server: 198.51.100.22
+    port: 8388
+    cipher: aes-128-gcm
+    password: test
+proxy-groups:
+  - name: Daily
+    type: select
+    proxies:
+      - SlowNode
+rules:
+  - MATCH,Daily
+"#
+    .to_string();
+
+    // Kick off slow `subscription.apply` holding `operation_lock`.
+    let svc_apply = Arc::clone(&svc);
+    let apply_task = tokio::spawn(async move {
+        svc_apply
+            .subscription_apply(SubscriptionApplyParams { personal_yaml })
+            .await
+    });
+
+    // Wait briefly so `subscription.apply` enters `mihomo -t`, then trigger Kill-Switch!
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let svc_ks = Arc::clone(&svc);
+    let ks_task = tokio::spawn(async move { svc_ks.run_probe_patrol_once().await });
+
+    let apply_res = apply_task.await.unwrap();
+    let ks_res = ks_task.await.unwrap().unwrap();
+    assert!(matches!(ks_res, ProbeDecision::Alert(_)));
+    assert!(
+        matches!(apply_res, Err(ServiceError::ConflictDetected(_))),
+        "concurrent subscription.apply MUST abort fail-closed when Kill-Switch latches, got {apply_res:?}"
+    );
+
+    // Final on-disk `runtime.yaml` MUST be Kill-Switch config (never overwritten by SlowNode!).
+    let final_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+    assert!(
+        !final_yaml.contains("SlowNode"),
+        "subscription.apply must NEVER overwrite Kill-Switch runtime.yaml with normal nodes"
+    );
+    assert!(final_yaml.contains("SRC-IP-CIDR,::/0,REJECT"));
+    assert!(final_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
+    assert!(final_yaml.contains("DOMAIN,probe-primary.example.test,REJECT"));
+    assert!(final_yaml.contains("DOMAIN,probe-backup.example.test,REJECT"));
+
+    let st = svc.service_status().await;
+    assert_eq!(st.state, ServiceState::Alert);
+    assert!(st.killswitch_active);
+
+    let _ = svc.tunnel_stop(TunnelStopParams { force: true }).await;
+}
+
+/// P0-C: Kill-Switch hot-reload MUST call and confirm `DELETE /connections` to sever pre-existing
+/// long-lived connections; if `DELETE /connections` fails (HTTP 500), it MUST fall back to
+/// force-stopping `mihomo` and invoking `ManagedProcessTerminator`.
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_c_killswitch_confirms_delete_connections_and_falls_back_to_force_stop_and_terminator_on_failure()
+{
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+    let leaked: Ipv4Addr = "203.0.113.251".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let conn_log = PathBuf::from(format!(
+        "{}.connections.log",
+        cfg.runtime_yaml_path.display()
+    ));
+    let fail_marker = PathBuf::from(format!(
+        "{}.fail_close_connections",
+        cfg.runtime_yaml_path.display()
+    ));
+
+    let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+        // Round 1 (start): Ready
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe.example.test".into(),
+        },
+        // Round 2 (patrol 1): IpMismatch -> Kill-Switch reload + DELETE /connections succeeds
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: leaked,
+            expected_ip: expected,
+            host: "probe.example.test".into(),
+        },
+        // Round 3 (restart): Ready
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe.example.test".into(),
+        },
+        // Round 4 (patrol 2): IpMismatch -> DELETE /connections returns 500 -> fallback stop + terminator
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: leaked,
+            expected_ip: expected,
+            host: "probe.example.test".into(),
+        },
+    ]));
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        probe,
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    // Part 1: Normal Kill-Switch confirms `DELETE /connections` and keeps mihomo in REJECT mode.
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+    let log_text = fs::read_to_string(&conn_log).unwrap();
+    assert!(
+        log_text.contains("DELETE /connections"),
+        "Kill-Switch must call DELETE /connections after PUT /configs, got: {log_text}"
+    );
+    let st1 = svc.service_status().await;
+    assert_eq!(st1.state, ServiceState::Alert);
+    assert!(st1.killswitch_active);
+    assert!(st1.process_alive);
+    assert_eq!(terminator.call_count(), 0);
+
+    // Part 2: Restart cleanly, inject HTTP 500 on `DELETE /connections`, trigger Kill-Switch ->
+    // MUST fall back to force-stop + ManagedProcessTerminator!
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    fs::write(&fail_marker, b"fail").unwrap();
+
+    assert!(matches!(
+        svc.run_probe_patrol_once().await.unwrap(),
+        ProbeDecision::Alert(_)
+    ));
+    let st2 = svc.service_status().await;
+    assert_eq!(st2.state, ServiceState::Alert);
+    assert!(st2.killswitch_active);
+    assert!(
+        !st2.process_alive,
+        "failed DELETE /connections must fall back to force-stopping mihomo"
+    );
+    assert!(
+        terminator.call_count() >= 1,
+        "failed DELETE /connections must invoke ManagedProcessTerminator fallback"
+    );
+}
+
+/// P0-D: Even when `subscription.apply` is the VERY FIRST caller to observe a crashed `mihomo`
+/// (and immediately returns `Err(ConflictDetected)` due to `killswitch_active == true`), the
+/// crash Kill-Switch fallback `ManagedProcessTerminator` MUST STILL execute without ever being skipped!
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_d_subscription_apply_first_to_detect_mihomo_crash_still_invokes_process_terminator() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let svc = GuardService::with_hooks_and_terminator(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+        Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+
+    // Kill mihomo externally with SIGKILL so `subscription.apply` is first to reap the crash!
+    let pid = svc.service_status().await.mihomo_pid.unwrap();
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let apply_err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: "proxies: []\nrules:\n  - MATCH,DIRECT\n".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(apply_err, ServiceError::ConflictDetected(_)),
+        "subscription.apply after crash must fail closed with ConflictDetected, got {apply_err:?}"
+    );
+    assert_eq!(
+        terminator.call_count(),
+        1,
+        "crash fallback ManagedProcessTerminator MUST still fire when subscription.apply returns early"
+    );
+
+    let st = svc.service_status().await;
+    assert_eq!(st.state, ServiceState::Alert);
+    assert!(st.killswitch_active);
+    assert!(!st.process_alive);
+}
+
+/// P1-B: While `stop_unconfirmed == true` (cancelled/unconfirmed stop), `subscription.apply` AND
+/// `proxies.select` MUST be rejected fail-closed with `ConflictDetected` (never modifying
+/// `runtime.yaml` or hot-reloading an unconfirmed `mihomo`).
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_b_stop_unconfirmed_blocks_subscription_apply_and_proxies_select() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    cfg.mihomo_stop_grace_period = Duration::from_secs(2);
+
+    let slow_stop_bin = dir.path().join("bin").join("p1-b-slow-stop-mihomo");
+    let orig_script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
+    let wrapper = orig_script.replace(
+        "signal.signal(signal.SIGTERM, handle_term)",
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    );
+    fs::write(&slow_stop_bin, wrapper).unwrap();
+    fs::set_permissions(&slow_stop_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&slow_stop_bin, "mihomo").unwrap();
+    cfg.mihomo_bin = slow_stop_bin;
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps::clean()),
+        )
+        .unwrap(),
+    );
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap()
+        .state,
+        ServiceState::Ready
+    );
+    let before_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+
+    // Cancel graceful stop mid-await to latch `stop_unconfirmed == true`.
+    let svc_clone = Arc::clone(&svc);
+    let stop_handle = tokio::spawn(async move {
+        svc_clone
+            .tunnel_stop(TunnelStopParams { force: false })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    stop_handle.abort();
+    let _ = stop_handle.await;
+
+    assert!(svc.service_status().await.stop_unconfirmed);
+
+    let apply_err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: "proxies:\n  - name: JP-01\n    type: ss\n    server: 198.51.100.30\n    port: 8388\n    cipher: aes-128-gcm\n    password: test\nproxy-groups:\n  - name: Daily\n    type: select\n    proxies: [JP-01]\nrules:\n  - MATCH,Daily\n".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(apply_err, ServiceError::ConflictDetected(_)),
+        "subscription.apply must be blocked when stop_unconfirmed=true, got {apply_err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&runtime_yaml_path).unwrap(),
+        before_yaml,
+        "blocked subscription.apply must not modify runtime.yaml"
+    );
+
+    let select_err = svc
+        .proxies_select(ProxiesSelectParams {
+            group: "Daily".into(),
+            proxy: "JP-01".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(select_err, ServiceError::ConflictDetected(_)),
+        "proxies.select must be blocked when stop_unconfirmed=true, got {select_err:?}"
+    );
+
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
+}
+
+/// P1-C: When startup orphan reclamation fails to confirm exit (e.g., malformed `mihomo.state.json`
+/// or unreadable live PID identity), `GuardService` MUST preserve `mihomo.state.json`, enter
+/// `Alert` (`orphan_unconfirmed`), expose `orphan_recovery` ok=false in diagnostics, and block
+/// both `tunnel.start` and `subscription.apply` until the orphan exit is affirmatively confirmed!
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_start() {
+    use guard_service::{
+        atomic_write_protected_file, mihomo_state_file_path, query_process_start_time_raw,
+        save_mihomo_state, PersistedMihomoState,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let state_path = mihomo_state_file_path(&cfg.data_dir);
+
+    // Seed a malformed `mihomo.state.json` before daemon startup to force unconfirmed orphan state.
+    atomic_write_protected_file(&state_path, b"{corrupted-orphan-state").unwrap();
+
+    let svc = GuardService::with_hooks(
+        cfg.clone(),
+        Arc::new(ScriptedProbeRunner::always_match(
+            "198.51.100.95".parse().unwrap(),
+        )),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    // 1. State file preserved, status is Alert + stop_unconfirmed=true, diagnostics flags orphan_recovery!
+    assert!(
+        state_path.exists(),
+        "mihomo.state.json must be preserved fail-closed when startup orphan check fails"
+    );
+    let st = svc.service_status().await;
+    assert_eq!(st.state, ServiceState::Alert);
+    assert!(st.stop_unconfirmed);
+    let diag = svc.diagnostics_bundle().await;
+    let orphan_chk = diag
+        .checks
+        .iter()
+        .find(|c| c.name == "orphan_recovery")
+        .expect("diagnostics must expose orphan_recovery check when orphan_unconfirmed=true");
+    assert!(!orphan_chk.ok);
+
+    // 2. Next `tunnel.start` MUST be rejected fail-closed AND MUST NOT clear `mihomo.state.json`!
+    let start_err = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(start_err, ServiceError::ConflictDetected(_)),
+        "tunnel.start must be blocked while orphan_unconfirmed=true, got {start_err:?}"
+    );
+    assert!(
+        state_path.exists(),
+        "blocked tunnel.start must NEVER wipe preserved mihomo.state.json"
+    );
+
+    // 3. `subscription.apply` and `tunnel.stop` also remain blocked while orphan state is unresolved!
+    let apply_err = svc
+        .subscription_apply(SubscriptionApplyParams {
+            personal_yaml: "proxies: []\nrules:\n  - MATCH,DIRECT\n".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(apply_err, ServiceError::ConflictDetected(_)));
+    assert!(svc
+        .tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .is_err());
+    assert!(state_path.exists());
+
+    // 4. Once the recorded orphan is confirmed dead/reused, `tunnel.stop` clears `orphan_unconfirmed`
+    //    and normal `teamkey.import` + `tunnel.start` recover cleanly!
+    let mut benign = std::process::Command::new("/bin/sleep")
+        .arg("10")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let benign_pid = benign.id();
+    let benign_start = query_process_start_time_raw(benign_pid).unwrap();
+    save_mihomo_state(
+        &state_path,
+        &PersistedMihomoState {
+            pid: benign_pid,
+            process_start_time_raw: benign_start.saturating_add(77), // proved reused -> safe to clear
+            runtime_yaml_path: cfg.runtime_yaml_path.clone(),
+            exe_path: cfg.mihomo_bin.clone(),
+        },
+    )
+    .unwrap();
+
+    let stopped = svc
+        .tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+    assert_eq!(stopped.state, ServiceState::Stopped);
+    assert!(!state_path.exists());
+    let _ = benign.kill();
+    let _ = benign.wait();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    svc.tunnel_stop(TunnelStopParams { force: true })
+        .await
+        .unwrap();
 }

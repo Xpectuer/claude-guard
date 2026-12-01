@@ -139,11 +139,13 @@ pub struct IntegrityManifest {
     pub geoip_metadb_sha256: String,
     /// Optional expected lowercase 64-char SHA-256 hex digest of `<data_dir>/geosite.dat`.
     pub geosite_dat_sha256: Option<String>,
-    /// Require `<data_dir>/geosite.dat` to exist offline even when `geosite_dat_sha256` is `None`
-    /// so `mihomo` never attempts runtime network downloads (Review P1-#4).
+    /// Require a pinned 64-char SHA-256 digest for `<data_dir>/geosite.dat` (P1-E: production
+    /// fails closed if `geosite_dat_sha256` is omitted; never downgrades to existence-only check).
     pub require_geosite_dat: bool,
     /// Optional expected lowercase 64-char SHA-256 hex digest of `wintun.dll` (Windows TUN).
     pub wintun_dll_sha256: Option<String>,
+    /// Require a pinned 64-char SHA-256 digest for `wintun.dll` on Windows production installs (P1-E).
+    pub require_wintun_dll: bool,
     /// Verify Unix ownership & non-group/world-writable permissions on binary/data files.
     pub enforce_unix_permissions: bool,
 }

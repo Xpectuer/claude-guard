@@ -12,9 +12,9 @@ use guard_service::{
     default_builtin_verifying_key, default_protected_handshake_token_path,
     default_protected_teamkey_path, handshake_token_acl_policy_for_session,
     parse_verifying_key_b64, rotate_handshake_token_file, run_ipc_server_with_initial_session,
-    FetcherPolicy, GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig,
-    ServiceConfig, SessionEpochState, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
-    DEFAULT_WINDOWS_PIPE_NAME,
+    validate_production_asset_pins, FetcherPolicy, GuardService, IntegrityManifest, IpcConfig,
+    PeerAuthConfig, ProbeConfig, ServiceConfig, SessionEpochState, DEFAULT_LEGACY_SINGBOX_PORT,
+    DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
 };
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
@@ -64,13 +64,20 @@ struct Cli {
     #[arg(long)]
     geoip_sha256: String,
 
-    /// Optional expected lowercase SHA-256 hex digest of `<data_dir>/geosite.dat`.
+    /// Expected lowercase SHA-256 hex digest of `<data_dir>/geosite.dat` (mandatory in production
+    /// unless `--allow-dev-unpinned-assets` is explicitly passed).
     #[arg(long)]
     geosite_sha256: Option<String>,
 
-    /// Optional expected lowercase SHA-256 hex digest of `wintun.dll` (Windows TUN).
+    /// Expected lowercase SHA-256 hex digest of `wintun.dll` (mandatory on Windows in production
+    /// unless `--allow-dev-unpinned-assets` is explicitly passed).
     #[arg(long)]
     wintun_sha256: Option<String>,
+
+    /// Development-only escape hatch permitting omitted `--geosite-sha256` / `--wintun-sha256`.
+    /// Production deployments MUST NOT set this flag (P1-E).
+    #[arg(long, default_value_t = false)]
+    allow_dev_unpinned_assets: bool,
 
     /// Absolute output path for compiled `runtime.yaml` (defaults to `<data_dir>/runtime.yaml`
     /// to satisfy `mihomo v1.19.34` `IsSafePath` hot-reload containment).
@@ -163,6 +170,17 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+
+    // P1-E: Fail closed at startup if mandatory offline Geo / Windows Wintun SHA-256 pins are omitted.
+    if let Err(e) = validate_production_asset_pins(
+        cli.geosite_sha256.as_deref(),
+        cli.wintun_sha256.as_deref(),
+        cfg!(windows),
+        cli.allow_dev_unpinned_assets,
+    ) {
+        error!("integrity manifest pin requirement failed (fail-closed): {e}");
+        std::process::exit(2);
+    }
 
     // F-10: Strictly fail-closed verifying key loading (zero silent fallback).
     let verifying_key = if let Some(ref b64) = cli.verifying_key_b64 {
@@ -277,8 +295,9 @@ async fn main() {
             mihomo_sha256: cli.mihomo_sha256,
             geoip_metadb_sha256: cli.geoip_sha256,
             geosite_dat_sha256: cli.geosite_sha256,
-            require_geosite_dat: true,
+            require_geosite_dat: !cli.allow_dev_unpinned_assets,
             wintun_dll_sha256: cli.wintun_sha256,
+            require_wintun_dll: cfg!(windows) && !cli.allow_dev_unpinned_assets,
             enforce_unix_permissions: true,
         },
         fetcher_policy: FetcherPolicy::strict(),

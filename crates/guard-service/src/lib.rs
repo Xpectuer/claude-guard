@@ -27,20 +27,27 @@ pub use controller::{
 };
 pub use env_inspect::{
     check_legacy_port_listening, cmdline_matches_legacy_rollout,
-    detect_conflict_processes_with_command, inspect_shell_profile_for_legacy_rollout,
-    parse_ifconfig_tun_interfaces, parse_macos_netstat_tun_routes,
+    detect_conflict_processes_with_command, evaluate_windows_proxy_registry_values,
+    inspect_shell_profile_for_legacy_rollout, parse_ifconfig_managed_tun_interfaces,
+    parse_ifconfig_tun_interfaces, parse_linux_managed_tun_and_dual_stack_routes,
+    parse_macos_netstat_ipv6_tun_routes_for_iface, parse_macos_netstat_tun_routes,
     parse_managed_claude_app_candidates, parse_networksetup_services, parse_ps_conflicts,
     parse_scutil_proxy_output, parse_stale_windows_wintun_routes,
-    parse_unix_legacy_singbox_candidates, parse_windows_netadapter_json,
+    parse_unix_legacy_singbox_candidates, parse_windows_managed_tun_and_dual_stack_routes,
+    parse_windows_managed_tun_interfaces, parse_windows_netadapter_json,
     parse_windows_netsh_tun_interfaces, parse_windows_tasklist_conflicts,
-    parse_windows_tun_route_evidence, EnvOperations, ManagedProcessTerminator,
-    NoopProcessTerminator, SystemEnvOperations, SystemProcessTerminator,
+    parse_windows_tun_route_evidence, verify_macos_managed_tun_dual_stack_evidence, EnvOperations,
+    ManagedProcessTerminator, NoopProcessTerminator, SystemEnvOperations, SystemProcessTerminator,
+    EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
 };
 pub use error::ServiceError;
 pub use fetcher::{
     is_allowed_public_ip, is_fake_ip_ipv4, ConstrainedFetcher, ExpandedSubscription, FetcherPolicy,
 };
-pub use integrity::{compute_file_sha256, verify_file_integrity, verify_integrity_manifest};
+pub use integrity::{
+    compute_file_sha256, is_valid_sha256_hex, resolve_wintun_dll_path,
+    validate_production_asset_pins, verify_file_integrity, verify_integrity_manifest,
+};
 pub use ipc::{
     rpc_response_timeout_for_method, run_ipc_server, run_ipc_server_with_initial_session,
 };
@@ -54,7 +61,7 @@ pub use ipc::{
 pub use ipc::send_windows_pipe_rpc_with_handshake;
 pub use mihomo::{
     atomic_write_protected_file, clear_mihomo_state, mihomo_state_file_path,
-    query_process_start_time_secs, reclaim_orphaned_mihomo_state, save_mihomo_state,
+    query_process_start_time_raw, reclaim_orphaned_mihomo_state, save_mihomo_state,
     PersistedMihomoState, StderrRingBuffer,
 };
 pub use peer_auth::{
@@ -75,6 +82,6 @@ pub use probe::{
     ProbeTracker,
 };
 pub use service::{
-    build_system_proxy_diagnostic_check, GuardService, MAX_PERSONAL_YAML_BYTES,
-    MAX_TEAMKEY_FILE_BYTES,
+    build_system_proxy_diagnostic_check, build_system_proxy_diagnostic_check_with_state,
+    GuardService, MAX_PERSONAL_YAML_BYTES, MAX_TEAMKEY_FILE_BYTES,
 };

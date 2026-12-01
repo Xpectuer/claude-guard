@@ -55,7 +55,7 @@
 ### 1.2 核心约束（不可妥协）
 - **单出口、不负载均衡**：Claude 相关流量只直指单个节点 `TEAM-CLAUDE-EXIT`（`VLESS + Reality` → 中转机 → WireGuard `Table=100` → 新加坡固定落地 IPv4），禁止加入测速/自动故障切换组。
 - **三层 Fail-Closed 与诚实安全边界**：
-  1. **客户端服务端侧 Kill-Switch（P0-1）**：规则无 fallback；当发生出口 IP 不匹配（`IpMismatch`）、连续 2 轮全部探针失败（2×`AllFailed`）、隧道运行期系统代理被开启、或 `mihomo` 异常崩溃时，`guard-service` 立即锁定 `killswitch_active = true` 与 `ALERT` 状态——若 `mihomo` 存活则热重载最小 Kill-Switch 配置（`proxies: []`，全量 Claude 域名直指 `REJECT`、保持 IPv6 阻断与 `sniffer`）；若热重载失败或 `mihomo` 已崩溃则强制终止 `mihomo` 并回退终止受管 `Claude Desktop` 与隔离 `chrome-profile` 进程。Kill-Switch 锁永不被后续健康探针自动解除，仅在显式确认 `tunnel.stop` 或全新 `tunnel.start` 后清除。
+  1. **客户端服务端侧 Kill-Switch（P0-1 / P0-A..D）**：规则无 fallback；当发生出口 IP 不匹配（`IpMismatch`）、连续 2 轮全部探针失败（2×`AllFailed`）、隧道运行期系统代理被开启、或 `mihomo` 异常崩溃时，`guard-service` 立即锁定 `killswitch_active = true` 与 `ALERT` 状态并通过全局 `operation_lock` 与 `subscription.apply`/`tunnel.start` 事务串行化——若 `mihomo` 存活则热重载最小 Kill-Switch 配置（`proxies: []`，全量 Claude 域名及独立 `probe_urls` 主机直指 `REJECT`、保持 `SRC-IP-CIDR,::/0,REJECT` + `IP-CIDR6,::/0,REJECT,no-resolve` 与 `sniffer`）并调用确认 `DELETE /connections` 切断既有长连接；若热重载或 `DELETE /connections` 失败或 `mihomo` 已崩溃则强制终止 `mihomo` 并回退终止受管 `Claude Desktop` 与隔离 `chrome-profile` 进程。Kill-Switch 锁永不被后续健康探针自动解除，仅在显式确认 `tunnel.stop` 或全新 `tunnel.start` 后清除。
   2. **诚实声明一期能力边界**：一期不自研内核态防火墙/驱动（无 Windows WFP / macOS `NETransparentProxyProvider`），若操作系统强制杀死 `guard-service` 本身或用户在终端手动运行不受管 `claude` CLI，只能依靠中转机/落地机与状态告警兜底，不宣称具备“内核态防绕过防火墙”。
   3. **中转机与落地机边界**：中转机 `Table=100` + `blackhole` + 域名白名单末尾 `reject`；落地机防火墙仅对中转机开放 UDP `51820`。
 - **0 代理环境变量 / 0 系统代理**：客户端绝不开启 OS 系统代理，也不向 Chrome / Claude Desktop / Claude Code CLI 注入任何代理环境变量或 `--proxy-server` 参数。
@@ -336,13 +336,14 @@ dns:
     "+.anthropic.com": "https://1.1.1.1/dns-query#TEAM-CLAUDE-EXIT"
     # ... 其余全部 claude_domains 与 probe_urls 主机名 ...
 ```
-- **双栈 IPv6 接管与全量阻断（P0-3）**：通过顶层 `ipv6: true` + `dns.ipv6: false` + `tun.inet6-address: ["fdfe:dcba:9876::1/126"]` + `tun.inet6-route-address: ["::/1", "8000::/1"]` 配合首条置顶规则 `IP-CIDR6,::/0,REJECT,no-resolve`，在双栈网络下将全机 IPv6 流量吸入 TUN 并直接黑洞阻断，避免物理网卡直出泄漏。权衡：个人订阅中的纯 IPv6 字面量代理节点被显式拒绝。
+- **双栈 IPv6 接管与全量阻断（P0-3 / P0-E）**：通过顶层 `ipv6: true` + `dns.ipv6: false` + `tun.inet6-address: ["fdfe:dcba:9876::1/126"]` + `tun.inet6-route-address: ["::/1", "8000::/1"]` 配合置顶双保险规则 `SRC-IP-CIDR,::/0,REJECT`（免疫 `sniffer.override-destination: true` 清空 `DstIP` 的影响，精准命中经 TUN IPv6 源地址进入的全部 IPv6 流量而不误伤 IPv4）与 `IP-CIDR6,::/0,REJECT,no-resolve`，在双栈网络下将全机 IPv6 流量吸入 TUN 并直接黑洞阻断，避免物理网卡直出泄漏。权衡：个人订阅中的纯 IPv6 字面量代理节点被显式拒绝。
 - **TLS/QUIC/HTTP Sniffer + DNS 缓存冲刷（P0-2）**：`runtime.yaml` 与 Kill-Switch 配置均启用 `sniffer`（`parse-pure-ip: true`、`override-destination: true`），在 `tunnel.start` 进入 `READY` 后与 `tunnel.stop` 完成后由 `guard-service` 执行 OS DNS 缓存冲刷（macOS: `dscacheutil -flushcache` + `killall -HUP mDNSResponder`；Windows: `ipconfig /flushdns`），防止预缓存真实 IP 或残余 Fake-IP 导致绕过或断网。
 
 ### 5.3 强制置顶规则（Prepend Rules，严格按序）
 ```yaml
 rules:
-  # 0. P0-3: 全量阻断经 TUN 接管的 IPv6 流量，防止双栈物理网卡泄漏
+  # 0. P0-3 / P0-E: 全量阻断经 TUN 接管的 IPv6 流量（SRC-IP-CIDR 免疫 sniffer override-destination 清空 DstIP）
+  - SRC-IP-CIDR,::/0,REJECT
   - IP-CIDR6,::/0,REJECT,no-resolve
 
   # 1. 防止中转机 IP 回环或误入个人机场
@@ -406,7 +407,7 @@ rules:
    - **Claude Code CLI**：终端直接运行原版 `claude` 即可，无需任何 shell wrapper 或环境变量；若需要额外保护，可选提供极简只读 `claude-check` 命令（仅询问本地 IPC 是否处于 `READY` 绿灯状态，不设任何代理环境变量）。
 2. **OS 系统代理冲突监控（每 5 秒）与分平台关闭**：
    - macOS：读取 `scutil --proxy` 检查 `HTTPEnable` / `HTTPSEnable` / `SOCKSEnable` / `ProxyAutoConfigEnable`；一键关闭由 root `guard-service` 遍历活跃网络服务调用 `networksetup` 执行。
-   - Windows：由 UI 进程读取当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 下的 `ProxyEnable` 与 `AutoConfigURL`；一键关闭由 UI 进程直接修改 `HKCU` 并调用 `InternetSetOption(INTERNET_OPTION_SETTINGS_CHANGED / REFRESH)`，避免 `LocalSystem` 改错账户注册表。
+   - Windows：检测侧支持双保险——`guard-service` 以**只读**方式查询当前交互控制台用户的 `HKEY_USERS\<console_sid>\Software\Microsoft\Windows\CurrentVersion\Internet Settings`（非 LocalSystem 上下文查询 `HKCU`）中的 `ProxyEnable` 与 `AutoConfigURL`，用于启动预检与运行期 Kill-Switch 巡检；同时桌面 UI 进程读取并执行一键关闭（直接修改当前用户 `HKCU` 并调用 `InternetSetOption(INTERNET_OPTION_SETTINGS_CHANGED / REFRESH)`），严格保证 `LocalSystem` 服务绝不跨账户写入注册表。
    - 一旦检测到开启 → 状态灯立即切红，弹窗提示「系统代理已开启，可能导致 Claude 绕过专线」，提供「一键关闭系统代理」按钮。
 3. **双 TUN 冲突进程 & 旧版 `team-rollout` 遗留检测**：
    - 启动前扫描常见代理软件进程（`clash-verge`、`mihomo-party`、`flclash`、`sing-box`、`ClashX` 等），若在运行则阻止启动并给出清晰中文提示。
@@ -490,7 +491,7 @@ claude-guard/
 | :--- | :--- | :--- |
 | **Step 1** | `.gitignore` + Workspace + `crates/shared-types` + `crates/teamkey-gen` | `cargo test` 覆盖：正常签发/解包（含 `dns_profile`、`probe_urls`）、篡改密文验签失败、错误公钥验签失败、缺字段反序列化失败。 |
 | **Step 2** | `crates/config-compiler` | `cargo test` 至少覆盖 7 个核心场景及安全回归：① 大陆正常静态订阅合并与 `cn` DNS，同时确认绝不向 `mihomo` 透传任何 `proxy-providers`/`rule-providers`（自动剥离 `use`/`RULE-SET` 并安全兜底空组）；② 日本空订阅退化 `MATCH,DIRECT` 与 `global` DNS；③ 含恶意 `claude.ai,PROXY` 规则剥离与全量 QUIC 拦截；④ 含 `ipv6: true` / `mixed-port: 7890` / 自定义 `tun` / 内网静态节点 `server` / 非法健康检查 URL / 废弃 `relay` 组覆写防御；⑤ 同名 `TEAM-CLAUDE-EXIT` / `GLOBAL` / `default` 碰撞与大小写重名确定性处理；⑥ `TEAM-CLAUDE-EXIT` VLESS+Reality 字段精确映射与 `nameserver-policy` 动态生成；⑦ 生成的 `runtime.yaml` 经真实 `mihomo -t` 校验通过（含 `PROCESS-*-WILDCARD`、权限边界与脱敏诊断）。 |
-| **Step 3** | `crates/guard-service` | 本地 IPC 通信与双向鉴权、对端进程鉴权、`mihomo` 子进程拉起/停止/崩溃与孤儿回收（`mihomo.state.json` + Windows 残余 Wintun 路由清理）、服务端 fail-closed Kill-Switch（4 触发源 + REJECT 热重载 + 受管应用回退终止）、OS DNS 缓存冲刷、离线 `geoip.metadb`/`geosite.dat`/`wintun.dll` 校验、`runtime.yaml` 置于 `data_dir`（`IsSafePath`）、受约束远程 HTTP/`inline` provider 展开与 `include-all`/`filter` 线性 NFA 物化（拒 `file`/`mrs`、支持 Fake-IP 直连 DoH）、三态 `env.inspect` 与诚实 `service.status`、Windows Named Pipe CI 烟测通过。 |
+| **Step 3** | `crates/guard-service` | 本地 IPC 通信与双向鉴权、对端进程鉴权、`mihomo` 子进程拉起/停止/崩溃与孤儿回收（`mihomo.state.json` 全精度启动时间戳 + 未确认孤儿保留阻断 + Windows 残余 Wintun 路由清理）、受管 TUN IPv4/IPv6 双栈路由证据核验、服务端 fail-closed Kill-Switch（4 触发源 + 全局事务串行化 + REJECT 热重载含独立 `probe_urls` 主机 + `DELETE /connections` 存量连接切断 + 受管应用回退终止）、OS DNS 缓存冲刷、生产强制离线 `geoip.metadb`/`geosite.dat` 与 Windows `wintun.dll` SHA-256 校验、`runtime.yaml` 置于 `data_dir`（`IsSafePath`）、受约束远程 HTTP/`inline` provider 展开与 `include-all`/`filter` 线性 NFA 物化（预去重与扫描预算限制、拒 `file`/`mrs`、支持 Fake-IP 直连 DoH）、三态 `env.inspect`（含 Windows 交互用户注册表只读代理检测）与诚实 `service.status`；Windows Named Pipe CI 烟测已在代码中实现并通过跨平台类型与 Clippy 检查，待原生 `windows-2025` CI 实测确认。 |
 | **Step 4** | `apps/desktop`（Tauri v2） | 状态机、红绿灯展示（文案统一使用「新加坡固定出口」；明确区分 `killswitch_active`/`stop_unconfirmed`）、**OS 级服务端身份校验**（Windows `GetNamedPipeServerProcessId` + `LocalSystem` + 路径/签名哈希；macOS `LOCAL_PEERPID` + `proc_pidpath` + 签名/哈希，叠加 v2 HMAC 双向握手防 `T7`）、导入 `.teamkey`、同步个人订阅、通过 IPC 节点下拉切换、Windows UI 侧 `HKCU` 关闭系统代理、隔离 Chrome（`--disable-quic` + `Preferences` DoH off）/Claude Desktop 零代理启动、托盘精准退出联动（不误杀日常 Chrome + 提醒 CLI）。 |
 | **Step 5** | `packaging/` + 真机验收 | Windows Service SCM（`ServiceMain`/`RegisterServiceCtrlHandlerExW`）正式服务化集成、出 macOS `.pkg` 与 Windows NSIS 包（含锁定 SHA-256 的 `mihomo`、离线 `geoip.metadb` + `geosite.dat` 与 Windows `wintun.dll`），并交由人工在真机完成全部 10 项真机验收。 |
 
@@ -511,9 +512,9 @@ claude-guard/
 | 2 | **三端出口一致** | 隔离 Chrome、Claude Desktop、Claude Code CLI 访问/请求并对照 DMIT 日志 | 均经 `TEAM-CLAUDE-EXIT` 出口 `<SG_EXIT_IPV4>`，DMIT 日志显示正确 `[member-name]` |
 | 3 | **日常网站不走中转** | 大陆测试机同时打开百度/B站 + YouTube（含 `rule-providers` 个人订阅），观察 DMIT `journalctl -u sing-box -f` | 国内直连正常、YouTube 走个人机场正常，DMIT 日志**零**相关流量记录 |
 | 4 | **日本无订阅模式** | 使用 `dns_profile: "global"` 且清空个人订阅，访问 Claude + 普通网站 | Claude 走 `<SG_EXIT_IPV4>`（新加坡固定出口），其他网站全部 `DIRECT` 且走国际 DNS |
-| 5 | **恶意/冲突订阅清洗** | 导入自带 `claude.ai,PROXY`、本地 `file` provider、`format: mrs`、`IP-ASN` 规则、纯 IPv6 代理节点、`mixed-port: 7890` 的测试订阅 | 编译/预拉取阶段自动剥离 Claude 规则、显式拒绝 `file`/`mrs`/`IP-ASN`/纯 IPv6 节点、保持 `ipv6: true` + `dns.ipv6: false` + 首条 `IP-CIDR6,::/0,REJECT,no-resolve` 且未监听 7890 |
+| 5 | **恶意/冲突订阅清洗** | 导入自带 `claude.ai,PROXY`、本地 `file` provider、`format: mrs`、`IP-ASN` 规则、纯 IPv6 代理节点、`mixed-port: 7890` 的测试订阅 | 编译/预拉取阶段自动剥离 Claude 规则、显式拒绝 `file`/`mrs`/`IP-ASN`/纯 IPv6 节点、保持 `ipv6: true` + `dns.ipv6: false` + 首两条 `SRC-IP-CIDR,::/0,REJECT` 与 `IP-CIDR6,::/0,REJECT,no-resolve` 且未监听 7890 |
 | 6 | **DNS 防漏与离线 Geo** | 断公网 GitHub 环境下首次启动 + 抓包/检查隔离 Chrome DoH 关闭状态 + 查 DNS 出口与 DNS 缓存冲刷 | 离线 `geoip.metadb` + `geosite.dat` 正常启动；启动/停止冲刷系统 DNS 缓存；Claude 全量域名解析不走本地运营商直出，无 DNS 污染 |
-| 7 | **IPv6 防漏** | 在开启双栈 IPv6 的网络下测试 `ipv6` 检测站与 `claude.ai` | TUN 接管 `::/1` + `8000::/1` 并在规则第 0 条 `IP-CIDR6,::/0,REJECT,no-resolve` 黑洞拦截，Claude 仅走 IPv4 固定出口，无物理网卡 IPv6 逃逸泄漏 |
+| 7 | **IPv6 防漏** | 在开启双栈 IPv6 的网络下测试 `ipv6` 检测站与 `claude.ai` | TUN 接管 `::/1` + `8000::/1` 并在规则置顶由 `SRC-IP-CIDR,::/0,REJECT` 与 `IP-CIDR6,::/0,REJECT,no-resolve` 黑洞拦截（免疫 sniffer 改写 `DstIP`），Claude 仅走 IPv4 固定出口，无物理网卡 IPv6 逃逸泄漏 |
 | 8 | **QUIC (UDP 443) 拦截** | Chrome DevTools Network 面板检查 `claude.ai` 及 Cloudflare 挑战域协议列 | 协议为 `h2`（TCP），不出现 `h3`（QUIC）绕过 |
 | 9 | **断隧 Fail-Closed** | 落地机临时 `systemctl stop wg-quick@wg0` | 客户端在连续 2 轮主备探针失败后切红灯，Chrome/Desktop/CLI 均无法访问 Claude，不回退中转机 IP 或直连 |
 | 10 | **退出/系统代理/旧版遗留防护** | 1) 手动开启系统代理；2) 开着日常 Chrome + 隔离 Chrome + Claude Desktop + `claude` CLI 点托盘「退出」；3) 模拟旧版 `sing-box`/17890 | 1) 5s 内红灯报警并可一键关闭（Win 正确改 `HKCU`）；2) 退出前精准只关隔离 Chrome 和 Claude Desktop（不误杀日常 Chrome）并提醒 CLI；3) Precheck 准确识别旧版遗留 |
