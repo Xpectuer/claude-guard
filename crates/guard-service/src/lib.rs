@@ -28,17 +28,21 @@ pub use controller::{
 pub use env_inspect::{
     check_legacy_port_listening, cmdline_matches_legacy_rollout,
     detect_conflict_processes_with_command, inspect_shell_profile_for_legacy_rollout,
-    parse_ifconfig_tun_interfaces, parse_networksetup_services, parse_ps_conflicts,
-    parse_scutil_proxy_output, parse_unix_legacy_singbox_candidates,
+    parse_ifconfig_tun_interfaces, parse_managed_claude_app_candidates,
+    parse_networksetup_services, parse_ps_conflicts, parse_scutil_proxy_output,
+    parse_stale_windows_wintun_routes, parse_unix_legacy_singbox_candidates,
     parse_windows_netadapter_json, parse_windows_netsh_tun_interfaces,
-    parse_windows_tasklist_conflicts, EnvOperations, SystemEnvOperations,
+    parse_windows_tasklist_conflicts, EnvOperations, ManagedProcessTerminator,
+    NoopProcessTerminator, SystemEnvOperations, SystemProcessTerminator,
 };
 pub use error::ServiceError;
 pub use fetcher::{
-    is_allowed_public_ip, ConstrainedFetcher, ExpandedSubscription, FetcherPolicy,
+    is_allowed_public_ip, is_fake_ip_ipv4, ConstrainedFetcher, ExpandedSubscription, FetcherPolicy,
 };
 pub use integrity::{compute_file_sha256, verify_file_integrity, verify_integrity_manifest};
-pub use ipc::run_ipc_server;
+pub use ipc::{
+    rpc_response_timeout_for_method, run_ipc_server, run_ipc_server_with_initial_session,
+};
 #[cfg(unix)]
 pub use ipc::{
     bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
@@ -47,10 +51,15 @@ pub use ipc::{
 };
 #[cfg(windows)]
 pub use ipc::send_windows_pipe_rpc_with_handshake;
-pub use mihomo::{atomic_write_protected_file, StderrRingBuffer};
+pub use mihomo::{
+    atomic_write_protected_file, clear_mihomo_state, mihomo_state_file_path,
+    query_process_start_time_secs, reclaim_orphaned_mihomo_state, save_mihomo_state,
+    PersistedMihomoState, StderrRingBuffer,
+};
 pub use peer_auth::{
-    build_windows_pipe_sddl, compute_client_handshake_proof, compute_server_handshake_proof,
-    generate_handshake_nonce, handshake_token_acl_policy, is_valid_handshake_nonce,
+    build_windows_pipe_sddl, build_windows_pipe_sddl_for_session, compute_client_handshake_proof,
+    compute_server_handshake_proof, generate_handshake_nonce, handshake_token_acl_policy,
+    handshake_token_acl_policy_for_session, is_valid_handshake_nonce,
     load_or_create_handshake_token_file, rotate_handshake_token_file,
     verify_client_handshake_proof, verify_handshake_token, verify_peer_identity,
     verify_peer_session_still_active, verify_server_handshake_proof,

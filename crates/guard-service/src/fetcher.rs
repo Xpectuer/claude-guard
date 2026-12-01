@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -6,7 +6,7 @@ use config_compiler::{parse_safe_yaml, YamlGuardError, YamlSafetyLimits};
 use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::StatusCode;
 use serde_yaml::{Mapping, Value};
-use shared_types::{is_documentation_ipv4, is_public_ipv4};
+use shared_types::{is_documentation_ipv4, is_public_ipv4, TEAM_EXIT_PROXY_NAME};
 use tokio::net::lookup_host;
 use tokio::time::Instant;
 use url::{Host, Url};
@@ -22,6 +22,11 @@ pub const DEFAULT_MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024; // 20 MiB cumulativ
 pub const DEFAULT_MAX_PROVIDERS: usize = 16;
 pub const DEFAULT_MAX_EXPANDED_PROXIES: usize = 2048;
 pub const DEFAULT_MAX_EXPANDED_RULES: usize = 50_000;
+pub const DEFAULT_MAX_EXPANDED_GROUP_MEMBERS: usize = 50_000;
+pub const DEFAULT_MAX_SERIALIZED_YAML_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+const MAX_FILTER_PATTERN_BYTES: usize = 256;
+const MAX_FILTER_NFA_STATES: usize = 128;
+const MAX_DOH_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Policy governing the constrained HTTP/HTTPS subscription and provider pre-fetcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,12 +47,23 @@ pub struct FetcherPolicy {
     pub max_expanded_proxies: usize,
     /// Maximum total rules expanded across all remote `rule-providers`.
     pub max_expanded_rules: usize,
+    /// Maximum cumulative materialized proxy-group member entries across all groups (P1-3).
+    pub max_expanded_group_members: usize,
+    /// Maximum serialized expanded YAML byte size before handing to `config-compiler` (P1-3).
+    pub max_serialized_yaml_bytes: usize,
     /// Allow RFC 5737 documentation IPv4 ranges (false in production).
     pub allow_documentation_ips: bool,
     /// Test-only switch permitting local loopback (`127.0.0.1` / `::1`) mock servers
     /// to verify redirect chains, body size limits, and provider expansion in `#[cfg(test)]`.
     #[cfg(test)]
     pub(crate) allow_loopback_for_tests: bool,
+    /// Test-only direct DoH override URL (e.g. `http://127.0.0.1:<port>/dns-query`) for
+    /// exercising the Fake-IP (`198.18.0.0/15`) recovery pipeline deterministically.
+    #[cfg(test)]
+    pub(crate) fake_ip_doh_override: Option<String>,
+    /// Test-only switch simulating a system DNS response inside `198.18.0.0/15` (mihomo Fake-IP).
+    #[cfg(test)]
+    pub(crate) simulate_fake_ip_dns_for_tests: bool,
 }
 
 impl Default for FetcherPolicy {
@@ -69,9 +85,15 @@ impl FetcherPolicy {
             max_providers: DEFAULT_MAX_PROVIDERS,
             max_expanded_proxies: DEFAULT_MAX_EXPANDED_PROXIES,
             max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
+            max_expanded_group_members: DEFAULT_MAX_EXPANDED_GROUP_MEMBERS,
+            max_serialized_yaml_bytes: DEFAULT_MAX_SERIALIZED_YAML_BYTES,
             allow_documentation_ips: false,
             #[cfg(test)]
             allow_loopback_for_tests: false,
+            #[cfg(test)]
+            fake_ip_doh_override: None,
+            #[cfg(test)]
+            simulate_fake_ip_dns_for_tests: false,
         }
     }
 
@@ -335,7 +357,21 @@ impl ConstrainedFetcher {
 
         let has_proxy_providers = root_map.contains_key(Value::String("proxy-providers".into()));
         let has_rule_providers = root_map.contains_key(Value::String("rule-providers".into()));
-        if !has_proxy_providers && !has_rule_providers {
+        let has_dynamic_group_selectors = root_map
+            .get(Value::String("proxy-groups".into()))
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|groups| {
+                groups.iter().any(|g| {
+                    g.as_mapping().is_some_and(|m| {
+                        m.contains_key(Value::String("include-all".into()))
+                            || m.contains_key(Value::String("include-all-proxies".into()))
+                            || m.contains_key(Value::String("include-all-providers".into()))
+                            || m.contains_key(Value::String("filter".into()))
+                            || m.contains_key(Value::String("exclude-filter".into()))
+                    })
+                })
+            });
+        if !has_proxy_providers && !has_rule_providers && !has_dynamic_group_selectors {
             return Ok(ExpandedSubscription {
                 yaml: Zeroizing::new(raw_yaml.to_string()),
                 expanded_proxy_providers: 0,
@@ -352,13 +388,33 @@ impl ConstrainedFetcher {
         let mut expanded_rule_providers = 0usize;
         let mut expanded_rules_count = 0usize;
 
-        // F-23 cumulative resource budgets across all provider fetches in this expansion.
+        // F-23 cumulative resource budgets across all provider fetches and expansion stages.
         let mut fetched_providers = 0usize;
         let mut total_downloaded_bytes = 0usize;
         let total_deadline = Instant::now() + self.policy.total_timeout;
 
+        // Snapshot original top-level proxy names before merging remote `proxy-providers`
+        // so `include-all-proxies` vs `include-all-providers` vs `include-all` remain exact.
+        let original_top_level_proxy_names: Vec<String> = root_map
+            .get(Value::String("proxies".into()))
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|p| {
+                        p.as_mapping()
+                            .and_then(|m| m.get(Value::String("name".into())))
+                            .and_then(|n| n.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // 1. Expand `proxy-providers` (type: http only; non-http providers left for config-compiler to strip).
         let mut provider_proxy_names: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_provider_proxy_names: Vec<String> = Vec::new();
         let mut expanded_proxy_values: Vec<Value> = Vec::new();
         let mut proxy_providers_to_remove: Vec<Value> = Vec::new();
 
@@ -450,6 +506,7 @@ impl ConstrainedFetcher {
                         let trimmed = name.trim();
                         if !trimmed.is_empty() {
                             names.push(trimmed.to_string());
+                            all_provider_proxy_names.push(trimmed.to_string());
                         }
                     }
                     expanded_proxy_values.push(proxy);
@@ -477,53 +534,6 @@ impl ConstrainedFetcher {
             };
             proxies_seq.extend(expanded_proxy_values);
 
-            // Rewrite `proxy-groups[*].use` references for expanded providers into static `proxies`.
-            if let Some(Value::Sequence(groups)) =
-                root_map.get_mut(Value::String("proxy-groups".into()))
-            {
-                for group in groups.iter_mut() {
-                    let Some(gmap) = group.as_mapping_mut() else {
-                        continue;
-                    };
-                    let use_key = Value::String("use".into());
-                    let Some(Value::Sequence(use_list)) = gmap.get(&use_key).cloned() else {
-                        continue;
-                    };
-                    let mut remaining_use = Vec::new();
-                    let mut additions = Vec::new();
-                    for item in use_list {
-                        if let Some(name) = item.as_str() {
-                            if let Some(expanded_names) = provider_proxy_names.get(name) {
-                                additions.extend(
-                                    expanded_names.iter().cloned().map(Value::String),
-                                );
-                                continue;
-                            }
-                        }
-                        remaining_use.push(item);
-                    }
-                    if !additions.is_empty() {
-                        let pkey = Value::String("proxies".into());
-                        let gproxies = match gmap.get_mut(&pkey) {
-                            Some(Value::Sequence(seq)) => seq,
-                            _ => {
-                                gmap.insert(pkey.clone(), Value::Sequence(Vec::new()));
-                                match gmap.get_mut(&pkey) {
-                                    Some(Value::Sequence(seq)) => seq,
-                                    _ => unreachable!(),
-                                }
-                            }
-                        };
-                        gproxies.extend(additions);
-                    }
-                    if remaining_use.is_empty() {
-                        gmap.remove(&use_key);
-                    } else {
-                        gmap.insert(use_key, Value::Sequence(remaining_use));
-                    }
-                }
-            }
-
             // Remove expanded providers from `proxy-providers`.
             let pp_key = Value::String("proxy-providers".into());
             if let Some(Value::Mapping(pp_map)) = root_map.get_mut(&pp_key) {
@@ -540,7 +550,217 @@ impl ConstrainedFetcher {
             ));
         }
 
-        // 2. Expand `rule-providers` (type: http only; non-http providers left for config-compiler to strip).
+        // 1b. P1-3: Deterministically materialize `proxy-groups[*]` dynamic selectors:
+        // `use`, `include-all`, `include-all-proxies`, `include-all-providers` combined with
+        // ReDoS-proof `filter` / `exclude-filter`, enforcing pre-expansion member budget and
+        // the shared absolute deadline.
+        if !provider_proxy_names.is_empty() || has_dynamic_group_selectors {
+            let mut all_proxy_names = Vec::with_capacity(
+                original_top_level_proxy_names.len() + all_provider_proxy_names.len(),
+            );
+            let mut seen_all = HashSet::new();
+            for name in original_top_level_proxy_names
+                .iter()
+                .chain(all_provider_proxy_names.iter())
+            {
+                if seen_all.insert(name.as_str()) {
+                    all_proxy_names.push(name.clone());
+                }
+            }
+
+            let mut materialized_groups = 0usize;
+            let mut total_group_members = 0usize;
+            let mut estimated_extra_bytes = 0usize;
+
+            if let Some(Value::Sequence(groups)) =
+                root_map.get_mut(Value::String("proxy-groups".into()))
+            {
+                for (gidx, group) in groups.iter_mut().enumerate() {
+                    if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                        return Err(ServiceError::Fetch(format!(
+                            "cumulative subscription expansion timeout exceeded ({}s)",
+                            self.policy.total_timeout.as_secs().max(1)
+                        )));
+                    }
+                    let Some(gmap) = group.as_mapping_mut() else {
+                        continue;
+                    };
+
+                    let use_key = Value::String("use".into());
+                    let include_all_key = Value::String("include-all".into());
+                    let include_all_proxies_key = Value::String("include-all-proxies".into());
+                    let include_all_providers_key = Value::String("include-all-providers".into());
+                    let filter_key = Value::String("filter".into());
+                    let exclude_filter_key = Value::String("exclude-filter".into());
+
+                    let include_all = gmap
+                        .get(&include_all_key)
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let include_all_proxies = gmap
+                        .get(&include_all_proxies_key)
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let include_all_providers = gmap
+                        .get(&include_all_providers_key)
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    let has_use = matches!(gmap.get(&use_key), Some(Value::Sequence(_)));
+                    let has_filter_keys = gmap.contains_key(&filter_key)
+                        || gmap.contains_key(&exclude_filter_key)
+                        || gmap.contains_key(&include_all_key)
+                        || gmap.contains_key(&include_all_proxies_key)
+                        || gmap.contains_key(&include_all_providers_key);
+
+                    if !has_use && !has_filter_keys {
+                        continue;
+                    }
+
+                    let include_matcher = match gmap.get(&filter_key).and_then(|v| v.as_str()) {
+                        Some(pat) if !pat.trim().is_empty() => {
+                            Some(ClashFilterMatcher::compile(pat).map_err(|reason| {
+                                ServiceError::Fetch(format!(
+                                    "proxy-group[{gidx}] invalid or unsafe filter pattern: {reason}"
+                                ))
+                            })?)
+                        }
+                        _ => None,
+                    };
+                    let exclude_matcher =
+                        match gmap.get(&exclude_filter_key).and_then(|v| v.as_str()) {
+                            Some(pat) if !pat.trim().is_empty() => {
+                                Some(ClashFilterMatcher::compile(pat).map_err(|reason| {
+                                    ServiceError::Fetch(format!(
+                                        "proxy-group[{gidx}] invalid or unsafe exclude-filter pattern: {reason}"
+                                    ))
+                                })?)
+                            }
+                            _ => None,
+                        };
+
+                    let mut dynamic_candidates: Vec<String> = Vec::new();
+                    let mut remaining_use = Vec::new();
+
+                    if let Some(Value::Sequence(use_list)) = gmap.get(&use_key).cloned() {
+                        for item in use_list {
+                            if let Some(name) = item.as_str() {
+                                if let Some(expanded_names) = provider_proxy_names.get(name) {
+                                    dynamic_candidates.extend(expanded_names.iter().cloned());
+                                    continue;
+                                }
+                            }
+                            remaining_use.push(item);
+                        }
+                    }
+
+                    if include_all {
+                        dynamic_candidates.extend(all_proxy_names.iter().cloned());
+                    } else {
+                        if include_all_proxies {
+                            dynamic_candidates
+                                .extend(original_top_level_proxy_names.iter().cloned());
+                        }
+                        if include_all_providers {
+                            dynamic_candidates.extend(all_provider_proxy_names.iter().cloned());
+                        }
+                    }
+
+                    let existing_members: HashSet<String> = gmap
+                        .get(Value::String("proxies".into()))
+                        .and_then(|v| v.as_sequence())
+                        .map(|seq| {
+                            seq.iter()
+                                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut seen_additions: HashSet<String> = existing_members;
+                    let mut additions: Vec<Value> = Vec::new();
+
+                    for candidate in dynamic_candidates {
+                        if candidate.eq_ignore_ascii_case(TEAM_EXIT_PROXY_NAME)
+                            && (include_all || include_all_proxies || include_all_providers)
+                        {
+                            // Never auto-pull a reserved/colliding team exit name via `include-all*`.
+                            continue;
+                        }
+                        if let Some(ref matcher) = include_matcher {
+                            if !matcher.is_match(&candidate) {
+                                continue;
+                            }
+                        }
+                        if let Some(ref matcher) = exclude_matcher {
+                            if matcher.is_match(&candidate) {
+                                continue;
+                            }
+                        }
+                        if seen_additions.insert(candidate.clone()) {
+                            total_group_members = total_group_members.saturating_add(1);
+                            estimated_extra_bytes =
+                                estimated_extra_bytes.saturating_add(candidate.len() + 8);
+                            if total_group_members > self.policy.max_expanded_group_members {
+                                return Err(ServiceError::Fetch(format!(
+                                    "expanded proxy-group member count exceeds pre-expansion budget ({})",
+                                    self.policy.max_expanded_group_members
+                                )));
+                            }
+                            if raw_yaml.len().saturating_add(estimated_extra_bytes)
+                                > self.policy.max_serialized_yaml_bytes
+                            {
+                                return Err(ServiceError::Fetch(format!(
+                                    "expanded subscription estimated size exceeds limit ({} bytes)",
+                                    self.policy.max_serialized_yaml_bytes
+                                )));
+                            }
+                            additions.push(Value::String(candidate));
+                        }
+                    }
+
+                    if !additions.is_empty() {
+                        let pkey = Value::String("proxies".into());
+                        let gproxies = match gmap.get_mut(&pkey) {
+                            Some(Value::Sequence(seq)) => seq,
+                            _ => {
+                                gmap.insert(pkey.clone(), Value::Sequence(Vec::new()));
+                                match gmap.get_mut(&pkey) {
+                                    Some(Value::Sequence(seq)) => seq,
+                                    _ => unreachable!(),
+                                }
+                            }
+                        };
+                        gproxies.extend(additions);
+                        materialized_groups += 1;
+                    }
+
+                    if has_use {
+                        if remaining_use.is_empty() {
+                            gmap.remove(&use_key);
+                        } else {
+                            gmap.insert(use_key, Value::Sequence(remaining_use));
+                        }
+                    }
+                    gmap.remove(&include_all_key);
+                    gmap.remove(&include_all_proxies_key);
+                    gmap.remove(&include_all_providers_key);
+                    gmap.remove(&filter_key);
+                    gmap.remove(&exclude_filter_key);
+                }
+            }
+
+            if materialized_groups > 0 {
+                warnings.push(format!(
+                    "materialized dynamic proxy-group selectors (`include-all`/`filter`) across {materialized_groups} group(s) ({total_group_members} member entries)"
+                ));
+            }
+        }
+
+        // 2. Expand `rule-providers`:
+        // - `type: http` (yaml / text) fetched and expanded
+        // - `type: inline` parsed directly from inline `payload:` without network I/O
+        // - `type: file` explicitly REJECTED (local filesystem read forbidden)
+        // - `format: mrs` or `.mrs` URL explicitly REJECTED (binary mrs unsupported)
         let mut expanded_rule_sets: HashMap<String, ExpandedRuleProvider> = HashMap::new();
         let mut rule_providers_to_remove: Vec<Value> = Vec::new();
 
@@ -548,6 +768,12 @@ impl ConstrainedFetcher {
             root_map.get(Value::String("rule-providers".into())).cloned()
         {
             for (idx, (k, v)) in rp_map.iter().enumerate() {
+                if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    return Err(ServiceError::Fetch(format!(
+                        "cumulative provider fetch timeout exceeded ({}s)",
+                        self.policy.total_timeout.as_secs().max(1)
+                    )));
+                }
                 let Some(provider_name) = k.as_str() else {
                     continue;
                 };
@@ -560,6 +786,27 @@ impl ConstrainedFetcher {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
+
+                if ptype == "file" {
+                    return Err(ServiceError::Fetch(format!(
+                        "rule-provider[{idx}]: type=file local file rule-providers are forbidden for security"
+                    )));
+                }
+
+                let behavior = parse_rule_behavior(cfg);
+                let format = parse_rule_format(cfg, idx)?;
+
+                if ptype == "inline" {
+                    let entries = parse_inline_rule_provider_payload(cfg, idx)?;
+                    expanded_rule_sets.insert(
+                        provider_name.to_string(),
+                        ExpandedRuleProvider { behavior, entries },
+                    );
+                    rule_providers_to_remove.push(k.clone());
+                    expanded_rule_providers += 1;
+                    continue;
+                }
+
                 if ptype != "http" {
                     continue;
                 }
@@ -596,8 +843,11 @@ impl ConstrainedFetcher {
                         ))
                     })?;
 
-                let behavior = parse_rule_behavior(cfg);
-                let format = parse_rule_format(cfg);
+                if url_path_looks_like_mrs(url) {
+                    return Err(ServiceError::Fetch(format!(
+                        "rule-provider[{idx}]: binary mrs format is unsupported; please use yaml or text rule-providers"
+                    )));
+                }
 
                 let call_max_bytes = self.policy.max_body_bytes.min(remaining_bytes);
                 let call_timeout = self.policy.request_timeout.min(remaining_timeout);
@@ -626,9 +876,16 @@ impl ConstrainedFetcher {
 
         if !expanded_rule_sets.is_empty() {
             let rules_key = Value::String("rules".into());
+            let mut composite_ruleset_warnings = 0usize;
             if let Some(Value::Sequence(orig_rules)) = root_map.get(&rules_key).cloned() {
                 let mut new_rules = Vec::with_capacity(orig_rules.len());
                 for rule_val in orig_rules {
+                    if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                        return Err(ServiceError::Fetch(format!(
+                            "cumulative subscription expansion timeout exceeded ({}s)",
+                            self.policy.total_timeout.as_secs().max(1)
+                        )));
+                    }
                     if let Some(rule_str) = rule_val.as_str() {
                         if let Some(expanded) =
                             try_expand_ruleset_rule(rule_str, &expanded_rule_sets)
@@ -644,6 +901,9 @@ impl ConstrainedFetcher {
                             expanded_rules_count += expanded.len();
                             new_rules.extend(expanded.into_iter().map(Value::String));
                             continue;
+                        }
+                        if rule_str_is_composite_with_ruleset(rule_str) {
+                            composite_ruleset_warnings += 1;
                         }
                     }
                     new_rules.push(rule_val);
@@ -661,8 +921,13 @@ impl ConstrainedFetcher {
                 }
             }
 
+            if composite_ruleset_warnings > 0 {
+                warnings.push(format!(
+                    "detected {composite_ruleset_warnings} composite logic rule(s) referencing RULE-SET; composite RULE-SET cannot be statically expanded and will be rejected by config-compiler"
+                ));
+            }
             warnings.push(format!(
-                "pre-fetched and statically expanded {expanded_rule_providers} remote rule-provider(s) ({expanded_rules_count} static rules) for static whitelist compilation"
+                "pre-fetched and statically expanded {expanded_rule_providers} rule-provider(s) ({expanded_rules_count} static rules) for static whitelist compilation"
             ));
         }
 
@@ -670,6 +935,12 @@ impl ConstrainedFetcher {
             serde_yaml::to_string(&root)
                 .map_err(|_| ServiceError::Fetch("failed to serialize expanded subscription".into()))?,
         );
+        if serialized.len() > self.policy.max_serialized_yaml_bytes {
+            return Err(ServiceError::Fetch(format!(
+                "serialized expanded subscription exceeds maximum allowed size ({} bytes)",
+                self.policy.max_serialized_yaml_bytes
+            )));
+        }
 
         Ok(ExpandedSubscription {
             yaml: serialized,
@@ -721,6 +992,21 @@ impl ConstrainedFetcher {
                 }
 
                 // R-13: Enforce the shared absolute deadline on DNS resolution itself.
+                #[cfg(test)]
+                let resolved: Vec<SocketAddr> = if self.policy.simulate_fake_ip_dns_for_tests {
+                    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42)), port)]
+                } else {
+                    tokio::time::timeout_at(deadline, lookup_host((normalized.as_str(), port)))
+                        .await
+                        .map_err(|_| {
+                            ServiceError::Fetch("DNS resolution timed out within fetch budget".into())
+                        })?
+                        .map_err(|_| {
+                            ServiceError::Fetch("DNS resolution failed for remote URL host".into())
+                        })?
+                        .collect()
+                };
+                #[cfg(not(test))]
                 let resolved: Vec<SocketAddr> =
                     tokio::time::timeout_at(deadline, lookup_host((normalized.as_str(), port)))
                         .await
@@ -738,15 +1024,190 @@ impl ConstrainedFetcher {
                     ));
                 }
 
+                // P1-3: When TUN is already active, mihomo Fake-IP maps domain lookups into
+                // 198.18.0.0/15. Instead of either relaxing private-IP SSRF checks or failing
+                // blindly, resolve the real public IPv4 via a direct DoH lookup (.no_proxy(),
+                // pinned directly to a public DoH IP) and STILL validate every returned IP
+                // through `check_ip_allowed`.
+                let has_fake_ip = resolved.iter().any(|addr| match addr.ip() {
+                    IpAddr::V4(v4) => is_fake_ip_ipv4(v4),
+                    IpAddr::V6(_) => false,
+                });
+                let final_addrs = if has_fake_ip {
+                    let real_addrs = self
+                        .resolve_host_via_direct_doh(&normalized, port, deadline)
+                        .await?;
+                    if real_addrs.is_empty() {
+                        return Err(ServiceError::Fetch(
+                            "system DNS returned mihomo Fake-IP (198.18.0.0/15) during active TUN and direct DoH resolution returned no public A records".into(),
+                        ));
+                    }
+                    real_addrs
+                } else {
+                    resolved
+                };
+
                 // Every single resolved address must pass the IP policy (blocks dual-A / split-horizon SSRF).
-                for addr in &resolved {
+                for addr in &final_addrs {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if is_fake_ip_ipv4(v4) {
+                            return Err(ServiceError::Fetch(
+                                "remote target resolved to Fake-IP (198.18.0.0/15); refusing unverified TUN fake-ip target".into(),
+                            ));
+                        }
+                    }
                     self.check_ip_allowed(addr.ip())?;
                 }
 
-                Ok((normalized, resolved, true))
+                Ok((normalized, final_addrs, true))
             }
             None => Err(ServiceError::Fetch("remote URL missing host".into())),
         }
+    }
+
+    async fn resolve_host_via_direct_doh(
+        &self,
+        domain: &str,
+        port: u16,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, ServiceError> {
+        #[cfg(test)]
+        if let Some(ref override_url) = self.policy.fake_ip_doh_override {
+            let query_url = format!("{override_url}?name={domain}&type=A");
+            return self
+                .query_doh_json_endpoint(&query_url, None, port, deadline)
+                .await;
+        }
+
+        const DOH_ENDPOINTS: [(&str, &str, Ipv4Addr); 2] = [
+            (
+                "cloudflare-dns.com",
+                "https://cloudflare-dns.com/dns-query",
+                Ipv4Addr::new(1, 1, 1, 1),
+            ),
+            (
+                "dns.alidns.com",
+                "https://dns.alidns.com/resolve",
+                Ipv4Addr::new(223, 5, 5, 5),
+            ),
+        ];
+
+        let mut last_err = None;
+        for (doh_host, base_url, pinned_ip) in DOH_ENDPOINTS {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return Err(ServiceError::Fetch(
+                    "direct DoH resolution timed out after encountering Fake-IP (198.18.0.0/15)"
+                        .into(),
+                ));
+            }
+            let query_url = format!("{base_url}?name={domain}&type=A");
+            match self
+                .query_doh_json_endpoint(
+                    &query_url,
+                    Some((doh_host, SocketAddr::new(IpAddr::V4(pinned_ip), 443))),
+                    port,
+                    deadline,
+                )
+                .await
+            {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                Ok(_) => {
+                    last_err = Some(ServiceError::Fetch(
+                        "direct DoH returned no A records after encountering Fake-IP (198.18.0.0/15)"
+                            .into(),
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ServiceError::Fetch(
+                "failed direct DoH resolution after system DNS returned Fake-IP (198.18.0.0/15)"
+                    .into(),
+            )
+        }))
+    }
+
+    async fn query_doh_json_endpoint(
+        &self,
+        query_url: &str,
+        pinned_doh: Option<(&str, SocketAddr)>,
+        target_port: u16,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, ServiceError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ServiceError::Fetch(
+                "direct DoH resolution timed out within fetch budget".into(),
+            ));
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(RedirectPolicy::none())
+            .timeout(remaining)
+            .user_agent("claude-guard-service/0.1");
+        if let Some((host, addr)) = pinned_doh {
+            builder = builder.resolve(host, addr);
+        }
+        let client = builder
+            .build()
+            .map_err(|_| ServiceError::Fetch("failed to initialize direct DoH client".into()))?;
+
+        let mut resp = tokio::time::timeout_at(
+            deadline,
+            client
+                .get(query_url)
+                .header(reqwest::header::ACCEPT, "application/dns-json")
+                .send(),
+        )
+        .await
+        .map_err(|_| ServiceError::Fetch("direct DoH query timed out".into()))?
+        .map_err(|_| ServiceError::Fetch("direct DoH query failed".into()))?;
+
+        if !resp.status().is_success() {
+            return Err(ServiceError::Fetch(format!(
+                "direct DoH endpoint returned HTTP status {}",
+                resp.status().as_u16()
+            )));
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
+            .await
+            .map_err(|_| ServiceError::Fetch("direct DoH response timed out".into()))?
+            .map_err(|_| ServiceError::Fetch("direct DoH response stream failed".into()))?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_DOH_RESPONSE_BYTES {
+                return Err(ServiceError::Fetch(
+                    "direct DoH response exceeded 64 KiB cap".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let json: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| ServiceError::Fetch("direct DoH response was not valid JSON".into()))?;
+        let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) else {
+            return Ok(Vec::new());
+        };
+
+        let mut out = Vec::new();
+        for ans in answers {
+            // DNS record type 1 = A (IPv4)
+            if ans.get("type").and_then(|v| v.as_u64()) != Some(1) {
+                continue;
+            }
+            if let Some(ip_str) = ans.get("data").and_then(|v| v.as_str()) {
+                if let Ok(v4) = ip_str.trim().parse::<Ipv4Addr>() {
+                    out.push(SocketAddr::new(IpAddr::V4(v4), target_port));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn is_disallowed_hostname(&self, domain: &str) -> bool {
@@ -778,6 +1239,13 @@ impl ConstrainedFetcher {
             ))
         }
     }
+}
+
+/// Returns true when an IPv4 address falls inside `198.18.0.0/15` (RFC 2544 benchmark range,
+/// used by mihomo Fake-IP mode during active TUN).
+pub fn is_fake_ip_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b & 0xfe) == 18
 }
 
 /// Strict public unicast IP check for outbound subscription/provider connections.
@@ -918,15 +1386,629 @@ fn parse_rule_behavior(cfg: &Mapping) -> RuleBehavior {
     }
 }
 
-fn parse_rule_format(cfg: &Mapping) -> RuleFormat {
+fn parse_rule_format(cfg: &Mapping, idx: usize) -> Result<RuleFormat, ServiceError> {
     match cfg
         .get(Value::String("format".into()))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("text") => RuleFormat::Text,
-        _ => RuleFormat::Yaml,
+        Some("text") => Ok(RuleFormat::Text),
+        Some("mrs") => Err(ServiceError::Fetch(format!(
+            "rule-provider[{idx}]: binary mrs format is unsupported; please use yaml or text rule-providers"
+        ))),
+        Some("yaml") | None => Ok(RuleFormat::Yaml),
+        Some(other) => Err(ServiceError::Fetch(format!(
+            "rule-provider[{idx}]: unsupported rule-provider format `{other}` (only yaml and text are supported)"
+        ))),
+    }
+}
+
+fn url_path_looks_like_mrs(raw_url: &str) -> bool {
+    if let Ok(parsed) = Url::parse(raw_url.trim()) {
+        return parsed.path().to_ascii_lowercase().ends_with(".mrs");
+    }
+    raw_url
+        .split('?')
+        .next()
+        .unwrap_or(raw_url)
+        .trim()
+        .to_ascii_lowercase()
+        .ends_with(".mrs")
+}
+
+fn parse_inline_rule_provider_payload(
+    cfg: &Mapping,
+    idx: usize,
+) -> Result<Vec<String>, ServiceError> {
+    let Some(Value::Sequence(seq)) = cfg.get(Value::String("payload".into())) else {
+        return Err(ServiceError::Fetch(format!(
+            "rule-provider[{idx}]: type=inline missing valid `payload` sequence"
+        )));
+    };
+    Ok(seq
+        .iter()
+        .filter_map(|item| item.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .collect())
+}
+
+fn rule_str_is_composite_with_ruleset(rule: &str) -> bool {
+    let upper = rule.trim().to_ascii_uppercase();
+    (upper.starts_with("AND,") || upper.starts_with("OR,") || upper.starts_with("NOT,"))
+        && upper.contains("RULE-SET,")
+}
+
+/// ReDoS-proof linear-time Thompson NFA matcher for Clash/mihomo `filter` and `exclude-filter`
+/// expressions (zero external regex crate required).
+///
+/// Enforces strict pattern byte length (`<= 256`) and NFA state (`<= 128`) caps, and evaluates
+/// input strings in guaranteed `O(states * chars)` time with zero exponential backtracking.
+#[derive(Debug, Clone)]
+pub(crate) struct ClashFilterMatcher {
+    states: Vec<NfaState>,
+    start: usize,
+    accept: usize,
+}
+
+#[derive(Debug, Clone)]
+enum NfaState {
+    Match,
+    Split(usize, usize),
+    AnchorStart(usize),
+    AnchorEnd(usize),
+    Step { matcher: CharMatcher, next: usize },
+}
+
+#[derive(Debug, Clone)]
+enum CharMatcher {
+    Any,
+    Literal { ch: char, case_insensitive: bool },
+    Class {
+        negated: bool,
+        case_insensitive: bool,
+        items: Vec<ClassItem>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum ClassItem {
+    Single(char),
+    Range(char, char),
+    Digit,
+    Word,
+    Space,
+}
+
+impl CharMatcher {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            CharMatcher::Any => c != '\n',
+            CharMatcher::Literal {
+                ch,
+                case_insensitive,
+            } => chars_equal(c, *ch, *case_insensitive),
+            CharMatcher::Class {
+                negated,
+                case_insensitive,
+                items,
+            } => {
+                let hit = items.iter().any(|item| match item {
+                    ClassItem::Single(target) => chars_equal(c, *target, *case_insensitive),
+                    ClassItem::Range(lo, hi) => {
+                        if *case_insensitive {
+                            let lc = c.to_ascii_lowercase();
+                            let llo = lo.to_ascii_lowercase();
+                            let lhi = hi.to_ascii_lowercase();
+                            lc >= llo && lc <= lhi
+                        } else {
+                            c >= *lo && c <= *hi
+                        }
+                    }
+                    ClassItem::Digit => c.is_ascii_digit(),
+                    ClassItem::Word => c.is_ascii_alphanumeric() || c == '_',
+                    ClassItem::Space => c.is_whitespace(),
+                });
+                if *negated { !hit } else { hit }
+            }
+        }
+    }
+}
+
+fn chars_equal(a: char, b: char, case_insensitive: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    a.to_lowercase().eq(b.to_lowercase())
+}
+
+struct NfaFrag {
+    start: usize,
+    out: Vec<usize>,
+}
+
+struct NfaParser {
+    chars: Vec<char>,
+    pos: usize,
+    states: Vec<NfaState>,
+    case_insensitive: bool,
+}
+
+impl NfaParser {
+    fn new(pattern: &str) -> Self {
+        Self {
+            chars: pattern.chars().collect(),
+            pos: 0,
+            states: Vec::new(),
+            case_insensitive: false,
+        }
+    }
+
+    fn push_state(&mut self, state: NfaState) -> Result<usize, String> {
+        if self.states.len() >= MAX_FILTER_NFA_STATES {
+            return Err(format!(
+                "pattern complexity exceeds maximum state budget ({MAX_FILTER_NFA_STATES})"
+            ));
+        }
+        let id = self.states.len();
+        self.states.push(state);
+        Ok(id)
+    }
+
+    fn patch(&mut self, outs: &[usize], target: usize) {
+        for &idx in outs {
+            match &mut self.states[idx] {
+                NfaState::Step { next, .. }
+                | NfaState::AnchorStart(next)
+                | NfaState::AnchorEnd(next) => {
+                    *next = target;
+                }
+                NfaState::Split(a, b) => {
+                    if *a == usize::MAX {
+                        *a = target;
+                    }
+                    if *b == usize::MAX {
+                        *b = target;
+                    }
+                }
+                NfaState::Match => {}
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        Some(c)
+    }
+
+    fn parse_alternation(&mut self) -> Result<NfaFrag, String> {
+        let mut left = self.parse_concat()?;
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            let right = self.parse_concat()?;
+            let split = self.push_state(NfaState::Split(left.start, right.start))?;
+            let mut out = left.out;
+            out.extend(right.out);
+            left = NfaFrag { start: split, out };
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> Result<NfaFrag, String> {
+        let mut parts: Vec<NfaFrag> = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            if let Some(frag) = self.parse_quantified()? {
+                parts.push(frag);
+            }
+        }
+        if parts.is_empty() {
+            // Empty epsilon fragment represented as Split(MAX, MAX) patched on both sides?
+            // Use a single pass-through Split where one branch is patched (deduplicated at runtime).
+            let eps = self.push_state(NfaState::Split(usize::MAX, usize::MAX))?;
+            return Ok(NfaFrag {
+                start: eps,
+                out: vec![eps],
+            });
+        }
+        let mut iter = parts.into_iter();
+        let mut acc = iter.next().unwrap();
+        for next_frag in iter {
+            self.patch(&acc.out, next_frag.start);
+            acc.out = next_frag.out;
+        }
+        Ok(acc)
+    }
+
+    fn parse_quantified(&mut self) -> Result<Option<NfaFrag>, String> {
+        let Some(atom) = self.parse_atom()? else {
+            return Ok(None);
+        };
+        let mut frag = atom;
+        if let Some(q @ ('*' | '+' | '?')) = self.peek() {
+            self.pos += 1;
+            // Consume optional non-greedy modifier (`*?`, `+?`, `??`).
+            if self.peek() == Some('?') {
+                self.pos += 1;
+            }
+            match q {
+                '*' => {
+                    let split = self.push_state(NfaState::Split(frag.start, usize::MAX))?;
+                    self.patch(&frag.out, split);
+                    frag = NfaFrag {
+                        start: split,
+                        out: vec![split],
+                    };
+                }
+                '+' => {
+                    let split = self.push_state(NfaState::Split(frag.start, usize::MAX))?;
+                    self.patch(&frag.out, split);
+                    frag = NfaFrag {
+                        start: frag.start,
+                        out: vec![split],
+                    };
+                }
+                '?' => {
+                    let split = self.push_state(NfaState::Split(frag.start, usize::MAX))?;
+                    let mut out = frag.out;
+                    out.push(split);
+                    frag = NfaFrag { start: split, out };
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(Some(frag))
+    }
+
+    fn parse_atom(&mut self) -> Result<Option<NfaFrag>, String> {
+        let Some(c) = self.next_char() else {
+            return Ok(None);
+        };
+        match c {
+            '^' => {
+                let s = self.push_state(NfaState::AnchorStart(usize::MAX))?;
+                Ok(Some(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                }))
+            }
+            '$' => {
+                let s = self.push_state(NfaState::AnchorEnd(usize::MAX))?;
+                Ok(Some(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                }))
+            }
+            '.' => {
+                let s = self.push_state(NfaState::Step {
+                    matcher: CharMatcher::Any,
+                    next: usize::MAX,
+                })?;
+                Ok(Some(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                }))
+            }
+            '*' | '+' | '?' => Err(format!("unexpected quantifier `{c}` without preceding atom")),
+            '(' => {
+                let saved_ci = self.case_insensitive;
+                if self.peek() == Some('?') {
+                    self.pos += 1;
+                    match self.peek() {
+                        Some(':') => {
+                            self.pos += 1;
+                        }
+                        Some('i') => {
+                            self.pos += 1;
+                            match self.peek() {
+                                Some(')') => {
+                                    self.pos += 1;
+                                    self.case_insensitive = true;
+                                    return Ok(None);
+                                }
+                                Some(':') => {
+                                    self.pos += 1;
+                                    self.case_insensitive = true;
+                                }
+                                _ => {
+                                    return Err("unsupported inline regex flag syntax".into());
+                                }
+                            }
+                        }
+                        Some('-') => {
+                            self.pos += 1;
+                            if self.peek() == Some('i') {
+                                self.pos += 1;
+                                match self.peek() {
+                                    Some(')') => {
+                                        self.pos += 1;
+                                        self.case_insensitive = false;
+                                        return Ok(None);
+                                    }
+                                    Some(':') => {
+                                        self.pos += 1;
+                                        self.case_insensitive = false;
+                                    }
+                                    _ => {
+                                        return Err("unsupported inline regex flag syntax".into());
+                                    }
+                                }
+                            } else {
+                                return Err("unsupported inline regex flag syntax".into());
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "lookaround or unsupported `(?...)` regex syntax is forbidden"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                let inner = self.parse_alternation()?;
+                if self.next_char() != Some(')') {
+                    return Err("unclosed `(` group in filter pattern".into());
+                }
+                self.case_insensitive = saved_ci;
+                Ok(Some(inner))
+            }
+            '[' => {
+                let matcher = self.parse_char_class()?;
+                let s = self.push_state(NfaState::Step {
+                    matcher,
+                    next: usize::MAX,
+                })?;
+                Ok(Some(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                }))
+            }
+            '\\' => {
+                let Some(esc) = self.next_char() else {
+                    return Err("trailing backslash escape in filter pattern".into());
+                };
+                if esc.is_ascii_digit() {
+                    return Err("backreferences are not allowed in filter patterns".into());
+                }
+                let matcher = match esc {
+                    'd' => CharMatcher::Class {
+                        negated: false,
+                        case_insensitive: false,
+                        items: vec![ClassItem::Digit],
+                    },
+                    'D' => CharMatcher::Class {
+                        negated: true,
+                        case_insensitive: false,
+                        items: vec![ClassItem::Digit],
+                    },
+                    'w' => CharMatcher::Class {
+                        negated: false,
+                        case_insensitive: false,
+                        items: vec![ClassItem::Word],
+                    },
+                    'W' => CharMatcher::Class {
+                        negated: true,
+                        case_insensitive: false,
+                        items: vec![ClassItem::Word],
+                    },
+                    's' => CharMatcher::Class {
+                        negated: false,
+                        case_insensitive: false,
+                        items: vec![ClassItem::Space],
+                    },
+                    'S' => CharMatcher::Class {
+                        negated: true,
+                        case_insensitive: false,
+                        items: vec![ClassItem::Space],
+                    },
+                    other => CharMatcher::Literal {
+                        ch: other,
+                        case_insensitive: self.case_insensitive,
+                    },
+                };
+                let s = self.push_state(NfaState::Step {
+                    matcher,
+                    next: usize::MAX,
+                })?;
+                Ok(Some(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                }))
+            }
+            lit => {
+                let s = self.push_state(NfaState::Step {
+                    matcher: CharMatcher::Literal {
+                        ch: lit,
+                        case_insensitive: self.case_insensitive,
+                    },
+                    next: usize::MAX,
+                })?;
+                Ok(Some(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                }))
+            }
+        }
+    }
+
+    fn parse_char_class(&mut self) -> Result<CharMatcher, String> {
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut items = Vec::new();
+        let mut closed = false;
+        while let Some(c) = self.next_char() {
+            if c == ']' && !items.is_empty() {
+                closed = true;
+                break;
+            }
+            let first = if c == '\\' {
+                let Some(esc) = self.next_char() else {
+                    return Err("unterminated escape in character class".into());
+                };
+                match esc {
+                    'd' => {
+                        items.push(ClassItem::Digit);
+                        continue;
+                    }
+                    'w' => {
+                        items.push(ClassItem::Word);
+                        continue;
+                    }
+                    's' => {
+                        items.push(ClassItem::Space);
+                        continue;
+                    }
+                    other => other,
+                }
+            } else {
+                c
+            };
+
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
+                self.pos += 1;
+                let Some(end_raw) = self.next_char() else {
+                    return Err("unterminated range in character class".into());
+                };
+                let end = if end_raw == '\\' {
+                    self.next_char()
+                        .ok_or_else(|| "unterminated escape in character class".to_string())?
+                } else {
+                    end_raw
+                };
+                if first > end {
+                    return Err("invalid descending range in character class".into());
+                }
+                items.push(ClassItem::Range(first, end));
+            } else {
+                items.push(ClassItem::Single(first));
+            }
+        }
+        if !closed {
+            return Err("unclosed `[` character class in filter pattern".into());
+        }
+        Ok(CharMatcher::Class {
+            negated,
+            case_insensitive: self.case_insensitive,
+            items,
+        })
+    }
+}
+
+impl ClashFilterMatcher {
+    pub(crate) fn compile(pattern: &str) -> Result<Self, String> {
+        if pattern.len() > MAX_FILTER_PATTERN_BYTES {
+            return Err(format!(
+                "filter pattern exceeds maximum length ({MAX_FILTER_PATTERN_BYTES} bytes)"
+            ));
+        }
+        let mut parser = NfaParser::new(pattern);
+        let frag = parser.parse_alternation()?;
+        if parser.pos != parser.chars.len() {
+            return Err("unexpected trailing `)` in filter pattern".into());
+        }
+        let accept = parser.push_state(NfaState::Match)?;
+        parser.patch(&frag.out, accept);
+        Ok(Self {
+            states: parser.states,
+            start: frag.start,
+            accept,
+        })
+    }
+
+    /// Unanchored substring match (Clash / Go RE2 `MatchString` semantics) in strict `O(states * chars)`.
+    pub(crate) fn is_match(&self, input: &str) -> bool {
+        let chars: Vec<char> = input.chars().collect();
+        let n = chars.len();
+        let mut active = vec![false; self.states.len()];
+        let mut next_active = vec![false; self.states.len()];
+        let mut stack = Vec::with_capacity(self.states.len());
+
+        // Start a fresh unanchored attempt at every char offset `0..=n` in lockstep.
+        for (pos, &c) in chars.iter().enumerate() {
+            self.add_epsilon_closure(self.start, pos == 0, false, &mut active, &mut stack);
+            if active[self.accept] {
+                return true;
+            }
+            next_active.fill(false);
+            let next_is_end = pos + 1 == n;
+            for (sid, &is_on) in active.iter().enumerate() {
+                if !is_on {
+                    continue;
+                }
+                if let NfaState::Step { matcher, next } = &self.states[sid] {
+                    if matcher.matches(c) {
+                        self.add_epsilon_closure(
+                            *next,
+                            false,
+                            next_is_end,
+                            &mut next_active,
+                            &mut stack,
+                        );
+                    }
+                }
+            }
+            std::mem::swap(&mut active, &mut next_active);
+            if active[self.accept] {
+                return true;
+            }
+        }
+        // Handle empty-match or `$`-anchored match at `pos == n`.
+        self.add_epsilon_closure(self.start, n == 0, true, &mut active, &mut stack);
+        active[self.accept]
+    }
+
+    fn add_epsilon_closure(
+        &self,
+        start_state: usize,
+        at_start: bool,
+        at_end: bool,
+        set: &mut [bool],
+        stack: &mut Vec<usize>,
+    ) {
+        stack.clear();
+        stack.push(start_state);
+        while let Some(s) = stack.pop() {
+            if s >= self.states.len() || set[s] {
+                continue;
+            }
+            set[s] = true;
+            match self.states[s] {
+                NfaState::Split(a, b) => {
+                    stack.push(a);
+                    if b != a {
+                        stack.push(b);
+                    }
+                }
+                NfaState::AnchorStart(next) => {
+                    if at_start {
+                        stack.push(next);
+                    }
+                }
+                NfaState::AnchorEnd(next) => {
+                    if at_end {
+                        stack.push(next);
+                    }
+                }
+                NfaState::Step { .. } | NfaState::Match => {}
+            }
+        }
     }
 }
 
@@ -1694,5 +2776,312 @@ proxy-providers:
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_3_redacted_airport_fixture_include_all_filters_inline_rules_and_chinese_nodes() {
+        let fetcher = ConstrainedFetcher::new(FetcherPolicy::strict());
+        let airport_yaml = r#"
+proxies:
+  - name: "🇭🇰 香港 IPLC 01"
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: aes-256-gcm
+    password: synthetic-password-1
+  - name: "🇸🇬 新加坡 IEPL 02"
+    type: ss
+    server: 198.51.100.12
+    port: 8388
+    cipher: aes-256-gcm
+    password: synthetic-password-2
+  - name: "🇯🇵 日本东京 03"
+    type: ss
+    server: 198.51.100.13
+    port: 8388
+    cipher: aes-256-gcm
+    password: synthetic-password-3
+  - name: "香港 过期时间: 2027-01-01"
+    type: ss
+    server: 198.51.100.14
+    port: 8388
+    cipher: aes-256-gcm
+    password: synthetic-password-4
+  - name: "官网通知 SG"
+    type: ss
+    server: 198.51.100.15
+    port: 8388
+    cipher: aes-256-gcm
+    password: synthetic-password-5
+
+rule-providers:
+  inline-video:
+    type: inline
+    behavior: domain
+    payload:
+      - "+.youtube.com"
+      - "+.claude.ai"
+
+proxy-groups:
+  - name: "港新节点"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    include-all: true
+    filter: "(?i)香港|新加坡|hk|sg"
+    exclude-filter: "过期|官网"
+  - name: "全局选择"
+    type: select
+    proxies:
+      - "港新节点"
+    include-all-proxies: true
+    exclude-filter: "过期|官网"
+
+rules:
+  - RULE-SET,inline-video,港新节点
+  - AND,((RULE-SET,inline-video),(DST-PORT,443)),港新节点
+  - MATCH,全局选择
+"#;
+
+        let expanded = fetcher
+            .expand_personal_subscription(airport_yaml)
+            .await
+            .unwrap();
+        assert_eq!(expanded.expanded_rule_providers, 1);
+        assert_eq!(expanded.expanded_rules_count, 2);
+        assert!(
+            expanded
+                .warnings
+                .iter()
+                .any(|w| w.contains("composite logic rule(s) referencing RULE-SET")),
+            "expected composite RULE-SET warning: {:?}",
+            expanded.warnings
+        );
+
+        let tk = sample_teamkey();
+        let opts = CompileOptions {
+            controller_port: 41235,
+            controller_secret: "synthetic-secret".into(),
+            log_level: None,
+            allow_documentation_ips: true,
+        };
+        let report = compile_runtime_config(&tk, Some(&expanded.yaml), &opts).unwrap();
+        let doc: Value = serde_yaml::from_str(&report.runtime_yaml).unwrap();
+
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        let hk_sg = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some("港新节点"))
+            .unwrap();
+        let hk_sg_members: Vec<&str> = hk_sg["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            hk_sg_members,
+            vec!["🇭🇰 香港 IPLC 01", "🇸🇬 新加坡 IEPL 02"],
+            "include-all + filter + exclude-filter must deterministically materialize only HK/SG real nodes"
+        );
+        assert!(hk_sg.get("include-all").is_none());
+        assert!(hk_sg.get("filter").is_none());
+        assert!(hk_sg.get("exclude-filter").is_none());
+
+        let global_group = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some("全局选择"))
+            .unwrap();
+        let global_members: Vec<&str> = global_group["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            global_members,
+            vec![
+                "港新节点",
+                "🇭🇰 香港 IPLC 01",
+                "🇸🇬 新加坡 IEPL 02",
+                "🇯🇵 日本东京 03"
+            ]
+        );
+
+        let rules: Vec<&str> = doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(rules.contains(&"DOMAIN-SUFFIX,youtube.com,港新节点"));
+        // Inline claude.ai hijack MUST still be stripped by config-compiler!
+        assert!(!rules.contains(&"DOMAIN-SUFFIX,claude.ai,港新节点"));
+        assert_eq!(report.stripped_claude_rules_count, 1);
+    }
+
+    #[tokio::test]
+    async fn p1_3_rejects_file_and_mrs_rule_providers_oversized_filters_and_redos_is_linear() {
+        let fetcher = ConstrainedFetcher::new(FetcherPolicy::strict());
+
+        // 1. type: file rule-provider explicitly rejected.
+        let file_rp = r#"
+rule-providers:
+  local-secret:
+    type: file
+    behavior: domain
+    path: /etc/passwd
+rules:
+  - RULE-SET,local-secret,DIRECT
+"#;
+        let err = fetcher
+            .expand_personal_subscription(file_rp)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("type=file"), "got {err}");
+
+        // 2. format: mrs explicitly rejected.
+        let mrs_format = r#"
+rule-providers:
+  geo-mrs:
+    type: http
+    format: mrs
+    behavior: domain
+    url: https://example.com/rules.yaml
+"#;
+        let err = fetcher
+            .expand_personal_subscription(mrs_format)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mrs"), "got {err}");
+
+        // 3. `.mrs` URL suffix explicitly rejected even without explicit `format: mrs`.
+        let mrs_url = r#"
+rule-providers:
+  geo-mrs-url:
+    type: http
+    behavior: domain
+    url: https://example.com/ruleset/cn.mrs
+"#;
+        let err = fetcher
+            .expand_personal_subscription(mrs_url)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mrs"), "got {err}");
+
+        // 4. ReDoS pathological pattern runs in strictly linear time via Thompson NFA.
+        let matcher = ClashFilterMatcher::compile("(a+)+b").unwrap();
+        let started = std::time::Instant::now();
+        let evil_input = format!("{}c", "a".repeat(200));
+        assert!(!matcher.is_match(&evil_input));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "Thompson NFA must finish pathological pattern in linear time, took {:?}",
+            started.elapsed()
+        );
+
+        // 5. Oversized filter pattern and lookahead syntax are rejected.
+        assert!(ClashFilterMatcher::compile(&"a".repeat(MAX_FILTER_PATTERN_BYTES + 1)).is_err());
+        assert!(ClashFilterMatcher::compile("(?=HK)HongKong").is_err());
+
+        // 6. Pre-expansion group member budget enforced before emitting huge YAML.
+        let mut tight_policy = FetcherPolicy::strict();
+        tight_policy.max_expanded_group_members = 2;
+        let tight_fetcher = ConstrainedFetcher::new(tight_policy);
+        let many_nodes = r#"
+proxies:
+  - name: "Node-1"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: p1
+  - name: "Node-2"
+    type: ss
+    server: 198.51.100.2
+    port: 8388
+    cipher: aes-256-gcm
+    password: p2
+  - name: "Node-3"
+    type: ss
+    server: 198.51.100.3
+    port: 8388
+    cipher: aes-256-gcm
+    password: p3
+proxy-groups:
+  - name: "All"
+    type: select
+    include-all: true
+"#;
+        let err = tight_fetcher
+            .expand_personal_subscription(many_nodes)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pre-expansion budget"),
+            "got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_3_fake_ip_triggers_direct_doh_and_still_blocks_private_ips() {
+        assert!(is_fake_ip_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_fake_ip_ipv4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_fake_ip_ipv4(Ipv4Addr::new(198, 20, 0, 1)));
+        assert!(!is_fake_ip_ipv4(Ipv4Addr::new(198, 51, 100, 10)));
+
+        // Mock DoH server returning a documentation public IP for `good.example.test`
+        // and a private RFC1918 IP for `evil.example.test`.
+        let (doh_addr, doh_srv) = spawn_mock_http(|path| {
+            let body = if path == "/good" {
+                r#"{"Status":0,"Answer":[{"name":"sub.example.test","type":1,"TTL":60,"data":"198.51.100.77"}]}"#
+            } else {
+                r#"{"Status":0,"Answer":[{"name":"evil.example.test","type":1,"TTL":60,"data":"10.0.0.5"}]}"#
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        })
+        .await;
+
+        // 1. Valid real IPv4 from direct DoH succeeds when system DNS returned Fake-IP 198.18.0.42.
+        let mut policy_good = FetcherPolicy::strict();
+        policy_good.allow_documentation_ips = true;
+        policy_good.simulate_fake_ip_dns_for_tests = true;
+        policy_good.fake_ip_doh_override = Some(format!("http://{doh_addr}/good"));
+        let fetcher_good = ConstrainedFetcher::new(policy_good);
+        let url = parse_and_validate_url("https://sub.example.test/sub.yaml").unwrap();
+        let (host, addrs, is_domain) = fetcher_good
+            .resolve_and_validate_target(&url, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(is_domain);
+        assert_eq!(host, "sub.example.test");
+        assert_eq!(
+            addrs,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)),
+                443
+            )]
+        );
+
+        // 2. Private IPv4 returned by direct DoH MUST STILL BE REJECTED (SSRF protection never relaxed).
+        let mut policy_evil = FetcherPolicy::strict();
+        policy_evil.allow_documentation_ips = true;
+        policy_evil.simulate_fake_ip_dns_for_tests = true;
+        policy_evil.fake_ip_doh_override = Some(format!("http://{doh_addr}/evil"));
+        let fetcher_evil = ConstrainedFetcher::new(policy_evil);
+        let err = fetcher_evil
+            .resolve_and_validate_target(&url, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("disallowed non-public IP"),
+            "private IP returned by DoH must still be rejected, got {err}"
+        );
+
+        doh_srv.abort();
     }
 }

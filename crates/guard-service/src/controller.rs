@@ -667,13 +667,14 @@ impl MihomoControllerClient {
             }
         }
 
-        // R3-12: Drive the EXACT already-verified TCP stream through `hyper` HTTP/1.1 client
+        // R3-12 / R4-09: Drive the EXACT already-verified TCP stream through `hyper` HTTP/1.1 client
         // parser (full RFC 9112 compliance: rejects duplicate Content-Length, handles arbitrary
         // chunk fragmentation and literal `0\r\n\r\n` inside chunk payloads, strict header/body caps).
         let (mut sender, conn) = tokio::time::timeout_at(
             deadline,
             hyper_http1::Builder::new()
                 .max_buf_size(MAX_CONTROLLER_HEADER_BYTES)
+                .max_header_size(MAX_CONTROLLER_HEADER_BYTES)
                 .handshake::<_, Full<Bytes>>(TokioIo::new(stream)),
         )
         .await
@@ -1069,5 +1070,44 @@ mod tests {
             "duplicate conflicting Content-Length headers must be rejected"
         );
         let _ = srv2.await;
+    }
+
+    #[tokio::test]
+    async fn r4_09_hyper_client_rejects_oversized_response_headers_over_32kib() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                // Send > 32 KiB of response headers in one write — hyper `max_header_size(32 KiB)`
+                // must reject it immediately before parsing/accepting the response.
+                let pad = "x".repeat(4096);
+                let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+                for i in 0..10 {
+                    resp.push_str(&format!("X-Pad-{i}: {pad}\r\n"));
+                }
+                let body = r#"{"version":"v1.19.34"}"#;
+                resp.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                ));
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = MihomoControllerClient::new_for_pid(
+            port,
+            Zeroizing::new("synthetic-secret".into()),
+            Some(std::process::id()),
+        )
+        .unwrap();
+        let err = client.health_check().await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed") || err.to_string().contains("timed out"),
+            "oversized >32 KiB headers must be rejected by hyper max_header_size, got {err}"
+        );
+        let _ = srv.await;
     }
 }

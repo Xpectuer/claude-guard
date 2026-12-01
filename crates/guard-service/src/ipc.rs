@@ -25,7 +25,21 @@ const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const POST_ABORT_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const CLIENT_IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_IPC_HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_IPC_FAST_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIENT_IPC_SLOW_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Method-aware client RPC response timeout (R4-05): slow mutating operations (`tunnel.start`,
+/// `subscription.apply`, `env.stop_legacy_singbox`) allow up to 120s for remote provider fetches,
+/// compilation, `mihomo` startup, and exit-IP probing, while handshake I/O stays tightly bounded.
+pub fn rpc_response_timeout_for_method(method: &str) -> Duration {
+    match method {
+        shared_types::ipc::methods::TUNNEL_START
+        | shared_types::ipc::methods::SUBSCRIPTION_APPLY
+        | shared_types::ipc::methods::ENV_STOP_LEGACY_SINGBOX => CLIENT_IPC_SLOW_RPC_TIMEOUT,
+        _ => CLIENT_IPC_FAST_RPC_TIMEOUT,
+    }
+}
 
 /// Client-to-server v2 mutual-authentication initial frame (N-01).
 ///
@@ -629,14 +643,26 @@ pub async fn run_ipc_server(
     service: Arc<GuardService>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
+    let initial_session = SessionEpochState::snapshot_live(0);
+    run_ipc_server_with_initial_session(service, shutdown_rx, initial_session).await
+}
+
+/// Run the local IPC server seeded from a single pre-captured startup `SessionEpochState`
+/// snapshot so the initial handshake token ACL, session epoch, and Windows Named Pipe SDDL are
+/// strictly consistent (R4-01).
+pub async fn run_ipc_server_with_initial_session(
+    service: Arc<GuardService>,
+    shutdown_rx: watch::Receiver<bool>,
+    initial_session: SessionEpochState,
+) -> Result<(), ServiceError> {
     #[cfg(unix)]
     {
-        unix_ipc::run_unix_server(service, shutdown_rx).await
+        unix_ipc::run_unix_server(service, shutdown_rx, initial_session).await
     }
 
     #[cfg(windows)]
     {
-        windows_ipc::run_windows_pipe_server(service, shutdown_rx).await
+        windows_ipc::run_windows_pipe_server(service, shutdown_rx, initial_session).await
     }
 }
 
@@ -940,6 +966,7 @@ mod unix_ipc {
     pub(super) async fn run_unix_server(
         service: Arc<GuardService>,
         shutdown_rx: watch::Receiver<bool>,
+        initial_session: SessionEpochState,
     ) -> Result<(), ServiceError> {
         let ipc_cfg = &service.config().ipc;
         let socket_path = PathBuf::from(&ipc_cfg.endpoint);
@@ -949,7 +976,7 @@ mod unix_ipc {
             ipc_cfg.unix_socket_owner_uid,
             ipc_cfg.unix_socket_group.as_deref(),
         )?;
-        let (session_tx, session_rx) = watch::channel(SessionEpochState::snapshot_live(0));
+        let (session_tx, session_rx) = watch::channel(initial_session);
         super::serve_unix_listener_ref_with_session(
             &bound.listener,
             service,
@@ -1109,8 +1136,8 @@ mod windows_ipc {
         ReadOrRevoked, MAX_HANDSHAKE_FRAME_BYTES, SESSION_POLL_INTERVAL,
     };
     use crate::peer_auth::{
-        build_windows_pipe_sddl, verify_peer_identity, windows_pipe_peer_identity,
-        SessionEpochState,
+        build_windows_pipe_sddl, build_windows_pipe_sddl_for_session, verify_peer_identity,
+        windows_pipe_peer_identity, SessionEpochState,
     };
     use crate::platform_user;
     use crate::service::GuardService;
@@ -1275,6 +1302,7 @@ mod windows_ipc {
     pub(super) async fn run_windows_pipe_server(
         service: Arc<GuardService>,
         mut shutdown_rx: watch::Receiver<bool>,
+        initial_session: SessionEpochState,
     ) -> Result<(), ServiceError> {
         let pipe_name = service.config().ipc.endpoint.clone();
         let read_timeout = service.config().ipc.read_timeout;
@@ -1287,8 +1315,11 @@ mod windows_ipc {
             InflightByteBudget::new(service.config().ipc.max_total_inflight_bytes);
         let mut active_tasks: JoinSet<()> = JoinSet::new();
 
-        let (session_tx, session_rx) = watch::channel(SessionEpochState::snapshot_live(0));
-        let mut active_sddl = current_pipe_sddl();
+        // R4-01: Seed the initial pipe SDDL and session epoch from the SAME pre-captured startup snapshot.
+        let current_sid = platform_user::resolve_current_process_user_sid();
+        let mut active_sddl =
+            build_windows_pipe_sddl_for_session(&initial_session, current_sid.as_deref());
+        let (session_tx, session_rx) = watch::channel(initial_session);
         let mut server = create_secure_pipe_instance(&pipe_name, true, &active_sddl)?;
 
         // Persistent interval outside the loop so accepts do not starve session-switch detection (N-04).
@@ -1356,8 +1387,22 @@ mod windows_ipc {
                 }
                 res = server.connect() => {
                     let latest_sddl = current_pipe_sddl();
-                    // Create replacement instance FIRST before releasing/handling `connected`.
-                    let replacement = create_secure_pipe_instance(&pipe_name, false, &latest_sddl)?;
+                    // R4-04: Create replacement instance FIRST before releasing `server`.
+                    // If transient replacement creation fails, NEVER `?` out of the accept loop
+                    // (which would drop the last handle and allow pipe-name squatting); keep the
+                    // existing reserved handle alive, disconnect the client, mark dirty, and retry!
+                    let replacement = match create_secure_pipe_instance(&pipe_name, false, &latest_sddl) {
+                        Ok(inst) => inst,
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed creating replacement Windows Named Pipe instance on accept; keeping existing reserved handle alive and backing off: {err}"
+                            );
+                            pipe_dacl_dirty = true;
+                            let _ = server.disconnect();
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
                     if latest_sddl != active_sddl || pipe_dacl_dirty {
                         match apply_pipe_dacl_to_handle(replacement.as_raw_handle(), &latest_sddl) {
                             Ok(()) => {
@@ -1563,16 +1608,19 @@ async fn client_exchange_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    client_exchange_over_stream_with_timeout(
+    let rpc_timeout = rpc_response_timeout_for_method(&request.method);
+    client_exchange_over_stream_with_timeouts(
         stream,
         endpoint_label,
         handshake_token,
         request,
-        CLIENT_IPC_IO_TIMEOUT,
+        CLIENT_IPC_HANDSHAKE_IO_TIMEOUT,
+        rpc_timeout,
     )
     .await
 }
 
+#[cfg(test)]
 async fn client_exchange_over_stream_with_timeout<S>(
     stream: S,
     endpoint_label: &str,
@@ -1583,6 +1631,40 @@ async fn client_exchange_over_stream_with_timeout<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    client_exchange_over_stream_with_timeouts(
+        stream,
+        endpoint_label,
+        handshake_token,
+        request,
+        io_timeout,
+        io_timeout,
+    )
+    .await
+}
+
+async fn client_exchange_over_stream_with_timeouts<S>(
+    stream: S,
+    endpoint_label: &str,
+    handshake_token: Option<&str>,
+    request: &RpcRequest,
+    io_timeout: Duration,
+    rpc_response_timeout: Duration,
+) -> Result<RpcResponse, ServiceError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // R4-05: Serialize and validate outbound request frame size BEFORE writing to the server so
+    // oversized frames fail fast locally without wasting IPC I/O or tripping server disconnects.
+    let mut payload = serde_json::to_vec(request)
+        .map_err(|_| ServiceError::Internal("failed serializing RPC request".into()))?;
+    payload.push(b'\n');
+    if payload.len() > DEFAULT_MAX_IPC_FRAME_BYTES {
+        return Err(ServiceError::InvalidParams(format!(
+            "IPC request frame ({} bytes) exceeds maximum allowed size ({DEFAULT_MAX_IPC_FRAME_BYTES} bytes)",
+            payload.len()
+        )));
+    }
+
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
@@ -1710,9 +1792,6 @@ where
         })?;
     }
 
-    let mut payload = serde_json::to_vec(request)
-        .map_err(|_| ServiceError::Internal("failed serializing RPC request".into()))?;
-    payload.push(b'\n');
     let write_req_res = tokio::time::timeout(io_timeout, async {
         write_half.write_all(&payload).await?;
         write_half.flush().await
@@ -1758,7 +1837,7 @@ where
     let line = read_client_bounded_line(
         &mut reader,
         DEFAULT_MAX_IPC_FRAME_BYTES,
-        io_timeout,
+        rpc_response_timeout,
         endpoint_label,
     )
     .await?;
@@ -2058,6 +2137,46 @@ mod tests {
         assert!(
             !received_second_frame.load(Ordering::SeqCst),
             "client MUST NOT send auth proof or RPC to an unauthenticated server!"
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_05_client_splits_slow_rpc_timeout_and_rejects_oversized_outbound_frame_before_write()
+    {
+        assert!(
+            rpc_response_timeout_for_method(shared_types::ipc::methods::TUNNEL_START)
+                >= Duration::from_secs(90)
+        );
+        assert!(
+            rpc_response_timeout_for_method(shared_types::ipc::methods::SUBSCRIPTION_APPLY)
+                >= Duration::from_secs(90)
+        );
+        assert!(
+            rpc_response_timeout_for_method(shared_types::ipc::methods::SERVICE_STATUS)
+                <= Duration::from_secs(30)
+        );
+
+        let oversized_param = "X".repeat(DEFAULT_MAX_IPC_FRAME_BYTES + 1024);
+        let req = RpcRequest::new(
+            shared_types::ipc::RpcId::Number(99),
+            shared_types::ipc::methods::SUBSCRIPTION_APPLY,
+            serde_json::json!({ "personal_yaml": oversized_param })
+                .as_object()
+                .cloned(),
+        );
+        let (client_stream, _server_stream) = tokio::io::duplex(4096);
+        let err = client_exchange_over_stream_with_timeout(
+            client_stream,
+            "duplex-oversized-req",
+            None,
+            &req,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ServiceError::InvalidParams(ref m) if m.contains("exceeds maximum allowed size")),
+            "oversized outbound request must fail locally with InvalidParams before sending, got {err:?}"
         );
     }
 }

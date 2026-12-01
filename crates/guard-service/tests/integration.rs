@@ -7,6 +7,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::pin::Pin;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -17,10 +19,10 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
 #[cfg(unix)]
 use shared_types::ipc::{
-    error_codes, methods, ConflictProcess, DiagnosticsBundleResult, EnvInspectResult,
-    ProxiesListResult, ProxiesSelectParams, RpcId, RpcRequest, ServiceState, ServiceStatusResult,
-    SubscriptionApplyParams, SubscriptionApplyResult, TeamKeyImportParams, TeamKeyImportResult,
-    TunnelStartParams, TunnelStartResult, TunnelStopParams, TunnelStopResult,
+    error_codes, methods, ConflictProcess, DetectionState, DiagnosticsBundleResult,
+    EnvInspectResult, ProxiesListResult, ProxiesSelectParams, RpcId, RpcRequest, ServiceState,
+    ServiceStatusResult, SubscriptionApplyParams, SubscriptionApplyResult, TeamKeyImportParams,
+    TeamKeyImportResult, TunnelStartParams, TunnelStartResult, TunnelStopParams, TunnelStopResult,
 };
 #[cfg(unix)]
 use shared_types::{
@@ -146,19 +148,33 @@ impl ExitProbeRunner for ScriptedProbeRunner {
 /// Deterministic environment operations mock so tests never flake on host proxy apps.
 #[cfg(unix)]
 struct MockEnvOps {
-    system_proxy_enabled: bool,
+    system_proxy_enabled: AtomicBool,
+    system_proxy_unknown: AtomicBool,
     conflicts: Vec<ConflictProcess>,
     fail_conflict_enumeration: bool,
+    conflict_detection_unknown: bool,
+    dns_flush_calls: AtomicUsize,
 }
 
 #[cfg(unix)]
 impl MockEnvOps {
     fn clean() -> Self {
         Self {
-            system_proxy_enabled: false,
+            system_proxy_enabled: AtomicBool::new(false),
+            system_proxy_unknown: AtomicBool::new(false),
             conflicts: Vec::new(),
             fail_conflict_enumeration: false,
+            conflict_detection_unknown: false,
+            dns_flush_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn set_system_proxy_enabled(&self, enabled: bool) {
+        self.system_proxy_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    fn dns_flush_count(&self) -> usize {
+        self.dns_flush_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -176,8 +192,26 @@ impl EnvOperations for MockEnvOps {
                 legacy.push(f);
             }
         }
+        let sys_proxy_enabled = self.system_proxy_enabled.load(Ordering::SeqCst);
+        let system_proxy_state = if self.system_proxy_unknown.load(Ordering::SeqCst) {
+            DetectionState::Unknown
+        } else if sys_proxy_enabled {
+            DetectionState::Enabled
+        } else {
+            DetectionState::Disabled
+        };
+        let conflict_detection_state =
+            if self.fail_conflict_enumeration || self.conflict_detection_unknown {
+                DetectionState::Unknown
+            } else if !self.conflicts.is_empty() {
+                DetectionState::Enabled
+            } else {
+                DetectionState::Disabled
+            };
         EnvInspectResult {
-            system_proxy_enabled: self.system_proxy_enabled,
+            system_proxy_enabled: sys_proxy_enabled,
+            system_proxy_state,
+            conflict_detection_state,
             conflict_processes: self.conflicts.clone(),
             tun_interfaces: vec!["utun9".into()],
             legacy_rollout_findings: legacy,
@@ -197,11 +231,43 @@ impl EnvOperations for MockEnvOps {
     }
 
     fn disable_system_proxy(&self) -> Result<(), ServiceError> {
+        self.system_proxy_enabled.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn stop_legacy_singbox(&self, _legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
         Ok(vec![42420])
+    }
+
+    fn flush_dns_cache(&self) -> Result<(), ServiceError> {
+        self.dns_flush_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct MockProcessTerminator {
+    calls: AtomicUsize,
+}
+
+#[cfg(unix)]
+impl MockProcessTerminator {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+impl guard_service::ManagedProcessTerminator for MockProcessTerminator {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![90001, 90002])
     }
 }
 
@@ -438,13 +504,15 @@ fn build_test_service_config(
         validation_policy: ValidationPolicy::allow_documentation(),
         allow_documentation_ips_in_compiler: true,
         mihomo_bin,
-        data_dir,
-        runtime_yaml_path: state_dir.join("runtime.yaml"),
+        data_dir: data_dir.clone(),
+        runtime_yaml_path: data_dir.join("runtime.yaml"),
         teamkey_path: state_dir.join("teamkey.bin"),
         integrity: IntegrityManifest {
             mihomo_sha256,
             geoip_metadb_sha256: geoip_sha256,
             geosite_dat_sha256: Some(geosite_sha256),
+            require_geosite_dat: true,
+            wintun_dll_sha256: None,
             enforce_unix_permissions: true,
         },
         fetcher_policy: FetcherPolicy::strict(),
@@ -1067,6 +1135,8 @@ fn integrity_manifest_verifies_valid_files_and_rejects_tampering_and_symlinks() 
         mihomo_sha256: compute_file_sha256(&mihomo_bin, "mihomo").unwrap(),
         geoip_metadb_sha256: compute_file_sha256(&geoip, "geoip").unwrap(),
         geosite_dat_sha256: Some(compute_file_sha256(&geosite, "geosite").unwrap()),
+        require_geosite_dat: true,
+        wintun_dll_sha256: None,
         enforce_unix_permissions: true,
     };
 
@@ -1281,19 +1351,34 @@ async fn service_probe_patrol_two_round_hysteresis_and_recovery() {
     assert!(matches!(d1, ProbeDecision::DegradedWarning(_)));
     assert_eq!(svc.service_status().await.state, ServiceState::Ready);
 
-    // Patrol round 2: 2nd consecutive failure enters Alert.
+    // Patrol round 2: 2nd consecutive failure enters Alert AND latches fail-closed Kill-Switch (P0-1).
     let d2 = svc.run_probe_patrol_once().await.unwrap();
     assert!(matches!(d2, ProbeDecision::Alert(_)));
-    assert_eq!(svc.service_status().await.state, ServiceState::Alert);
+    let st2 = svc.service_status().await;
+    assert_eq!(st2.state, ServiceState::Alert);
+    assert!(
+        st2.killswitch_active,
+        "2nd consecutive AllFailed must latch fail-closed Kill-Switch"
+    );
 
-    // Patrol round 3: backup succeeds -> recovers to Ready.
+    // Patrol round 3: subsequent healthy probe MUST NOT auto-clear latched Kill-Switch Alert (P0-1)!
     let d3 = svc.run_probe_patrol_once().await.unwrap();
     assert_eq!(d3, ProbeDecision::Healthy);
-    assert_eq!(svc.service_status().await.state, ServiceState::Ready);
+    let st3 = svc.service_status().await;
+    assert_eq!(
+        st3.state,
+        ServiceState::Alert,
+        "healthy probe must NEVER auto-clear a latched Kill-Switch Alert"
+    );
+    assert!(st3.killswitch_active);
 
+    // Explicit tunnel.stop clears the Kill-Switch latch cleanly.
     svc.tunnel_stop(TunnelStopParams { force: false })
         .await
         .unwrap();
+    let st_stopped = svc.service_status().await;
+    assert_eq!(st_stopped.state, ServiceState::Stopped);
+    assert!(!st_stopped.killswitch_active);
 }
 
 /// DoD 6: Unit tests for `env.inspect` parsers, conflict detection, legacy shell wrapper detection,
@@ -1464,13 +1549,16 @@ async fn unix_socket_trust_boundaries_conflict_precheck_and_teamkey_reload() {
     let cfg_clone = cfg.clone();
 
     let conflict_env = Arc::new(MockEnvOps {
-        system_proxy_enabled: false,
+        system_proxy_enabled: AtomicBool::new(false),
+        system_proxy_unknown: AtomicBool::new(false),
         conflicts: vec![ConflictProcess {
             pid: 55555,
             name: "clash-verge".into(),
             detail: Some("Clash Verge".into()),
         }],
         fail_conflict_enumeration: false,
+        conflict_detection_unknown: false,
+        dns_flush_calls: AtomicUsize::new(0),
     });
     let svc1 = GuardService::with_hooks(
         cfg,
@@ -1785,10 +1873,10 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
     let sock_mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(sock_mode, 0o666, "default daemon socket mode should be 0666");
 
-    // R-02: Production daemon auto-generates a 0600 session handshake token and enforces
-    // challenge-response HMAC-SHA256 fail-closed (requests without handshake MUST be rejected!).
+    // R-02: Production daemon auto-generates a 0600 session handshake token inside the protected
+    // service state directory (`teamkey_path.parent()`) and enforces challenge-response HMAC-SHA256.
     let hs_token_path = cfg
-        .runtime_yaml_path
+        .teamkey_path
         .parent()
         .unwrap()
         .join("ipc-handshake.token");
@@ -2407,9 +2495,12 @@ async fn f14_conflict_enumeration_failure_blocks_tunnel_start_fail_closed() {
 
     let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
     let failing_env = Arc::new(MockEnvOps {
-        system_proxy_enabled: false,
+        system_proxy_enabled: AtomicBool::new(false),
+        system_proxy_unknown: AtomicBool::new(false),
         conflicts: Vec::new(),
         fail_conflict_enumeration: true,
+        conflict_detection_unknown: false,
+        dns_flush_calls: AtomicUsize::new(0),
     });
     let svc = GuardService::with_hooks(
         cfg,
@@ -3710,4 +3801,716 @@ async fn r3_07_oversized_runtime_yaml_snapshot_rejected_not_truncated() {
     svc.tunnel_stop(TunnelStopParams { force: false })
         .await
         .unwrap();
+}
+
+/// P0-1: Service-side fail-closed Kill-Switch covers all 4 triggers (`IpMismatch`, 2x `AllFailed`,
+/// system proxy enabled during active tunnel, and `mihomo` crash) — hot-reloading a minimal REJECT
+/// config when mihomo is alive, never auto-clearing on healthy probes, and invoking the fallback
+/// `ManagedProcessTerminator` when mihomo crashes or reload fails.
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_1_killswitch_triggers_on_ip_mismatch_all_failed_sysproxy_and_mihomo_crash() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    // --- Trigger 1: IpMismatch -> hot-reloads killswitch REJECT runtime.yaml, locks killswitch_active ---
+    {
+        let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+        let probe = Arc::new(ScriptedProbeRunner::sequence(vec![
+            ProbeRoundOutcome::Matched {
+                observed_ip: expected,
+                host: "probe-primary.example.test".into(),
+            },
+            ProbeRoundOutcome::IpMismatch {
+                observed_ip: "192.0.2.88".parse().unwrap(),
+                expected_ip: expected,
+                host: "probe-primary.example.test".into(),
+            },
+            ProbeRoundOutcome::Matched {
+                observed_ip: expected,
+                host: "probe-primary.example.test".into(),
+            },
+        ]));
+        let terminator = Arc::new(MockProcessTerminator::new());
+        let svc = GuardService::with_hooks_and_terminator(
+            cfg,
+            probe,
+            Arc::new(MockEnvOps::clean()),
+            Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+        )
+        .unwrap();
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+        let started = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.state, ServiceState::Ready);
+
+        // Patrol triggers IpMismatch -> Kill-Switch hot-reload!
+        let d1 = svc.run_probe_patrol_once().await.unwrap();
+        assert!(matches!(d1, ProbeDecision::Alert(_)));
+        let st1 = svc.service_status().await;
+        assert_eq!(st1.state, ServiceState::Alert);
+        assert!(st1.killswitch_active);
+        assert!(
+            st1.process_alive,
+            "mihomo stays alive in REJECT kill-switch mode when hot-reload succeeds"
+        );
+        let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+        assert!(
+            ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"),
+            "kill-switch runtime.yaml must block Claude domains with REJECT: {ks_yaml}"
+        );
+        assert!(
+            ks_yaml.contains("IP-CIDR6,::/0,REJECT,no-resolve"),
+            "kill-switch runtime.yaml must keep IPv6 REJECT rule"
+        );
+        assert!(
+            ks_yaml.contains("sniffer:"),
+            "kill-switch runtime.yaml must keep sniffer active"
+        );
+        assert_eq!(terminator.call_count(), 0);
+
+        // Subsequent healthy probe MUST NOT clear kill-switch!
+        let d2 = svc.run_probe_patrol_once().await.unwrap();
+        assert_eq!(d2, ProbeDecision::Healthy);
+        let st2 = svc.service_status().await;
+        assert_eq!(st2.state, ServiceState::Alert);
+        assert!(st2.killswitch_active);
+
+        svc.tunnel_stop(TunnelStopParams { force: false })
+            .await
+            .unwrap();
+    }
+
+    // --- Trigger 2: System proxy enabled during active tunnel -> patrol engages Kill-Switch ---
+    {
+        let sub_dir = TempDir::new().unwrap();
+        let cfg = build_test_service_config(&sub_dir, vk, vec![std::env::current_exe().unwrap()]);
+        let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+        let env_ops = Arc::new(MockEnvOps::clean());
+        let terminator = Arc::new(MockProcessTerminator::new());
+        let svc = GuardService::with_hooks_and_terminator(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(expected)),
+            Arc::clone(&env_ops) as Arc<dyn EnvOperations>,
+            Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+        )
+        .unwrap();
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+        let started = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.state, ServiceState::Ready);
+
+        // Flip OS system proxy ON mid-session!
+        env_ops.set_system_proxy_enabled(true);
+        let d_sys = svc.run_probe_patrol_once().await.unwrap();
+        assert!(matches!(d_sys, ProbeDecision::Alert(_)));
+        let st = svc.service_status().await;
+        assert_eq!(st.state, ServiceState::Alert);
+        assert!(st.killswitch_active);
+        let ks_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+        assert!(ks_yaml.contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
+
+        svc.tunnel_stop(TunnelStopParams { force: false })
+            .await
+            .unwrap();
+    }
+
+    // --- Trigger 3: mihomo crash (SIGKILL) -> fallback invokes ManagedProcessTerminator ---
+    {
+        let sub_dir = TempDir::new().unwrap();
+        let cfg = build_test_service_config(&sub_dir, vk, vec![std::env::current_exe().unwrap()]);
+        let state_file = guard_service::mihomo_state_file_path(&cfg.data_dir);
+        let terminator = Arc::new(MockProcessTerminator::new());
+        let svc = GuardService::with_hooks_and_terminator(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(expected)),
+            Arc::new(MockEnvOps::clean()),
+            Arc::clone(&terminator) as Arc<dyn guard_service::ManagedProcessTerminator>,
+        )
+        .unwrap();
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+        let started = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started.state, ServiceState::Ready);
+        assert!(
+            state_file.exists(),
+            "mihomo.state.json must be persisted after tunnel.start"
+        );
+
+        let pid = svc.service_status().await.mihomo_pid.unwrap();
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        // Wait briefly for crash watcher / service_status reap.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let st = svc.service_status().await;
+        assert_eq!(st.state, ServiceState::Alert);
+        assert!(st.killswitch_active);
+        assert!(!st.process_alive);
+        assert!(!st.tun_up);
+        assert!(
+            !state_file.exists(),
+            "mihomo.state.json must be cleared after crash reap"
+        );
+        assert!(
+            terminator.call_count() >= 1,
+            "mihomo crash MUST invoke fallback ManagedProcessTerminator"
+        );
+    }
+}
+
+/// P0-2 + Review P1-#2: `tunnel.start` and `tunnel.stop` invoke DNS cache flush and expose
+/// honest `process_alive`, `tun_interface_confirmed`, `exit_probe_generation`, and `stop_unconfirmed`.
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_2_tunnel_start_and_stop_flush_dns_cache_and_report_honest_status_fields() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let env_ops = Arc::new(MockEnvOps::clean());
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::clone(&env_ops) as Arc<dyn EnvOperations>,
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(env_ops.dns_flush_count(), 0);
+    let started = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServiceState::Ready);
+    assert_eq!(
+        env_ops.dns_flush_count(),
+        1,
+        "tunnel.start must flush DNS cache once Ready"
+    );
+
+    let st = svc.service_status().await;
+    assert!(st.process_alive);
+    assert!(st.tun_interface_confirmed);
+    assert!(st.exit_probe_generation >= 1);
+    assert!(!st.killswitch_active);
+    assert!(!st.stop_unconfirmed);
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+    assert_eq!(
+        env_ops.dns_flush_count(),
+        2,
+        "tunnel.stop must flush DNS cache to clear stale fake-IP entries"
+    );
+
+    let stopped = svc.service_status().await;
+    assert_eq!(stopped.state, ServiceState::Stopped);
+    assert!(!stopped.process_alive);
+    assert!(!stopped.tun_interface_confirmed);
+    assert_eq!(stopped.exit_probe_generation, 0);
+}
+
+/// P1-3 + TeamKey switch cleanup: cold-start bad `personal_yaml_opt` MUST NOT pollute
+/// `rt.personal_yaml`, and importing a new `.teamkey` MUST clear previously stored `personal_yaml`.
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_3_cold_start_bad_personal_yaml_does_not_pollute_state_and_teamkey_switch_clears_personal_yaml()
+{
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk1 = sample_teamkey();
+    let sealed1 =
+        seal_teamkey_to_json_with_policy(&tk1, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let mut tk2 = sample_teamkey();
+    tk2.member_name = "member-switched-2".into();
+    let sealed2 =
+        seal_teamkey_to_json_with_policy(&tk2, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed1.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    // 1. Cold start with invalid personal YAML fails, and MUST NOT pollute `rt.personal_yaml`!
+    let bad_err = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: Some("proxies: [::invalid_yaml\n".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_err, ServiceError::ConfigCompile(_)));
+
+    // Retry tunnel.start with `personal_yaml_opt: None` -> MUST SUCCEED cleanly (not poisoned!).
+    let clean_start = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(clean_start.state, ServiceState::Ready);
+
+    // Apply a valid personal subscription containing marker node `PersonalOnlyMarker`.
+    svc.subscription_apply(SubscriptionApplyParams {
+        personal_yaml: r#"
+proxies:
+  - name: "PersonalOnlyMarker"
+    type: ss
+    server: 198.51.100.55
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret-personal-pass
+proxy-groups:
+  - name: "Daily"
+    type: select
+    proxies:
+      - PersonalOnlyMarker
+rules:
+  - MATCH,Daily
+"#
+        .into(),
+    })
+    .await
+    .unwrap();
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+
+    // 2. Import new `.teamkey` -> MUST clear previous `personal_yaml`!
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed2.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let restarted = svc
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restarted.state, ServiceState::Ready);
+    let after_switch_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+    assert!(
+        !after_switch_yaml.contains("PersonalOnlyMarker"),
+        "switching .teamkey must clear previous personal_yaml so stale nodes never carry over"
+    );
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+}
+
+/// Review P1-#2: Tri-state `DetectionState::Unknown` (for conflicts) and `DetectionState::Enabled`
+/// (for system proxy) MUST block `tunnel.start` fail-closed.
+#[cfg(unix)]
+#[tokio::test]
+async fn review_p1_2_unknown_env_and_enabled_sysproxy_block_tunnel_start_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    // 1. Enabled system proxy blocks tunnel.start!
+    let env_sysproxy = Arc::new(MockEnvOps::clean());
+    env_sysproxy.set_system_proxy_enabled(true);
+    let cfg1 = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let svc1 = GuardService::with_hooks(
+        cfg1,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        env_sysproxy,
+    )
+    .unwrap();
+    svc1.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let err1 = svc1
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err1, ServiceError::ConflictDetected(ref m) if m.contains("系统代理")),
+        "enabled system proxy must block tunnel.start fail-closed, got {err1:?}"
+    );
+
+    // 2. Unknown conflict detection state blocks tunnel.start fail-closed!
+    let dir2 = TempDir::new().unwrap();
+    let mut env_unknown = MockEnvOps::clean();
+    env_unknown.conflict_detection_unknown = true;
+    let cfg2 = build_test_service_config(&dir2, vk, vec![std::env::current_exe().unwrap()]);
+    let svc2 = GuardService::with_hooks(
+        cfg2,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(env_unknown),
+    )
+    .unwrap();
+    svc2.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+    let err2 = svc2
+        .tunnel_start(TunnelStartParams {
+            personal_yaml_opt: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err2, ServiceError::ConflictDetected(ref m) if m.contains("Unknown")),
+        "Unknown conflict detection state must block tunnel.start fail-closed, got {err2:?}"
+    );
+}
+
+/// Zero-secret regression test for `diagnostics.bundle`: MUST NEVER leak relay IP, UUID, Reality
+/// public_key, short_id, personal subscription URL, or personal proxy password.
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_4_diagnostics_bundle_never_leaks_relay_ip_uuid_sub_url_or_proxy_password() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let relay_ip = tk.relay.server.clone();
+    let relay_uuid = tk.relay.uuid.clone();
+    let relay_pubkey = tk.relay.public_key.clone();
+    let relay_short_id = tk.relay.short_id.clone();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+
+    let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+    let svc = GuardService::with_hooks(
+        cfg,
+        Arc::new(ScriptedProbeRunner::always_match(expected)),
+        Arc::new(MockEnvOps::clean()),
+    )
+    .unwrap();
+
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let secret_proxy_pass = "SuperSecretAirportPass98765";
+    let secret_sub_token = "airport-secret-token-xyz999";
+    svc.tunnel_start(TunnelStartParams {
+        personal_yaml_opt: Some(format!(
+            r#"
+proxies:
+  - name: "HK-Secret-Node"
+    type: ss
+    server: 198.51.100.66
+    port: 8388
+    cipher: aes-256-gcm
+    password: "{secret_proxy_pass}"
+proxy-groups:
+  - name: "Daily"
+    type: select
+    proxies:
+      - HK-Secret-Node
+rules:
+  - DOMAIN-SUFFIX,example.org,Daily
+  - MATCH,Daily
+# https://my-airport.example.test/sub?token={secret_sub_token}
+"#
+        )),
+    })
+    .await
+    .unwrap();
+
+    let bundle = svc.diagnostics_bundle().await;
+    let serialized = serde_json::to_string(&bundle).unwrap();
+    for secret in [
+        relay_ip.as_str(),
+        relay_uuid.as_str(),
+        relay_pubkey.as_str(),
+        relay_short_id.as_str(),
+        secret_proxy_pass,
+        secret_sub_token,
+        "super-secret-probe-token-1",
+        "super-secret-probe-token-2",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "diagnostics.bundle leaked secret `{secret}`: {serialized}"
+        );
+    }
+
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+}
+
+/// P1-1: Real Windows Named Pipe CI smoke test exercising `GuardService` + `run_ipc_server` +
+/// `send_windows_pipe_rpc_with_handshake` over `\\.\pipe\claude-guard-ci-smoke-<id>` with real
+/// v2 mutual-auth HMAC-SHA256 handshake, `service.status`, `teamkey.import`, `env.inspect`,
+/// `tunnel.stop`, and wrong-token rejection.
+#[cfg(windows)]
+#[tokio::test]
+async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
+    use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use guard_service::{
+        run_ipc_server, send_windows_pipe_rpc_with_handshake, GuardService, IpcConfig,
+        PeerAuthConfig, ProbeConfig, ServiceConfig, DEFAULT_MAX_IPC_FRAME_BYTES,
+        DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
+    };
+    use shared_types::ipc::{
+        methods, EnvInspectResult, RpcId, RpcRequest, ServiceState, ServiceStatusResult,
+        TeamKeyImportParams, TeamKeyImportResult, TunnelStopParams, TunnelStopResult,
+    };
+    use shared_types::{
+        generate_keypair, seal_teamkey_to_json_with_policy, DnsProfile, RelayConfig,
+        TeamConstraints, TeamKey, ValidationPolicy, DEFAULT_CLAUDE_DOMAINS,
+        TEAMKEY_SCHEMA_VERSION,
+    };
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let mihomo_bin = bin_dir.join("mihomo.exe");
+    let geoip_path = data_dir.join("geoip.metadb");
+    let geosite_path = data_dir.join("geosite.dat");
+    fs::write(&mihomo_bin, b"synthetic-windows-mihomo-exe").unwrap();
+    fs::write(&geoip_path, b"synthetic-offline-geoip-metadb").unwrap();
+    fs::write(&geosite_path, b"synthetic-offline-geosite-dat").unwrap();
+
+    let (sk, vk) = generate_keypair().unwrap();
+    let mut pk_bytes = [0u8; 32];
+    for (i, b) in pk_bytes.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(11).wrapping_add(7);
+    }
+    let tk = TeamKey {
+        schema_version: TEAMKEY_SCHEMA_VERSION,
+        member_name: "windows-ci-smoke-member".into(),
+        issued_at: "2026-12-01T08:00:00Z".into(),
+        dns_profile: DnsProfile::Cn,
+        relay: RelayConfig {
+            server: "203.0.113.10".into(),
+            port: 443,
+            uuid: Uuid::new_v4().to_string(),
+            flow: "xtls-rprx-vision".into(),
+            sni: "www.icloud.com".into(),
+            fingerprint: "chrome".into(),
+            public_key: URL_SAFE_NO_PAD.encode(pk_bytes),
+            short_id: "0123abcd".into(),
+        },
+        constraints: TeamConstraints {
+            expected_exit_ip: "198.51.100.95".into(),
+            probe_urls: vec!["https://probe.example.test/ip".into()],
+            claude_domains: DEFAULT_CLAUDE_DOMAINS
+                .iter()
+                .map(|d| (*d).to_string())
+                .collect(),
+        },
+    };
+    let sealed_json =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+
+    let pipe_name = format!(r"\\.\pipe\claude-guard-ci-smoke-{}", Uuid::new_v4().simple());
+    let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let cfg = ServiceConfig {
+        ipc: IpcConfig {
+            endpoint: pipe_name.clone(),
+            unix_socket_mode: 0o600,
+            unix_socket_owner_uid: None,
+            unix_socket_group: None,
+            max_frame_bytes: DEFAULT_MAX_IPC_FRAME_BYTES,
+            max_concurrent_connections: 16,
+            read_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(10),
+            max_total_inflight_bytes: DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
+        },
+        peer_auth: PeerAuthConfig {
+            allowed_executables: vec![std::env::current_exe().unwrap()],
+            allowed_sids: None,
+            handshake_token: Some(Zeroizing::new(valid_token.to_string())),
+            handshake_token_path: None,
+        },
+        verifying_key: vk,
+        validation_policy: ValidationPolicy::allow_documentation(),
+        allow_documentation_ips_in_compiler: true,
+        mihomo_bin: mihomo_bin.clone(),
+        data_dir: data_dir.clone(),
+        runtime_yaml_path: data_dir.join("runtime.yaml"),
+        teamkey_path: state_dir.join("teamkey.bin"),
+        integrity: IntegrityManifest {
+            mihomo_sha256: compute_file_sha256(&mihomo_bin, "mihomo").unwrap(),
+            geoip_metadb_sha256: compute_file_sha256(&geoip_path, "geoip").unwrap(),
+            geosite_dat_sha256: Some(compute_file_sha256(&geosite_path, "geosite").unwrap()),
+            require_geosite_dat: true,
+            wintun_dll_sha256: None,
+            enforce_unix_permissions: false,
+        },
+        fetcher_policy: FetcherPolicy::strict(),
+        probe: ProbeConfig::default(),
+        mihomo_startup_timeout: Duration::from_secs(5),
+        mihomo_stop_grace_period: Duration::from_secs(2),
+        legacy_singbox_port: 17890,
+        shell_profile_paths: Vec::new(),
+        resolve_console_user_profiles: false,
+        enforce_precheck_conflicts: true,
+    };
+
+    let svc = Arc::new(GuardService::new(cfg).unwrap());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { run_ipc_server(svc, shutdown_rx).await }
+    });
+
+    // Allow the Named Pipe server instance to bind before connecting.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 1. service.status with valid mutual-auth handshake token.
+    let status_req = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+    let status_resp =
+        send_windows_pipe_rpc_with_handshake(&pipe_name, Some(valid_token), &status_req)
+            .await
+            .unwrap();
+    let status: ServiceStatusResult =
+        serde_json::from_value(status_resp.result().unwrap().clone()).unwrap();
+    assert_eq!(status.state, ServiceState::Stopped);
+    assert!(!status.process_alive);
+    assert!(!status.killswitch_active);
+
+    // 2. teamkey.import over Named Pipe.
+    let import_req = RpcRequest::new(
+        RpcId::Number(2),
+        methods::TEAMKEY_IMPORT,
+        serde_json::to_value(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed_json.as_bytes()),
+        })
+        .unwrap()
+        .as_object()
+        .cloned(),
+    );
+    let import_resp =
+        send_windows_pipe_rpc_with_handshake(&pipe_name, Some(valid_token), &import_req)
+            .await
+            .unwrap();
+    let imported: TeamKeyImportResult =
+        serde_json::from_value(import_resp.result().unwrap().clone()).unwrap();
+    assert!(imported.ok);
+    assert_eq!(imported.member_name, "windows-ci-smoke-member");
+
+    // 3. env.inspect over Named Pipe.
+    let env_req = RpcRequest::new(RpcId::Number(3), methods::ENV_INSPECT, None);
+    let env_resp = send_windows_pipe_rpc_with_handshake(&pipe_name, Some(valid_token), &env_req)
+        .await
+        .unwrap();
+    let env_res: EnvInspectResult =
+        serde_json::from_value(env_resp.result().unwrap().clone()).unwrap();
+    assert_eq!(
+        env_res.system_proxy_state,
+        shared_types::ipc::DetectionState::Unknown
+    );
+
+    // 4. tunnel.stop over Named Pipe.
+    let stop_req = RpcRequest::new(
+        RpcId::Number(4),
+        methods::TUNNEL_STOP,
+        serde_json::to_value(TunnelStopParams { force: false })
+            .unwrap()
+            .as_object()
+            .cloned(),
+    );
+    let stop_resp = send_windows_pipe_rpc_with_handshake(&pipe_name, Some(valid_token), &stop_req)
+        .await
+        .unwrap();
+    let stop_res: TunnelStopResult =
+        serde_json::from_value(stop_resp.result().unwrap().clone()).unwrap();
+    assert!(stop_res.ok);
+    assert_eq!(stop_res.state, ServiceState::Stopped);
+
+    // 5. Wrong handshake token MUST be rejected by v2 mutual-auth handshake!
+    let wrong_err = send_windows_pipe_rpc_with_handshake(
+        &pipe_name,
+        Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        &status_req,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(wrong_err, ServiceError::UnauthorizedPeer(_)),
+        "wrong Windows Named Pipe handshake token must fail with UnauthorizedPeer, got {wrong_err:?}"
+    );
+
+    // Clean shutdown.
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
 }

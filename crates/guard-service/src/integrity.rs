@@ -210,7 +210,73 @@ fn verify_parent_trust(
     Ok(())
 }
 
-/// Verify `mihomo` binary, `geoip.metadb`, and optional `geosite.dat` against the manifest.
+/// Verify an offline asset exists as a trusted, non-symlink regular file (without requiring a
+/// caller-supplied digest when only offline presence is asserted).
+fn verify_offline_asset_present(
+    path: &Path,
+    artifact: &'static str,
+    enforce_unix_permissions: bool,
+) -> Result<(), ServiceError> {
+    if !path.is_absolute() {
+        return Err(ServiceError::Integrity {
+            artifact,
+            reason: "path must be absolute".into(),
+        });
+    }
+    if let Some(parent) = path.parent() {
+        verify_parent_trust(parent, artifact, enforce_unix_permissions)?;
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| ServiceError::Integrity {
+        artifact,
+        reason: format!("offline asset missing or unreadable: {}", e.kind()),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(ServiceError::Integrity {
+            artifact,
+            reason: "file must not be a symlink".into(),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(ServiceError::Integrity {
+                artifact,
+                reason: "file must not be a Windows reparse point".into(),
+            });
+        }
+    }
+    if !meta.is_file() {
+        return Err(ServiceError::Integrity {
+            artifact,
+            reason: "path must be a regular file".into(),
+        });
+    }
+    #[cfg(unix)]
+    if enforce_unix_permissions {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            return Err(ServiceError::Integrity {
+                artifact,
+                reason: format!("file must not be group- or world-writable (mode {mode:04o})"),
+            });
+        }
+        let owner = meta.uid();
+        let euid = unsafe { libc::geteuid() };
+        if owner != euid && owner != 0 {
+            return Err(ServiceError::Integrity {
+                artifact,
+                reason: format!("file must be owned by current user ({euid}) or root (got {owner})"),
+            });
+        }
+    }
+    let _ = enforce_unix_permissions;
+    Ok(())
+}
+
+/// Verify `mihomo` binary, `geoip.metadb`, mandatory/optional `geosite.dat`, and optional `wintun.dll`.
 pub fn verify_integrity_manifest(
     mihomo_bin: &Path,
     data_dir: &Path,
@@ -231,12 +297,32 @@ pub fn verify_integrity_manifest(
         manifest.enforce_unix_permissions,
     )?;
 
+    let geosite_path = data_dir.join("geosite.dat");
     if let Some(ref expected_geosite) = manifest.geosite_dat_sha256 {
-        let geosite_path = data_dir.join("geosite.dat");
         verify_file_integrity(
             &geosite_path,
             expected_geosite,
             "geosite.dat",
+            manifest.enforce_unix_permissions,
+        )?;
+    } else if manifest.require_geosite_dat {
+        verify_offline_asset_present(
+            &geosite_path,
+            "geosite.dat",
+            manifest.enforce_unix_permissions,
+        )?;
+    }
+
+    if let Some(ref expected_wintun) = manifest.wintun_dll_sha256 {
+        let alongside_bin = mihomo_bin
+            .parent()
+            .map(|p| p.join("wintun.dll"))
+            .filter(|p| p.exists());
+        let wintun_path = alongside_bin.unwrap_or_else(|| data_dir.join("wintun.dll"));
+        verify_file_integrity(
+            &wintun_path,
+            expected_wintun,
+            "wintun.dll",
             manifest.enforce_unix_permissions,
         )?;
     }

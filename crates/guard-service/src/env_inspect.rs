@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use shared_types::ipc::{ConflictProcess, EnvInspectResult, LegacyRolloutFinding};
+use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult, LegacyRolloutFinding};
 
 use crate::error::ServiceError;
 use crate::platform_user;
@@ -178,6 +178,45 @@ pub trait EnvOperations: Send + Sync {
     fn disable_system_proxy(&self) -> Result<(), ServiceError>;
 
     fn stop_legacy_singbox(&self, legacy_port: u16) -> Result<Vec<u32>, ServiceError>;
+
+    /// Flush OS DNS resolver cache (P0-2: prevents stale direct-IP / fake-IP DNS entries across
+    /// `tunnel.start` and `tunnel.stop` transitions).
+    fn flush_dns_cache(&self) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// Inspect and clean up stale Wintun/TUN default routes left behind after an unclean shutdown (P1-2).
+    fn cleanup_stale_tun_routes(&self) -> Result<Vec<String>, ServiceError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Kill-switch fallback terminator for managed Claude Desktop and isolated Chrome processes (P0-1).
+///
+/// Only invoked when fail-closed kill-switch reload fails or `mihomo` crashes unexpectedly.
+pub trait ManagedProcessTerminator: Send + Sync {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError>;
+}
+
+/// Safe no-op terminator for non-killswitch tests (prevents tests from ever signaling host apps).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopProcessTerminator;
+
+impl ManagedProcessTerminator for NoopProcessTerminator {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Real OS-backed managed Claude app terminator (scoped strictly to the target interactive user's
+/// Claude Desktop app and Claude Guard's isolated `chrome-profile` browser instances).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemProcessTerminator;
+
+impl ManagedProcessTerminator for SystemProcessTerminator {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+        terminate_managed_claude_apps_os()
+    }
 }
 
 /// Real OS-backed environment inspector and remediator.
@@ -191,17 +230,29 @@ impl EnvOperations for SystemEnvOperations {
         legacy_port: u16,
         shell_profiles: &[PathBuf],
     ) -> EnvInspectResult {
-        let system_proxy_enabled = detect_system_proxy_enabled();
-        let conflict_processes = match detect_conflict_processes_os(managed_mihomo_pid) {
-            Ok(list) => list,
-            Err(err) => vec![ConflictProcess {
-                pid: 0,
-                name: "process-enumeration-failed".into(),
-                detail: Some(format!(
-                    "冲突进程枚举失败（fail-closed，无法确认安全状态）：{err}"
-                )),
-            }],
-        };
+        let system_proxy_state = detect_system_proxy_state();
+        let system_proxy_enabled = system_proxy_state == DetectionState::Enabled;
+        let (conflict_detection_state, conflict_processes) =
+            match detect_conflict_processes_os(managed_mihomo_pid) {
+                Ok(list) => {
+                    let state = if list.is_empty() {
+                        DetectionState::Disabled
+                    } else {
+                        DetectionState::Enabled
+                    };
+                    (state, list)
+                }
+                Err(err) => (
+                    DetectionState::Unknown,
+                    vec![ConflictProcess {
+                        pid: 0,
+                        name: "process-enumeration-failed".into(),
+                        detail: Some(format!(
+                            "冲突进程枚举失败（fail-closed，无法确认安全状态）：{err}"
+                        )),
+                    }],
+                ),
+            };
         let tun_interfaces = detect_active_tun_interfaces();
         let mut legacy_rollout_findings = Vec::new();
 
@@ -237,6 +288,8 @@ impl EnvOperations for SystemEnvOperations {
 
         EnvInspectResult {
             system_proxy_enabled,
+            system_proxy_state,
+            conflict_detection_state,
             conflict_processes,
             tun_interfaces,
             legacy_rollout_findings,
@@ -256,6 +309,14 @@ impl EnvOperations for SystemEnvOperations {
 
     fn stop_legacy_singbox(&self, legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
         stop_legacy_singbox_os(legacy_port)
+    }
+
+    fn flush_dns_cache(&self) -> Result<(), ServiceError> {
+        flush_dns_cache_os()
+    }
+
+    fn cleanup_stale_tun_routes(&self) -> Result<Vec<String>, ServiceError> {
+        cleanup_stale_tun_routes_os()
     }
 }
 
@@ -1015,7 +1076,7 @@ pub fn check_legacy_port_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
-fn detect_system_proxy_enabled() -> bool {
+fn detect_system_proxy_state() -> DetectionState {
     #[cfg(target_os = "macos")]
     {
         match run_command_with_timeout(
@@ -1026,16 +1087,340 @@ fn detect_system_proxy_enabled() -> bool {
         ) {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
-                parse_scutil_proxy_output(&text)
+                if parse_scutil_proxy_output(&text) {
+                    DetectionState::Enabled
+                } else {
+                    DetectionState::Disabled
+                }
             }
-            _ => false,
+            _ => DetectionState::Unknown,
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         // On Windows, guard-service runs as LocalSystem and MUST NOT inspect HKCU on behalf
-        // of interactive users; the desktop UI reads HKCU directly (SPEC Section 6.2 #2).
-        false
+        // of interactive users; the desktop UI reads HKCU directly (SPEC Section 6.2 #2, F-15).
+        // Report `Unknown` honestly rather than falsely claiming `Disabled`.
+        DetectionState::Unknown
+    }
+}
+
+/// Flush host OS DNS cache with bounded timeouts (P0-2).
+fn flush_dns_cache_os() -> Result<(), ServiceError> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut errors = Vec::new();
+        match run_command_with_timeout(
+            "dscacheutil",
+            &["-flushcache"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => errors.push(format!(
+                "dscacheutil -flushcache exited with {:?}",
+                out.status.code()
+            )),
+            Err(e) => errors.push(format!("dscacheutil failed: {e}")),
+        }
+        match run_command_with_timeout(
+            "killall",
+            &["-HUP", "mDNSResponder"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => errors.push(format!(
+                "killall -HUP mDNSResponder exited with {:?}",
+                out.status.code()
+            )),
+            Err(e) => errors.push(format!("killall mDNSResponder failed: {e}")),
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ServiceError::Internal(format!(
+                "macOS DNS cache flush reported warnings: {}",
+                errors.join("; ")
+            )))
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let out = run_command_with_timeout(
+            "ipconfig",
+            &["/flushdns"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(ServiceError::Internal(format!(
+                "ipconfig /flushdns exited with status {:?}",
+                out.status.code()
+            )))
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        // Best-effort Linux DNS flush when systemd-resolved is present.
+        if let Ok(out) = run_command_with_timeout(
+            "resolvectl",
+            &["flush-caches"],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        ) {
+            if !out.status.success() {
+                return Err(ServiceError::Internal(format!(
+                    "resolvectl flush-caches exited with status {:?}",
+                    out.status.code()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowsNetRouteRecord {
+    #[serde(rename = "InterfaceAlias", default)]
+    interface_alias: String,
+    #[serde(rename = "DestinationPrefix", default)]
+    destination_prefix: String,
+}
+
+/// Cross-platform parser identifying stale Windows Wintun/Mihomo/Claude Guard default routes
+/// (`0.0.0.0/0`, `::/0`, `::/1`, `8000::/1`, `198.18.0.0/15`) from PowerShell `Get-NetRoute` JSON (P1-2).
+pub fn parse_stale_windows_wintun_routes(json_str: &str) -> Vec<(String, String)> {
+    let trimmed = json_str.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let records: Vec<WindowsNetRouteRecord> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).unwrap_or_default()
+    } else if trimmed.starts_with('{') {
+        serde_json::from_str::<WindowsNetRouteRecord>(trimmed)
+            .map(|r| vec![r])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    records
+        .into_iter()
+        .filter(|r| {
+            let alias = r.interface_alias.to_ascii_lowercase();
+            let prefix = r.destination_prefix.trim();
+            let is_managed_tun = alias.contains("claude guard")
+                || alias.contains("mihomo")
+                || alias.contains("wintun")
+                || alias.contains("meta");
+            let is_hijack_route = matches!(
+                prefix,
+                "0.0.0.0/0" | "0.0.0.0/1" | "128.0.0.0/1" | "::/0" | "::/1" | "8000::/1" | "198.18.0.0/15"
+            );
+            is_managed_tun && is_hijack_route && !r.interface_alias.trim().is_empty()
+        })
+        .map(|r| (r.interface_alias, r.destination_prefix))
+        .collect()
+}
+
+fn cleanup_stale_tun_routes_os() -> Result<Vec<String>, ServiceError> {
+    #[cfg(windows)]
+    {
+        // Only clean up routes bound to disconnected/stale Wintun/Mihomo adapters when no
+        // managed mihomo is running, then flush DNS.
+        let ps_script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+            $routes = Get-NetRoute -ErrorAction SilentlyContinue | Where-Object { \
+                ($_.InterfaceAlias -match '(?i)claude guard|mihomo|wintun|meta') -and \
+                ($_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1','198.18.0.0/15')) \
+            }; \
+            $removed = @(); \
+            foreach ($r in $routes) { \
+                try { Remove-NetRoute -InterfaceIndex $r.InterfaceIndex -DestinationPrefix $r.DestinationPrefix -Confirm:$false -ErrorAction Stop; $removed += \"$($r.InterfaceAlias):$($r.DestinationPrefix)\" } catch {} \
+            }; \
+            $removed";
+        let out = run_command_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
+        let removed: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !removed.is_empty() {
+            let _ = flush_dns_cache_os();
+        }
+        Ok(removed)
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Narrow matcher selecting ONLY managed Claude Desktop apps and Claude Guard's isolated
+/// `chrome-profile` browser processes owned by `allowed_uid` (P0-1 kill-switch fallback).
+///
+/// Strictly avoids terminating unrelated user Chrome windows, editors, terminals, or other users.
+pub fn parse_managed_claude_app_candidates(
+    ps_pid_uid_args_output: &str,
+    allowed_uid: Option<u32>,
+    self_pid: u32,
+) -> Vec<u32> {
+    let Some(expected_uid) = allowed_uid else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for line in ps_pid_uid_args_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, after_pid)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid || pid == 0 {
+            continue;
+        }
+        let after_pid = after_pid.trim_start();
+        let Some((uid_str, args_raw)) = after_pid.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        if uid != expected_uid {
+            continue;
+        }
+        let lower = args_raw.trim().to_ascii_lowercase();
+        let is_claude_desktop = lower.contains("/applications/claude.app/contents/macos/claude")
+            || lower.contains("\\anthropicclaude\\claude.exe")
+            || lower.contains("\\claude\\claude.exe");
+        let is_isolated_chrome = (lower.contains("chrome") || lower.contains("chromium"))
+            && (lower.contains("claudeguard/chrome-profile")
+                || lower.contains("claudeguard\\chrome-profile"));
+        if is_claude_desktop || is_isolated_chrome {
+            matched.push(pid);
+        }
+    }
+    matched
+}
+
+fn terminate_managed_claude_apps_os() -> Result<Vec<u32>, ServiceError> {
+    #[cfg(unix)]
+    {
+        let euid = platform_user::current_euid();
+        let allowed_uid = if euid == 0 {
+            platform_user::resolve_interactive_console_uid()
+        } else {
+            Some(euid)
+        };
+        let out = run_command_with_timeout(
+            "ps",
+            &["-axo", "pid=,uid=,args="],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
+        if !out.status.success() {
+            return Err(ServiceError::Internal(format!(
+                "ps exited with status {:?} during kill-switch app scan",
+                out.status.code()
+            )));
+        }
+        let pids = parse_managed_claude_app_candidates(
+            &String::from_utf8_lossy(&out.stdout),
+            allowed_uid,
+            std::process::id(),
+        );
+        let mut terminated = Vec::new();
+        for pid in pids {
+            let pid_t = pid as libc::pid_t;
+            if unsafe { libc::kill(pid_t, libc::SIGTERM) } == 0 {
+                let mut exited = false;
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if unsafe { libc::kill(pid_t, 0) } != 0 {
+                        exited = true;
+                        break;
+                    }
+                }
+                if !exited {
+                    let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+                }
+                terminated.push(pid);
+            }
+        }
+        Ok(terminated)
+    }
+
+    #[cfg(windows)]
+    {
+        let current_sid = platform_user::resolve_current_process_user_sid();
+        let target_sid = if current_sid
+            .as_deref()
+            .is_none_or(platform_user::is_local_system_sid)
+        {
+            platform_user::resolve_interactive_console_user_sid()
+        } else {
+            current_sid
+        };
+        let Some(owner_sid) = target_sid else {
+            return Ok(Vec::new());
+        };
+        if !owner_sid.starts_with("S-1-")
+            || !owner_sid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+        {
+            return Ok(Vec::new());
+        }
+        let ps_script = format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+             $targetSid = '{owner_sid}'; \
+             Get-CimInstance Win32_Process | ForEach-Object {{ \
+               $exe = [string]$_.ExecutablePath; \
+               $cl = [string]$_.CommandLine; \
+               $isClaude = ($exe -match '(?i)\\\\(AnthropicClaude|Claude)\\\\claude\\.exe$'); \
+               $isIsoChrome = ($exe -match '(?i)\\\\(chrome|msedge|chromium)\\.exe$') -and ($cl -match '(?i)ClaudeGuard(\\\\|/)chrome-profile'); \
+               if ($isClaude -or $isIsoChrome) {{ \
+                 $sidRes = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue; \
+                 $procSid = if ($sidRes -and $sidRes.Sid) {{ [string]$sidRes.Sid }} else {{ '' }}; \
+                 if ($procSid -ieq $targetSid) {{ \
+                   try {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $_.ProcessId }} catch {{ }} \
+                 }} \
+               }} \
+             }}"
+        );
+        let out = run_command_with_timeout(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
+            DEFAULT_ENV_CMD_TIMEOUT,
+            MAX_ENV_CMD_OUTPUT_BYTES,
+        )?;
+        if !out.status.success() {
+            return Err(ServiceError::Internal(format!(
+                "Windows kill-switch app termination exited with status {:?}",
+                out.status.code()
+            )));
+        }
+        let terminated: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .filter(|&pid| pid != std::process::id())
+            .collect();
+        Ok(terminated)
     }
 }
 
@@ -1602,5 +1987,40 @@ Thunderbolt Bridge
             "timeout kill took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn p1_2_and_p0_1_stale_wintun_routes_and_managed_claude_app_matchers_are_narrow() {
+        let routes_json = r#"[
+            {"InterfaceAlias":"Ethernet","DestinationPrefix":"0.0.0.0/0"},
+            {"InterfaceAlias":"Claude Guard Wintun","DestinationPrefix":"0.0.0.0/0"},
+            {"InterfaceAlias":"Mihomo TUN","DestinationPrefix":"::/1"},
+            {"InterfaceAlias":"Mihomo TUN","DestinationPrefix":"198.18.0.0/15"},
+            {"InterfaceAlias":"Mihomo TUN","DestinationPrefix":"192.168.1.0/24"}
+        ]"#;
+        let stale = parse_stale_windows_wintun_routes(routes_json);
+        assert_eq!(
+            stale,
+            vec![
+                ("Claude Guard Wintun".to_string(), "0.0.0.0/0".to_string()),
+                ("Mihomo TUN".to_string(), "::/1".to_string()),
+                ("Mihomo TUN".to_string(), "198.18.0.0/15".to_string()),
+            ]
+        );
+
+        let ps_out = "\
+  201   501 /Applications/Claude.app/Contents/MacOS/Claude
+  202   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile --disable-quic
+  203   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/Google/Chrome
+  204   502 /Applications/Claude.app/Contents/MacOS/Claude
+  205   501 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+";
+        let targets = parse_managed_claude_app_candidates(ps_out, Some(501), 9999);
+        assert_eq!(
+            targets,
+            vec![201, 202],
+            "must only target uid 501 Claude Desktop and isolated ClaudeGuard chrome-profile"
+        );
+        assert!(parse_managed_claude_app_candidates(ps_out, None, 9999).is_empty());
     }
 }

@@ -447,13 +447,21 @@ fn sanitize_windows_sid(raw: &str) -> Option<&str> {
     }
 }
 
-/// Compute the cross-privilege ACL policy for the IPC handshake token file (N-03):
-/// - Unix root: owned by active interactive console user (`0400` read-only) or socket group (`0640`),
-///   falling back to `ServiceOnly` (`0600`) when no console user/group is present.
-/// - Unix non-root: `0600` owned by current `euid` (or `0640` if explicit socket group).
-/// - Windows LocalSystem: `SYSTEM`/`Administrators` full control + active interactive user SID
-///   read-only (`0x00120089`), NEVER write, NEVER `AU`.
-pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedFileAclPolicy {
+/// Build a tightened Windows Named Pipe protected DACL SDDL string derived from a captured
+/// `SessionEpochState` snapshot (R4-01: single-snapshot consistency across token ACL, epoch, and pipe SDDL).
+pub fn build_windows_pipe_sddl_for_session(
+    session: &SessionEpochState,
+    current_sid: Option<&str>,
+) -> String {
+    build_windows_pipe_sddl(session.active_windows_sid.as_deref(), current_sid)
+}
+
+/// Compute the cross-privilege ACL policy for the IPC handshake token file from a single
+/// pre-captured `SessionEpochState` snapshot (N-03, R4-01).
+pub fn handshake_token_acl_policy_for_session(
+    unix_socket_group: Option<&str>,
+    session: &SessionEpochState,
+) -> ProtectedFileAclPolicy {
     #[cfg(unix)]
     {
         let euid = platform_user::current_euid();
@@ -469,7 +477,7 @@ pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedF
             };
         }
         let unix_uid = if euid == 0 {
-            platform_user::resolve_interactive_console_uid().filter(|&u| u != 0)
+            session.active_unix_uid.filter(|&u| u != 0)
         } else {
             None
         };
@@ -487,7 +495,7 @@ pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedF
     #[cfg(windows)]
     {
         let _ = unix_socket_group;
-        let console_sid = platform_user::resolve_interactive_console_user_sid();
+        let console_sid = session.active_windows_sid.clone();
         if console_sid.is_some() {
             ProtectedFileAclPolicy::ReadableByPrincipal {
                 unix_uid: None,
@@ -501,9 +509,20 @@ pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedF
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = unix_socket_group;
+        let _ = (unix_socket_group, session);
         ProtectedFileAclPolicy::ServiceOnly
     }
+}
+
+/// Compute the cross-privilege ACL policy for the IPC handshake token file (N-03):
+/// - Unix root: owned by active interactive console user (`0400` read-only) or socket group (`0640`),
+///   falling back to `ServiceOnly` (`0600`) when no console user/group is present.
+/// - Unix non-root: `0600` owned by current `euid` (or `0640` if explicit socket group).
+/// - Windows LocalSystem: `SYSTEM`/`Administrators` full control + active interactive user SID
+///   read-only (`0x00120089`), NEVER write, NEVER `AU`.
+pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedFileAclPolicy {
+    let live = SessionEpochState::snapshot_live(0);
+    handshake_token_acl_policy_for_session(unix_socket_group, &live)
 }
 
 /// Persist a handshake token atomically under the cross-privilege `policy` using unified
