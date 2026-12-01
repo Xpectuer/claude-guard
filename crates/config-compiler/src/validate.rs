@@ -599,18 +599,32 @@ fn redact_sensitive_line(line: &str) -> String {
     out
 }
 
+/// Truncate `s` to at most `max_bytes` bytes without ever splitting a multi-byte UTF-8 scalar.
+pub fn truncate_utf8_safe(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn redact_embedded_uuids(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if i + 36 <= bytes.len() && looks_like_uuid(&input[i..i + 36]) {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let next_ok = i + 36 == bytes.len() || !bytes[i + 36].is_ascii_alphanumeric();
-            if prev_ok && next_ok {
-                out.push_str("<redacted-uuid>");
-                i += 36;
-                continue;
+        if let Some(slice) = input.get(i..i + 36) {
+            if looks_like_uuid(slice) {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let next_ok = i + 36 == bytes.len() || !bytes[i + 36].is_ascii_alphanumeric();
+                if prev_ok && next_ok {
+                    out.push_str("<redacted-uuid>");
+                    i += 36;
+                    continue;
+                }
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -625,11 +639,13 @@ fn redact_embedded_urls(input: &str) -> String {
     let mut rest = input;
 
     while let Some(scheme_sep) = rest.find("://") {
-        // Walk backwards from `scheme_sep` to find the start of the URL scheme.
+        // Walk backwards from `scheme_sep` to find the start of the URL scheme (UTF-8 char-boundary safe).
         let before = &rest[..scheme_sep];
         let scheme_start = before
             .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |pos| pos + 1);
+            .map_or(0, |pos| {
+                pos + before[pos..].chars().next().map_or(1, char::len_utf8)
+            });
         let scheme = &before[scheme_start..];
         let valid_scheme = !scheme.is_empty()
             && scheme.as_bytes()[0].is_ascii_alphabetic()
@@ -743,31 +759,37 @@ fn redact_sensitive_kv_pairs(input: &str) -> String {
 
 fn consume_kv_value(input: &str, start: usize) -> usize {
     let bytes = input.as_bytes();
-    if start >= bytes.len() {
-        return start;
+    if start >= bytes.len() || !input.is_char_boundary(start) {
+        return bytes.len();
     }
     let first = bytes[start];
     if first == b'"' || first == b'\'' {
         let mut idx = start + 1;
         while idx < bytes.len() {
-            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
-                idx += 2;
+            let ch = input[idx..].chars().next().unwrap();
+            if ch == '\\' {
+                idx += 1;
+                if idx < bytes.len() {
+                    let escaped = input[idx..].chars().next().unwrap();
+                    idx += escaped.len_utf8();
+                }
                 continue;
             }
-            if bytes[idx] == first {
+            if ch as u32 == u32::from(first) {
                 return idx + 1;
             }
-            idx += 1;
+            idx += ch.len_utf8();
         }
         return bytes.len();
     }
 
     let mut idx = start;
-    while idx < bytes.len()
-        && !bytes[idx].is_ascii_whitespace()
-        && !matches!(bytes[idx], b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
-    {
-        idx += 1;
+    while idx < bytes.len() {
+        let ch = input[idx..].chars().next().unwrap();
+        if ch.is_ascii_whitespace() || matches!(ch, ',' | ';' | ')' | ']' | '}' | '"' | '\'') {
+            break;
+        }
+        idx += ch.len_utf8();
     }
     idx
 }

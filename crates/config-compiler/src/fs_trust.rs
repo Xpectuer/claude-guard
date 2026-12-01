@@ -1575,6 +1575,10 @@ mod windows_trust {
             });
         }
 
+        const FILE_READ_DATA_OR_GENERIC_READ: u32 = 0x0000_0001 | 0x8000_0000 | 0x1000_0000;
+        let mut target_read_allowed = false;
+        let mut target_read_denied = false;
+
         for idx in 0..acl_info.ace_count {
             let mut ace_ptr: *mut c_void = ptr::null_mut();
             if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
@@ -1587,9 +1591,27 @@ mod windows_trust {
             if (header.ace_flags & INHERIT_ONLY_ACE) != 0 {
                 continue;
             }
-            // N-05: Fail-closed on ANY ACE type other than standard ACCESS_ALLOWED / ACCESS_DENIED.
+            // N-05 + R4-01: Fail-closed on ANY ACE type other than standard ACCESS_ALLOWED / ACCESS_DENIED,
+            // AND verify effective read delivery to `allowed_readonly_sid` (no covering Deny ACE, and
+            // an actual Allow ACE granting FILE_READ_DATA).
             match classify_windows_ace_type(header.ace_type) {
-                WindowsAceDecision::PermitDenyEntry => continue,
+                WindowsAceDecision::PermitDenyEntry => {
+                    if let Some(ro_sid) = allowed_readonly_sid {
+                        let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                        let sid_ptr = ptr::addr_of!(ace.sid_start).cast::<c_void>() as *mut c_void;
+                        if let Some(ace_sid) = sid_to_string(sid_ptr) {
+                            let applies_to_target = ace_sid.eq_ignore_ascii_case(ro_sid)
+                                || ace_sid.eq_ignore_ascii_case("S-1-1-0")
+                                || ace_sid.eq_ignore_ascii_case("S-1-5-11")
+                                || ace_sid.eq_ignore_ascii_case("S-1-5-4");
+                            if applies_to_target && (ace.mask & FILE_READ_DATA_OR_GENERIC_READ) != 0
+                            {
+                                target_read_denied = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 WindowsAceDecision::RejectUnsupported(t) => {
                     return Err(CompileError::SecurityBoundary {
                         path: path.to_path_buf(),
@@ -1606,6 +1628,11 @@ mod windows_trust {
                             path: path.to_path_buf(),
                             reason: format!("{label}: failed decoding DACL ACE SID"),
                         })?;
+                    if allowed_readonly_sid.is_some_and(|ro| ace_sid.eq_ignore_ascii_case(ro))
+                        && (ace.mask & FILE_READ_DATA_OR_GENERIC_READ) != 0
+                    {
+                        target_read_allowed = true;
+                    }
                     if is_trusted_windows_principal(&ace_sid, current_sid) {
                         continue;
                     }
@@ -1632,6 +1659,19 @@ mod windows_trust {
                         });
                     }
                 }
+            }
+        }
+
+        // R4-01: When a cross-privilege target read SID is required, verify effective read access
+        // is actually granted and not blocked by a Deny ACE!
+        if let Some(ro_sid) = allowed_readonly_sid {
+            if target_read_denied || !target_read_allowed {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label}: Windows DACL does not grant effective read access to target interactive SID `{ro_sid}`"
+                    ),
+                });
             }
         }
 

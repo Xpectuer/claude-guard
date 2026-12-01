@@ -4,7 +4,10 @@ pub mod fs_trust;
 pub mod validate;
 pub mod yaml_guard;
 
-pub use compiler::{compile_runtime_config, CompileOptions, CompileReport, MAX_RUNTIME_YAML_BYTES};
+pub use compiler::{
+    compile_killswitch_config, compile_runtime_config, CompileOptions, CompileReport,
+    MAX_RUNTIME_YAML_BYTES,
+};
 pub use error::CompileError;
 pub use fs_trust::{
     apply_protected_dir_acl, apply_traversable_service_dir_acl, build_windows_protected_file_sddl,
@@ -15,7 +18,7 @@ pub use fs_trust::{
 #[cfg(unix)]
 pub use fs_trust::verify_unix_ancestor_meta;
 pub use validate::{
-    find_mihomo_binary, sanitize_subprocess_text, validate_and_atomic_write,
+    find_mihomo_binary, sanitize_subprocess_text, truncate_utf8_safe, validate_and_atomic_write,
     validate_yaml_with_mihomo, validate_yaml_with_mihomo_timeout, MihomoValidationResult,
 };
 pub use yaml_guard::{parse_safe_yaml, precheck_yaml_safety, YamlGuardError, YamlSafetyLimits};
@@ -192,7 +195,8 @@ rules:
 
         // RULE-SET rules (top-level & embedded in AND) stripped; static personal rules preserved.
         let rules = rules_as_strings(&doc);
-        assert_eq!(rules[0], "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve");
+        assert_eq!(rules[0], "IP-CIDR6,::/0,REJECT,no-resolve");
+        assert_eq!(rules[1], "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve");
         assert!(!rules.iter().any(|r| r.contains("RULE-SET")));
         assert!(rules.contains(&"DOMAIN-SUFFIX,bilibili.com,DIRECT".to_string()));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,Proxy"));
@@ -391,7 +395,7 @@ rules:
         let doc = parse_yaml(&report.runtime_yaml);
 
         assert_eq!(doc["mode"].as_str(), Some("rule"));
-        assert_eq!(doc["ipv6"].as_bool(), Some(false));
+        assert_eq!(doc["ipv6"].as_bool(), Some(true));
         assert_eq!(doc["allow-lan"].as_bool(), Some(false));
         assert_eq!(doc["dns"]["enable"].as_bool(), Some(true));
         assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
@@ -1243,5 +1247,176 @@ rules:
         assert!(rules_a.contains(&"DOMAIN-SUFFIX,a.example.com,Alpha".to_string()));
         assert!(rules_a.contains(&"DOMAIN-SUFFIX,b.example.com,alpha-2".to_string()));
         assert!(rules_a.contains(&"DOMAIN-SUFFIX,c.example.com,USER-default".to_string()));
+    }
+
+    /// P0-1 + P0-2 + P0-3: Kill-Switch config emits TUN (with IPv6 takeover), DNS (`ipv6: false`),
+    /// full `sniffer` block, empty `proxies`, `IP-CIDR6,::/0,REJECT,no-resolve`, ALL `claude_domains`
+    /// forced to `REJECT`, and `MATCH,DIRECT` for daily non-Claude sites.
+    #[test]
+    fn p0_1_killswitch_config_blocks_all_claude_and_ipv6_while_preserving_daily_direct() {
+        let tk = sample_teamkey(DnsProfile::Cn);
+        let report = compile_killswitch_config(&tk, &sample_options()).unwrap();
+        let doc = parse_yaml(&report.runtime_yaml);
+
+        assert_eq!(doc["ipv6"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(
+            doc["tun"]["inet6-address"].as_sequence().unwrap(),
+            &vec![Value::String("fdfe:dcba:9876::1/126".into())]
+        );
+        assert_eq!(
+            doc["tun"]["inet6-route-address"].as_sequence().unwrap(),
+            &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
+        );
+        assert_eq!(doc["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["force-dns-mapping"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["override-destination"].as_bool(), Some(true));
+        assert!(doc["proxies"].as_sequence().unwrap().is_empty());
+
+        let rules = rules_as_strings(&doc);
+        assert_eq!(rules[0], "IP-CIDR6,::/0,REJECT,no-resolve");
+        for domain in DEFAULT_CLAUDE_DOMAINS {
+            assert!(
+                rules.contains(&format!("DOMAIN-SUFFIX,{domain},REJECT")),
+                "killswitch must REJECT {domain}"
+            );
+            assert!(
+                rules.contains(&format!(
+                    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT"
+                )),
+                "killswitch must REJECT QUIC for {domain}"
+            );
+        }
+        assert!(!rules.iter().any(|r| r.contains(TEAM_EXIT_PROXY_NAME)));
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+    }
+
+    /// P0-2 + P0-3: Normal runtime config emits full `sniffer` block, `ipv6: true`, `dns.ipv6: false`,
+    /// TUN IPv6 takeover fields, leading `IP-CIDR6,::/0,REJECT,no-resolve`, and rejects IPv6-only
+    /// personal proxy nodes.
+    #[test]
+    fn p0_2_and_p0_3_sniffer_and_ipv6_tun_takeover_and_reject_ipv6_only_proxies() {
+        let tk = sample_teamkey(DnsProfile::Global);
+        let personal = r#"
+proxies:
+  - { name: "V6-Literal-Node", type: ss, server: "2606:4700:4700::1111", port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: "V6-Bracket-Node", type: ss, server: "[2606:4700:4700::1001]", port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: "Good-V4-Node", type: ss, server: 198.51.100.77, port: 8388, cipher: aes-256-gcm, password: p }
+rules:
+  - MATCH,Good-V4-Node
+"#;
+        let report = compile_runtime_config(&tk, Some(personal), &sample_options()).unwrap();
+        let doc = parse_yaml(&report.runtime_yaml);
+
+        // P0-2 sniffer verification
+        assert_eq!(doc["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["force-dns-mapping"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["override-destination"].as_bool(), Some(true));
+        assert_eq!(
+            doc["sniffer"]["sniff"]["TLS"]["ports"].as_sequence().unwrap(),
+            &vec![Value::Number(443u16.into())]
+        );
+        assert_eq!(
+            doc["sniffer"]["sniff"]["QUIC"]["ports"].as_sequence().unwrap(),
+            &vec![Value::Number(443u16.into())]
+        );
+        assert_eq!(
+            doc["sniffer"]["sniff"]["HTTP"]["ports"].as_sequence().unwrap(),
+            &vec![Value::Number(80u16.into())]
+        );
+        let force_domains: Vec<&str> = doc["sniffer"]["force-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for d in DEFAULT_CLAUDE_DOMAINS {
+            assert!(force_domains.contains(d), "sniffer force-domain missing {d}");
+            let wildcard = format!("+.{d}");
+            assert!(
+                force_domains.contains(&wildcard.as_str()),
+                "sniffer force-domain missing {wildcard}"
+            );
+        }
+
+        // P0-3 IPv6 TUN takeover & IPv6-only proxy rejection
+        assert_eq!(doc["ipv6"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(
+            doc["tun"]["inet6-address"].as_sequence().unwrap(),
+            &vec![Value::String("fdfe:dcba:9876::1/126".into())]
+        );
+        assert_eq!(
+            doc["tun"]["inet6-route-address"].as_sequence().unwrap(),
+            &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
+        );
+        let rules = rules_as_strings(&doc);
+        assert_eq!(rules[0], "IP-CIDR6,::/0,REJECT,no-resolve");
+
+        // Both IPv6-only personal nodes rejected; IPv4 node preserved.
+        assert_eq!(report.rejected_proxies_count, 2);
+        let proxy_names: Vec<&str> = doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(proxy_names.contains(&"Good-V4-Node"));
+        assert!(!proxy_names.contains(&"V6-Literal-Node"));
+        assert!(!proxy_names.contains(&"V6-Bracket-Node"));
+    }
+
+    /// Review P1-#4/#9 + P1-4: Reject ASN rules (`IP-ASN`, `SRC-IP-ASN`, `GEOIP,ASN`, embedded in `AND`)
+    /// and verify broad third-party sites (`stripe.com`, `sentry.io`, `intercom.io`, `cloudflareinsights.com`)
+    /// are NOT routed to `TEAM-CLAUDE-EXIT` by default (they fall through to `MATCH,DIRECT`).
+    #[test]
+    fn review_asn_rules_rejected_and_shared_third_party_domains_stay_direct() {
+        let tk = sample_teamkey(DnsProfile::Global);
+        let personal = r#"
+proxies:
+  - { name: "节点-香港-01", type: ss, server: 198.51.100.88, port: 8388, cipher: aes-256-gcm, password: p }
+rules:
+  - IP-ASN,13335,节点-香港-01
+  - SRC-IP-ASN,15169,节点-香港-01
+  - GEOIP,ASN,节点-香港-01
+  - AND,((IP-ASN,13335),(DST-PORT,443)),节点-香港-01
+  - AND,((PROCESS-NAME,中文客户端进程名称测试),(DST-PORT,443)),节点-香港-01
+  - DOMAIN-SUFFIX,example.org,节点-香港-01
+  - MATCH,DIRECT
+"#;
+        let report = compile_runtime_config(&tk, Some(personal), &sample_options()).unwrap();
+        let doc = parse_yaml(&report.runtime_yaml);
+        let rules = rules_as_strings(&doc);
+
+        assert!(!rules.iter().any(|r| r.contains("IP-ASN") || r.contains("GEOIP,ASN")));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,example.org,节点-香港-01".to_string()));
+        assert!(rules.contains(
+            &"AND,((PROCESS-NAME,中文客户端进程名称测试),(DST-PORT,443)),节点-香港-01".to_string()
+        ));
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+
+        // P1-4: Shared third-party apex domains MUST NOT have TEAM-CLAUDE-EXIT rules by default.
+        for shared in [
+            "stripe.com",
+            "sentry.io",
+            "intercom.io",
+            "intercomcdn.com",
+            "cloudflareinsights.com",
+        ] {
+            assert!(
+                !rules.iter().any(|r| r.contains(shared)),
+                "default rules must not hijack shared third-party domain `{shared}`"
+            );
+        }
+
+        // UTF-8 multi-byte redaction & truncation safety (must never panic on Chinese text!).
+        let chinese_log = "节点错误https://sub.example.test/api?token=secret 中文password=\"密码\\中测试\" 11111111-2222-4333-8444-555555555555 尾部";
+        let sanitized = sanitize_subprocess_text(chinese_log);
+        assert!(!sanitized.contains("secret"));
+        assert!(!sanitized.contains("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(truncate_utf8_safe("中文节点测试", 5), "中");
+        assert_eq!(truncate_utf8_safe("中文节点测试", 6), "中文");
     }
 }

@@ -10,10 +10,10 @@ use tracing::{error, info};
 
 use guard_service::{
     default_builtin_verifying_key, default_protected_handshake_token_path,
-    default_protected_runtime_yaml_path, default_protected_teamkey_path,
-    handshake_token_acl_policy, load_or_create_handshake_token_file, parse_verifying_key_b64,
-    run_ipc_server, FetcherPolicy, GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig,
-    ProbeConfig, ServiceConfig, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
+    default_protected_teamkey_path, handshake_token_acl_policy_for_session,
+    parse_verifying_key_b64, rotate_handshake_token_file, run_ipc_server_with_initial_session,
+    FetcherPolicy, GuardService, IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig,
+    ServiceConfig, SessionEpochState, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_UNIX_SOCKET_PATH,
     DEFAULT_WINDOWS_PIPE_NAME,
 };
 
@@ -68,7 +68,12 @@ struct Cli {
     #[arg(long)]
     geosite_sha256: Option<String>,
 
-    /// Absolute output path for compiled `runtime.yaml` (defaults to protected service state dir).
+    /// Optional expected lowercase SHA-256 hex digest of `wintun.dll` (Windows TUN).
+    #[arg(long)]
+    wintun_sha256: Option<String>,
+
+    /// Absolute output path for compiled `runtime.yaml` (defaults to `<data_dir>/runtime.yaml`
+    /// to satisfy `mihomo v1.19.34` `IsSafePath` hot-reload containment).
     #[arg(long)]
     runtime_yaml: Option<PathBuf>,
 
@@ -208,24 +213,29 @@ async fn main() {
         }
     });
 
+    // Review P1-#4: Default `runtime.yaml` inside `data_dir` so `mihomo v1.19.34` `IsSafePath`
+    // accepts `PUT /configs?force=true` hot-reloads without external `SAFE_PATHS` workarounds.
     let runtime_yaml_path = cli
         .runtime_yaml
-        .unwrap_or_else(default_protected_runtime_yaml_path);
+        .unwrap_or_else(|| cli.data_dir.join("runtime.yaml"));
     let teamkey_path = cli
         .teamkey_path
         .unwrap_or_else(default_protected_teamkey_path);
 
-    // R-02, N-01, N-03, N-05: Production daemon ALWAYS enforces v2 mutual-authentication
-    // HMAC-SHA256 handshake with cross-privilege read-only token file delivery.
+    // R-02, N-01, N-03, N-05, R4-01: Capture ONE single startup `SessionEpochState` snapshot and
+    // derive the initial handshake token ACL, fresh 256-bit secret (unconditionally replacing any
+    // stale token from a prior boot/session), initial epoch, and Windows Named Pipe SDDL from it!
+    let initial_session = SessionEpochState::snapshot_live(0);
     let handshake_token_path = cli.handshake_token_file.unwrap_or_else(|| {
-        runtime_yaml_path
+        teamkey_path
             .parent()
             .map(|p| p.join("ipc-handshake.token"))
             .unwrap_or_else(default_protected_handshake_token_path)
     });
-    let token_acl_policy = handshake_token_acl_policy(cli.socket_group.as_deref());
+    let token_acl_policy =
+        handshake_token_acl_policy_for_session(cli.socket_group.as_deref(), &initial_session);
     let handshake_token =
-        match load_or_create_handshake_token_file(&handshake_token_path, &token_acl_policy) {
+        match rotate_handshake_token_file(&handshake_token_path, &token_acl_policy) {
             Ok(tok) => tok,
             Err(e) => {
                 error!("failed initializing IPC handshake secret (fail-closed): {e}");
@@ -267,6 +277,8 @@ async fn main() {
             mihomo_sha256: cli.mihomo_sha256,
             geoip_metadb_sha256: cli.geoip_sha256,
             geosite_dat_sha256: cli.geosite_sha256,
+            require_geosite_dat: true,
+            wintun_dll_sha256: cli.wintun_sha256,
             enforce_unix_permissions: true,
         },
         fetcher_policy: FetcherPolicy::strict(),
@@ -309,7 +321,9 @@ async fn main() {
         endpoint = %service.config().ipc.endpoint,
         "starting claude-guard-service IPC server"
     );
-    let server_res = run_ipc_server(Arc::clone(&service), shutdown_rx).await;
+    let server_res =
+        run_ipc_server_with_initial_session(Arc::clone(&service), shutdown_rx, initial_session)
+            .await;
 
     info!("stopping managed mihomo tunnel before process exit");
     let stop_res = service.force_shutdown_stop().await;

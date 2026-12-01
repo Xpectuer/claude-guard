@@ -1,19 +1,21 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use config_compiler::{
-    apply_protected_dir_acl, sanitize_subprocess_text, verify_protected_dir_chain,
-    ProtectedFileAclPolicy, ProtectedTempFile,
+    apply_protected_dir_acl, open_and_verify_protected_file, sanitize_subprocess_text,
+    verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::io::AsyncReadExt;
 #[cfg(unix)]
@@ -22,6 +24,10 @@ use zeroize::Zeroizing;
 
 use crate::controller::MihomoControllerClient;
 use crate::error::ServiceError;
+#[cfg(unix)]
+use crate::platform_user;
+
+const MAX_MIHOMO_STATE_BYTES: usize = 64 * 1024;
 
 const DEFAULT_STDERR_RING_MAX_LINES: usize = 32;
 const DEFAULT_STDERR_RING_MAX_BYTES: usize = 4096;
@@ -569,6 +575,254 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
     Ok(())
 }
 
+/// Persisted metadata for an active managed `mihomo` child process, enabling safe startup
+/// orphan reclamation with PID-reuse protection (P1-2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedMihomoState {
+    pub pid: u32,
+    pub process_start_time_secs: u64,
+    pub runtime_yaml_path: PathBuf,
+    pub exe_path: PathBuf,
+}
+
+/// Standard protected state file path inside `data_dir` for orphan `mihomo` recovery.
+pub fn mihomo_state_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("mihomo.state.json")
+}
+
+/// Atomically persist `mihomo.state.json` under `ServiceOnly` ACL protection.
+pub fn save_mihomo_state(
+    state_path: &Path,
+    state: &PersistedMihomoState,
+) -> Result<(), ServiceError> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
+        ServiceError::Internal("failed serializing persisted mihomo state".into())
+    })?;
+    atomic_write_protected_file(state_path, &bytes)
+}
+
+/// Best-effort removal of `mihomo.state.json` once `mihomo` exit is confirmed.
+pub fn clear_mihomo_state(state_path: &Path) {
+    let _ = fs::remove_file(state_path);
+}
+
+/// Query a process's stable OS creation/start timestamp (seconds) to guard against PID reuse.
+pub fn query_process_start_time_secs(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if rc == size {
+            Some(info.pbi_start_tvsec)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rsplit_once(')')?.1;
+        // Field 22 in /proc/<pid>/stat is index 19 after the closing `)` of comm.
+        after_comm
+            .split_whitespace()
+            .nth(19)
+            .and_then(|s| s.parse::<u64>().ok())
+    }
+
+    #[cfg(windows)]
+    {
+        windows_proc::query_process_start_time_secs_win(pid)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+fn paths_match_expected_exe(actual: &Path, expected: &Path) -> bool {
+    let norm_actual = fs::canonicalize(actual).unwrap_or_else(|_| actual.to_path_buf());
+    let norm_expected = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    #[cfg(windows)]
+    {
+        norm_actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_expected.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        norm_actual == norm_expected
+    }
+}
+
+#[cfg(unix)]
+fn is_unix_pid_dead_or_zombie(pid: u32) -> bool {
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin `<sys/proc.h>`: `SZOMB = 5` (process has terminated and is awaiting parent reap).
+        const SZOMB: u32 = 5;
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if rc != size {
+            return true;
+        }
+        info.pbi_status == SZOMB
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return true;
+        };
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_none_or(|state| state == "Z" || state == "X")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Reclaim a confirmed orphaned `mihomo` child recorded in `mihomo.state.json` from a prior
+/// daemon crash (P1-2).
+///
+/// Safety guarantees:
+/// - Reads `state_path` via `open_and_verify_protected_file` (`ServiceOnly` ACL).
+/// - Verifies BOTH live executable path == `expected_mihomo_bin` AND live process start time ==
+///   recorded `process_start_time_secs` BEFORE signaling, preventing PID-reuse false kills.
+/// - Clears stale state files when the recorded PID already exited or was reused by another binary.
+/// - Returns `Ok(Some(pid))` only after affirmatively confirming termination of the orphan.
+pub fn reclaim_orphaned_mihomo_state(
+    state_path: &Path,
+    expected_mihomo_bin: &Path,
+) -> Result<Option<u32>, ServiceError> {
+    if fs::symlink_metadata(state_path).is_err() {
+        return Ok(None);
+    }
+
+    let mut file = open_and_verify_protected_file(
+        state_path,
+        "mihomo orphan recovery state file",
+        &ProtectedFileAclPolicy::ServiceOnly,
+    )
+    .map_err(ServiceError::from_dir_trust_error)?;
+
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(MAX_MIHOMO_STATE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(|source| ServiceError::Io {
+            path: state_path.to_path_buf(),
+            source,
+        })?;
+    drop(file);
+
+    let state: PersistedMihomoState = match serde_json::from_slice(&buf) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_mihomo_state(state_path);
+            return Ok(None);
+        }
+    };
+
+    if state.pid == 0 || state.pid == std::process::id() {
+        clear_mihomo_state(state_path);
+        return Ok(None);
+    }
+
+    #[cfg(unix)]
+    {
+        let Ok(live_exe) = platform_user::resolve_unix_pid_executable_path(state.pid) else {
+            clear_mihomo_state(state_path);
+            return Ok(None);
+        };
+        let Some(live_start) = query_process_start_time_secs(state.pid) else {
+            clear_mihomo_state(state_path);
+            return Ok(None);
+        };
+        if live_start != state.process_start_time_secs
+            || !paths_match_expected_exe(&live_exe, expected_mihomo_bin)
+        {
+            // PID was reused by another process (or different binary) -> NEVER kill it.
+            clear_mihomo_state(state_path);
+            return Ok(None);
+        }
+
+        let pid_t = state.pid as libc::pid_t;
+        let _ = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if is_unix_pid_dead_or_zombie(state.pid) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if !exited {
+            // Re-verify identity right before SIGKILL.
+            if query_process_start_time_secs(state.pid) == Some(state.process_start_time_secs) {
+                let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+            }
+            let kill_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < kill_deadline {
+                if is_unix_pid_dead_or_zombie(state.pid) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        if !exited {
+            return Err(ServiceError::MihomoOperation(format!(
+                "failed confirming exit of orphaned mihomo PID {}",
+                state.pid
+            )));
+        }
+        clear_mihomo_state(state_path);
+        Ok(Some(state.pid))
+    }
+
+    #[cfg(windows)]
+    {
+        let reclaimed = windows_proc::reclaim_orphaned_mihomo_win(
+            state.pid,
+            state.process_start_time_secs,
+            expected_mihomo_bin,
+        )?;
+        clear_mihomo_state(state_path);
+        Ok(reclaimed)
+    }
+}
+
 #[cfg(windows)]
 mod windows_proc {
     use std::ffi::c_void;
@@ -576,14 +830,15 @@ mod windows_proc {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::os::windows::process::ExitStatusExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::ExitStatus;
     use std::ptr;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::{
-        escape_windows_cmdline_arg, validate_resume_thread_count, StderrRingBuffer,
-        MAX_SINGLE_STDERR_LINE_BYTES,
+        escape_windows_cmdline_arg, paths_match_expected_exe, validate_resume_thread_count,
+        StderrRingBuffer, MAX_SINGLE_STDERR_LINE_BYTES,
     };
     use crate::error::ServiceError;
 
@@ -599,6 +854,16 @@ mod windows_proc {
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -723,6 +988,24 @@ mod windows_proc {
         fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
@@ -768,9 +1051,9 @@ mod windows_proc {
     }
 
     impl JobObjectGuard {
-        pub(super) fn attach_to_process(proc_handle: *mut c_void) -> Result<Self, ()> {
+        pub(super) fn attach_to_process(proc_handle: *mut c_void) -> Result<Self, std::io::Error> {
             let job = OwnedHandle::new(unsafe { CreateJobObjectW(ptr::null_mut(), ptr::null()) })
-                .ok_or(())?;
+                .ok_or_else(std::io::Error::last_os_error)?;
             let mut info = JobObjectExtendedLimitInformation::default();
             info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let ok = unsafe {
@@ -782,19 +1065,94 @@ mod windows_proc {
                 )
             };
             if ok == 0 {
-                return Err(());
+                return Err(std::io::Error::last_os_error());
             }
             let assigned = unsafe { AssignProcessToJobObject(job.as_raw(), proc_handle) };
             if assigned == 0 {
-                return Err(());
+                return Err(std::io::Error::last_os_error());
             }
             Ok(Self { _handle: job })
         }
     }
 
-    /// Direct Win32 `PROCESS_INFORMATION.hProcess`-backed child handle (R3-10).
+    pub(super) fn query_process_start_time_secs_win(pid: u32) -> Option<u64> {
+        let handle = OwnedHandle::new(unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        })?;
+        query_handle_start_time_secs(&handle)
+    }
+
+    fn query_handle_start_time_secs(handle: &OwnedHandle) -> Option<u64> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                handle.as_raw(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let ticks_100ns =
+            ((creation.dw_high_date_time as u64) << 32) | (creation.dw_low_date_time as u64);
+        Some(ticks_100ns / 10_000_000)
+    }
+
+    fn query_handle_image_path(handle: &OwnedHandle) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle.as_raw(), 0, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(PathBuf::from(s))
+    }
+
+    pub(super) fn reclaim_orphaned_mihomo_win(
+        pid: u32,
+        expected_start_secs: u64,
+        expected_mihomo_bin: &Path,
+    ) -> Result<Option<u32>, ServiceError> {
+        let Some(handle) = OwnedHandle::new(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                0,
+                pid,
+            )
+        }) else {
+            return Ok(None);
+        };
+        let Some(live_start) = query_handle_start_time_secs(&handle) else {
+            return Ok(None);
+        };
+        let Some(live_exe) = query_handle_image_path(&handle) else {
+            return Ok(None);
+        };
+        if live_start != expected_start_secs
+            || !paths_match_expected_exe(&live_exe, expected_mihomo_bin)
+        {
+            return Ok(None);
+        }
+        if !terminate_and_wait_sync(&handle) {
+            return Err(ServiceError::MihomoOperation(format!(
+                "failed confirming termination of orphaned mihomo PID {pid}"
+            )));
+        }
+        Ok(Some(pid))
+    }
+
+    /// Direct Win32 `PROCESS_INFORMATION.hProcess`-backed child handle (R3-10, R4-06).
+    /// Wrapped in `Arc<OwnedHandle>` so an async cancellation/drop can NEVER close the kernel
+    /// handle while a `spawn_blocking` `WaitForSingleObject` thread is still referencing it.
     pub(super) struct WindowsManagedChild {
-        proc_handle: OwnedHandle,
+        proc_handle: Arc<OwnedHandle>,
         exited: Option<ExitStatus>,
     }
 
@@ -848,10 +1206,13 @@ mod windows_proc {
                 )));
             }
 
-            let raw_addr = self.proc_handle.as_raw() as usize;
+            // R4-06: Clone `Arc<OwnedHandle>` into `spawn_blocking` so the kernel handle remains
+            // strictly alive for the full duration of `WaitForSingleObject` even if this future is
+            // cancelled or dropped.
+            let wait_handle = Arc::clone(&self.proc_handle);
             let timeout_ms = wait_timeout.as_millis().min(u32::MAX as u128) as u32;
             let wait_res = tokio::task::spawn_blocking(move || {
-                let h = raw_addr as *mut c_void;
+                let h = wait_handle.as_raw();
                 let rc = unsafe { WaitForSingleObject(h, timeout_ms) };
                 if rc == WAIT_OBJECT_0 {
                     let mut code: u32 = 1;
@@ -952,17 +1313,17 @@ mod windows_proc {
         })
     }
 
-    fn terminate_and_wait_sync(proc_handle: &OwnedHandle) {
+    fn terminate_and_wait_sync(proc_handle: &OwnedHandle) -> bool {
         unsafe {
             TerminateProcess(proc_handle.as_raw(), 1);
-            WaitForSingleObject(proc_handle.as_raw(), 3000);
+            WaitForSingleObject(proc_handle.as_raw(), 3000) == WAIT_OBJECT_0
         }
     }
 
     /// Spawn `mihomo.exe` directly via Win32 `CreateProcessW(CREATE_NO_WINDOW | CREATE_SUSPENDED)`,
     /// retain `PROCESS_INFORMATION.hProcess` and `hThread`, bind `JobObjectGuard` BEFORE calling
     /// `ResumeThread(pi.hThread)`, strictly verify `ResumeThread == 1` (else `TerminateProcess` +
-    /// `WaitForSingleObject` + close both handles + fail closed), and close `pi.hThread` (R3-10).
+    /// `WaitForSingleObject` + close both handles + fail closed), and close `pi.hThread` (R3-10, R4-07).
     pub(super) fn spawn_suspended_with_job_object(
         mihomo_bin: &Path,
         data_dir: &Path,
@@ -1018,15 +1379,24 @@ mod windows_proc {
                 &mut pi,
             )
         };
+        // R4-07: Capture `GetLastError()` IMMEDIATELY after `CreateProcessW` BEFORE `CloseHandle`
+        // inside `drop(...)` can overwrite the thread's last-error value!
+        let create_err = if created == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+
         // Immediately close parent's copies of child stdio handles regardless of CreateProcessW outcome.
         drop(stdin_read);
         drop(stdout_write);
         drop(stderr_write);
 
-        if created == 0 {
+        if let Some(err) = create_err {
             return Err(ServiceError::MihomoOperation(format!(
-                "CreateProcessW(CREATE_SUSPENDED) failed spawning mihomo: {}",
-                std::io::Error::last_os_error().kind()
+                "CreateProcessW(CREATE_SUSPENDED) failed spawning mihomo: {} (os_err={:?})",
+                err.kind(),
+                err.raw_os_error()
             )));
         }
 
@@ -1037,7 +1407,7 @@ mod windows_proc {
             ServiceError::MihomoOperation("CreateProcessW returned null hProcess".into())
         })?;
         let thread_handle = OwnedHandle::new(pi.h_thread).ok_or_else(|| {
-            terminate_and_wait_sync(&proc_handle);
+            let _ = terminate_and_wait_sync(&proc_handle);
             ServiceError::MihomoOperation("CreateProcessW returned null hThread".into())
         })?;
         let pid = pi.dw_process_id;
@@ -1045,14 +1415,14 @@ mod windows_proc {
         // 1. Bind suspended process directly via `pi.hProcess` BEFORE resuming `pi.hThread`.
         let job_object = match JobObjectGuard::attach_to_process(proc_handle.as_raw()) {
             Ok(job) => job,
-            Err(()) => {
-                terminate_and_wait_sync(&proc_handle);
+            Err(attach_err) => {
+                let confirmed = terminate_and_wait_sync(&proc_handle);
                 drop(thread_handle);
                 drop(proc_handle);
-                return Err(ServiceError::MihomoOperation(
-                    "failed binding suspended mihomo child to Windows Job Object (fail-closed)"
-                        .into(),
-                ));
+                return Err(ServiceError::MihomoOperation(format!(
+                    "failed binding suspended mihomo child to Windows Job Object (fail-closed, err={:?}, cleanup_confirmed={confirmed})",
+                    attach_err.raw_os_error()
+                )));
             }
         };
 
@@ -1060,11 +1430,11 @@ mod windows_proc {
         //    and strictly require `ResumeThread(pi.hThread) == 1`.
         let prev_suspend_count = unsafe { ResumeThread(thread_handle.as_raw()) };
         if let Err(reason) = validate_resume_thread_count(prev_suspend_count) {
-            terminate_and_wait_sync(&proc_handle);
+            let confirmed = terminate_and_wait_sync(&proc_handle);
             drop(thread_handle);
             drop(proc_handle);
             return Err(ServiceError::MihomoOperation(format!(
-                "failed resuming suspended mihomo primary thread after Job Object bind: {reason}"
+                "failed resuming suspended mihomo primary thread after Job Object bind: {reason} (cleanup_confirmed={confirmed})"
             )));
         }
         // Close `pi.hThread` immediately once primary thread is running.
@@ -1116,7 +1486,7 @@ mod windows_proc {
 
         Ok((
             WindowsManagedChild {
-                proc_handle,
+                proc_handle: Arc::new(proc_handle),
                 exited: None,
             },
             pid,
@@ -1220,5 +1590,80 @@ mod tests {
             escape_windows_cmdline_arg(r#"a"b"#),
             r#""a\"b""#
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_2_orphan_mihomo_reclaim_protects_against_pid_reuse_and_kills_verified_orphan() {
+        use std::process::Command as StdCommand;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let state_path = mihomo_state_file_path(dir.path());
+
+        // Spawn a real benign sleep process to simulate an orphaned child.
+        let mut child = StdCommand::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let actual_exe = platform_user::resolve_unix_pid_executable_path(pid).unwrap();
+        let actual_start = query_process_start_time_secs(pid).unwrap();
+
+        // 1. Simulated PID reuse (wrong start_time_secs) -> MUST NOT kill child, just clears state!
+        save_mihomo_state(
+            &state_path,
+            &PersistedMihomoState {
+                pid,
+                process_start_time_secs: actual_start.saturating_add(999),
+                runtime_yaml_path: dir.path().join("runtime.yaml"),
+                exe_path: actual_exe.clone(),
+            },
+        )
+        .unwrap();
+        let reused = reclaim_orphaned_mihomo_state(&state_path, &actual_exe).unwrap();
+        assert_eq!(reused, None, "PID reuse mismatch must never be killed");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child with mismatched start_time must still be alive"
+        );
+        assert!(!state_path.exists(), "stale state file must be cleared");
+
+        // 2. Simulated wrong exe path -> MUST NOT kill child!
+        save_mihomo_state(
+            &state_path,
+            &PersistedMihomoState {
+                pid,
+                process_start_time_secs: actual_start,
+                runtime_yaml_path: dir.path().join("runtime.yaml"),
+                exe_path: PathBuf::from("/bin/nonexistent-mihomo"),
+            },
+        )
+        .unwrap();
+        let wrong_exe =
+            reclaim_orphaned_mihomo_state(&state_path, Path::new("/bin/nonexistent-mihomo"))
+                .unwrap();
+        assert_eq!(wrong_exe, None);
+        assert!(child.try_wait().unwrap().is_none());
+
+        // 3. Exact PID + start_time + exe match -> MUST terminate orphan and return Some(pid)!
+        save_mihomo_state(
+            &state_path,
+            &PersistedMihomoState {
+                pid,
+                process_start_time_secs: actual_start,
+                runtime_yaml_path: dir.path().join("runtime.yaml"),
+                exe_path: actual_exe.clone(),
+            },
+        )
+        .unwrap();
+        let reclaimed = reclaim_orphaned_mihomo_state(&state_path, &actual_exe).unwrap();
+        assert_eq!(reclaimed, Some(pid));
+        assert!(!state_path.exists());
+        // Reap zombie in parent.
+        let _ = child.wait();
     }
 }

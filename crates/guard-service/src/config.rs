@@ -130,7 +130,7 @@ pub fn default_protected_handshake_token_path() -> PathBuf {
     default_service_state_dir().join("ipc-handshake.token")
 }
 
-/// SHA-256 integrity manifest for the embedded `mihomo` binary and offline Geo databases.
+/// SHA-256 integrity manifest for the embedded `mihomo` binary and offline Geo/TUN assets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityManifest {
     /// Expected lowercase 64-char SHA-256 hex digest of the `mihomo` binary.
@@ -139,6 +139,11 @@ pub struct IntegrityManifest {
     pub geoip_metadb_sha256: String,
     /// Optional expected lowercase 64-char SHA-256 hex digest of `<data_dir>/geosite.dat`.
     pub geosite_dat_sha256: Option<String>,
+    /// Require `<data_dir>/geosite.dat` to exist offline even when `geosite_dat_sha256` is `None`
+    /// so `mihomo` never attempts runtime network downloads (Review P1-#4).
+    pub require_geosite_dat: bool,
+    /// Optional expected lowercase 64-char SHA-256 hex digest of `wintun.dll` (Windows TUN).
+    pub wintun_dll_sha256: Option<String>,
     /// Verify Unix ownership & non-group/world-writable permissions on binary/data files.
     pub enforce_unix_permissions: bool,
 }
@@ -436,6 +441,21 @@ impl ServiceConfig {
             return Err(ServiceError::SecurityBoundary {
                 path: self.runtime_yaml_path.clone(),
                 reason: "runtime_yaml_path must be absolute".into(),
+            });
+        }
+        // Review P1-#4 / mihomo v1.19.34 IsSafePath alignment: `PUT /configs?force=true` rejects
+        // any config path outside `mihomo -d <data_dir>` unless SAFE_PATHS is overridden.
+        // Require `runtime_yaml_path` to reside strictly inside `data_dir` with no `..` traversal.
+        if self
+            .runtime_yaml_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !path_is_within_dir(&self.runtime_yaml_path, &self.data_dir)
+            || self.runtime_yaml_path == self.data_dir
+        {
+            return Err(ServiceError::SecurityBoundary {
+                path: self.runtime_yaml_path.clone(),
+                reason: "runtime_yaml_path must reside inside data_dir (required by mihomo v1.19.34 IsSafePath for hot-reload)".into(),
             });
         }
         if !self.teamkey_path.is_absolute() {

@@ -12,13 +12,14 @@ pub use crypto::{
     TeamKeyEnvelope,
 };
 pub use error::TeamKeyError;
+pub use ipc::DetectionState;
 pub use teamkey::{
     is_documentation_ipv4, is_public_ipv4, merge_claude_domains, parse_probe_host,
     redact_probe_url_host, validate_domain, validate_reality_public_key,
     validate_reality_short_id, DnsProfile, RelayConfig, TeamConstraints, TeamKey, TeamKeySummary,
     ValidationPolicy, ALLOWED_REALITY_FINGERPRINTS, ALLOWED_REALITY_FLOWS, DEFAULT_CLAUDE_DOMAINS,
-    REQUIRED_CORE_CLAUDE_DOMAINS, TEAMKEY_CONTAINER_VERSION, TEAMKEY_SCHEMA_VERSION,
-    TEAM_EXIT_PROXY_NAME,
+    OPTIONAL_THIRD_PARTY_CLAUDE_HOSTS, REQUIRED_CORE_CLAUDE_DOMAINS, TEAMKEY_CONTAINER_VERSION,
+    TEAMKEY_SCHEMA_VERSION, TEAM_EXIT_PROXY_NAME,
 };
 
 #[cfg(test)]
@@ -420,11 +421,17 @@ mod tests {
             dns_profile: Some(DnsProfile::Cn),
             probe_urls: vec!["https://probe-primary.example.test/ip?tok=hidden".into()],
             last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
         };
         let serialized = serde_json::to_string(&status).unwrap();
         assert!(!serialized.contains("controller_addr"));
         assert!(!serialized.contains("controller_secret"));
         assert!(serialized.contains("\"READY\""));
+        assert!(serialized.contains("\"killswitch_active\":false"));
 
         let debug_str = format!("{:?}", status);
         assert!(!debug_str.contains("hidden"));
@@ -432,6 +439,34 @@ mod tests {
 
         let roundtrip: ServiceStatusResult = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip, status);
+    }
+
+    #[test]
+    fn p1_4_default_claude_domains_excludes_broad_shared_third_party_suffixes() {
+        for broad in [
+            "stripe.com",
+            "sentry.io",
+            "intercom.io",
+            "intercomcdn.com",
+            "cloudflareinsights.com",
+        ] {
+            assert!(
+                !DEFAULT_CLAUDE_DOMAINS.contains(&broad),
+                "DEFAULT_CLAUDE_DOMAINS must not include broad shared third-party suffix `{broad}`"
+            );
+            assert!(
+                !REQUIRED_CORE_CLAUDE_DOMAINS.contains(&broad),
+                "REQUIRED_CORE_CLAUDE_DOMAINS must not include `{broad}`"
+            );
+        }
+        for core in REQUIRED_CORE_CLAUDE_DOMAINS {
+            assert!(
+                DEFAULT_CLAUDE_DOMAINS.contains(core),
+                "DEFAULT_CLAUDE_DOMAINS must include core domain `{core}`"
+            );
+        }
+        assert!(OPTIONAL_THIRD_PARTY_CLAUDE_HOSTS.contains(&"js.stripe.com"));
+        assert!(!OPTIONAL_THIRD_PARTY_CLAUDE_HOSTS.contains(&"stripe.com"));
     }
 
     #[test]
