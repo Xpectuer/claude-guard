@@ -457,7 +457,9 @@ rules:
   1. 安装 Tauri UI（`claude-guard-ui.exe`）与 `Uninstall.exe` 至 `%ProgramFiles%\ClaudeGuard\`，并写入系统「已安装的应用（ARP）」卸载注册表项；
   2. 安装 `claude-guard-service.exe` 与锁定 SHA-256 的 `mihomo.exe`（经 `sing-tun v0.4.29` `go:embed` 内嵌 Wintun，无需外置 `wintun.dll`）至 `%ProgramData%\ClaudeGuard\bin\`，安装离线 `geoip.metadb` 与 `geosite.dat` 至 `%ProgramData%\ClaudeGuard\data\`，并安装 `uninstall-cleanup.ps1` 至 `%ProgramData%\ClaudeGuard\scripts\`；
   3. 通过 `packaging/windows/install-service.ps1`（`New-Service` + `sc.exe config ClaudeGuardService start= auto obj= LocalSystem` 及故障恢复策略）注册并启动 `LocalSystem` 自动启动 Windows 服务 `ClaudeGuardService`（配合非管理员可交互 Named Pipe IPC 控制）；
-  4. 创建桌面与开始菜单快捷方式；卸载（`Uninstall.exe` 或 `uninstall-cleanup.ps1`）先确认服务与相关进程退出后再清理目录与注册表，其中仅当 `%ProgramData%\ClaudeGuard\data\managed-network-state.json` 存在经完整校验的归属记录时清理对应受管 TUN 路由（当前非提权版尚不在运行时自动写入该记录，缺记录时安全跳过并保留现有第三方 VPN/TUN 与路由配置），同时指引成员使用隔离桌面入口并清理旧版 `team-rollout` 遗留。
+  4. 创建桌面与开始菜单快捷方式，并区分两条卸载/清理路径（同时指引成员使用隔离桌面入口并清理旧版 `team-rollout` 遗留）：
+     - **完整 NSIS 卸载**（`%ProgramFiles%\ClaudeGuard\Uninstall.exe` / 系统「已安装的应用」）：先通过管理员独占暂存区调用 `uninstall-cleanup.ps1` 停止并删除 `ClaudeGuardService`、确认进程退出并清理 `%ProgramData%\ClaudeGuard`（仅当 `%ProgramData%\ClaudeGuard\data\managed-network-state.json` 存在经完整校验的归属记录时清理对应受管 TUN 路由；当前非提权版尚不在运行时自动写入该记录，缺记录时安全跳过并保留现有第三方 VPN/TUN 与路由配置），再移除 `%ProgramFiles%\ClaudeGuard\claude-guard-ui.exe`、`Uninstall.exe`、桌面与开始菜单快捷方式以及 `HKLM` / ARP 卸载注册表项；
+     - **手动后台清理脚本**（`%ProgramData%\ClaudeGuard\scripts\uninstall-cleanup.ps1`）：仅以管理员权限停止并删除 `ClaudeGuardService`、确认相关进程退出、按上述 `managed-network-state.json` 归属条件回收受管路由并清理 `%ProgramData%\ClaudeGuard`，**不**移除 `%ProgramFiles%\ClaudeGuard\claude-guard-ui.exe`、`Uninstall.exe`、快捷方式或 ARP 卸载注册表项。
 - **SmartScreen 提示处理**：内部未签名阶段首次运行安装器点「更多信息 → 仍要运行」。
 
 ---

@@ -448,17 +448,65 @@ pub fn write_verified_private_file_atomic(
             )
         })?;
 
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
         let verified_target = verified_parent.final_path.join(leaf);
-        if let Ok(meta) = fs::symlink_metadata(&verified_target) {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            {
+        match fs::symlink_metadata(&verified_target) {
+            Ok(meta) => {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(format!(
+                        "target `{}` exists and is a directory, symlink, or reparse point",
+                        verified_target.display()
+                    ));
+                }
+                match fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .share_mode(0x7)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&verified_target)
+                {
+                    Ok(existing_file) => {
+                        let existing_info =
+                            query_windows_handle_info(&existing_file, &verified_target)?;
+                        if (existing_info.dw_file_attributes
+                            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                            != 0
+                        {
+                            return Err(format!(
+                                "target `{}` exists and is a directory, symlink, or reparse point",
+                                verified_target.display()
+                            ));
+                        }
+                        let _verified_existing = verify_windows_leaf_final_path(
+                            &existing_file,
+                            &verified_parent.parts,
+                            leaf_str,
+                        )?;
+                        drop(existing_file);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "failed opening existing target `{}` for leaf verification: {}",
+                            verified_target.display(),
+                            e.kind()
+                        ));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return Err(format!(
-                    "target `{}` exists and is a directory, symlink, or reparse point",
-                    verified_target.display()
+                    "cannot inspect target `{}`: {}",
+                    verified_target.display(),
+                    e.kind()
                 ));
             }
         }
@@ -470,9 +518,6 @@ pub fn write_verified_private_file_atomic(
             rand::random::<u32>()
         );
         let tmp_path = verified_parent.final_path.join(&tmp_name);
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let mut tmp_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -504,6 +549,7 @@ pub fn write_verified_private_file_atomic(
             return Err(err);
         }
         if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+            drop(tmp_file);
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
                 "failed writing staged file `{}`: {}",
@@ -1149,9 +1195,19 @@ impl WindowsPathParts {
 }
 
 #[cfg(any(windows, test))]
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
 fn strip_windows_verbatim_prefix(raw: &str) -> Option<String> {
-    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-        let rest = &raw[8..];
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, br"\\?\UNC\") {
         if !rest.is_empty() && !rest.split(['\\', '/']).any(|seg| seg == "..") {
             return Some(format!(r"\\{rest}"));
         }
@@ -1248,8 +1304,7 @@ fn parse_windows_path_parts(raw: &str) -> Result<WindowsPathParts, String> {
         return Err("Windows path cannot be empty or contain NUL".into());
     }
 
-    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-        let rest = &raw[8..];
+    if let Some(rest) = strip_ascii_prefix_ignore_case(raw, br"\\?\UNC\") {
         let mut iter = rest.split('\\');
         let Some(server) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..")
         else {
@@ -1292,21 +1347,6 @@ fn parse_windows_path_parts(raw: &str) -> Result<WindowsPathParts, String> {
                 segments,
             });
         }
-        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("Volume{") {
-            if let Some(end_brace) = rest.find('}') {
-                let vol = &rest[..=end_brace];
-                let after = &rest[end_brace + 1..];
-                if after.is_empty() || after.starts_with('\\') {
-                    let segments =
-                        split_windows_segments(after.trim_start_matches('\\'), false, true)?;
-                    return Ok(WindowsPathParts {
-                        root_key: format!(r"\\?\{}\", vol.to_ascii_lowercase()),
-                        display_root: format!(r"\\?\{vol}\"),
-                        segments,
-                    });
-                }
-            }
-        }
         return Err(format!("unsupported Windows verbatim path `{raw}`"));
     }
 
@@ -1316,8 +1356,7 @@ fn parse_windows_path_parts(raw: &str) -> Result<WindowsPathParts, String> {
         ));
     }
 
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
-        let rest = &raw[2..];
+    if let Some(rest) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
         let mut iter = rest.split(['\\', '/']);
         let Some(server) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..")
         else {
@@ -1859,5 +1898,121 @@ mod tests {
         assert!(parse_windows_path_parts(r"\root_relative\foo").is_err());
         assert!(parse_windows_path_parts(r"\\.\pipe\claude-guard").is_err());
         assert!(parse_windows_path_parts(r"\\?\C:\foo\..\bar").is_err());
+    }
+
+    #[test]
+    fn windows_unicode_paths_do_not_panic_and_handle_supported_vs_unsupported_prefixes() {
+        // Byte index 8 falls inside multibyte Chinese character `'户'` in `C:\用户\personal.yaml`.
+        let ordinary_cn = r"C:\用户\personal.yaml";
+        assert!(!ordinary_cn.is_char_boundary(8));
+        assert_eq!(strip_windows_verbatim_prefix(ordinary_cn), None);
+        let parsed_cn = parse_windows_path_parts(ordinary_cn).unwrap();
+        assert_eq!(parsed_cn.root_key, r"c:\");
+        assert_eq!(parsed_cn.segments, vec!["用户", "personal.yaml"]);
+        assert_eq!(parsed_cn.to_clean_path_string(), ordinary_cn);
+
+        let verbatim_cn = r"\\?\C:\用户\personal.yaml";
+        assert_eq!(
+            strip_windows_verbatim_prefix(verbatim_cn).as_deref(),
+            Some(ordinary_cn)
+        );
+        let parsed_verbatim_cn = parse_windows_path_parts(verbatim_cn).unwrap();
+        assert_eq!(parsed_verbatim_cn.segments, vec!["用户", "personal.yaml"]);
+
+        let root = parse_windows_path_parts(r"C:\").unwrap();
+        let step_cn_dir = verify_windows_dir_step_parts(&root, "用户", r"\\?\C:\用户").unwrap();
+        let leaf_cn =
+            verify_windows_leaf_against_parent_parts(&step_cn_dir, "personal.yaml", verbatim_cn)
+                .unwrap();
+        assert_eq!(leaf_cn.to_clean_path_string(), ordinary_cn);
+
+        // UNC verbatim path with multibyte Chinese share name.
+        let unc_cn = r"\\?\UNC\server\共享\personal.yaml";
+        assert_eq!(
+            strip_windows_verbatim_prefix(unc_cn).as_deref(),
+            Some(r"\\server\共享\personal.yaml")
+        );
+        let parsed_unc_cn = parse_windows_path_parts(unc_cn).unwrap();
+        assert_eq!(parsed_unc_cn.root_key, r"\\server\共享");
+        assert_eq!(parsed_unc_cn.segments, vec!["personal.yaml"]);
+
+        // Unsupported verbatim prefixes (Volume GUID and multibyte non-drive verbatim) must
+        // return `None` / `Err` cleanly without panicking on byte offsets.
+        let vol_cn = r"\\?\Volume{1234}\用户\file";
+        assert_eq!(strip_windows_verbatim_prefix(vol_cn), None);
+        let err_vol = parse_windows_path_parts(vol_cn).unwrap_err();
+        assert!(
+            err_vol.contains("unsupported Windows verbatim path"),
+            "unexpected error for Volume GUID verbatim path: {err_vol}"
+        );
+
+        let non_drive_cn = r"\\?\用户目录\file";
+        assert_eq!(strip_windows_verbatim_prefix(non_drive_cn), None);
+        let err_non_drive = parse_windows_path_parts(non_drive_cn).unwrap_err();
+        assert!(
+            err_non_drive.contains("unsupported Windows verbatim path"),
+            "unexpected error for multibyte verbatim path: {err_non_drive}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_atomic_enforces_strict_leaf_name_and_handles_existing_target() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetShortPathNameW(
+                lpsz_long_path: *const u16,
+                lpsz_short_path: *mut u16,
+                cch_buffer: u32,
+            ) -> u32;
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let long_path = dir.path().join("personal.yaml");
+        let policy = TrustChainPolicy::current_user_private();
+
+        write_verified_private_file_atomic(&long_path, b"first", &policy).unwrap();
+        // Overwriting an existing regular target must verify its leaf handle and succeed.
+        write_verified_private_file_atomic(&long_path, b"second", &policy).unwrap();
+        assert_eq!(fs::read(&long_path).unwrap(), b"second");
+
+        // If the volume generated an 8.3 short alias for `personal.yaml` (e.g. `PERSON~1.YAM`),
+        // atomic replacement via that short leaf alias MUST be rejected with `diverged from verified target`.
+        let wide_long: Vec<u16> = long_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut short_buf = vec![0u16; 4096];
+        let short_len = unsafe {
+            GetShortPathNameW(
+                wide_long.as_ptr(),
+                short_buf.as_mut_ptr(),
+                short_buf.len() as u32,
+            )
+        };
+        if short_len > 0 && (short_len as usize) < short_buf.len() {
+            let short_path = PathBuf::from(OsString::from_wide(&short_buf[..short_len as usize]));
+            if short_path
+                .file_name()
+                .is_some_and(|n| !n.to_string_lossy().eq_ignore_ascii_case("personal.yaml"))
+            {
+                let err = write_verified_private_file_atomic(&short_path, b"hijack", &policy)
+                    .unwrap_err();
+                assert!(
+                    err.contains("diverged from verified target"),
+                    "writing via 8.3 short leaf alias must fail strict leaf verification, got: {err}"
+                );
+                assert_eq!(fs::read(&long_path).unwrap(), b"second");
+            }
+        }
+
+        let opened = open_verified_regular_file(&long_path, &policy).unwrap();
+        drop(opened);
+        remove_verified_regular_file(&long_path, &policy).unwrap();
+        assert!(!long_path.exists());
     }
 }
