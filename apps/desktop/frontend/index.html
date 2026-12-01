@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Claude Guard · 新加坡固定出口</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 区块 1：状态灯与主开关区 -->
+    <section class="card status-card" id="status-section">
+      <div class="status-header">
+        <div class="traffic-light light-gray" id="traffic-light" aria-label="连接状态灯"></div>
+        <div class="status-copy">
+          <h1 id="status-headline">正在连接后台服务 · 新加坡固定出口</h1>
+          <p id="status-subline">正在读取专线状态...</p>
+        </div>
+        <button class="btn btn-primary" id="primary-switch-btn" disabled>正在初始化</button>
+      </div>
+      <div class="status-flags" id="status-flags" hidden></div>
+      <div class="alerts-list" id="alerts-list" hidden></div>
+    </section>
+
+    <!-- 区块 2：团队凭证导入区 -->
+    <section class="card" id="teamkey-section">
+      <div class="section-row">
+        <div class="section-title-group">
+          <h2>团队凭证</h2>
+          <div class="member-meta" id="member-meta">尚未导入团队凭证</div>
+        </div>
+        <label class="btn btn-secondary file-btn" id="teamkey-label">
+          导入 .teamkey
+          <input type="file" id="teamkey-input" accept=".teamkey,.json" hidden />
+        </label>
+      </div>
+      <div class="inline-feedback" id="teamkey-feedback" hidden></div>
+    </section>
+
+    <!-- 区块 3：个人订阅与节点选择区 -->
+    <section class="card" id="subscription-section">
+      <details id="subscription-details">
+        <summary class="details-summary">
+          <span>个人日常规则与节点（可选）</span>
+          <span class="badge" id="sub-status-badge">未配置</span>
+        </summary>
+        <div class="details-body">
+          <p class="helper-text">
+            国内同事可粘贴个人日常机场 YAML 配置，海外同事留空即可。所有 Claude 域名将始终强制走新加坡固定出口。
+          </p>
+          <textarea
+            id="personal-yaml-input"
+            rows="4"
+            placeholder="粘贴个人 YAML 配置内容，或点击下方导入本地 .yaml 文件（留空则为全部直连）"
+            spellcheck="false"
+          ></textarea>
+          <div class="btn-row">
+            <label class="btn btn-ghost btn-sm file-btn">
+              读取 YAML 文件
+              <input type="file" id="yaml-file-input" accept=".yaml,.yml,.txt" hidden />
+            </label>
+            <button class="btn btn-ghost btn-sm" id="clear-sub-btn" type="button">清空</button>
+            <button class="btn btn-secondary btn-sm" id="apply-sub-btn" type="button">保存并应用</button>
+          </div>
+          <div class="inline-feedback" id="sub-feedback" hidden></div>
+        </div>
+      </details>
+
+      <div class="proxy-selector-box" id="proxy-selector-box" hidden>
+        <div class="proxy-header">
+          <span class="proxy-title">日常上网节点切换</span>
+          <span class="proxy-hint">仅作用于非 Claude 网站</span>
+        </div>
+        <div class="proxy-groups" id="proxy-groups"></div>
+      </div>
+    </section>
+
+    <!-- 区块 4：快捷启动与诊断区 -->
+    <section class="card" id="actions-section">
+      <h2>快捷启动与环境维护</h2>
+      <div class="launch-grid">
+        <button class="btn btn-launch" id="launch-chrome-btn" type="button" disabled>
+          打开 Claude 网页版
+          <span class="btn-sub">零代理隔离浏览器</span>
+        </button>
+        <button class="btn btn-launch" id="launch-claude-btn" type="button" disabled>
+          打开 Claude 桌面端
+          <span class="btn-sub" id="claude-install-hint">检测安装状态中...</span>
+        </button>
+      </div>
+      <div class="util-row">
+        <button class="btn btn-ghost btn-sm" id="disable-proxy-btn" type="button">关闭冲突系统代理</button>
+        <button class="btn btn-ghost btn-sm" id="copy-diag-btn" type="button">一键复制脱敏诊断</button>
+      </div>
+      <div class="inline-feedback" id="action-feedback" hidden></div>
+    </section>
+  </div>
+
+  <!-- 托盘退出联动二次确认弹窗 -->
+  <div class="modal-backdrop" id="exit-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="exit-modal-title">
+      <h3 id="exit-modal-title">确认退出 Claude Guard</h3>
+      <p class="modal-desc" id="exit-modal-message"></p>
+      <ul class="exit-detail-list" id="exit-modal-list"></ul>
+      <div class="inline-feedback" id="exit-modal-error" hidden></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="exit-cancel-btn" type="button">取消（留在托盘）</button>
+        <button class="btn btn-danger" id="exit-confirm-btn" type="button">关闭关联应用并停止专线</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

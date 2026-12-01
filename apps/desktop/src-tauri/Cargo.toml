@@ -1,0 +1,38 @@
+[package]
+name = "claude-guard-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Claude Guard desktop UI (unprivileged Tauri v2 client)"
+
+[lib]
+name = "claude_guard_ui_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "claude-guard-ui"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shared-types = { path = "../../../crates/shared-types" }
+tauri = { version = "2", features = ["tray-icon"] }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[build-dependencies]
+tauri-build = "2"
