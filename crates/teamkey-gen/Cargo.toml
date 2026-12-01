@@ -1,0 +1,19 @@
+[package]
+name = "teamkey-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+shared-types = { path = "../shared-types" }
+tempfile.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+uuid.workspace = true

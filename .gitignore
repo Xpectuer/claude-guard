@@ -1,0 +1,30 @@
+# Local sensitive credentials & keys (NEVER commit)
+claude-team-client.json
+*.teamkey
+*.key
+*.pem
+teamkey-priv*
+teamkey.bin
+personal.yaml
+runtime.yaml
+runtime.yaml.tmp*
+.env
+.env.*
+
+# Legacy rollout archives & scratch documents
+team-rollout.zip
+team-rollout/
+SPEC (4).md
+
+# Build & tool outputs
+/target/
+target/
+node_modules/
+dist/
+*.log
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
