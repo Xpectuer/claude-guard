@@ -710,7 +710,22 @@ restore_owned_system_proxies() {
             cur_port="$(parse_networksetup_required_kv "${cur_out}" "Port")" || return 1
             printf '%s' "${cur_port}" | grep -Eq '^[0-9]+$' || return 1
             [ "${cur_srv}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_srv=""
-            if [ "${entry_in_progress}" = "true" ] || { [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port}" = "${w_port}" ]; }; then
+
+            local is_written=0 is_half_done=0 is_previous=0
+            if [ "${cur_en}" = "${w_en}" ] && [ "${cur_srv}" = "${w_srv}" ] && [ "${cur_port}" = "${w_port}" ]; then
+                is_written=1
+            fi
+            if [ "${cur_srv}" = "${p_srv}" ] && [ "${cur_port}" = "${p_port}" ] && [ "${cur_en}" = "${w_en}" ]; then
+                is_half_done=1
+            fi
+            if [ "${cur_en}" = "${p_en}" ] && [ "${cur_srv}" = "${p_srv}" ] && [ "${cur_port}" = "${p_port}" ]; then
+                is_previous=1
+            fi
+
+            if [ "${entry_in_progress}" = "true" ] && [ "${is_previous}" -eq 1 ]; then
+                echo "INFO: proxy ownership entry #${idx} ('${svc_name}' ${ptype}) already matches previous_state; finalizing restored=true."
+                persist_entry_progress "${prefix}" "NO" "YES" || return 1
+            elif [ "${is_written}" -eq 1 ] || { [ "${entry_in_progress}" = "true" ] && [ "${is_half_done}" -eq 1 ]; }; then
                 if [ "${entry_in_progress}" != "true" ]; then
                     persist_entry_progress "${prefix}" "YES" "NO" || return 1
                 fi
@@ -722,7 +737,7 @@ restore_owned_system_proxies() {
                 fi
                 persist_entry_progress "${prefix}" "NO" "YES" || return 1
             else
-                echo "INFO: preserving third-party modified ${ptype} proxy on '${svc_name}' (current does not match Claude Guard written_state)."
+                echo "INFO: preserving third-party modified ${ptype} proxy on '${svc_name}' (current does not match Claude Guard owned state)."
                 persist_entry_progress "${prefix}" "NO" "YES" || return 1
             fi
         else
@@ -731,7 +746,22 @@ restore_owned_system_proxies() {
             IFS='|' read -r p_en p_url <<< "${p_tuple}"
             cur_url="$(parse_networksetup_required_kv "${cur_out}" "URL")" || return 1
             [ "${cur_url}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_url=""
-            if [ "${entry_in_progress}" = "true" ] || { [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; }; then
+
+            local is_written=0 is_half_done=0 is_previous=0
+            if [ "${cur_en}" = "${w_en}" ] && [ "${cur_url}" = "${w_url}" ]; then
+                is_written=1
+            fi
+            if [ "${cur_url}" = "${p_url}" ] && [ "${cur_en}" = "${w_en}" ]; then
+                is_half_done=1
+            fi
+            if [ "${cur_en}" = "${p_en}" ] && [ "${cur_url}" = "${p_url}" ]; then
+                is_previous=1
+            fi
+
+            if [ "${entry_in_progress}" = "true" ] && [ "${is_previous}" -eq 1 ]; then
+                echo "INFO: proxy ownership entry #${idx} ('${svc_name}' auto) already matches previous_state; finalizing restored=true."
+                persist_entry_progress "${prefix}" "NO" "YES" || return 1
+            elif [ "${is_written}" -eq 1 ] || { [ "${entry_in_progress}" = "true" ] && [ "${is_half_done}" -eq 1 ]; }; then
                 if [ "${entry_in_progress}" != "true" ]; then
                     persist_entry_progress "${prefix}" "YES" "NO" || return 1
                 fi
@@ -743,7 +773,7 @@ restore_owned_system_proxies() {
                 fi
                 persist_entry_progress "${prefix}" "NO" "YES" || return 1
             else
-                echo "INFO: preserving third-party modified auto proxy on '${svc_name}' (current does not match Claude Guard written_state)."
+                echo "INFO: preserving third-party modified auto proxy on '${svc_name}' (current does not match Claude Guard owned state)."
                 persist_entry_progress "${prefix}" "NO" "YES" || return 1
             fi
         fi

@@ -343,7 +343,7 @@ function Publish-VerifiedFileAtomic {
         Set-ExactProtectedFileAcl -Path $DestinationPath -AllowUsersReadExecute:$AllowUsersReadExecute
     } finally {
         if (Test-Path -LiteralPath $tmpPath) {
-            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+            try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Stop } catch { Write-Warning "Temp publish file cleanup warning for '$tmpPath': $_" }
         }
     }
 }
@@ -654,21 +654,50 @@ function Restore-PreviousScmServiceState {
     }
 
     if ($AllowRestartPrevious -and $Snapshot.WasRunning) {
-        & sc.exe start $Name | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "SCM rollback failed restarting pre-upgrade '$Name' (exit $LASTEXITCODE)"
-        }
-        $restartDeadline = (Get-Date).AddSeconds(20)
-        while ((Get-Date) -lt $restartDeadline) {
-            $svcNow = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
-            if ($null -ne $svcNow -and $svcNow.State -eq "Running") { return }
-            if ($null -ne $svcNow -and $svcNow.State -eq "Stopped") {
-                throw "Pre-upgrade '$Name' stopped unexpectedly during rollback restart"
-            }
+        Restart-ServiceAndConfirmRunning -Name $Name
+    }
+}
+
+function Restart-ServiceAndConfirmRunning {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $svcInit = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+    if ($null -eq $svcInit) {
+        throw "Cannot restart pre-upgrade '$Name': Win32_Service returned null"
+    }
+    if ($svcInit.State -eq "Running") {
+        return
+    }
+    if ($svcInit.State -eq "Stop Pending") {
+        $stopWaitDeadline = (Get-Date).AddSeconds(25)
+        while ((Get-Date) -lt $stopWaitDeadline) {
+            $svcPoll = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+            if ($null -ne $svcPoll -and $svcPoll.State -eq "Stopped") { break }
             Start-Sleep -Milliseconds 250
         }
-        throw "Pre-upgrade '$Name' failed reaching Running state during rollback restart"
+        $svcAfterStop = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+        if ($null -ne $svcAfterStop -and $svcAfterStop.State -eq "Running") { return }
+        if ($null -eq $svcAfterStop -or $svcAfterStop.State -ne "Stopped") {
+            $stateDesc = if ($null -eq $svcAfterStop) { "<null>" } else { $svcAfterStop.State }
+            throw "Pre-upgrade '$Name' remained in '$stateDesc' state; cannot restart cleanly"
+        }
     }
+    $svcPreStart = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+    if ($null -ne $svcPreStart -and $svcPreStart.State -ne "Start Pending" -and $svcPreStart.State -ne "Running") {
+        & sc.exe start $Name | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed restarting pre-upgrade '$Name' (sc.exe start exit $LASTEXITCODE)"
+        }
+    }
+    $restartDeadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $restartDeadline) {
+        $svcNow = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+        if ($null -ne $svcNow -and $svcNow.State -eq "Running") { return }
+        if ($null -ne $svcNow -and $svcNow.State -eq "Stopped") {
+            throw "Pre-upgrade '$Name' stopped unexpectedly during rollback restart"
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Pre-upgrade '$Name' failed reaching Running state during rollback restart"
 }
 
 function Stop-ExistingServiceAndConfirmExit {
@@ -878,36 +907,47 @@ $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir (%ProgramData%\ClaudeGuard)"
 Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir (%ProgramFiles%\ClaudeGuard)"
 
-# R4-P1-02: Capture complete pre-upgrade SCM snapshot (including WasRunning & absence of Description/FailureActions) BEFORE stopping!
+# R4-P1-02 & R5-P1-02: Capture complete pre-upgrade SCM snapshot BEFORE entering transaction try/catch!
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
-$serviceAlreadyExists = Stop-ExistingServiceAndConfirmExit -Name $ServiceName
-Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
+$serviceAlreadyExists = [bool]$previousScmSnapshot.Exists
 
-# 4. Harden destination directories BEFORE publishing files.
-Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
-Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
-Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
-Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
-Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
-Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
+$ServiceStopAttempted = $false
+$FilesPublished = $false
+$ScmReconfigured = $false
 
-foreach ($dirPair in @(
-    @{ Path = $BinDir; Rx = $true },
-    @{ Path = $InstallDir; Rx = $true },
-    @{ Path = $DataDir; Rx = $false },
-    @{ Path = $LogsDir; Rx = $false },
-    @{ Path = $ScriptsDir; Rx = $false }
-)) {
-    foreach ($existingFile in @(Get-ChildItem -LiteralPath $dirPair.Path -File -Force -ErrorAction Stop)) {
-        Set-ExactProtectedFileAcl -Path $existingFile.FullName -AllowUsersReadExecute:($dirPair.Rx)
-    }
-}
-if (Test-Path -LiteralPath $DestManifest -PathType Leaf) {
-    Set-ExactProtectedFileAcl -Path $DestManifest
-}
-
-# 5. Atomic same-volume replacement with rollback on failure.
+# 4. Unified transactional installation (covering old service stop, target process stop, directory/file ACL hardening,
+#    atomic file replacement, SCM reconfiguration, and service start) with stage-aware rollback on any error.
 try {
+    if ($serviceAlreadyExists) {
+        $ServiceStopAttempted = $true
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    }
+    Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
+
+    Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
+
+    foreach ($dirPair in @(
+        @{ Path = $BinDir; Rx = $true },
+        @{ Path = $InstallDir; Rx = $true },
+        @{ Path = $DataDir; Rx = $false },
+        @{ Path = $LogsDir; Rx = $false },
+        @{ Path = $ScriptsDir; Rx = $false }
+    )) {
+        foreach ($existingFile in @(Get-ChildItem -LiteralPath $dirPair.Path -File -Force -ErrorAction Stop)) {
+            Set-ExactProtectedFileAcl -Path $existingFile.FullName -AllowUsersReadExecute:($dirPair.Rx)
+        }
+    }
+    if (Test-Path -LiteralPath $DestManifest -PathType Leaf) {
+        Set-ExactProtectedFileAcl -Path $DestManifest
+    }
+
+    # 5. Atomic same-volume replacement + SCM configuration.
+    $FilesPublished = $true
     Publish-VerifiedFileAtomic -SourcePath $StagedUiExe -DestinationPath $PeerExePath -AllowUsersReadExecute
     Publish-VerifiedFileAtomic -SourcePath $StagedServiceExe -DestinationPath $ServiceExe -AllowUsersReadExecute
     Publish-VerifiedFileAtomic -SourcePath $StagedMihomoExe -DestinationPath $MihomoExe -AllowUsersReadExecute
@@ -923,6 +963,7 @@ try {
 
     $binPathCmd = "`"$ServiceExe`" --service --endpoint \\.\pipe\claude-guard --mihomo-bin `"$MihomoExe`" --mihomo-sha256 $MihomoSha256 --data-dir `"$DataDir`" --geoip-sha256 $GeoipSha256 --geosite-sha256 $GeositeSha256 --runtime-yaml `"$RuntimeYaml`" --teamkey-path `"$TeamkeyPath`" --handshake-token-file `"$HandshakeTokenPath`" --allow-peer-exe `"$PeerExePath`""
 
+    $ScmReconfigured = $true
     if (-not $serviceAlreadyExists) {
         New-Service `
             -Name $ServiceName `
@@ -972,29 +1013,43 @@ try {
     $installError = $_
     $stopNewError = $null
     $scmRollbackError = $null
-
-    # R4-P1-02 rollback sequence: 1) stop any newly started service/processes FIRST before touching files;
-    # 2) rollback files safely via backup copy + ACL + File.Replace; 3) restore SCM config & restart prior Running service.
-    try {
-        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
-        Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
-    } catch {
-        $stopNewError = $_
-    }
-
     $fileRollbackFailures = @()
-    if ($null -eq $stopNewError) {
-        $fileRollbackFailures = @(Invoke-PublishRollback)
-    } else {
-        $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
-    }
 
-    if ($null -eq $stopNewError) {
+    if ($FilesPublished -or $ScmReconfigured) {
+        # R4-P1-02 rollback sequence: 1) stop any newly started service/processes FIRST before touching files;
+        # 2) rollback files safely via backup copy + ACL + File.Replace; 3) restore SCM config (or restart pre-existing untouched service).
         try {
-            $canRestartPrev = ($fileRollbackFailures.Count -eq 0)
-            Restore-PreviousScmServiceState -Name $ServiceName -Snapshot $previousScmSnapshot -AllowRestartPrevious:$canRestartPrev
+            [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+            Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
         } catch {
-            $scmRollbackError = $_
+            $stopNewError = $_
+        }
+
+        if ($null -eq $stopNewError -and $FilesPublished) {
+            $fileRollbackFailures = @(Invoke-PublishRollback)
+        } elseif ($null -ne $stopNewError -and $FilesPublished) {
+            $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
+        }
+
+        if ($null -eq $stopNewError) {
+            $canRestartPrev = ($fileRollbackFailures.Count -eq 0)
+            try {
+                if ($ScmReconfigured) {
+                    Restore-PreviousScmServiceState -Name $ServiceName -Snapshot $previousScmSnapshot -AllowRestartPrevious:$canRestartPrev
+                } elseif ($canRestartPrev -and $previousScmSnapshot.Exists -and $previousScmSnapshot.WasRunning) {
+                    Restart-ServiceAndConfirmRunning -Name $ServiceName
+                }
+            } catch {
+                $scmRollbackError = $_
+            }
+        }
+    } elseif ($ServiceStopAttempted -and $previousScmSnapshot.Exists -and $previousScmSnapshot.WasRunning) {
+        # R5-P1-02: Failure occurred after stopping (or requesting stop of) the pre-upgrade service,
+        # BEFORE any payload files or SCM settings were modified -> recover prior service back to Running!
+        try {
+            Restart-ServiceAndConfirmRunning -Name $ServiceName
+        } catch {
+            $scmRollbackError = "Failed restarting untouched pre-upgrade service after early failure: $_"
         }
     }
 
@@ -1012,7 +1067,7 @@ try {
     if ($null -ne $stopNewError -or $null -ne $scmRollbackError -or $fileRollbackFailures.Count -gt 0) {
         $details = @("Install failed: $installError")
         if ($null -ne $stopNewError) { $details += "Stopping new service failed: $stopNewError" }
-        if ($null -ne $scmRollbackError) { $details += "SCM rollback failed: $scmRollbackError" }
+        if ($null -ne $scmRollbackError) { $details += "SCM rollback/recovery failed: $scmRollbackError" }
         if ($fileRollbackFailures.Count -gt 0) { $details += ("File rollback failures (backups preserved): " + ($fileRollbackFailures -join " | ")) }
         throw ($details -join "; ")
     }
