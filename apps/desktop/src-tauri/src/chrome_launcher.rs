@@ -1,13 +1,16 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value};
-use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::user_storage;
+use crate::fs_guard::{
+    self, ensure_verified_dir_chain, open_verified_regular_file, verify_existing_dir_chain,
+    write_verified_private_file_atomic, TrustChainPolicy,
+};
+use crate::{os_proc, user_storage};
 
 pub const CLAUDE_WEB_URL: &str = "https://claude.ai";
 const MAX_CHROME_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -34,57 +37,59 @@ pub enum ChromeLaunchError {
     Process(String),
 }
 
-fn is_windows_reparse(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
+fn ensure_safe_dir(dir: &Path) -> Result<(), ChromeLaunchError> {
+    ensure_verified_dir_chain(dir, &TrustChainPolicy::current_user_private()).map_err(|reason| {
+        ChromeLaunchError::ProfileBoundary {
+            path: dir.to_path_buf(),
+            reason,
+        }
+    })?;
+    Ok(())
 }
 
-fn ensure_safe_dir(dir: &Path) -> Result<(), ChromeLaunchError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || is_windows_reparse(&meta) || !meta.is_dir() {
-                return Err(ChromeLaunchError::ProfileBoundary {
-                    path: dir.to_path_buf(),
-                    reason: "must be a regular non-symlink directory".into(),
+fn verify_existing_ancestors_when_absent(path: &Path) -> Result<(), ChromeLaunchError> {
+    let mut cur_opt = path.parent();
+    while let Some(cur) = cur_opt {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                verify_existing_dir_chain(cur, &TrustChainPolicy::current_user_private()).map_err(
+                    |reason| ChromeLaunchError::ProfileBoundary {
+                        path: cur.to_path_buf(),
+                        reason,
+                    },
+                )?;
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur_opt = cur.parent();
+            }
+            Err(source) => {
+                return Err(ChromeLaunchError::Io {
+                    path: cur.to_path_buf(),
+                    source,
                 });
             }
-            Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir).map_err(|source| ChromeLaunchError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
-            Ok(())
-        }
-        Err(source) => Err(ChromeLaunchError::Io {
-            path: dir.to_path_buf(),
-            source,
-        }),
     }
+    Ok(())
 }
 
 fn read_existing_json_object(path: &Path) -> Result<Map<String, Value>, ChromeLaunchError> {
-    match fs::symlink_metadata(path) {
+    let normalized = fs_guard::normalize_os_alias_path(path).map_err(|reason| {
+        ChromeLaunchError::ProfileBoundary {
+            path: path.to_path_buf(),
+            reason,
+        }
+    })?;
+    verify_existing_ancestors_when_absent(&normalized)?;
+
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || is_windows_reparse(&meta) || !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(ChromeLaunchError::ProfileBoundary {
                     path: path.to_path_buf(),
-                    reason: "Chrome profile config file must not be a symlink or directory".into(),
+                    reason: "Chrome profile config file must not be a symlink, FIFO, or directory"
+                        .into(),
                 });
             }
         }
@@ -97,12 +102,15 @@ fn read_existing_json_object(path: &Path) -> Result<Map<String, Value>, ChromeLa
         }
     }
 
-    let file = File::open(path).map_err(|source| ChromeLaunchError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let verified = open_verified_regular_file(&normalized, &TrustChainPolicy::current_user_private())
+        .map_err(|reason| ChromeLaunchError::ProfileBoundary {
+            path: path.to_path_buf(),
+            reason,
+        })?;
     let mut raw = Vec::new();
-    file.take((MAX_CHROME_JSON_BYTES + 1) as u64)
+    verified
+        .file
+        .take((MAX_CHROME_JSON_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|source| ChromeLaunchError::Io {
             path: path.to_path_buf(),
@@ -119,33 +127,13 @@ fn read_existing_json_object(path: &Path) -> Result<Map<String, Value>, ChromeLa
 }
 
 fn atomic_write_json(path: &Path, obj: &Map<String, Value>) -> Result<(), ChromeLaunchError> {
-    let parent = path.parent().ok_or_else(|| ChromeLaunchError::ProfileBoundary {
-        path: path.to_path_buf(),
-        reason: "missing parent directory".into(),
-    })?;
     let bytes = serde_json::to_vec_pretty(&Value::Object(obj.clone()))
         .map_err(|e| ChromeLaunchError::Process(format!("failed serializing Chrome JSON: {e}")))?;
-
-    let mut tmp = NamedTempFile::new_in(parent).map_err(|source| ChromeLaunchError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
-    }
-    use std::io::Write;
-    tmp.write_all(&bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|source| ChromeLaunchError::Io {
+    write_verified_private_file_atomic(path, &bytes, &TrustChainPolicy::current_user_private())
+        .map_err(|reason| ChromeLaunchError::ProfileBoundary {
             path: path.to_path_buf(),
-            source,
+            reason,
         })?;
-    tmp.persist(path).map_err(|e| ChromeLaunchError::Io {
-        path: path.to_path_buf(),
-        source: e.error,
-    })?;
     Ok(())
 }
 
@@ -265,11 +253,71 @@ pub fn discover_chrome_executable() -> Result<PathBuf, ChromeLaunchError> {
     Err(ChromeLaunchError::BrowserNotFound)
 }
 
+/// Outcome of launching or reusing isolated Chrome cleanly under managed governance (P2-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromeLaunchOutcome {
+    pub spawned_pid: u32,
+    pub terminated_unmanaged_pids: Vec<u32>,
+    pub active_managed_pids: Vec<u32>,
+}
+
 /// Launch isolated Chrome pointing at `https://claude.ai` with zero proxy env vars and forced DoH off.
 pub fn launch_isolated_chrome() -> Result<u32, ChromeLaunchError> {
+    Ok(launch_isolated_chrome_managed(&[])?.spawned_pid)
+}
+
+/// Governance-aware launch: terminate any unmanaged/pre-existing isolated Chrome instances
+/// for this profile FIRST (so no stale-config browser absorbs the URL or overwrites prefs),
+/// then force-reset `Local State` / `Default/Preferences`, launch Chrome, and return managed PIDs.
+pub fn launch_isolated_chrome_managed(
+    known_managed_pids: &[u32],
+) -> Result<ChromeLaunchOutcome, ChromeLaunchError> {
     let profile_dir = user_storage::isolated_chrome_profile_dir()?;
     let browser_exe = discover_chrome_executable()?;
-    launch_isolated_chrome_with(&browser_exe, &profile_dir)
+    launch_isolated_chrome_managed_with(&browser_exe, &profile_dir, known_managed_pids)
+}
+
+/// Identify pre-existing/unmanaged isolated Chrome PIDs that are running against this profile
+/// outside the current session's `known_managed_pids` (used by P2-3 launch governance).
+pub fn classify_unmanaged_chrome_pids(
+    detected_pids: &[u32],
+    known_managed_pids: &[u32],
+) -> Vec<u32> {
+    detected_pids
+        .iter()
+        .copied()
+        .filter(|pid| *pid != 0 && !known_managed_pids.contains(pid))
+        .collect()
+}
+
+pub fn launch_isolated_chrome_managed_with(
+    browser_exe: &Path,
+    profile_dir: &Path,
+    known_managed_pids: &[u32],
+) -> Result<ChromeLaunchOutcome, ChromeLaunchError> {
+    ensure_safe_dir(profile_dir)?;
+    let existing = detect_isolated_chrome_pids_for_profile(profile_dir)?;
+    let unmanaged = classify_unmanaged_chrome_pids(&existing, known_managed_pids);
+    let mut terminated_unmanaged_pids = Vec::new();
+    if !unmanaged.is_empty() {
+        terminated_unmanaged_pids = terminate_specific_isolated_chrome_pids(profile_dir, &unmanaged)?;
+    }
+
+    let spawned_pid = launch_isolated_chrome_with(browser_exe, profile_dir)?;
+
+    let mut active_managed_pids: Vec<u32> = existing
+        .into_iter()
+        .filter(|pid| known_managed_pids.contains(pid))
+        .collect();
+    if !active_managed_pids.contains(&spawned_pid) {
+        active_managed_pids.push(spawned_pid);
+    }
+
+    Ok(ChromeLaunchOutcome {
+        spawned_pid,
+        terminated_unmanaged_pids,
+        active_managed_pids,
+    })
 }
 
 pub fn launch_isolated_chrome_with(
@@ -303,15 +351,230 @@ pub fn launch_isolated_chrome_with(
     Ok(child.id())
 }
 
+/// Normalize path separators and `.` / empty segments without resolving untrusted symlinks.
+fn clean_profile_segments(raw: &str, windows_case_fold: bool) -> Option<Vec<String>> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        if windows_case_fold {
+            segs.push(part.to_ascii_lowercase());
+        } else {
+            segs.push(part.to_string());
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs)
+    }
+}
+
+fn is_trusted_chrome_executable_name(exe_path: &str) -> bool {
+    let trimmed = exe_path.trim().trim_matches('"');
+    let file_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "google chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "google-chrome"
+            | "chrome"
+            | "chrome.exe"
+            | "chromium.exe"
+            | "msedge.exe"
+    )
+}
+
+fn profile_value_matches(raw_val: &str, expected_profile: Option<&Path>, windows_fold: bool) -> bool {
+    let Some(actual_segs) = clean_profile_segments(raw_val, windows_fold) else {
+        return false;
+    };
+    if let Some(expected) = expected_profile {
+        let mut expected_variants = Vec::new();
+        if let Some(segs) = clean_profile_segments(&expected.to_string_lossy(), windows_fold) {
+            expected_variants.push(segs);
+        }
+        if let Ok(norm) = fs_guard::normalize_os_alias_path(expected) {
+            if let Some(segs) = clean_profile_segments(&norm.to_string_lossy(), windows_fold) {
+                if !expected_variants.contains(&segs) {
+                    expected_variants.push(segs);
+                }
+            }
+        }
+        expected_variants.contains(&actual_segs)
+    } else {
+        // Strict suffix component equality: rejects `chrome-profile-backup` or child files!
+        if actual_segs.len() < 2 {
+            return false;
+        }
+        let n = actual_segs.len();
+        actual_segs[n - 2].eq_ignore_ascii_case("ClaudeGuard")
+            && actual_segs[n - 1] == "chrome-profile"
+            && if !windows_fold {
+                actual_segs[n - 2] == "ClaudeGuard"
+            } else {
+                true
+            }
+    }
+}
+
+/// Exact browser executable + Chromium argv `--user-data-dir` matching (zero substring false positives).
+pub fn browser_argv_matches_isolated_chrome(
+    exe_path: &str,
+    argv: &[String],
+    expected_profile: Option<&Path>,
+    windows_case_fold: bool,
+) -> bool {
+    if !is_trusted_chrome_executable_name(exe_path) {
+        return false;
+    }
+    let mut last_udd: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let arg = argv[idx].trim();
+        if let Some(val) = arg.strip_prefix("--user-data-dir=") {
+            last_udd = Some(val.to_string());
+        } else if arg == "--user-data-dir" {
+            if let Some(next_val) = argv.get(idx + 1) {
+                last_udd = Some(next_val.clone());
+                idx += 1;
+            }
+        }
+        idx += 1;
+    }
+    last_udd.is_some_and(|val| profile_value_matches(&val, expected_profile, windows_case_fold))
+}
+
+/// Parse a Win32 process command line string following `CommandLineToArgvW` backslash/quote rules.
+pub fn parse_windows_command_line(cmdline: &str) -> Vec<String> {
+    let chars: Vec<char> = cmdline.chars().collect();
+    let mut args = Vec::new();
+    let mut i = 0usize;
+    let n = chars.len();
+
+    while i < n {
+        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut current = String::new();
+        let mut in_quotes = false;
+        while i < n {
+            let c = chars[i];
+            if !in_quotes && (c == ' ' || c == '\t') {
+                break;
+            }
+            if c == '\\' {
+                let mut slashes = 0usize;
+                while i < n && chars[i] == '\\' {
+                    slashes += 1;
+                    i += 1;
+                }
+                if i < n && chars[i] == '"' {
+                    for _ in 0..(slashes / 2) {
+                        current.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        current.push('"');
+                        i += 1;
+                    } else {
+                        // Followed by closing/opening unescaped quote: handle quote rule cleanly.
+                        if in_quotes && i + 1 < n && chars[i + 1] == '"' {
+                            current.push('"');
+                            i += 2;
+                        } else {
+                            in_quotes = !in_quotes;
+                            i += 1;
+                        }
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        current.push('\\');
+                    }
+                }
+            } else if c == '"' {
+                if in_quotes && i + 1 < n && chars[i + 1] == '"' {
+                    current.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+            } else {
+                current.push(c);
+                i += 1;
+            }
+        }
+        args.push(current);
+    }
+    args
+}
+
+/// Parse an unquoted Unix `ps -axo pid=,uid=,args=` command string into `(exe_path, flag_tokens)`.
+fn split_unix_ps_exe_and_argv(args_raw: &str) -> (String, Vec<String>) {
+    let s = args_raw.trim();
+    if let Some(pos) = s.find(" -") {
+        let exe = s[..pos].trim().to_string();
+        let rest = s[pos + 1..].trim();
+        let tokens = split_unix_ps_flags(rest);
+        (exe, tokens)
+    } else {
+        (s.to_string(), Vec::new())
+    }
+}
+
+fn split_unix_ps_flags(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if rest[i..].starts_with(" --") && !cur.is_empty() {
+            tokens.push(cur.trim().to_string());
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        // Also split `--user-data-dir <path>` boundary cleanly when not using `=`
+        if cur == "--user-data-dir" && bytes[i] == b' ' {
+            tokens.push(cur.clone());
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        let ch = rest[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    if !cur.trim().is_empty() {
+        tokens.push(cur.trim().to_string());
+    }
+    tokens
+}
+
 /// Pure Unix `ps -axo pid=,uid=,args=` matcher selecting ONLY isolated Chrome instances launched
-/// with `ClaudeGuard/chrome-profile` (NEVER personal daily Chrome windows!).
+/// with `--user-data-dir=<ClaudeGuard/chrome-profile>` (NEVER editors, backups, or daily Chrome!).
 pub fn parse_unix_isolated_chrome_pids(
     ps_pid_uid_args: &str,
     allowed_uid: u32,
     profile_dir: Option<&Path>,
     self_pid: u32,
 ) -> Vec<u32> {
-    let custom_marker = profile_dir.map(|p| p.to_string_lossy().to_ascii_lowercase());
     let mut pids = Vec::new();
     for line in ps_pid_uid_args.lines() {
         let trimmed = line.trim();
@@ -337,117 +600,293 @@ pub fn parse_unix_isolated_chrome_pids(
         if uid != allowed_uid {
             continue;
         }
-        let lower = args_raw.trim().to_ascii_lowercase();
-        let is_browser =
-            lower.contains("chrome") || lower.contains("chromium") || lower.contains("msedge");
-        let is_isolated_profile = lower.contains("claudeguard/chrome-profile")
-            || lower.contains("claudeguard\\chrome-profile")
-            || custom_marker
-                .as_deref()
-                .is_some_and(|m| !m.is_empty() && lower.contains(m));
-        if is_browser && is_isolated_profile {
+        let (exe_path, argv) = split_unix_ps_exe_and_argv(args_raw);
+        if browser_argv_matches_isolated_chrome(&exe_path, &argv, profile_dir, false) {
             pids.push(pid);
         }
     }
     pids
 }
 
-/// Detect PIDs of currently running isolated Chrome processes (never personal Chrome).
-pub fn detect_isolated_chrome_pids() -> Vec<u32> {
-    #[cfg(unix)]
-    {
-        let uid = unsafe { libc::geteuid() };
-        let profile = user_storage::isolated_chrome_profile_dir().ok();
-        let Ok(out) = Command::new("ps")
-            .args(["-axo", "pid=,uid=,args="])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        parse_unix_isolated_chrome_pids(
-            &String::from_utf8_lossy(&out.stdout),
-            uid,
-            profile.as_deref(),
-            std::process::id(),
-        )
+/// Backward-compatible Windows command-line matcher used in tests & scanning.
+pub fn win_cmdline_matches_isolated_chrome(
+    exe_path: &str,
+    cmdline: &str,
+    profile_dir: Option<&Path>,
+) -> bool {
+    let argv = parse_windows_command_line(cmdline);
+    let args_slice = if argv.len() > 1 { &argv[1..] } else { &argv[..] };
+    browser_argv_matches_isolated_chrome(exe_path, args_slice, profile_dir, true)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_proc_path_and_argv(pid: u32) -> Option<(String, Vec<String>)> {
+    const KERN_PROCARGS2: libc::c_int = 49;
+
+    let exe_path = os_proc::query_macos_proc_path(pid)?;
+    if !is_trusted_chrome_executable_name(&exe_path) {
+        return None;
     }
+
+    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid as libc::c_int];
+    let mut size: libc::size_t = 0;
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || !(8..=512 * 1024).contains(&size)
+    {
+        return None;
+    }
+    let mut abuf = vec![0u8; size];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            abuf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < 8
+    {
+        return None;
+    }
+    let abuf = &abuf[..size];
+    let argc = i32::from_ne_bytes(abuf[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut pos = 4usize;
+    while pos < abuf.len() && abuf[pos] != 0 {
+        pos += 1;
+    }
+    while pos < abuf.len() && abuf[pos] == 0 {
+        pos += 1;
+    }
+    let mut argv = Vec::new();
+    for _ in 0..argc {
+        if pos >= abuf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < abuf.len() && abuf[pos] != 0 {
+            pos += 1;
+        }
+        if let Ok(s) = std::str::from_utf8(&abuf[start..pos]) {
+            argv.push(s.to_string());
+        }
+        pos += 1;
+    }
+    Some((exe_path, argv))
+}
+
+#[cfg(windows)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct WinBrowserProcRow {
+    process_id: u32,
+    #[serde(default)]
+    command_line: Option<String>,
+}
+
+#[cfg(windows)]
+fn scan_windows_isolated_chrome_candidates(
+    profile_dir: &Path,
+) -> Result<Vec<(u32, String)>, ChromeLaunchError> {
+    let (my_sid, my_session) =
+        os_proc::current_windows_sid_and_session().map_err(ChromeLaunchError::Process)?;
+    let ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+              $rows = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='chromium.exe' OR Name='msedge.exe'\" | \
+              Select-Object ProcessId, CommandLine); \
+              $rows | ConvertTo-Json -Compress";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| ChromeLaunchError::Process(format!("failed running Windows Chrome scan: {e}")))?;
+    if !out.status.success() {
+        return Err(ChromeLaunchError::Process(format!(
+            "Windows Chrome process scan failed with status {}",
+            out.status
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<WinBrowserProcRow> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).map_err(|e| {
+            ChromeLaunchError::Process(format!("malformed Windows Chrome scan JSON: {e}"))
+        })?
+    } else {
+        let one: WinBrowserProcRow = serde_json::from_str(trimmed).map_err(|e| {
+            ChromeLaunchError::Process(format!("malformed Windows Chrome scan JSON row: {e}"))
+        })?;
+        vec![one]
+    };
+
+    let mut matched = Vec::new();
+    for row in rows {
+        let pid = row.process_id;
+        if pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        let Some(ref cmdline) = row.command_line else {
+            continue;
+        };
+        let Some(live_image) =
+            os_proc::inspect_windows_process_if_same_session(pid, &my_sid, my_session)
+        else {
+            continue;
+        };
+        if !is_trusted_chrome_executable_name(&live_image) {
+            continue;
+        }
+        if win_cmdline_matches_isolated_chrome(&live_image, cmdline, Some(profile_dir)) {
+            matched.push((pid, cmdline.clone()));
+        }
+    }
+    Ok(matched)
+}
+
+/// Detect PIDs of currently running isolated Chrome processes using the default profile
+/// (never matches daily Chrome, editors, or arbitrary flags). Fails closed on scan error!
+pub fn detect_isolated_chrome_pids() -> Result<Vec<u32>, ChromeLaunchError> {
+    let profile = user_storage::isolated_chrome_profile_dir()?;
+    detect_isolated_chrome_pids_for_profile(&profile)
+}
+
+pub fn detect_isolated_chrome_pids_for_profile(
+    profile_dir: &Path,
+) -> Result<Vec<u32>, ChromeLaunchError> {
+    #[cfg(target_os = "macos")]
+    {
+        let my_uid = unsafe { libc::geteuid() };
+        let self_pid = std::process::id();
+        let all_pids = os_proc::list_macos_all_pids().map_err(ChromeLaunchError::Process)?;
+        let mut matched = Vec::new();
+        for pid in all_pids {
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Some(info) = os_proc::query_macos_proc_bsd(pid) else {
+                continue;
+            };
+            if info.uid != my_uid {
+                continue;
+            }
+            let Some((exe_path, argv)) = query_macos_proc_path_and_argv(pid) else {
+                continue;
+            };
+            if browser_argv_matches_isolated_chrome(&exe_path, &argv, Some(profile_dir), false) {
+                matched.push(pid);
+            }
+        }
+        Ok(matched)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        let self_pid = std::process::id();
+        let entries = fs::read_dir("/proc").map_err(|source| ChromeLaunchError::Io {
+            path: PathBuf::from("/proc"),
+            source,
+        })?;
+        let mut matched = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let Ok(meta) = fs::metadata(&proc_dir) else {
+                continue;
+            };
+            if meta.uid() != my_uid {
+                continue;
+            }
+            let Ok(exe) = fs::read_link(proc_dir.join("exe")) else {
+                continue;
+            };
+            let exe_str = exe.to_string_lossy();
+            if !is_trusted_chrome_executable_name(&exe_str) {
+                continue;
+            }
+            let Ok(raw_cmd) = fs::read(proc_dir.join("cmdline")) else {
+                continue;
+            };
+            let argv: Vec<String> = raw_cmd
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| std::str::from_utf8(s).ok().map(|v| v.to_string()))
+                .collect();
+            if browser_argv_matches_isolated_chrome(&exe_str, &argv, Some(profile_dir), false) {
+                matched.push(pid);
+            }
+        }
+        Ok(matched)
+    }
+
     #[cfg(windows)]
     {
-        let ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-                  Where-Object { ($_.Name -match '^(?i)(chrome|chromium|msedge)\\.exe$') -and ($_.CommandLine -match '(?i)ClaudeGuard(\\\\|/)chrome-profile') } | \
-                  Select-Object -ExpandProperty ProcessId";
-        let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .filter(|&pid| pid != 0 && pid != std::process::id())
-            .collect()
+        let rows = scan_windows_isolated_chrome_candidates(profile_dir)?;
+        Ok(rows.into_iter().map(|(pid, _)| pid).collect())
     }
 }
 
-/// Gracefully terminate ONLY isolated Chrome instances (never daily Chrome!).
+/// Gracefully terminate ONLY isolated Chrome instances (never daily Chrome!), re-verifying
+/// live OS identity right before signaling and confirming actual process exit.
 pub fn terminate_isolated_chrome_instances() -> Result<Vec<u32>, ChromeLaunchError> {
-    let pids = detect_isolated_chrome_pids();
-    if pids.is_empty() {
+    let profile = user_storage::isolated_chrome_profile_dir()?;
+    let pids = detect_isolated_chrome_pids_for_profile(&profile)?;
+    terminate_specific_isolated_chrome_pids(&profile, &pids)
+}
+
+fn terminate_specific_isolated_chrome_pids(
+    profile_dir: &Path,
+    target_pids: &[u32],
+) -> Result<Vec<u32>, ChromeLaunchError> {
+    if target_pids.is_empty() {
         return Ok(Vec::new());
     }
 
     #[cfg(unix)]
     {
         let mut terminated = Vec::new();
-        for pid in pids {
-            let pid_t = pid as libc::pid_t;
-            let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
-            if rc != 0 {
-                let errno = std::io::Error::last_os_error().raw_os_error();
-                if errno == Some(libc::ESRCH) {
-                    terminated.push(pid);
-                    continue;
+        for &pid in target_pids {
+            os_proc::terminate_verified_unix_pid(pid, |p| {
+                #[cfg(target_os = "macos")]
+                {
+                    let Some((exe_path, argv)) = query_macos_proc_path_and_argv(p) else {
+                        return Ok(true);
+                    };
+                    Ok(browser_argv_matches_isolated_chrome(
+                        &exe_path,
+                        &argv,
+                        Some(profile_dir),
+                        false,
+                    ))
                 }
-                return Err(ChromeLaunchError::Process(format!(
-                    "SIGTERM isolated Chrome pid {pid} failed (errno={errno:?})"
-                )));
-            }
-            let mut gone = false;
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-                if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    gone = true;
-                    break;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (p, profile_dir);
+                    Ok(true)
                 }
-            }
-            if !gone {
-                let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-                for _ in 0..10 {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-                    if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                    {
-                        gone = true;
-                        break;
-                    }
-                }
-            }
-            if !gone {
-                return Err(ChromeLaunchError::Process(format!(
-                    "isolated Chrome pid {pid} did not exit"
-                )));
-            }
+            })
+            .map_err(ChromeLaunchError::Process)?;
             terminated.push(pid);
         }
         Ok(terminated)
@@ -455,22 +894,30 @@ pub fn terminate_isolated_chrome_instances() -> Result<Vec<u32>, ChromeLaunchErr
 
     #[cfg(windows)]
     {
-        let pid_list: Vec<String> = pids.iter().map(u32::to_string).collect();
-        let ps = format!(
-            "$ids = @({}); foreach ($id in $ids) {{ try {{ Stop-Process -Id $id -Force -ErrorAction Stop }} catch {{}} }}",
-            pid_list.join(",")
-        );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| ChromeLaunchError::Process(format!("powershell stop failed: {e}")))?;
-        if !out.status.success() {
-            return Err(ChromeLaunchError::Process(
-                "failed terminating isolated Chrome processes on Windows".into(),
-            ));
+        let (my_sid, my_session) =
+            os_proc::current_windows_sid_and_session().map_err(ChromeLaunchError::Process)?;
+        let live_candidates = scan_windows_isolated_chrome_candidates(profile_dir)?;
+        let mut terminated = Vec::new();
+
+        for &pid in target_pids {
+            let Some((_, ref cmdline)) = live_candidates.iter().find(|(p, _)| *p == pid) else {
+                terminated.push(pid);
+                continue;
+            };
+            os_proc::terminate_verified_windows_process(pid, &my_sid, my_session, |image| {
+                if !is_trusted_chrome_executable_name(image)
+                    || !win_cmdline_matches_isolated_chrome(image, cmdline, Some(profile_dir))
+                {
+                    return Err(format!(
+                        "isolated Chrome pid {pid} image/cmdline drifted before termination"
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(ChromeLaunchError::Process)?;
+            terminated.push(pid);
         }
-        Ok(pids)
+        Ok(terminated)
     }
 }
 
@@ -546,13 +993,72 @@ mod tests {
     }
 
     #[test]
-    fn isolated_chrome_process_matcher_never_hits_daily_chrome() {
+    fn isolated_chrome_process_matcher_never_hits_daily_chrome_or_lookalikes() {
         let ps = "\
   101   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/Google/Chrome
   102   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile --no-proxy-server --disable-quic
   103   502 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/bob/Library/Application Support/ClaudeGuard/chrome-profile
+  104   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile-backup --no-proxy-server
+  105   501 /usr/bin/vim /Users/alice/Library/Application Support/ClaudeGuard/chrome-profile/Preferences
+  106   501 /Applications/Visual Studio Code.app/Contents/MacOS/Electron --user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile
+  107   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --disk-cache-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile https://example.com
+  108   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir /Users/alice/Library/Application Support/ClaudeGuard/chrome-profile --no-proxy-server
+  109   501 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome file:///Users/alice/Library/Application Support/ClaudeGuard/chrome-profile/Preferences
 ";
         let matched = parse_unix_isolated_chrome_pids(ps, 501, None, 9999);
-        assert_eq!(matched, vec![102]);
+        assert_eq!(matched, vec![102, 108]);
+    }
+
+    #[test]
+    fn windows_cmdline_parser_and_exact_profile_matcher() {
+        let profile = Path::new(r"C:\Users\Alice\AppData\Local\ClaudeGuard\chrome-profile");
+
+        // Exact match with quoted --user-data-dir
+        assert!(win_cmdline_matches_isolated_chrome(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\Users\Alice\AppData\Local\ClaudeGuard\chrome-profile" --no-proxy-server"#,
+            Some(profile),
+        ));
+
+        // Negative: `-backup` suffix must NOT match
+        assert!(!win_cmdline_matches_isolated_chrome(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\Users\Alice\AppData\Local\ClaudeGuard\chrome-profile-backup""#,
+            Some(profile),
+        ));
+
+        // Negative: non-browser editor opening file inside profile dir must NOT match
+        assert!(!win_cmdline_matches_isolated_chrome(
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+            r#""C:\Program Files\Microsoft VS Code\Code.exe" "C:\Users\Alice\AppData\Local\ClaudeGuard\chrome-profile\Preferences""#,
+            Some(profile),
+        ));
+
+        // Negative: Chrome opening profile file without `--user-data-dir` flag must NOT match
+        assert!(!win_cmdline_matches_isolated_chrome(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --disk-cache-dir=C:\Users\Alice\AppData\Local\ClaudeGuard\chrome-profile"#,
+            Some(profile),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_profile_ancestors_and_config_files() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let real_parent = dir.path().join("real-parent");
+        fs::create_dir(&real_parent).unwrap();
+        let sym_parent = dir.path().join("sym-parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+
+        let err = prepare_isolated_chrome_profile(&sym_parent.join("chrome-profile")).unwrap_err();
+        assert!(matches!(err, ChromeLaunchError::ProfileBoundary { .. }));
+    }
+
+    #[test]
+    fn unmanaged_chrome_governance_separates_managed_from_preexisting_pids() {
+        let unmanaged = classify_unmanaged_chrome_pids(&[101, 202, 303], &[202]);
+        assert_eq!(unmanaged, vec![101, 303]);
     }
 }

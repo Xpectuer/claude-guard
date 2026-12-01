@@ -1,6 +1,6 @@
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,10 @@ use shared_types::ipc::{
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
+
+use crate::fs_guard::{
+    normalize_os_alias_path, open_verified_regular_file, OpenFileIdentity, TrustChainPolicy,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -66,8 +70,15 @@ pub fn rpc_timeout_for_method(method: &str) -> Duration {
     }
 }
 
+mod build_pinned_identity {
+    include!(concat!(env!("OUT_DIR"), "/pinned_service_sha256.rs"));
+}
+
 /// Compile-time optional SHA-256 pin for the privileged `claude-guard-service` binary.
-pub const BUILTIN_SERVICE_SHA256: Option<&str> = option_env!("CLAUDE_GUARD_SERVICE_SHA256");
+///
+/// Embedded via `build.rs` (mandatory and validated non-zero when compiled with
+/// `--features release-service-identity`).
+pub const BUILTIN_SERVICE_SHA256: Option<&str> = build_pinned_identity::PINNED_SERVICE_SHA256;
 
 /// Errors produced by the desktop IPC client.
 #[derive(Debug, Error)]
@@ -137,8 +148,20 @@ impl std::fmt::Debug for ServiceIdentityPolicy {
 }
 
 impl ServiceIdentityPolicy {
-    /// Strict production identity policy matching SPEC Section 2 & 3.1.
-    pub fn production() -> Self {
+    /// Strict production default identity policy matching SPEC Section 2 & 3.1.
+    ///
+    /// Enforces `require_sha256 = true` in all non-debug builds (`not(debug_assertions)`)
+    /// or when `--features release-service-identity` is enabled, as well as whenever a
+    /// build-time SHA-256 pin is embedded.
+    pub fn production_default() -> Self {
+        Self::production_default_for_profile(
+            cfg!(not(debug_assertions)) || cfg!(feature = "release-service-identity"),
+        )
+    }
+
+    /// Profile-parameterized helper backing `production_default()` (also enables deterministic
+    /// unit tests verifying release fail-closed policy when no SHA-256 pin is available).
+    pub fn production_default_for_profile(strict_release: bool) -> Self {
         let pinned_sha = BUILTIN_SERVICE_SHA256
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
@@ -158,11 +181,42 @@ impl ServiceIdentityPolicy {
             #[cfg(windows)]
             expected_sid: WINDOWS_LOCAL_SYSTEM_SID.to_string(),
             allowed_executables,
-            require_sha256: pinned_sha.is_some(),
+            require_sha256: strict_release || pinned_sha.is_some(),
             expected_sha256: pinned_sha,
             enforce_binary_permissions: true,
             code_sig_verifier: None,
         }
+    }
+
+    /// Strict production identity policy (alias for [`Self::production_default`]).
+    pub fn production() -> Self {
+        Self::production_default()
+    }
+
+    /// Validate that the policy itself is complete and fail-closed BEFORE sending any IPC bytes.
+    pub fn validate_policy_configuration(&self) -> Result<(), IpcClientError> {
+        if self.allowed_executables.is_empty() {
+            return Err(IpcClientError::ServerIdentityRejected(
+                "allowed_executables list is empty (fail-closed)".into(),
+            ));
+        }
+        if let Some(ref expected_sha) = self.expected_sha256 {
+            let normalized = expected_sha.trim().to_ascii_lowercase();
+            if !is_valid_non_zero_sha256_hex(&normalized) {
+                return Err(IpcClientError::ServerIdentityRejected(
+                    "configured expected server SHA-256 digest is malformed or all zeros".into(),
+                ));
+            }
+        }
+        if self.require_sha256
+            && self.expected_sha256.is_none()
+            && self.code_sig_verifier.is_none()
+        {
+            return Err(IpcClientError::ServerIdentityRejected(
+                "server binary identity verification required, but neither expected_sha256 nor code_sig_verifier is configured (fail-closed)".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -437,7 +491,7 @@ impl IpcClient {
         &self,
         request: &RpcRequest,
     ) -> Result<RpcResponse, IpcClientError> {
-        let token = load_handshake_token(&self.config.handshake)?;
+        let token = load_handshake_token(&self.config.handshake, &self.config.identity_policy)?;
         let token_ref = token.as_ref().map(|z| z.as_str());
 
         #[cfg(unix)]
@@ -535,6 +589,7 @@ fn open_windows_pipe_with_busy_retry(pipe_name: &str) -> Result<File, IpcClientE
 
 fn load_handshake_token(
     config: &HandshakeConfig,
+    policy: &ServiceIdentityPolicy,
 ) -> Result<Option<Zeroizing<String>>, IpcClientError> {
     match config {
         HandshakeConfig::InlineToken(tok) => {
@@ -546,60 +601,34 @@ fn load_handshake_token(
             }
             Ok(Some(Zeroizing::new(trimmed.to_string())))
         }
-        HandshakeConfig::TokenFile(path) => read_handshake_token_file(path).map(Some),
+        HandshakeConfig::TokenFile(path) => read_handshake_token_file(path, policy).map(Some),
         #[cfg(test)]
         HandshakeConfig::DisabledForTests => Ok(None),
     }
 }
 
-fn read_handshake_token_file(path: &Path) -> Result<Zeroizing<String>, IpcClientError> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(IpcClientError::HandshakeToken(format!(
-            "handshake token path `{}` must be absolute without parent traversal",
-            path.display()
-        )));
-    }
+fn read_handshake_token_file(
+    path: &Path,
+    policy: &ServiceIdentityPolicy,
+) -> Result<Zeroizing<String>, IpcClientError> {
+    #[cfg(unix)]
+    let expected_uid = policy.expected_uid;
+    #[cfg(not(unix))]
+    let expected_uid = 0;
 
-    let meta = fs::symlink_metadata(path).map_err(|e| {
+    let trust_policy =
+        TrustChainPolicy::daemon_asset(expected_uid, policy.enforce_binary_permissions);
+    let mut verified = open_verified_regular_file(path, &trust_policy).map_err(|e| {
         IpcClientError::HandshakeToken(format!(
-            "cannot access handshake token `{}`: {}",
-            path.display(),
-            e.kind()
-        ))
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(IpcClientError::HandshakeToken(format!(
-            "handshake token `{}` must be a regular non-symlink file",
+            "cannot access handshake token `{}` safely: {e}",
             path.display()
-        )));
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(IpcClientError::HandshakeToken(format!(
-                "handshake token `{}` must not be a Windows reparse point",
-                path.display()
-            )));
-        }
-    }
-
-    let mut file = open_nofollow_readonly(path, true).map_err(|e| {
-        IpcClientError::HandshakeToken(format!(
-            "failed opening handshake token `{}`: {}",
-            path.display(),
-            e.kind()
         ))
-    })?;
-
-    verify_open_regular_file_handle(&file, path).map_err(|e| {
-        IpcClientError::HandshakeToken(format!("handshake token handle check failed: {e}"))
     })?;
 
     let mut raw = Zeroizing::new(Vec::new());
-    file.by_ref()
+    verified
+        .file
+        .by_ref()
         .take((MAX_HANDSHAKE_TOKEN_FILE_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| {
@@ -622,137 +651,14 @@ fn read_handshake_token_file(path: &Path) -> Result<Zeroizing<String>, IpcClient
     Ok(Zeroizing::new(trimmed.to_string()))
 }
 
-#[cfg(unix)]
-fn open_nofollow_readonly(path: &Path, _share_all: bool) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-}
-
-#[cfg(windows)]
-fn open_nofollow_readonly(path: &Path, share_all: bool) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    if share_all {
-        opts.share_mode(0x7); // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-    }
-    opts.open(path)
-}
-
-fn verify_open_regular_file_handle(file: &File, path: &Path) -> Result<(), String> {
-    let fd_meta = file
-        .metadata()
-        .map_err(|e| format!("fstat failed for `{}`: {}", path.display(), e.kind()))?;
-    if !fd_meta.is_file() {
-        return Err(format!(
-            "opened handle `{}` is not a regular file",
-            path.display()
-        ));
-    }
-
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        use std::os::windows::io::AsRawHandle;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-        #[repr(C)]
-        #[derive(Default)]
-        #[allow(dead_code)]
-        struct FileTime {
-            dw_low_date_time: u32,
-            dw_high_date_time: u32,
-        }
-
-        #[repr(C)]
-        #[derive(Default)]
-        #[allow(dead_code)]
-        struct ByHandleFileInformation {
-            dw_file_attributes: u32,
-            ft_creation_time: FileTime,
-            ft_last_access_time: FileTime,
-            ft_last_write_time: FileTime,
-            dw_volume_serial_number: u32,
-            n_file_size_high: u32,
-            n_file_size_low: u32,
-            n_number_of_links: u32,
-            n_file_index_high: u32,
-            n_file_index_low: u32,
-        }
-
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetFileInformationByHandle(
-                h_file: *mut c_void,
-                lp_file_information: *mut ByHandleFileInformation,
-            ) -> i32;
-        }
-
-        let mut info = ByHandleFileInformation::default();
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        if ok == 0 {
-            return Err(format!(
-                "GetFileInformationByHandle failed for `{}`",
-                path.display()
-            ));
-        }
-        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-        {
-            return Err(format!(
-                "file `{}` is a Windows reparse point or directory",
-                path.display()
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Compute lowercase 64-hex SHA-256 of an executable without following symlinks/reparse points.
-pub fn compute_executable_sha256(path: &Path) -> Result<String, IpcClientError> {
-    if !path.is_absolute() {
-        return Err(IpcClientError::ServerIdentityRejected(format!(
-            "server executable path `{}` is not absolute",
-            path.display()
-        )));
-    }
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        IpcClientError::ServerIdentityRejected(format!(
-            "cannot stat server executable `{}`: {}",
-            path.display(),
-            e.kind()
-        ))
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(IpcClientError::ServerIdentityRejected(format!(
-            "server executable `{}` must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-
-    let mut file = open_nofollow_readonly(path, true).map_err(|e| {
-        IpcClientError::ServerIdentityRejected(format!(
-            "cannot open server executable `{}` for SHA-256 verification: {}",
-            path.display(),
-            e.kind()
-        ))
-    })?;
-    verify_open_regular_file_handle(&file, path)
-        .map_err(IpcClientError::ServerIdentityRejected)?;
-
+fn compute_sha256_of_open_file(file: &mut File, path_hint: &Path) -> Result<String, IpcClientError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     loop {
         let n = file.read(&mut buf).map_err(|e| {
             IpcClientError::ServerIdentityRejected(format!(
                 "failed hashing server executable `{}`: {}",
-                path.display(),
+                path_hint.display(),
                 e.kind()
             ))
         })?;
@@ -762,6 +668,19 @@ pub fn compute_executable_sha256(path: &Path) -> Result<String, IpcClientError> 
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Compute lowercase 64-hex SHA-256 of an executable without following symlinks/reparse points
+/// or blocking on FIFOs.
+pub fn compute_executable_sha256(path: &Path) -> Result<String, IpcClientError> {
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
+
+    let mut verified = open_verified_regular_file(path, &TrustChainPolicy::daemon_asset(uid, false))
+        .map_err(IpcClientError::ServerIdentityRejected)?;
+    compute_sha256_of_open_file(&mut verified.file, &verified.normalized_path)
 }
 
 fn paths_equal(a: &Path, b: &Path) -> bool {
@@ -787,114 +706,86 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_valid_sha256_hex(raw: &str) -> bool {
+fn is_valid_non_zero_sha256_hex(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    trimmed.len() == 64
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b != b'0')
 }
 
 fn verify_server_executable_policy(
     exe_path: &Path,
-    expected_unix_uid: Option<u32>,
+    #[allow(unused_variables)] expected_unix_uid: Option<u32>,
     policy: &ServiceIdentityPolicy,
-) -> Result<(PathBuf, String), IpcClientError> {
-    if policy.allowed_executables.is_empty() {
-        return Err(IpcClientError::ServerIdentityRejected(
-            "allowed_executables list is empty (fail-closed)".into(),
-        ));
-    }
-
-    let canon_exe = fs::canonicalize(exe_path).map_err(|e| {
-        IpcClientError::ServerIdentityRejected(format!(
-            "cannot canonicalize server executable `{}`: {}",
-            exe_path.display(),
-            e.kind()
-        ))
-    })?;
-
-    let mut matched_allowed: Option<&PathBuf> = None;
-    for allowed in &policy.allowed_executables {
-        let Ok(allowed_meta) = fs::symlink_metadata(allowed) else {
-            continue;
-        };
-        if allowed_meta.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(canon_allowed) = fs::canonicalize(allowed) else {
-            continue;
-        };
-        if paths_equal(&canon_exe, &canon_allowed) {
-            matched_allowed = Some(allowed);
-            break;
-        }
-    }
-
-    let matched = matched_allowed.ok_or_else(|| {
-        IpcClientError::ServerIdentityRejected(format!(
-            "connected server executable `{}` does not match any trusted service path",
-            canon_exe.display()
-        ))
-    })?;
+) -> Result<(PathBuf, String, OpenFileIdentity, PathBuf), IpcClientError> {
+    policy.validate_policy_configuration()?;
 
     #[cfg(unix)]
-    if policy.enforce_binary_permissions {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = fs::symlink_metadata(&canon_exe).map_err(|e| {
-            IpcClientError::ServerIdentityRejected(format!(
-                "cannot stat server binary `{}`: {}",
-                canon_exe.display(),
-                e.kind()
-            ))
-        })?;
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o022) != 0 {
+    let uid_hint = expected_unix_uid.unwrap_or(0);
+    #[cfg(not(unix))]
+    let uid_hint = 0;
+
+    let trust_policy = TrustChainPolicy::daemon_asset(uid_hint, policy.enforce_binary_permissions);
+
+    let normalized_exe =
+        normalize_os_alias_path(exe_path).map_err(IpcClientError::ServerIdentityRejected)?;
+
+    let mut matched_allowed_path: Option<PathBuf> = None;
+    let mut matched_allowed_identity: Option<OpenFileIdentity> = None;
+    for allowed in &policy.allowed_executables {
+        let Ok(norm_allowed) = normalize_os_alias_path(allowed) else {
+            continue;
+        };
+        if !paths_equal(&normalized_exe, &norm_allowed) {
+            continue;
+        }
+        match open_verified_regular_file(allowed, &trust_policy) {
+            Ok(opened_allowed) => {
+                matched_allowed_path = Some(allowed.clone());
+                matched_allowed_identity = Some(opened_allowed.identity);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+
+    let (matched_allowed, allowed_id) = match (matched_allowed_path, matched_allowed_identity) {
+        (Some(p), Some(id)) => (p, id),
+        _ => {
             return Err(IpcClientError::ServerIdentityRejected(format!(
-                "server binary `{}` has insecure group/world write bits ({mode:04o})",
-                canon_exe.display()
+                "connected server executable `{}` does not match any verified trusted service path",
+                normalized_exe.display()
             )));
         }
-        if let Some(exp_uid) = expected_unix_uid {
-            let owner = meta.uid();
-            if owner != 0 && owner != exp_uid {
-                return Err(IpcClientError::ServerIdentityRejected(format!(
-                    "server binary `{}` owner uid {owner} is untrusted (expected 0 or {exp_uid})",
-                    canon_exe.display()
-                )));
-            }
-        }
-        if let Some(parent) = matched.parent() {
-            if let Ok(p_meta) = fs::symlink_metadata(parent) {
-                let p_mode = p_meta.permissions().mode() & 0o7777;
-                if (p_mode & 0o022) != 0 {
-                    return Err(IpcClientError::ServerIdentityRejected(format!(
-                        "server binary parent directory `{}` is group/world writable ({p_mode:04o})",
-                        parent.display()
-                    )));
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (expected_unix_uid, matched);
+    };
 
-    let actual_sha = compute_executable_sha256(&canon_exe)?;
-
-    if policy.require_sha256 && policy.expected_sha256.is_none() {
-        return Err(IpcClientError::ServerIdentityRejected(
-            "server executable SHA-256 pin is required but not configured (fail-closed)".into(),
-        ));
+    // Open `exe_path` strictly via reparse/symlink-free ancestor walk & O_NOFOLLOW|O_NONBLOCK,
+    // verify handle identity matches the trusted `allowed` binary, and hash THAT SAME open handle.
+    let mut verified_exe =
+        open_verified_regular_file(exe_path, &trust_policy)
+            .map_err(IpcClientError::ServerIdentityRejected)?;
+    if verified_exe.identity != allowed_id {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "server executable `{}` file identity drifted from trusted target `{}`",
+            normalized_exe.display(),
+            matched_allowed.display()
+        )));
     }
+
+    let actual_sha =
+        compute_sha256_of_open_file(&mut verified_exe.file, &verified_exe.normalized_path)?;
 
     if let Some(ref expected_sha) = policy.expected_sha256 {
         let normalized = expected_sha.trim().to_ascii_lowercase();
-        if !is_valid_sha256_hex(&normalized) {
+        if !is_valid_non_zero_sha256_hex(&normalized) {
             return Err(IpcClientError::ServerIdentityRejected(
-                "configured expected server SHA-256 digest is malformed".into(),
+                "configured expected server SHA-256 digest is malformed or all zeros".into(),
             ));
         }
         if !constant_time_eq(actual_sha.as_bytes(), normalized.as_bytes()) {
             return Err(IpcClientError::ServerIdentityRejected(format!(
                 "server executable `{}` SHA-256 mismatch (expected {}, got {})",
-                canon_exe.display(),
+                verified_exe.normalized_path.display(),
                 normalized,
                 actual_sha
             )));
@@ -902,10 +793,117 @@ fn verify_server_executable_policy(
     }
 
     if let Some(ref verifier) = policy.code_sig_verifier {
-        verifier.verify_executable(&canon_exe)?;
+        verifier.verify_executable(&verified_exe.normalized_path)?;
     }
 
-    Ok((canon_exe, actual_sha))
+    Ok((
+        verified_exe.normalized_path,
+        actual_sha,
+        verified_exe.identity,
+        matched_allowed,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacOsProcInstance {
+    uid: u32,
+    start_tvsec: u64,
+    start_tvusec: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_proc_instance(pid: u32) -> Result<MacOsProcInstance, IpcClientError> {
+    const PROC_PIDTBSDINFO: libc::c_int = 3;
+    const MAXCOMLEN: usize = 16;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: libc::uid_t,
+        pbi_gid: libc::gid_t,
+        pbi_ruid: libc::uid_t,
+        pbi_rgid: libc::gid_t,
+        pbi_svuid: libc::uid_t,
+        pbi_svgid: libc::gid_t,
+        rfu_1: u32,
+        pbi_comm: [u8; MAXCOMLEN],
+        pbi_name: [u8; 2 * MAXCOMLEN],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    extern "C" {
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
+    let expected_sz = std::mem::size_of::<ProcBsdInfo>() as libc::c_int;
+    let rc = unsafe {
+        proc_pidinfo(
+            pid as libc::c_int,
+            PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut ProcBsdInfo).cast::<libc::c_void>(),
+            expected_sz,
+        )
+    };
+    if rc != expected_sz || info.pbi_pid != pid {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "proc_pidinfo(PROC_PIDTBSDINFO) failed or PID reused for server pid {pid}"
+        )));
+    }
+    Ok(MacOsProcInstance {
+        uid: info.pbi_uid,
+        start_tvsec: info.pbi_start_tvsec,
+        start_tvusec: info.pbi_start_tvusec,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_start_time(pid: u32) -> Result<String, IpcClientError> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| {
+        IpcClientError::ServerIdentityRejected(format!("failed reading /proc/{pid}/stat"))
+    })?;
+    let rparen = raw.rfind(')').ok_or_else(|| {
+        IpcClientError::ServerIdentityRejected(format!("malformed /proc/{pid}/stat"))
+    })?;
+    let rest = raw[rparen + 1..].trim_start();
+    // After `(comm)`, field index 0 is state (#3), so #22 `starttime` is index 19.
+    rest.split_whitespace()
+        .nth(19)
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            IpcClientError::ServerIdentityRejected(format!(
+                "missing start time in /proc/{pid}/stat"
+            ))
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn stat_linux_proc_exe(pid: u32) -> Result<OpenFileIdentity, IpcClientError> {
+    let f = File::open(format!("/proc/{pid}/exe")).map_err(|_| {
+        IpcClientError::ServerIdentityRejected(format!("failed opening /proc/{pid}/exe"))
+    })?;
+    open_file_identity(&f, Path::new(&format!("/proc/{pid}/exe")))
+        .map_err(IpcClientError::ServerIdentityRejected)
 }
 
 #[cfg(unix)]
@@ -913,6 +911,8 @@ pub fn verify_unix_server_identity(
     fd: std::os::fd::RawFd,
     policy: &ServiceIdentityPolicy,
 ) -> Result<VerifiedServerIdentity, IpcClientError> {
+    policy.validate_policy_configuration()?;
+
     let (pid, uid) = extract_unix_peer_pid_uid(fd)?;
     if uid != policy.expected_uid {
         return Err(IpcClientError::ServerIdentityRejected(format!(
@@ -920,12 +920,79 @@ pub fn verify_unix_server_identity(
             policy.expected_uid
         )));
     }
+
+    #[cfg(target_os = "macos")]
+    let proc_before = {
+        let inst = capture_macos_proc_instance(pid)?;
+        if inst.uid != uid {
+            return Err(IpcClientError::ServerIdentityRejected(format!(
+                "server pid {pid} UID mismatch between socket ({uid}) and proc_pidinfo ({})",
+                inst.uid
+            )));
+        }
+        inst
+    };
+    #[cfg(target_os = "linux")]
+    let (linux_start_before, linux_exe_id_before) = (
+        read_linux_proc_start_time(pid)?,
+        stat_linux_proc_exe(pid)?,
+    );
+
     let exe_path = resolve_unix_pid_executable_path(pid)?;
-    let (canon_exe, sha256) =
+    let (norm_exe, sha256, verified_id, matched_allowed) =
         verify_server_executable_policy(&exe_path, Some(policy.expected_uid), policy)?;
+
+    #[cfg(target_os = "linux")]
+    if verified_id != linux_exe_id_before {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "running process `/proc/{pid}/exe` inode does not match on-disk binary `{}` (process replaced or binary swapped)",
+            matched_allowed.display()
+        )));
+    }
+
+    // Post-check binding: ensure PID did not exit/reuse and executable identity remained pinned.
+    #[cfg(target_os = "macos")]
+    {
+        let proc_after = capture_macos_proc_instance(pid)?;
+        if proc_after != proc_before {
+            return Err(IpcClientError::ServerIdentityRejected(format!(
+                "IPC server pid {pid} process instance changed during identity check"
+            )));
+        }
+        let exe_after = resolve_unix_pid_executable_path(pid)?;
+        let norm_after =
+            normalize_os_alias_path(&exe_after).map_err(IpcClientError::ServerIdentityRejected)?;
+        if !paths_equal(&norm_exe, &norm_after) {
+            return Err(IpcClientError::ServerIdentityRejected(format!(
+                "IPC server pid {pid} executable path drifted during identity check"
+            )));
+        }
+        let trust_policy =
+            TrustChainPolicy::daemon_asset(policy.expected_uid, policy.enforce_binary_permissions);
+        let recheck_allowed = open_verified_regular_file(&matched_allowed, &trust_policy)
+            .map_err(IpcClientError::ServerIdentityRejected)?;
+        if recheck_allowed.identity != verified_id {
+            return Err(IpcClientError::ServerIdentityRejected(format!(
+                "server executable `{}` was modified or replaced during verification",
+                matched_allowed.display()
+            )));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = verified_id;
+        let linux_start_after = read_linux_proc_start_time(pid)?;
+        let linux_exe_id_after = stat_linux_proc_exe(pid)?;
+        if linux_start_after != linux_start_before || linux_exe_id_after != linux_exe_id_before {
+            return Err(IpcClientError::ServerIdentityRejected(format!(
+                "IPC server pid {pid} process instance drifted during verification"
+            )));
+        }
+    }
+
     Ok(VerifiedServerIdentity {
         pid,
-        exe_path: canon_exe,
+        exe_path: norm_exe,
         sha256,
         uid,
     })
@@ -1061,9 +1128,19 @@ fn verify_windows_pipe_server_identity(
     use std::os::windows::ffi::OsStringExt;
     use std::ptr;
 
+    policy.validate_policy_configuration()?;
+
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
 
     #[repr(C)]
     #[allow(dead_code)]
@@ -1081,6 +1158,14 @@ fn verify_windows_pipe_server_identity(
     extern "system" {
         fn GetNamedPipeServerProcessId(pipe: *mut c_void, server_process_id: *mut u32) -> i32;
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
         fn QueryFullProcessImageNameW(
             h_process: *mut c_void,
             dw_flags: u32,
@@ -1138,7 +1223,8 @@ fn verify_windows_pipe_server_identity(
         ));
     }
 
-    // Single OpenProcess handle pins PID identity for both token SID and image path checks.
+    // Single OpenProcess handle pins PID identity across token SID, creation time, image path,
+    // and post-hash liveness verification.
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid) };
     if proc_handle.is_null() {
         return Err(IpcClientError::ServerIdentityRejected(format!(
@@ -1146,6 +1232,33 @@ fn verify_windows_pipe_server_identity(
         )));
     }
     let _proc_guard = HandleGuard(proc_handle);
+
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) } == 0 || exit_code != STILL_ACTIVE {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "IPC server pid {server_pid} already exited before verification"
+        )));
+    }
+    let (mut ct_before, mut et_before, mut kt_before, mut ut_before) = (
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+    );
+    if unsafe {
+        GetProcessTimes(
+            proc_handle,
+            &mut ct_before,
+            &mut et_before,
+            &mut kt_before,
+            &mut ut_before,
+        )
+    } == 0
+    {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "GetProcessTimes failed for IPC server pid {server_pid}"
+        )));
+    }
 
     let mut token_handle: *mut c_void = ptr::null_mut();
     let tok_ok = unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token_handle) };
@@ -1224,11 +1337,49 @@ fn verify_windows_pipe_server_identity(
         )));
     }
     let exe_path = PathBuf::from(OsString::from_wide(&path_buf[..path_len as usize]));
-    let (canon_exe, sha256) = verify_server_executable_policy(&exe_path, None, policy)?;
+    let (norm_exe, sha256, verified_id, matched_allowed) =
+        verify_server_executable_policy(&exe_path, None, policy)?;
+
+    let mut exit_after: u32 = 0;
+    let (mut ct_after, mut et_after, mut kt_after, mut ut_after) = (
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+    );
+    if unsafe { GetExitCodeProcess(proc_handle, &mut exit_after) } == 0
+        || exit_after != STILL_ACTIVE
+        || unsafe {
+            GetProcessTimes(
+                proc_handle,
+                &mut ct_after,
+                &mut et_after,
+                &mut kt_after,
+                &mut ut_after,
+            )
+        } == 0
+        || ct_after != ct_before
+    {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "IPC server pid {server_pid} exited or restarted during identity verification"
+        )));
+    }
+
+    let recheck = open_verified_regular_file(
+        &matched_allowed,
+        &TrustChainPolicy::daemon_asset(0, policy.enforce_binary_permissions),
+    )
+    .map_err(IpcClientError::ServerIdentityRejected)?;
+    if recheck.identity != verified_id {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "server executable `{}` file identity changed during verification",
+            matched_allowed.display()
+        )));
+    }
 
     Ok(VerifiedServerIdentity {
         pid: server_pid,
-        exe_path: canon_exe,
+        exe_path: norm_exe,
         sha256,
         sid: server_sid,
     })
@@ -1493,6 +1644,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
@@ -1858,6 +2010,168 @@ mod tests {
             assert_eq!(status.state, shared_types::ipc::ServiceState::Stopped);
             srv.await.unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_1_release_default_without_sha_or_sig_verifier_rejects_with_zero_frames() {
+        use tokio::net::UnixListener;
+
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("release-failclosed.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let frames = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&frames);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (r, _) = tokio::io::split(stream);
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    line.clear();
+                }
+            }
+        });
+
+        let mut release_policy = ServiceIdentityPolicy::production_default_for_profile(true);
+        assert!(
+            release_policy.require_sha256,
+            "strict release profile MUST force require_sha256 = true"
+        );
+        // Simulate misconfigured release binary with no embedded SHA-256 and no code_sig_verifier
+        release_policy.expected_sha256 = None;
+        release_policy.code_sig_verifier = None;
+        release_policy.expected_uid = unsafe { libc::geteuid() };
+        release_policy.allowed_executables =
+            vec![std::env::current_exe().unwrap()];
+        release_policy.enforce_binary_permissions = false;
+
+        let client = IpcClient::new(IpcClientConfig {
+            endpoint: sock.display().to_string(),
+            handshake: HandshakeConfig::DisabledForTests,
+            identity_policy: release_policy,
+        });
+        let err = client.service_status().await.unwrap_err();
+        assert!(
+            matches!(err, IpcClientError::ServerIdentityRejected(_)),
+            "expected ServerIdentityRejected when release policy lacks SHA-256 and sig verifier, got {err:?}"
+        );
+        let _ = srv.await;
+        assert_eq!(
+            frames.load(Ordering::SeqCst),
+            0,
+            "must send ZERO frames before failing closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p2_2_symlinked_ancestor_and_fifo_token_rejected_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let real_sub = dir.path().join("real-sub");
+        fs::create_dir(&real_sub).unwrap();
+        let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(real_sub.join("ipc-handshake.token"), valid_token).unwrap();
+
+        // Case A: Symlinked ancestor directory MUST be rejected.
+        let sym_ancestor = dir.path().join("sym-sub");
+        symlink(&real_sub, &sym_ancestor).unwrap();
+        let token_via_sym_dir = sym_ancestor.join("ipc-handshake.token");
+
+        let client = IpcClient::new(IpcClientConfig {
+            endpoint: dir.path().join("unused.sock").display().to_string(),
+            handshake: HandshakeConfig::TokenFile(token_via_sym_dir),
+            identity_policy: ServiceIdentityPolicy {
+                expected_uid: unsafe { libc::geteuid() },
+                allowed_executables: vec![std::env::current_exe().unwrap()],
+                expected_sha256: Some("a".repeat(64)),
+                require_sha256: true,
+                enforce_binary_permissions: false,
+                code_sig_verifier: None,
+            },
+        });
+        let err = tokio::time::timeout(Duration::from_secs(2), client.service_status())
+            .await
+            .expect("token lookup must not hang")
+            .unwrap_err();
+        assert!(matches!(err, IpcClientError::HandshakeToken(_)));
+
+        // Case B: FIFO at token path MUST fail immediately without blocking on O_RDONLY.
+        let fifo_path = dir.path().join("fifo.token");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        let mk_rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(mk_rc, 0);
+
+        let fifo_client = IpcClient::new(IpcClientConfig {
+            endpoint: dir.path().join("unused2.sock").display().to_string(),
+            handshake: HandshakeConfig::TokenFile(fifo_path),
+            identity_policy: client.config().identity_policy.clone(),
+        });
+        let err_fifo = tokio::time::timeout(Duration::from_secs(2), fifo_client.service_status())
+            .await
+            .expect("FIFO token trap must not block")
+            .unwrap_err();
+        assert!(matches!(err_fifo, IpcClientError::HandshakeToken(_)));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn p1_1_windows_release_default_without_sha_or_sig_verifier_rejects_with_zero_frames() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pipe = format!(
+            r"\\.\pipe\claude-guard-p1-1-release-{}",
+            std::process::id()
+        );
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe)
+            .unwrap();
+        let frames = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&frames);
+        let srv = tokio::spawn(async move {
+            if server.connect().await.is_ok() {
+                let (r, _) = tokio::io::split(server);
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    line.clear();
+                }
+            }
+        });
+
+        let mut release_policy = ServiceIdentityPolicy::production_default_for_profile(true);
+        assert!(release_policy.require_sha256);
+        release_policy.expected_sha256 = None;
+        release_policy.code_sig_verifier = None;
+        release_policy.allowed_executables = vec![std::env::current_exe().unwrap()];
+        release_policy.enforce_binary_permissions = false;
+        if let Some(sid) = current_process_sid_for_test() {
+            release_policy.expected_sid = sid;
+        }
+
+        let client = IpcClient::new(IpcClientConfig {
+            endpoint: pipe,
+            handshake: HandshakeConfig::DisabledForTests,
+            identity_policy: release_policy,
+        });
+        let err = client.service_status().await.unwrap_err();
+        assert!(matches!(err, IpcClientError::ServerIdentityRejected(_)));
+        let _ = srv.await;
+        assert_eq!(frames.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(windows)]

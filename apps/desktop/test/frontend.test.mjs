@@ -11,14 +11,18 @@ import {
   MAX_PERSONAL_YAML_BYTES,
   MAX_TEAMKEY_FILE_BYTES,
   sanitizeProxyGroupsForDisplay,
+  shouldAcceptSnapshot,
   validatePersonalYamlLength,
+  validateSubscriptionUrl,
   validateTeamKeyFileMeta,
 } from "../frontend/state.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const frontendDir = path.resolve(__dirname, "..", "frontend");
+const desktopDir = path.resolve(__dirname, "..");
+const frontendDir = path.join(desktopDir, "frontend");
+const tauriConfPath = path.join(desktopDir, "src-tauri", "tauri.conf.json");
 
-test("frontend UI assets never expose internal proxy terminology and use 新加坡固定出口", () => {
+test("frontend UI assets never expose internal proxy terminology and match SPEC 4-block order + CSP", () => {
   const forbidden = ["dmit", "clash", "mihomo", "sing-box", "vless", "reality", "team-claude-exit"];
   let sawSgCopy = false;
 
@@ -32,14 +36,37 @@ test("frontend UI assets never expose internal proxy terminology and use 新加�
         `forbidden term "${term}" leaked in frontend/${file}`
       );
     }
+    assert.equal(
+      /\sstyle\s*=|<style[\s>]/i.test(content),
+      false,
+      `inline style found in frontend/${file}, violating strict style-src 'self' CSP`
+    );
     if (content.includes("新加坡固定出口")) {
       sawSgCopy = true;
     }
   }
   assert.equal(sawSgCopy, true);
+
+  // Verify SPEC Section 7 four-block layout ordering and subscription URL input presence
+  const html = fs.readFileSync(path.join(frontendDir, "index.html"), "utf8");
+  const idxStatus = html.indexOf("id=\"status-section\"");
+  const idxWorkspace = html.indexOf("id=\"workspace-section\"");
+  const idxDaily = html.indexOf("id=\"daily-section\"");
+  const idxFooter = html.indexOf("id=\"footer-section\"");
+  assert.ok(idxStatus > 0 && idxStatus < idxWorkspace && idxWorkspace < idxDaily && idxDaily < idxFooter);
+  assert.ok(html.includes("id=\"sub-url-input\""));
+  assert.ok(html.includes("id=\"sync-sub-btn\""));
+
+  // Verify tightened CSP in tauri.conf.json
+  const conf = JSON.parse(fs.readFileSync(tauriConfPath, "utf8"));
+  const csp = conf.app.security.csp;
+  assert.equal(csp.includes("unsafe-inline"), false);
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("base-uri 'none'"));
+  assert.ok(csp.includes("form-action 'none'"));
 });
 
-test("bytesToBase64 and file validation helpers enforce limits", () => {
+test("bytesToBase64, file validation, subscription URL validation, and snapshot ordering enforce limits", () => {
   assert.equal(bytesToBase64(new Uint8Array([72, 105, 33])), "SGkh");
   assert.equal(validateTeamKeyFileMeta("member.teamkey", 512).ok, true);
   assert.equal(validateTeamKeyFileMeta("member.teamkey", 0).ok, false);
@@ -53,9 +80,19 @@ test("bytesToBase64 and file validation helpers enforce limits", () => {
     validatePersonalYamlLength("x".repeat(MAX_PERSONAL_YAML_BYTES + 1)).ok,
     false
   );
+
+  assert.equal(validateSubscriptionUrl("").ok, false);
+  assert.equal(validateSubscriptionUrl("file:///etc/passwd").ok, false);
+  assert.equal(validateSubscriptionUrl("https://u:p@example.com/sub").ok, false);
+  assert.equal(validateSubscriptionUrl("https://example.com/sub?token=abc").ok, true);
+
+  // Out-of-order stale snapshot MUST be dropped!
+  assert.equal(shouldAcceptSnapshot(10, 5), true);
+  assert.equal(shouldAcceptSnapshot(10, 10), true);
+  assert.equal(shouldAcceptSnapshot(4, 10), false);
 });
 
-test("describeTrafficLightView handles green, yellow, red, and gray states accurately", () => {
+test("describeTrafficLightView handles green, yellow, red, gray, and unknown env states accurately", () => {
   const green = describeTrafficLightView({
     ipc_connected: true,
     traffic_light: "green",
@@ -86,6 +123,21 @@ test("describeTrafficLightView handles green, yellow, red, and gray states accur
   });
   assert.equal(yellowConnecting.light, "yellow");
   assert.equal(yellowConnecting.primaryAction, "stop");
+
+  const yellowEnvUnknown = describeTrafficLightView({
+    ipc_connected: true,
+    traffic_light: "yellow",
+    env_state: "unknown",
+    env_inspect_error: "timeout",
+    orphan_unconfirmed: false,
+    early_launch: { needs_restart: false },
+    status: {
+      state: "READY",
+      active_member: "member-01",
+    },
+  });
+  assert.equal(yellowEnvUnknown.light, "yellow");
+  assert.match(yellowEnvUnknown.headline, /环境检查未确认/);
 
   const redOrphan = describeTrafficLightView({
     ipc_connected: true,

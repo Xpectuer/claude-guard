@@ -31,6 +31,12 @@ pub enum WinProxyError {
 
     #[error("Windows InternetSetOptionW({option}) failed (win32 error {code})")]
     WinInetBroadcast { option: &'static str, code: u32 },
+
+    #[error("Windows HKCU proxy disable readback check failed ({state:?}): {detail}")]
+    ReadbackVerificationFailed {
+        state: DetectionState,
+        detail: String,
+    },
 }
 
 /// Snapshot of the current user's HKCU WinINET system proxy configuration.
@@ -44,12 +50,52 @@ pub struct WinProxyStatus {
     pub detail: String,
 }
 
-/// Result returned after disabling HKCU system proxy and broadcasting change notifications.
+/// Result returned after disabling HKCU system proxy and verifying readback (P2-5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DisableWinProxyResult {
     pub ok: bool,
+    pub registry_write_ok: bool,
+    pub wininet_refreshed: bool,
+    pub readback_confirmed: bool,
     pub status: WinProxyStatus,
     pub broadcast_warning: Option<String>,
+}
+
+/// Decode a Windows `REG_SZ` / `REG_EXPAND_SZ` UTF-16LE byte buffer strictly,
+/// rejecting odd byte lengths or invalid UTF-16 surrogates rather than silently truncating.
+pub fn decode_windows_reg_utf16_bytes(bytes: &[u8]) -> Result<String, &'static str> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("Windows registry UTF-16 value has odd byte length");
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16(&units).map_err(|_| "Windows registry UTF-16 value contains invalid surrogate")
+}
+
+/// Enforce fail-closed HKCU disable readback confirmation before returning success to the UI.
+pub fn verify_disable_readback(
+    status: WinProxyStatus,
+    registry_write_ok: bool,
+    wininet_refreshed: bool,
+    broadcast_warning: Option<String>,
+) -> Result<DisableWinProxyResult, WinProxyError> {
+    if status.state != DetectionState::Disabled {
+        return Err(WinProxyError::ReadbackVerificationFailed {
+            state: status.state,
+            detail: status.detail,
+        });
+    }
+    Ok(DisableWinProxyResult {
+        ok: true,
+        registry_write_ok,
+        wininet_refreshed,
+        readback_confirmed: true,
+        status,
+        broadcast_warning,
+    })
 }
 
 /// Pure evaluator for Windows `Internet Settings` HKCU registry values (`ProxyEnable`, `ProxyServer`, `AutoConfigURL`).
@@ -174,6 +220,7 @@ mod windows_impl {
     const REG_DWORD: u32 = 4;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_INVALID_DATA: i32 = 13;
     const ERROR_MORE_DATA: i32 = 234;
     const HWND_BROADCAST: *mut c_void = 0xFFFFusize as *mut c_void;
 
@@ -232,6 +279,7 @@ mod windows_impl {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLastError() -> u32;
+        fn SetLastError(dw_err_code: u32);
     }
 
     struct RegKeyGuard(*mut c_void);
@@ -303,12 +351,9 @@ mod windows_impl {
         }
         if rc == ERROR_SUCCESS && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) {
             let valid = (len as usize).min(buf.len());
-            let utf16: Vec<u16> = buf[..valid]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .take_while(|&u| u != 0)
-                .collect();
-            Ok(Some(String::from_utf16_lossy(&utf16)))
+            decode_windows_reg_utf16_bytes(&buf[..valid])
+                .map(Some)
+                .map_err(|_| ERROR_INVALID_DATA)
         } else if rc == ERROR_FILE_NOT_FOUND {
             Ok(None)
         } else {
@@ -392,11 +437,12 @@ mod windows_impl {
             )
         };
         if open_rc == ERROR_FILE_NOT_FOUND {
-            return Ok(DisableWinProxyResult {
-                ok: true,
-                status: evaluate_hkcu_proxy_values(None, None, None),
-                broadcast_warning: None,
-            });
+            return verify_disable_readback(
+                evaluate_hkcu_proxy_values(None, None, None),
+                true,
+                false,
+                None,
+            );
         }
         if open_rc != ERROR_SUCCESS || raw_key.is_null() {
             return Err(WinProxyError::Registry {
@@ -439,6 +485,7 @@ mod windows_impl {
             }
         }
 
+        unsafe { SetLastError(0) };
         let changed_ok = unsafe {
             InternetSetOptionW(
                 ptr::null_mut(),
@@ -454,6 +501,7 @@ mod windows_impl {
             });
         }
 
+        unsafe { SetLastError(0) };
         let refresh_ok = unsafe {
             InternetSetOptionW(ptr::null_mut(), INTERNET_OPTION_REFRESH, ptr::null_mut(), 0)
         };
@@ -466,6 +514,7 @@ mod windows_impl {
 
         let wide_param = to_wide("Internet Settings");
         let mut msg_result: usize = 0;
+        unsafe { SetLastError(0) };
         let send_rc = unsafe {
             SendMessageTimeoutW(
                 HWND_BROADCAST,
@@ -487,11 +536,7 @@ mod windows_impl {
         };
 
         let status = read_hkcu_proxy_status();
-        Ok(DisableWinProxyResult {
-            ok: status.state == DetectionState::Disabled,
-            status,
-            broadcast_warning,
-        })
+        verify_disable_readback(status, true, true, broadcast_warning)
     }
 }
 
@@ -503,6 +548,56 @@ mod tests {
     fn win64_hkcu_handle_sign_extends_correctly() {
         #[cfg(target_pointer_width = "64")]
         assert_eq!(WINDOWS_HKEY_CURRENT_USER_RAW, 0xFFFF_FFFF_8000_0001usize);
+    }
+
+    #[test]
+    fn reg_utf16_decoder_rejects_odd_bytes_and_decodes_valid_strings() {
+        assert!(decode_windows_reg_utf16_bytes(&[b'a', 0, b'b']).is_err());
+        let valid: Vec<u8> = "http://127.0.0.1:7890"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            decode_windows_reg_utf16_bytes(&valid).unwrap(),
+            "http://127.0.0.1:7890"
+        );
+    }
+
+    #[test]
+    fn disable_readback_fails_closed_when_still_enabled_or_unknown() {
+        let enabled = evaluate_hkcu_proxy_values(Some(1), Some("127.0.0.1:7890"), None);
+        assert!(matches!(
+            verify_disable_readback(enabled, true, true, None),
+            Err(WinProxyError::ReadbackVerificationFailed {
+                state: DetectionState::Enabled,
+                ..
+            })
+        ));
+
+        let unknown = WinProxyStatus {
+            applicable: true,
+            state: DetectionState::Unknown,
+            proxy_enable: None,
+            proxy_server_set: false,
+            auto_config_url_set: false,
+            detail: "readback failed".into(),
+        };
+        assert!(matches!(
+            verify_disable_readback(unknown, true, true, None),
+            Err(WinProxyError::ReadbackVerificationFailed {
+                state: DetectionState::Unknown,
+                ..
+            })
+        ));
+
+        let clean = evaluate_hkcu_proxy_values(Some(0), None, None);
+        let ok = verify_disable_readback(clean, true, true, Some("warn".into())).unwrap();
+        assert!(ok.ok);
+        assert!(ok.registry_write_ok);
+        assert!(ok.wininet_refreshed);
+        assert!(ok.readback_confirmed);
+        assert_eq!(ok.broadcast_warning.as_deref(), Some("warn"));
     }
 
     #[test]

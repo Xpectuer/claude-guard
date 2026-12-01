@@ -1,9 +1,14 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
+use shared_types::crypto::TeamKeyEnvelope;
 use thiserror::Error;
+
+use crate::fs_guard::{
+    self, open_verified_regular_file, verify_existing_dir_chain, write_verified_private_file_atomic,
+    TrustChainPolicy,
+};
 
 /// Maximum personal subscription YAML size accepted by `guard-service` (8 MiB, F-19).
 pub const MAX_PERSONAL_YAML_BYTES: usize = 8 * 1024 * 1024;
@@ -118,36 +123,6 @@ pub fn isolated_chrome_profile_dir() -> Result<PathBuf, StorageError> {
     Ok(user_data_dir()?.join("chrome-profile"))
 }
 
-fn ensure_safe_user_dir(dir: &Path) -> Result<(), StorageError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || is_windows_reparse(&meta) || !meta.is_dir() {
-                return Err(StorageError::SecurityBoundary {
-                    path: dir.to_path_buf(),
-                    reason: "user data path exists and is not a regular directory".into(),
-                });
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir).map_err(|source| StorageError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
-            Ok(())
-        }
-        Err(source) => Err(StorageError::Io {
-            path: dir.to_path_buf(),
-            source,
-        }),
-    }
-}
-
 fn is_windows_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -162,88 +137,92 @@ fn is_windows_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn reject_existing_symlink_or_dir(path: &Path) -> Result<(), StorageError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || is_windows_reparse(&meta) || meta.is_dir() {
-                return Err(StorageError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: "target must be a regular non-symlink file".into(),
-                });
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(StorageError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+/// Validate personal subscription YAML payload size and forbid storing `.teamkey` envelopes.
+pub fn validate_personal_yaml_payload(yaml_content: &str, path_hint: &Path) -> Result<(), StorageError> {
+    if yaml_content.len() > MAX_PERSONAL_YAML_BYTES {
+        return Err(StorageError::PayloadTooLarge);
     }
+    if is_teamkey_container(yaml_content) {
+        return Err(StorageError::SecurityBoundary {
+            path: path_hint.to_path_buf(),
+            reason: "refusing to handle .teamkey credential material as personal.yaml".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Validate and atomically write raw personal subscription YAML to `path`.
 ///
 /// Enforces:
 /// - `<= MAX_PERSONAL_YAML_BYTES` (8 MiB)
-/// - Rejects symlinks/reparse points
-/// - Never writes team credential containers into user storage
+/// - Full ancestor directory & leaf symlink/reparse/FIFO protection via `fs_guard`
+/// - Rejects `.teamkey` credential containers (both JSON map and Serde sequence formats)
 pub fn save_personal_yaml_at(path: &Path, yaml_content: &str) -> Result<(), StorageError> {
-    if yaml_content.len() > MAX_PERSONAL_YAML_BYTES {
-        return Err(StorageError::PayloadTooLarge);
-    }
-    if looks_like_teamkey_container(yaml_content) {
-        return Err(StorageError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: "refusing to store .teamkey credential material inside personal.yaml".into(),
-        });
-    }
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| StorageError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: "personal.yaml path has no parent directory".into(),
-        })?;
-    ensure_safe_user_dir(parent)?;
-    reject_existing_symlink_or_dir(path)?;
-
-    let mut tmp = NamedTempFile::new_in(parent).map_err(|source| StorageError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600)).map_err(|source| {
-            StorageError::Io {
-                path: tmp.path().to_path_buf(),
-                source,
-            }
-        })?;
-    }
-    tmp.write_all(yaml_content.as_bytes())
-        .map_err(|source| StorageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|source| StorageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    tmp.persist(path).map_err(|e| StorageError::Io {
+    validate_personal_yaml_payload(yaml_content, path)?;
+    write_verified_private_file_atomic(
+        path,
+        yaml_content.as_bytes(),
+        &TrustChainPolicy::current_user_private(),
+    )
+    .map_err(|reason| StorageError::SecurityBoundary {
         path: path.to_path_buf(),
-        source: e.error,
+        reason,
     })?;
-
     Ok(())
 }
 
-/// Load `personal.yaml` from `path` with strict size cap (`<= 8 MiB`), symlink protection, and UTF-8 validation.
+/// Check if an ancestor prefix exists without any untrusted symlink/reparse component.
+fn verify_existing_ancestors_when_absent(path: &Path) -> Result<(), StorageError> {
+    let mut deepest_existing = path.parent();
+    while let Some(cur) = deepest_existing {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                verify_existing_dir_chain(cur, &TrustChainPolicy::current_user_private()).map_err(
+                    |reason| StorageError::SecurityBoundary {
+                        path: cur.to_path_buf(),
+                        reason,
+                    },
+                )?;
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                deepest_existing = cur.parent();
+            }
+            Err(source) => {
+                return Err(StorageError::Io {
+                    path: cur.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Load `personal.yaml` from `path` with strict size cap (`<= 8 MiB`), full ancestor/handle
+/// symlink & FIFO protection, UTF-8 validation, and `.teamkey` container rejection.
 /// Returns `Ok(None)` if `personal.yaml` does not exist yet.
 pub fn load_personal_yaml_at(path: &Path) -> Result<Option<String>, StorageError> {
-    match fs::symlink_metadata(path) {
+    let normalized = fs_guard::normalize_os_alias_path(path).map_err(|reason| {
+        StorageError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason,
+        }
+    })?;
+
+    if let Some(parent) = normalized.parent() {
+        verify_existing_ancestors_when_absent(&normalized)?;
+        if fs::symlink_metadata(parent).is_ok() {
+            verify_existing_dir_chain(parent, &TrustChainPolicy::current_user_private()).map_err(
+                |reason| StorageError::SecurityBoundary {
+                    path: parent.to_path_buf(),
+                    reason,
+                },
+            )?;
+        }
+    }
+
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || is_windows_reparse(&meta) || !meta.is_file() {
                 return Err(StorageError::SecurityBoundary {
@@ -261,20 +240,16 @@ pub fn load_personal_yaml_at(path: &Path) -> Result<Option<String>, StorageError
         }
     }
 
-    let file = open_nofollow(path)?;
-    let fd_meta = file.metadata().map_err(|source| StorageError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !fd_meta.is_file() {
-        return Err(StorageError::SecurityBoundary {
+    let verified = open_verified_regular_file(&normalized, &TrustChainPolicy::current_user_private())
+        .map_err(|reason| StorageError::SecurityBoundary {
             path: path.to_path_buf(),
-            reason: "opened personal.yaml handle is not a regular file".into(),
-        });
-    }
+            reason,
+        })?;
 
     let mut bytes = Vec::new();
-    file.take((MAX_PERSONAL_YAML_BYTES + 1) as u64)
+    verified
+        .file
+        .take((MAX_PERSONAL_YAML_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|source| StorageError::Io {
             path: path.to_path_buf(),
@@ -285,11 +260,18 @@ pub fn load_personal_yaml_at(path: &Path) -> Result<Option<String>, StorageError
     }
 
     let text = String::from_utf8(bytes).map_err(|_| StorageError::InvalidUtf8)?;
+    if is_teamkey_container(&text) {
+        return Err(StorageError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: "refusing to load .teamkey credential material from personal.yaml".into(),
+        });
+    }
     Ok(Some(text))
 }
 
-/// Remove `personal.yaml` at `path` if it exists (ignoring `NotFound`, rejecting symlinks).
+/// Remove `personal.yaml` at `path` if it exists (ignoring `NotFound`, rejecting symlinks/untrusted dirs).
 pub fn clear_personal_yaml_at(path: &Path) -> Result<(), StorageError> {
+    verify_existing_ancestors_when_absent(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || is_windows_reparse(&meta) || meta.is_dir() {
@@ -327,34 +309,14 @@ pub fn clear_personal_yaml() -> Result<(), StorageError> {
     clear_personal_yaml_at(&path)
 }
 
-#[cfg(unix)]
-fn open_nofollow(path: &Path) -> Result<File, StorageError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|source| StorageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-#[cfg(not(unix))]
-fn open_nofollow(path: &Path) -> Result<File, StorageError> {
-    File::open(path).map_err(|source| StorageError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
-}
-
-fn looks_like_teamkey_container(content: &str) -> bool {
+/// Detect whether content looks like a `.teamkey` encrypted container (both JSON map object
+/// `{"v":1,"nonce":...}` and Serde sequence tuple `[1,"nonce","ct","sig"]`).
+pub fn is_teamkey_container(content: &str) -> bool {
     let trimmed = content.trim();
-    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
-        return false;
+    if serde_json::from_str::<TeamKeyEnvelope>(trimmed).is_ok() {
+        return true;
     }
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
-    {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
         return map.contains_key("ciphertext")
             && map.contains_key("signature")
             && map.contains_key("nonce");
@@ -399,8 +361,54 @@ mod tests {
             Err(StorageError::SecurityBoundary { .. })
         ));
 
+        // Also refuse Serde sequence-encoded `.teamkey` envelope (`[1,"nonce","ct","sig"]`).
+        let seq_tk = r#"[1, "nonce", "ct", "sig"]"#;
+        assert!(matches!(
+            save_personal_yaml_at(&yaml_path, seq_tk),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
+        fs::write(&yaml_path, seq_tk).unwrap();
+        assert!(matches!(
+            load_personal_yaml_at(&yaml_path),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
+        // Restore valid YAML before cleanup test
+        save_personal_yaml_at(&yaml_path, sample).unwrap();
+
         clear_personal_yaml_at(&yaml_path).unwrap();
         assert_eq!(load_personal_yaml_at(&yaml_path).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_ancestor_and_fifo_personal_yaml() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let real_sub = dir.path().join("real");
+        fs::create_dir(&real_sub).unwrap();
+        let sym_sub = dir.path().join("sym");
+        symlink(&real_sub, &sym_sub).unwrap();
+        let via_sym = sym_sub.join("personal.yaml");
+
+        assert!(matches!(
+            save_personal_yaml_at(&via_sym, "proxies: []\n"),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
+        assert!(matches!(
+            load_personal_yaml_at(&via_sym),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
+
+        let fifo_path = dir.path().join("fifo.yaml");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            load_personal_yaml_at(&fifo_path),
+            Err(StorageError::SecurityBoundary { .. })
+        ));
     }
 
     #[test]

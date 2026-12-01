@@ -1,10 +1,16 @@
 pub mod chrome_launcher;
 pub mod claude_launcher;
+pub mod fs_guard;
 pub mod ipc_client;
+pub mod os_proc;
 pub mod tray;
 pub mod user_storage;
 pub mod win_proxy;
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,14 +28,18 @@ use tokio::sync::Mutex;
 use crate::claude_launcher::{ClaudeEarlyLaunchStatus, EarlyLaunchTracker};
 use crate::ipc_client::{IpcClient, IpcClientError};
 use crate::tray::{
-    compute_traffic_light, evaluate_exit_plan, ExitPromptPayload, TrafficLight, TrayController,
-    MENU_ID_OPEN_CHROME, MENU_ID_OPEN_CLAUDE, MENU_ID_QUIT, MENU_ID_SHOW,
+    evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState, ExitPromptPayload,
+    LaunchReadiness, TrafficLight, TrayController, MENU_ID_OPEN_CHROME, MENU_ID_OPEN_CLAUDE,
+    MENU_ID_QUIT, MENU_ID_SHOW,
 };
-use crate::win_proxy::{DisableWinProxyResult, WinProxyStatus};
+#[cfg(windows)]
+use crate::win_proxy::DisableWinProxyResult;
+use crate::win_proxy::WinProxyStatus;
 
 const MAX_TEAMKEY_B64_BYTES: usize = 64 * 1024;
 const MAX_TEAMKEY_RAW_BYTES: usize = 48 * 1024;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(4);
+const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 const FORBIDDEN_UI_PROXY_NAMES: &[&str] = &[
     "TEAM-CLAUDE-EXIT",
@@ -52,12 +62,16 @@ pub struct AlertItem {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiSnapshot {
+    pub snapshot_seq: u64,
     pub platform: String,
     pub traffic_light: TrafficLight,
     pub ready_for_launch: bool,
+    pub ready_for_restart: bool,
+    pub env_state: EnvCheckState,
     pub ipc_connected: bool,
     pub ipc_identity_error: Option<String>,
     pub ipc_error: Option<String>,
+    pub env_inspect_error: Option<String>,
     pub status: Option<ServiceStatusResult>,
     pub orphan_unconfirmed: bool,
     pub env: Option<EnvInspectResult>,
@@ -77,10 +91,24 @@ pub struct DiagnosticsUiReport {
     pub checks: Vec<DiagnosticCheck>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SubscriptionSyncResult {
+    pub apply_result: SubscriptionApplyResult,
+    pub byte_len: usize,
+    pub source_label: String,
+}
+
+pub type ProxySelectionMap = HashMap<(String, String), (String, String)>;
+
 pub struct AppState {
     pub ipc: Arc<IpcClient>,
     pub early_tracker: Arc<Mutex<EarlyLaunchTracker>>,
     pub last_status: Arc<Mutex<Option<ServiceStatusResult>>>,
+    pub lifecycle_lock: Arc<Mutex<()>>,
+    pub managed_chrome_pids: Arc<Mutex<Vec<u32>>>,
+    pub proxy_token_map: Arc<Mutex<ProxySelectionMap>>,
+    pub snapshot_seq: Arc<AtomicU64>,
+    pub last_committed_seq: Arc<Mutex<u64>>,
     pub tray: Arc<std::sync::Mutex<Option<TrayController<tauri::Wry>>>>,
 }
 
@@ -90,6 +118,11 @@ impl AppState {
             ipc: Arc::new(IpcClient::production()),
             early_tracker: Arc::new(Mutex::new(EarlyLaunchTracker::new())),
             last_status: Arc::new(Mutex::new(None)),
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            managed_chrome_pids: Arc::new(Mutex::new(Vec::new())),
+            proxy_token_map: Arc::new(Mutex::new(HashMap::new())),
+            snapshot_seq: Arc::new(AtomicU64::new(0)),
+            last_committed_seq: Arc::new(Mutex::new(0)),
             tray: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -103,18 +136,77 @@ impl Default for AppState {
 
 /// Defense-in-depth client-side proxy group filter ensuring `TEAM-CLAUDE-EXIT` and built-in
 /// targets are NEVER surfaced in UI dropdowns even if an upstream response included them.
-pub fn filter_user_proxy_groups(raw: ProxiesListResult) -> Vec<ProxyGroupInfo> {
-    raw.groups
-        .into_iter()
-        .filter(|g| !is_forbidden_proxy_name(&g.name))
-        .map(|mut g| {
-            g.all.retain(|item| !is_forbidden_proxy_name(item));
-            if is_forbidden_proxy_name(&g.now) {
-                g.now.clear();
+///
+/// Also sanitizes any UI-visible proxy group/node names and records a safe mapping in
+/// `proxy_token_map` so `select_proxy` can still transmit the exact daemon identifier while
+/// preventing forbidden brand/protocol terms from reaching the WebView DOM.
+pub fn sanitize_proxy_groups_with_map(
+    raw: ProxiesListResult,
+) -> (Vec<ProxyGroupInfo>, ProxySelectionMap) {
+    let mut map = HashMap::new();
+    let mut used_group_names = std::collections::HashSet::new();
+    let mut sanitized_groups = Vec::new();
+
+    for g in raw.groups {
+        if is_forbidden_proxy_name(&g.name) {
+            continue;
+        }
+        let mut safe_group = sanitize_display_text(&g.name);
+        if used_group_names.contains(&safe_group) {
+            let mut idx = 2usize;
+            while used_group_names.contains(&format!("{safe_group} ({idx})")) {
+                idx += 1;
             }
-            g
-        })
-        .collect()
+            safe_group = format!("{safe_group} ({idx})");
+        }
+        used_group_names.insert(safe_group.clone());
+
+        let mut used_items = std::collections::HashSet::new();
+        let mut safe_all = Vec::new();
+        let mut safe_now = String::new();
+        let raw_now = g.now.clone();
+
+        for item in g.all {
+            if is_forbidden_proxy_name(&item) {
+                continue;
+            }
+            let mut safe_item = sanitize_display_text(&item);
+            if used_items.contains(&safe_item) {
+                let mut idx = 2usize;
+                while used_items.contains(&format!("{safe_item} ({idx})")) {
+                    idx += 1;
+                }
+                safe_item = format!("{safe_item} ({idx})");
+            }
+            used_items.insert(safe_item.clone());
+            if item == raw_now {
+                safe_now = safe_item.clone();
+            }
+            map.insert(
+                (safe_group.clone(), safe_item.clone()),
+                (g.name.clone(), item),
+            );
+            safe_all.push(safe_item);
+        }
+
+        if safe_now.is_empty() && !raw_now.is_empty() && !is_forbidden_proxy_name(&raw_now) {
+            safe_now = sanitize_display_text(&raw_now);
+            map.insert((safe_group.clone(), safe_now.clone()), (g.name.clone(), raw_now));
+        }
+
+        sanitized_groups.push(ProxyGroupInfo {
+            name: safe_group,
+            group_type: sanitize_display_text(&g.group_type),
+            now: safe_now,
+            all: safe_all,
+        });
+    }
+
+    (sanitized_groups, map)
+}
+
+pub fn filter_user_proxy_groups(raw: ProxiesListResult) -> Vec<ProxyGroupInfo> {
+    sanitize_proxy_groups_with_map(raw).0
 }
 
 pub fn is_forbidden_proxy_name(name: &str) -> bool {
@@ -124,16 +216,84 @@ pub fn is_forbidden_proxy_name(name: &str) -> bool {
         .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
 }
 
-/// Translate internal technical engine names that might appear in service-side error messages
-/// into end-user friendly Chinese terminology while preserving explicit status flag names.
+/// Case-insensitive runtime display sanitizer (P2-7) translating internal engine, brand,
+/// protocol, and core policy names into neutral Chinese terminology across all dynamic
+/// UI-visible text while keeping structural flags/error semantics clear.
+pub fn sanitize_display_text(raw: &str) -> String {
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        ("team-claude-exit", "固定出口链路"),
+        ("mihomo party", "第三方代理工具"),
+        ("clash verge", "第三方代理工具"),
+        ("flclash", "第三方代理工具"),
+        ("sing-box", "旧版代理进程"),
+        ("sing_box", "旧版代理进程"),
+        ("mihomo", "专线核心引擎"),
+        ("clash", "第三方代理"),
+        ("reality", "加密通道"),
+        ("vless", "专线协议"),
+        ("dmit", "中转服务"),
+    ];
+
+    let mut out = String::with_capacity(raw.len());
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut idx = 0usize;
+
+    while idx < raw.len() {
+        let mut matched: Option<(usize, &str)> = None;
+        for &(needle, replacement) in REPLACEMENTS {
+            if bytes[idx..].starts_with(needle.as_bytes()) {
+                matched = Some((needle.len(), replacement));
+                break;
+            }
+        }
+        if let Some((len, replacement)) = matched {
+            out.push_str(replacement);
+            idx += len;
+        } else {
+            let ch = raw[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub fn sanitize_error_for_end_user(raw: &str) -> String {
-    raw.replace("mihomo", "专线核心引擎")
-        .replace("Mihomo", "专线核心引擎")
-        .replace("sing-box", "旧版代理进程")
-        .replace("sing_box", "旧版代理进程")
-        .replace("DMIT", "中转服务")
-        .replace("VLESS", "专线协议")
-        .replace("Reality", "加密通道")
+    sanitize_display_text(raw)
+}
+
+fn sanitize_env_inspect(mut env: EnvInspectResult) -> EnvInspectResult {
+    for proc in &mut env.conflict_processes {
+        proc.name = sanitize_display_text(&proc.name);
+        if let Some(ref mut detail) = proc.detail {
+            *detail = sanitize_display_text(detail);
+        }
+    }
+    for finding in &mut env.legacy_rollout_findings {
+        finding.location = sanitize_display_text(&finding.location);
+        finding.description = sanitize_display_text(&finding.description);
+    }
+    env
+}
+
+fn sanitize_status_for_ui(mut st: ServiceStatusResult) -> ServiceStatusResult {
+    if let Some(ref mut err) = st.last_error {
+        *err = sanitize_display_text(err);
+    }
+    st
+}
+
+fn sanitize_win_proxy_for_ui(mut wp: WinProxyStatus) -> WinProxyStatus {
+    wp.detail = sanitize_display_text(&wp.detail);
+    wp
+}
+
+fn sanitize_early_launch_for_ui(mut early: ClaudeEarlyLaunchStatus) -> ClaudeEarlyLaunchStatus {
+    if let Some(ref mut msg) = early.message {
+        *msg = sanitize_display_text(msg);
+    }
+    early
 }
 
 /// Infer `orphan_unconfirmed` from `ServiceStatusResult` (`stop_unconfirmed` + `last_error` context).
@@ -148,6 +308,7 @@ pub fn detect_orphan_unconfirmed(status: &ServiceStatusResult) -> bool {
 pub fn build_alert_items(
     status: Option<&ServiceStatusResult>,
     env: Option<&EnvInspectResult>,
+    env_inspect_error: Option<&str>,
     win_proxy: &WinProxyStatus,
     ipc_identity_error: Option<&str>,
     ipc_error: Option<&str>,
@@ -161,7 +322,7 @@ pub fn build_alert_items(
             title: "守护服务身份校验未通过（已阻断连接）".into(),
             detail: format!(
                 "本地守护服务未通过操作系统进程身份/路径/哈希校验，客户端已拒绝发送凭证与指令：{}",
-                sanitize_error_for_end_user(id_err)
+                sanitize_display_text(id_err)
             ),
             action: None,
         });
@@ -174,7 +335,19 @@ pub fn build_alert_items(
             title: "未连接到守护服务".into(),
             detail: format!(
                 "请确认后台守护服务已安装并运行：{}",
-                sanitize_error_for_end_user(conn_err)
+                sanitize_display_text(conn_err)
+            ),
+            action: None,
+        });
+    }
+
+    if let Some(env_err) = env_inspect_error {
+        alerts.push(AlertItem {
+            code: "env_inspect_failed".into(),
+            title: "运行环境安全检查失败（已阻止启动）".into(),
+            detail: format!(
+                "无法获取系统代理与冲突进程检查结果，为防误判为绿灯，已暂停应用启动：{}",
+                sanitize_display_text(env_err)
             ),
             action: None,
         });
@@ -224,7 +397,7 @@ pub fn build_alert_items(
                 alerts.push(AlertItem {
                     code: "service_last_error".into(),
                     title: "守护服务告警详情".into(),
-                    detail: sanitize_error_for_end_user(err),
+                    detail: sanitize_display_text(err),
                     action: None,
                 });
             }
@@ -237,9 +410,9 @@ pub fn build_alert_items(
     });
     if win_proxy_bad || service_proxy_bad {
         let detail = if win_proxy.applicable && win_proxy.state == DetectionState::Enabled {
-            win_proxy.detail.clone()
+            sanitize_display_text(&win_proxy.detail)
         } else if win_proxy.applicable && win_proxy.state == DetectionState::Unknown {
-            "未能确认 Windows HKCU 系统代理状态，请点击「一键关闭系统代理」以确保直连虚拟网卡。".into()
+            "未能确认 Windows HKCU 系统代理状态，已禁止启动应用，请点击「一键关闭系统代理」以确保直连虚拟网卡。".into()
         } else {
             "检测到系统代理已开启或状态未知，可能导致 Claude 绕过新加坡固定出口专线。".into()
         };
@@ -256,15 +429,15 @@ pub fn build_alert_items(
             || env_info.conflict_detection_state == DetectionState::Unknown
         {
             let detail = if env_info.conflict_processes.is_empty() {
-                "系统冲突代理进程检测未确认，请检查是否有其他代理工具正在运行。".into()
+                "系统冲突代理进程检测未确认（已阻止启动），请检查是否有其他代理工具正在运行。".into()
             } else {
                 let names: Vec<String> = env_info
                     .conflict_processes
                     .iter()
-                    .map(|p| sanitize_error_for_end_user(&p.name))
+                    .map(|p| sanitize_display_text(&p.name))
                     .collect();
                 format!(
-                    "检测到其他代理软件正在运行（{}），请先退出后再启动新加坡固定出口。",
+                    "检测到其他代理软件正在运行（{}），请先退出后再使用新加坡固定出口。",
                     names.join("、")
                 )
             };
@@ -284,7 +457,7 @@ pub fn build_alert_items(
             let descs: Vec<String> = env_info
                 .legacy_rollout_findings
                 .iter()
-                .map(|f| sanitize_error_for_end_user(&f.description))
+                .map(|f| sanitize_display_text(&f.description))
                 .collect();
             alerts.push(AlertItem {
                 code: "legacy_rollout".into(),
@@ -303,7 +476,7 @@ pub fn build_alert_items(
         alerts.push(AlertItem {
             code: "early_claude_restart".into(),
             title: "建议重启 Claude 桌面端".into(),
-            detail: early_launch.message.clone().unwrap_or_default(),
+            detail: sanitize_display_text(early_launch.message.as_deref().unwrap_or("")),
             action: Some("restart_claude".into()),
         });
     }
@@ -311,7 +484,80 @@ pub fn build_alert_items(
     alerts
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_ui_snapshot(
+    snapshot_seq: u64,
+    status: Option<ServiceStatusResult>,
+    ipc_identity_error: Option<String>,
+    ipc_error: Option<String>,
+    env_res: Option<Result<EnvInspectResult, String>>,
+    win_proxy: WinProxyStatus,
+    early_launch: ClaudeEarlyLaunchStatus,
+    has_personal_yaml: bool,
+    personal_yaml_bytes: usize,
+    proxy_groups: Vec<ProxyGroupInfo>,
+    claude_install_path: Option<String>,
+) -> UiSnapshot {
+    let (raw_env, env_inspect_failed, raw_env_err) = match env_res {
+        Some(Ok(e)) => (Some(e), false, None),
+        Some(Err(err)) => (None, true, Some(err)),
+        None => (None, false, None),
+    };
+
+    let readiness: LaunchReadiness = evaluate_launch_readiness(
+        status.as_ref(),
+        ipc_identity_error.is_some(),
+        raw_env.as_ref(),
+        env_inspect_failed,
+        &win_proxy,
+        early_launch.needs_restart,
+    );
+
+    let sanitized_status = status.map(sanitize_status_for_ui);
+    let sanitized_env = raw_env.map(sanitize_env_inspect);
+    let sanitized_win_proxy = sanitize_win_proxy_for_ui(win_proxy);
+    let sanitized_early = sanitize_early_launch_for_ui(early_launch);
+    let sanitized_id_err = ipc_identity_error.as_deref().map(sanitize_display_text);
+    let sanitized_ipc_err = ipc_error.as_deref().map(sanitize_display_text);
+    let sanitized_env_err = raw_env_err.as_deref().map(sanitize_display_text);
+
+    let orphan_unconfirmed = sanitized_status.as_ref().is_some_and(detect_orphan_unconfirmed);
+    let alerts = build_alert_items(
+        sanitized_status.as_ref(),
+        sanitized_env.as_ref(),
+        sanitized_env_err.as_deref(),
+        &sanitized_win_proxy,
+        sanitized_id_err.as_deref(),
+        sanitized_ipc_err.as_deref(),
+        &sanitized_early,
+    );
+
+    UiSnapshot {
+        snapshot_seq,
+        platform: std::env::consts::OS.to_string(),
+        traffic_light: readiness.traffic_light,
+        ready_for_launch: readiness.ready_for_launch,
+        ready_for_restart: readiness.ready_for_restart,
+        env_state: readiness.env_state,
+        ipc_connected: sanitized_status.is_some(),
+        ipc_identity_error: sanitized_id_err,
+        ipc_error: sanitized_ipc_err,
+        env_inspect_error: sanitized_env_err,
+        status: sanitized_status,
+        orphan_unconfirmed,
+        env: sanitized_env,
+        win_proxy: sanitized_win_proxy,
+        early_launch: sanitized_early,
+        has_personal_yaml,
+        personal_yaml_bytes,
+        proxy_groups,
+        claude_install_path,
+        alerts,
+    }
+}
+
 async fn collect_snapshot(state: &AppState) -> UiSnapshot {
+    let capture_seq = state.snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let status_res = state.ipc.service_status().await;
 
     let mut ipc_identity_error = None;
@@ -327,18 +573,27 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
             None
         }
         Err(err) => {
-            ipc_error = Some(err.to_string());
+            // If identity policy itself is unconfigured fail-closed (e.g. missing release SHA-256),
+            // surface it immediately as identity alert rather than generic offline gray.
+            if let Err(IpcClientError::ServerIdentityRejected(cfg_msg)) =
+                state.ipc.config().identity_policy.validate_policy_configuration()
+            {
+                ipc_identity_error = Some(cfg_msg);
+            } else {
+                ipc_error = Some(err.to_string());
+            }
             None
         }
     };
 
-    {
-        let mut guard = state.last_status.lock().await;
-        *guard = status.clone();
-    }
-
-    let env = if status.is_some() {
-        state.ipc.env_inspect().await.ok()
+    let env_res = if status.is_some() {
+        Some(
+            state
+                .ipc
+                .env_inspect()
+                .await
+                .map_err(|e| e.to_string()),
+        )
     } else {
         None
     };
@@ -357,6 +612,8 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
     let running_claude_pids =
         tokio::task::spawn_blocking(claude_launcher::detect_running_claude_desktop_pids)
             .await
+            .map_err(|_| "Claude 桌面端扫描任务异常".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
             .unwrap_or_default();
 
     let base_ready = status.as_ref().is_some_and(|st| {
@@ -372,32 +629,16 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
         tracker.observe(base_ready, &running_claude_pids)
     };
 
-    let sys_proxy_conflict = (win_proxy.applicable && win_proxy.state != DetectionState::Disabled)
-        || env.as_ref().is_some_and(|e| {
-            e.system_proxy_enabled || e.system_proxy_state != DetectionState::Disabled
-        });
-
-    let traffic_light = compute_traffic_light(
-        status.as_ref(),
-        ipc_identity_error.is_some(),
-        sys_proxy_conflict,
-        early_launch.needs_restart,
-    );
-
-    let ready_for_launch = base_ready && !sys_proxy_conflict && ipc_identity_error.is_none();
-
-    let proxy_groups = if status
+    let (proxy_groups, proxy_map) = if status
         .as_ref()
         .is_some_and(|st| st.process_alive && !st.killswitch_active && !st.stop_unconfirmed)
     {
-        state
-            .ipc
-            .proxies_list()
-            .await
-            .map(filter_user_proxy_groups)
-            .unwrap_or_default()
+        match state.ipc.proxies_list().await {
+            Ok(list) => sanitize_proxy_groups_with_map(list),
+            Err(_) => (Vec::new(), HashMap::new()),
+        }
     } else {
-        Vec::new()
+        (Vec::new(), HashMap::new())
     };
 
     let (has_personal_yaml, personal_yaml_bytes) = match user_storage::load_personal_yaml() {
@@ -412,45 +653,57 @@ async fn collect_snapshot(state: &AppState) -> UiSnapshot {
     .ok()
     .flatten();
 
-    let orphan_unconfirmed = status.as_ref().is_some_and(detect_orphan_unconfirmed);
-    let alerts = build_alert_items(
-        status.as_ref(),
-        env.as_ref(),
-        &win_proxy,
-        ipc_identity_error.as_deref(),
-        ipc_error.as_deref(),
-        &early_launch,
-    );
-
-    if let Ok(guard) = state.tray.lock() {
-        if let Some(ref tray) = *guard {
-            tray.sync(traffic_light, ready_for_launch);
-        }
-    }
-
-    UiSnapshot {
-        platform: std::env::consts::OS.to_string(),
-        traffic_light,
-        ready_for_launch,
-        ipc_connected: status.is_some(),
+    let raw_status_for_cache = status.clone();
+    let snap = assemble_ui_snapshot(
+        capture_seq,
+        status,
         ipc_identity_error,
         ipc_error,
-        status,
-        orphan_unconfirmed,
-        env,
+        env_res,
         win_proxy,
         early_launch,
         has_personal_yaml,
         personal_yaml_bytes,
         proxy_groups,
         claude_install_path,
-        alerts,
+    );
+
+    // Commit monotonically so stale async background polls never overwrite newer tray/state.
+    let should_commit = {
+        let mut committed = state.last_committed_seq.lock().await;
+        if capture_seq > *committed {
+            *committed = capture_seq;
+            true
+        } else {
+            false
+        }
+    };
+
+    if should_commit {
+        {
+            let mut guard = state.last_status.lock().await;
+            *guard = raw_status_for_cache;
+        }
+        {
+            let mut pmap = state.proxy_token_map.lock().await;
+            *pmap = proxy_map;
+        }
+        if let Ok(guard) = state.tray.lock() {
+            if let Some(ref tray) = *guard {
+                tray.sync(snap.traffic_light, snap.ready_for_launch);
+            }
+        }
     }
+
+    snap
 }
 
 async fn refresh_and_emit(app: &AppHandle, state: &AppState) -> UiSnapshot {
     let snap = collect_snapshot(state).await;
-    let _ = app.emit("claude-guard://snapshot", &snap);
+    let committed = *state.last_committed_seq.lock().await;
+    if snap.snapshot_seq >= committed {
+        let _ = app.emit("claude-guard://snapshot", &snap);
+    }
     snap
 }
 
@@ -494,15 +747,16 @@ async fn start_tunnel(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<TunnelStartResult, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let personal_yaml_opt = user_storage::load_personal_yaml()
-        .map_err(|e| format!("读取本地个人订阅失败：{e}"))?
+        .map_err(|e| sanitize_display_text(&format!("读取本地个人订阅失败：{e}")))?
         .filter(|s| !s.trim().is_empty());
 
     let res = state
         .ipc
         .tunnel_start(personal_yaml_opt)
         .await
-        .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
 
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
@@ -514,11 +768,12 @@ async fn stop_tunnel(
     state: State<'_, AppState>,
     force: bool,
 ) -> Result<TunnelStopResult, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let res = state
         .ipc
         .tunnel_stop(force)
         .await
-        .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
 
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
@@ -529,8 +784,61 @@ async fn load_personal_subscription_text() -> Result<String, String> {
     match user_storage::load_personal_yaml() {
         Ok(Some(text)) => Ok(text),
         Ok(None) => Ok(String::new()),
-        Err(e) => Err(format!("读取个人订阅失败：{e}")),
+        Err(e) => Err(sanitize_display_text(&format!("读取个人订阅失败：{e}"))),
     }
+}
+
+/// Validate and redact a personal subscription URL so embedded secrets/tokens are NEVER echoed
+/// in UI text, alerts, or error strings (P2-6).
+pub fn validate_and_redact_subscription_url(raw: &str) -> Result<(url::Url, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入个人机场订阅 URL".into());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "个人订阅 URL 格式无效（仅支持 http:// 或 https://）".to_string())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("个人订阅 URL 仅支持 http:// 或 https:// 协议".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("个人订阅 URL 不允许包含内嵌用户名或密码".into());
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err("个人订阅 URL 缺少有效主机名".into());
+    };
+    let redacted = match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}/***"),
+        None => format!("{scheme}://{host}/***"),
+    };
+    Ok((parsed, redacted))
+}
+
+async fn apply_and_persist_personal_yaml(
+    state: &AppState,
+    yaml_content: String,
+) -> Result<SubscriptionApplyResult, String> {
+    user_storage::validate_personal_yaml_payload(&yaml_content, Path::new("personal.yaml"))
+        .map_err(|e| sanitize_display_text(&format!("个人订阅校验失败：{e}")))?;
+
+    // P2-4 invariant: apply to daemon & pass validation FIRST; ONLY persist personal.yaml on success!
+    let mut res = state
+        .ipc
+        .subscription_apply(yaml_content.clone())
+        .await
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
+    res.warnings = res
+        .warnings
+        .into_iter()
+        .map(|w| sanitize_display_text(&w))
+        .collect();
+    if !res.ok {
+        return Err("守护服务未能应用该个人订阅，未写入本地缓存".into());
+    }
+
+    user_storage::save_personal_yaml(&yaml_content)
+        .map_err(|e| sanitize_display_text(&format!("保存个人订阅缓存失败：{e}")))?;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -539,17 +847,87 @@ async fn save_and_apply_subscription(
     state: State<'_, AppState>,
     yaml_content: String,
 ) -> Result<SubscriptionApplyResult, String> {
-    user_storage::save_personal_yaml(&yaml_content)
-        .map_err(|e| format!("保存个人订阅失败：{e}"))?;
-
-    let res = state
-        .ipc
-        .subscription_apply(yaml_content)
-        .await
-        .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
-
+    let _guard = state.lifecycle_lock.lock().await;
+    let res = apply_and_persist_personal_yaml(&state, yaml_content).await?;
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
+}
+
+#[tauri::command]
+async fn sync_subscription_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    subscription_url: String,
+) -> Result<SubscriptionSyncResult, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    let (parsed_url, redacted_label) = validate_and_redact_subscription_url(&subscription_url)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(SUBSCRIPTION_FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|_| format!("初始化订阅同步客户端失败（来源：{redacted_label}）"))?;
+
+    let mut resp = client
+        .get(parsed_url)
+        .send()
+        .await
+        .map_err(|e| {
+            let reason = if e.is_timeout() {
+                "请求超时"
+            } else if e.is_connect() {
+                "无法连接服务器"
+            } else if e.is_redirect() {
+                "重定向次数过多或异常"
+            } else {
+                "网络请求失败"
+            };
+            format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "拉取个人订阅失败（来源：{redacted_label}，HTTP 状态 {}）",
+            resp.status().as_u16()
+        ));
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl > user_storage::MAX_PERSONAL_YAML_BYTES as u64 {
+            return Err(format!(
+                "订阅响应体积超过 8 MiB 安全限制（来源：{redacted_label}）"
+            ));
+        }
+    }
+
+    let mut raw_bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| format!("读取个人订阅响应流失败（来源：{redacted_label}）"))?
+    {
+        if raw_bytes.len().saturating_add(chunk.len()) > user_storage::MAX_PERSONAL_YAML_BYTES {
+            return Err(format!(
+                "个人订阅内容超过 8 MiB 安全限制，已中止同步（来源：{redacted_label}）"
+            ));
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+
+    let yaml_text = String::from_utf8(raw_bytes)
+        .map_err(|_| format!("个人订阅内容不是有效的 UTF-8 文本（来源：{redacted_label}）"))?;
+    if yaml_text.trim().is_empty() {
+        return Err(format!("个人订阅返回为空内容（来源：{redacted_label}）"));
+    }
+
+    let byte_len = yaml_text.len();
+    let apply_result = apply_and_persist_personal_yaml(&state, yaml_text).await?;
+    let _ = refresh_and_emit(&app, &state).await;
+    Ok(SubscriptionSyncResult {
+        apply_result,
+        byte_len,
+        source_label: redacted_label,
+    })
 }
 
 #[tauri::command]
@@ -557,14 +935,16 @@ async fn clear_subscription(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    user_storage::clear_personal_yaml().map_err(|e| format!("清除本地个人订阅失败：{e}"))?;
+    let _guard = state.lifecycle_lock.lock().await;
+    user_storage::clear_personal_yaml()
+        .map_err(|e| sanitize_display_text(&format!("清除本地个人订阅失败：{e}")))?;
     if let Err(err) = state.ipc.subscription_apply(String::new()).await {
         // If no teamkey is imported yet or service is stopped/offline, local clear still succeeds.
         if !matches!(
             err,
             IpcClientError::Connect { .. } | IpcClientError::Rpc { code: -32002, .. }
         ) {
-            return Err(sanitize_error_for_end_user(&err.to_string()));
+            return Err(sanitize_display_text(&err.to_string()));
         }
     }
     let _ = refresh_and_emit(&app, &state).await;
@@ -577,8 +957,13 @@ async fn list_proxies(state: State<'_, AppState>) -> Result<Vec<ProxyGroupInfo>,
         .ipc
         .proxies_list()
         .await
-        .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
-    Ok(filter_user_proxy_groups(raw))
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
+    let (sanitized, map) = sanitize_proxy_groups_with_map(raw);
+    {
+        let mut guard = state.proxy_token_map.lock().await;
+        *guard = map;
+    }
+    Ok(sanitized)
 }
 
 #[tauri::command]
@@ -591,38 +976,80 @@ async fn select_proxy(
     if is_forbidden_proxy_name(&group) || is_forbidden_proxy_name(&proxy) {
         return Err("禁止修改受保护的团队核心线路或内置策略".into());
     }
+    let (raw_group, raw_proxy) = {
+        let guard = state.proxy_token_map.lock().await;
+        guard
+            .get(&(group.clone(), proxy.clone()))
+            .cloned()
+            .unwrap_or((group, proxy))
+    };
+    if is_forbidden_proxy_name(&raw_group) || is_forbidden_proxy_name(&raw_proxy) {
+        return Err("禁止修改受保护的团队核心线路或内置策略".into());
+    }
     state
         .ipc
-        .proxies_select(group, proxy)
+        .proxies_select(raw_group, raw_proxy)
         .await
-        .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
     let _ = refresh_and_emit(&app, &state).await;
     Ok(())
 }
 
-#[tauri::command]
-async fn launch_isolated_chrome(state: State<'_, AppState>) -> Result<u32, String> {
-    let snap = collect_snapshot(&state).await;
+async fn perform_launch_isolated_chrome(state: &AppState) -> Result<u32, String> {
+    let snap = collect_snapshot(state).await;
     if !snap.ready_for_launch {
-        return Err("新加坡固定出口专线尚未就绪或存在安全告警，已阻止启动隔离浏览器".into());
+        return Err("新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动隔离浏览器".into());
     }
-    tokio::task::spawn_blocking(chrome_launcher::launch_isolated_chrome)
-        .await
-        .map_err(|_| "启动隔离浏览器任务异常".to_string())?
-        .map_err(|e| e.to_string())
+    let known_managed = {
+        let guard = state.managed_chrome_pids.lock().await;
+        guard.clone()
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        chrome_launcher::launch_isolated_chrome_managed(&known_managed)
+    })
+    .await
+    .map_err(|_| "启动隔离浏览器任务异常".to_string())?
+    .map_err(|e| sanitize_display_text(&e.to_string()))?;
+
+    {
+        let mut guard = state.managed_chrome_pids.lock().await;
+        *guard = outcome.active_managed_pids;
+    }
+    Ok(outcome.spawned_pid)
 }
 
-#[tauri::command]
-async fn launch_claude_desktop(state: State<'_, AppState>) -> Result<String, String> {
-    let snap = collect_snapshot(&state).await;
+async fn perform_launch_claude_desktop(state: &AppState) -> Result<String, String> {
+    let snap = collect_snapshot(state).await;
     if !snap.ready_for_launch {
-        return Err("新加坡固定出口专线尚未就绪或存在安全告警，已阻止启动 Claude 桌面端".into());
+        return Err("新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动 Claude 桌面端".into());
     }
     let install = tokio::task::spawn_blocking(claude_launcher::launch_claude_desktop)
         .await
         .map_err(|_| "启动 Claude 桌面端任务异常".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
     Ok(install.display_location())
+}
+
+#[tauri::command]
+async fn launch_isolated_chrome(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<u32, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    let pid = perform_launch_isolated_chrome(&state).await?;
+    let _ = refresh_and_emit(&app, &state).await;
+    Ok(pid)
+}
+
+#[tauri::command]
+async fn launch_claude_desktop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    let loc = perform_launch_claude_desktop(&state).await?;
+    let _ = refresh_and_emit(&app, &state).await;
+    Ok(loc)
 }
 
 #[tauri::command]
@@ -630,16 +1057,10 @@ async fn restart_claude_desktop(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let snap = collect_snapshot(&state).await;
-    let base_ready = snap.status.as_ref().is_some_and(|st| {
-        st.state == ServiceState::Ready
-            && st.tun_up
-            && st.tun_interface_confirmed
-            && !st.killswitch_active
-            && !st.stop_unconfirmed
-    });
-    if !base_ready {
-        return Err("新加坡固定出口专线未处于就绪状态，请先确保专线就绪后再重启 Claude 桌面端".into());
+    if !(snap.ready_for_restart || snap.ready_for_launch) {
+        return Err("新加坡固定出口专线尚未就绪或存在系统代理/环境异常，禁止在此状态下重启 Claude 桌面端".into());
     }
 
     let install = tokio::task::spawn_blocking(|| {
@@ -648,7 +1069,7 @@ async fn restart_claude_desktop(
     })
     .await
     .map_err(|_| "重启 Claude 桌面端任务异常".to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| sanitize_display_text(&e.to_string()))?;
 
     {
         let mut tracker = state.early_tracker.lock().await;
@@ -663,28 +1084,31 @@ async fn disable_system_proxy(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     #[cfg(windows)]
     {
         let res: DisableWinProxyResult =
             tokio::task::spawn_blocking(win_proxy::disable_hkcu_system_proxy)
                 .await
                 .map_err(|_| "执行 Windows HKCU 系统代理关闭任务异常".to_string())?
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| sanitize_display_text(&e.to_string()))?;
         let _ = refresh_and_emit(&app, &state).await;
         if let Some(warn) = res.broadcast_warning {
-            return Ok(format!("已关闭 HKCU 系统代理（提示：{warn}）"));
+            return Ok(format!(
+                "已关闭 HKCU 系统代理（提示：{}）",
+                sanitize_display_text(&warn)
+            ));
         }
         Ok("已关闭当前用户 Windows HKCU 系统代理并通知系统刷新".into())
     }
 
     #[cfg(not(windows))]
     {
-        let _disabled: std::marker::PhantomData<DisableWinProxyResult> = std::marker::PhantomData;
         state
             .ipc
             .env_disable_system_proxy()
             .await
-            .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
+            .map_err(|e| sanitize_display_text(&e.to_string()))?;
         let _ = refresh_and_emit(&app, &state).await;
         Ok("已关闭 macOS 系统代理".into())
     }
@@ -695,11 +1119,12 @@ async fn stop_legacy_singbox(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<StopLegacySingboxResult, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let res = state
         .ipc
         .env_stop_legacy_singbox()
         .await
-        .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
+        .map_err(|e| sanitize_display_text(&e.to_string()))?;
     let _ = refresh_and_emit(&app, &state).await;
     Ok(res)
 }
@@ -868,22 +1293,113 @@ fn write_system_clipboard(text: &str) -> Result<(), String> {
 }
 
 async fn build_exit_prompt_payload(state: &AppState) -> ExitPromptPayload {
-    let status = state.ipc.service_status().await.ok();
-    let (claude_pids, chrome_pids, cli_pids) = tokio::task::spawn_blocking(|| {
+    let status_res = state
+        .ipc
+        .service_status()
+        .await
+        .map_err(|e| sanitize_display_text(&e.to_string()));
+    let (claude_res, chrome_res, cli_res) = tokio::task::spawn_blocking(|| {
         (
-            claude_launcher::detect_running_claude_desktop_pids(),
-            chrome_launcher::detect_isolated_chrome_pids(),
-            claude_launcher::detect_running_claude_cli_pids(),
+            claude_launcher::detect_running_claude_desktop_pids()
+                .map_err(|e| sanitize_display_text(&e.to_string())),
+            chrome_launcher::detect_isolated_chrome_pids()
+                .map_err(|e| sanitize_display_text(&e.to_string())),
+            claude_launcher::detect_running_claude_cli_pids()
+                .map_err(|e| sanitize_display_text(&e.to_string())),
         )
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| {
+        (
+            Err("扫描 Claude 桌面端进程任务异常".into()),
+            Err("扫描工作浏览器进程任务异常".into()),
+            Err("扫描 Claude CLI 进程任务异常".into()),
+        )
+    });
 
-    evaluate_exit_plan(status.as_ref(), claude_pids, chrome_pids, cli_pids)
+    evaluate_exit_plan(status_res.as_ref().map_err(|e| e.as_str()), claude_res, chrome_res, cli_res)
+}
+
+/// Fail-closed exit pipeline (P1-3): never trusts unverified frontend hints or swallowed errors.
+/// Guarantees managed apps exit and ZERO terminal `claude` CLI sessions are running BEFORE stopping TUN,
+/// and refuses exit (keeping TUN & UI window alive) if any step fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_confirmed_exit_with<FStatus, FCli, FScanApps, FTerminateApps, FStop, FStatusFut, FCliFut, FScanFut, FTermFut, FStopFut>(
+    force_stop: bool,
+    mut query_status: FStatus,
+    mut scan_cli: FCli,
+    mut scan_apps: FScanApps,
+    mut terminate_apps: FTerminateApps,
+    mut stop_tunnel: FStop,
+) -> Result<(), String>
+where
+    FStatus: FnMut() -> FStatusFut,
+    FStatusFut: Future<Output = Result<ServiceStatusResult, String>>,
+    FCli: FnMut() -> FCliFut,
+    FCliFut: Future<Output = Result<Vec<u32>, String>>,
+    FScanApps: FnMut() -> FScanFut,
+    FScanFut: Future<Output = Result<(Vec<u32>, Vec<u32>), String>>,
+    FTerminateApps: FnMut() -> FTermFut,
+    FTermFut: Future<Output = Result<(), String>>,
+    FStop: FnMut(bool) -> FStopFut,
+    FStopFut: Future<Output = Result<TunnelStopResult, String>>,
+{
+    // 1. Live service status is mandatory (fail closed if unreachable/unknown).
+    let status = query_status()
+        .await
+        .map_err(|e| format!("无法确认守护服务状态，已阻止退出并保持当前保护状态：{e}"))?;
+
+    // 2. Refuse tearing down TUN/exiting if any terminal `claude` CLI session is running (or scan failed).
+    let cli_pids = scan_cli()
+        .await
+        .map_err(|e| format!("无法检测终端 claude CLI 状态，已阻止退出：{e}"))?;
+    if !cli_pids.is_empty() {
+        return Err(format!(
+            "检测到 {} 个终端 claude CLI 会话正在运行（PID: {:?}），为防切回直连，已阻断退出；请先关闭 CLI 后再重试。",
+            cli_pids.len(),
+            cli_pids
+        ));
+    }
+
+    // 3. Scan & gracefully terminate any running Claude Desktop / isolated Chrome BEFORE stopping TUN,
+    //    then re-verify zero remaining instances.
+    let (desktop_pids, chrome_pids) = scan_apps()
+        .await
+        .map_err(|e| format!("无法确认受管应用进程状态，已阻止退出：{e}"))?;
+    if !desktop_pids.is_empty() || !chrome_pids.is_empty() {
+        terminate_apps()
+            .await
+            .map_err(|e| format!("未能安全关闭 Claude 桌面端或工作浏览器，已保留专线与主窗口：{e}"))?;
+        let (rem_desktop, rem_chrome) = scan_apps()
+            .await
+            .map_err(|e| format!("关闭后复检应用进程失败，已保留专线与主窗口：{e}"))?;
+        if !rem_desktop.is_empty() || !rem_chrome.is_empty() {
+            return Err("检测到 Claude 桌面端或工作浏览器仍未退出，已阻止停机与退出".into());
+        }
+    }
+
+    // 4. Stop tunnel if still active/killswitched/unconfirmed, confirming Stopped before UI exit.
+    let tunnel_active = status.tun_up
+        || status.process_alive
+        || status.killswitch_active
+        || status.stop_unconfirmed
+        || status.state != ServiceState::Stopped;
+    if tunnel_active {
+        let use_force = force_stop || status.killswitch_active || status.stop_unconfirmed;
+        let stop_res = stop_tunnel(use_force)
+            .await
+            .map_err(|e| format!("停止专线失败，已保留主窗口避免遗留断网状态：{e}"))?;
+        if !stop_res.ok || stop_res.state != ServiceState::Stopped {
+            return Err("停止专线未确认退出，已取消应用退出以避免残留孤儿状态".into());
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
 async fn request_exit_prompt(state: State<'_, AppState>) -> Result<ExitPromptPayload, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     Ok(build_exit_prompt_payload(&state).await)
 }
 
@@ -891,42 +1407,71 @@ async fn request_exit_prompt(state: State<'_, AppState>) -> Result<ExitPromptPay
 async fn confirm_exit(
     app: AppHandle,
     state: State<'_, AppState>,
-    stop_tunnel: bool,
-    close_apps: bool,
+    _stop_tunnel: bool,
+    _close_apps: bool,
     force_stop: bool,
 ) -> Result<(), String> {
-    if close_apps {
-        tokio::task::spawn_blocking(|| -> Result<(), String> {
-            claude_launcher::terminate_claude_desktop_instances().map_err(|e| e.to_string())?;
-            chrome_launcher::terminate_isolated_chrome_instances().map_err(|e| e.to_string())?;
-            Ok(())
-        })
-        .await
-        .map_err(|_| "关闭受管应用任务异常".to_string())??;
-    }
+    let _guard = state.lifecycle_lock.lock().await;
+    let ipc = Arc::clone(&state.ipc);
 
-    if stop_tunnel {
-        let status_opt = state.ipc.service_status().await.ok();
-        let active = status_opt.as_ref().is_some_and(|s| {
-            s.tun_up
-                || s.process_alive
-                || s.killswitch_active
-                || s.stop_unconfirmed
-                || s.state != ServiceState::Stopped
-        });
-        if active {
-            let stop_res = state
-                .ipc
-                .tunnel_stop(force_stop)
-                .await
-                .map_err(|e| sanitize_error_for_end_user(&e.to_string()))?;
-            if !stop_res.ok || stop_res.state != ServiceState::Stopped {
-                let _ = refresh_and_emit(&app, &state).await;
-                return Err("停止专线未确认退出，已取消应用退出以避免残留孤儿状态".into());
+    let res = execute_confirmed_exit_with(
+        force_stop,
+        || {
+            let ipc = Arc::clone(&ipc);
+            async move {
+                ipc.service_status()
+                    .await
+                    .map_err(|e| sanitize_display_text(&e.to_string()))
             }
-        }
+        },
+        || async move {
+            tokio::task::spawn_blocking(claude_launcher::detect_running_claude_cli_pids)
+                .await
+                .map_err(|_| "Claude CLI 扫描任务异常".to_string())?
+                .map_err(|e| sanitize_display_text(&e.to_string()))
+        },
+        || async move {
+            tokio::task::spawn_blocking(|| -> Result<(Vec<u32>, Vec<u32>), String> {
+                let d = claude_launcher::detect_running_claude_desktop_pids()
+                    .map_err(|e| sanitize_display_text(&e.to_string()))?;
+                let c = chrome_launcher::detect_isolated_chrome_pids()
+                    .map_err(|e| sanitize_display_text(&e.to_string()))?;
+                Ok((d, c))
+            })
+            .await
+            .map_err(|_| "受管应用扫描任务异常".to_string())?
+        },
+        || async move {
+            tokio::task::spawn_blocking(|| -> Result<(), String> {
+                claude_launcher::terminate_claude_desktop_instances()
+                    .map_err(|e| sanitize_display_text(&e.to_string()))?;
+                chrome_launcher::terminate_isolated_chrome_instances()
+                    .map_err(|e| sanitize_display_text(&e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| "关闭受管应用任务异常".to_string())?
+        },
+        |force| {
+            let ipc = Arc::clone(&ipc);
+            async move {
+                ipc.tunnel_stop(force)
+                    .await
+                    .map_err(|e| sanitize_display_text(&e.to_string()))
+            }
+        },
+    )
+    .await;
+
+    if let Err(err) = res {
+        let _ = refresh_and_emit(&app, &state).await;
+        return Err(err);
     }
 
+    {
+        let mut guard = state.managed_chrome_pids.lock().await;
+        guard.clear();
+    }
     app.exit(0);
     Ok(())
 }
@@ -944,36 +1489,42 @@ fn handle_tray_menu(app: &AppHandle, menu_id: &str) {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_clone.state::<AppState>();
-                let snap = collect_snapshot(&state).await;
-                if snap.ready_for_launch {
-                    let _ =
-                        tokio::task::spawn_blocking(chrome_launcher::launch_isolated_chrome).await;
-                } else if let Some(window) = app_clone.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                let _guard = state.lifecycle_lock.lock().await;
+                if perform_launch_isolated_chrome(&state).await.is_err() {
+                    if let Some(window) = app_clone.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
                 }
+                let _ = refresh_and_emit(&app_clone, &state).await;
             });
         }
         MENU_ID_OPEN_CLAUDE => {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_clone.state::<AppState>();
-                let snap = collect_snapshot(&state).await;
-                if snap.ready_for_launch {
-                    let _ = tokio::task::spawn_blocking(claude_launcher::launch_claude_desktop)
-                        .await;
-                } else if let Some(window) = app_clone.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                let _guard = state.lifecycle_lock.lock().await;
+                if perform_launch_claude_desktop(&state).await.is_err() {
+                    if let Some(window) = app_clone.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
                 }
+                let _ = refresh_and_emit(&app_clone, &state).await;
             });
         }
         MENU_ID_QUIT => {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_clone.state::<AppState>();
+                let _guard = state.lifecycle_lock.lock().await;
                 let prompt = build_exit_prompt_payload(&state).await;
-                if !prompt.requires_confirmation {
+                if !prompt.requires_confirmation
+                    && !prompt.status_unknown
+                    && prompt.process_scan_errors.is_empty()
+                {
                     app_clone.exit(0);
                     return;
                 }
@@ -1042,6 +1593,7 @@ pub fn run() {
             stop_tunnel,
             load_personal_subscription_text,
             save_and_apply_subscription,
+            sync_subscription_url,
             clear_subscription,
             list_proxies,
             select_proxy,
@@ -1065,7 +1617,7 @@ mod tests {
     use shared_types::DnsProfile;
 
     #[test]
-    fn filter_user_proxy_groups_strips_team_exit_and_builtin_policies() {
+    fn filter_user_proxy_groups_strips_team_exit_and_builtin_policies_and_sanitizes() {
         let raw = ProxiesListResult {
             groups: vec![
                 ProxyGroupInfo {
@@ -1077,25 +1629,31 @@ mod tests {
                 ProxyGroupInfo {
                     name: "日常节点".into(),
                     group_type: "Selector".into(),
-                    now: "HK-01".into(),
+                    now: "HK-Clash-01".into(),
                     all: vec![
-                        "HK-01".into(),
+                        "HK-Clash-01".into(),
                         "TEAM-CLAUDE-EXIT".into(),
                         "DIRECT".into(),
-                        "JP-02".into(),
+                        "JP-DMIT-02".into(),
                     ],
                 },
             ],
         };
 
-        let filtered = filter_user_proxy_groups(raw);
+        let (filtered, map) = sanitize_proxy_groups_with_map(raw);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "日常节点");
-        assert_eq!(filtered[0].all, vec!["HK-01", "JP-02"]);
+        assert!(!filtered[0].all.iter().any(|n| n.to_ascii_lowercase().contains("clash")));
+        assert!(!filtered[0].all.iter().any(|n| n.to_ascii_lowercase().contains("dmit")));
+        let first_display = filtered[0].all[0].clone();
+        assert_eq!(
+            map.get(&("日常节点".into(), first_display)),
+            Some(&("日常节点".into(), "HK-Clash-01".into()))
+        );
     }
 
     #[test]
-    fn alert_builder_surfaces_tun_killswitch_stop_and_orphan_unconfirmed() {
+    fn p2_7_runtime_snapshot_sanitizes_all_mixed_case_forbidden_terms() {
         let status = ServiceStatusResult {
             state: ServiceState::Alert,
             tun_up: false,
@@ -1105,7 +1663,8 @@ mod tests {
             dns_profile: Some(DnsProfile::Cn),
             probe_urls: vec![],
             last_error: Some(
-                "启动恢复孤儿 mihomo 进程失败（orphan_unconfirmed=true）".into(),
+                "Clash Verge & MiHoMo Party blocked VLESS Reality DMIT route for TEAM-CLAUDE-EXIT (orphan_unconfirmed=true)"
+                    .into(),
             ),
             process_alive: true,
             tun_interface_confirmed: false,
@@ -1113,13 +1672,29 @@ mod tests {
             killswitch_active: true,
             stop_unconfirmed: true,
         };
+        let env = EnvInspectResult {
+            system_proxy_enabled: true,
+            conflict_processes: vec![shared_types::ipc::ConflictProcess {
+                pid: 42,
+                name: "Clash Verge".into(),
+                detail: Some("sing-box helper".into()),
+            }],
+            tun_interfaces: vec!["utun4".into()],
+            legacy_rollout_findings: vec![shared_types::ipc::LegacyRolloutFinding {
+                kind: "legacy_singbox_process".into(),
+                location: "/tmp/sing-box.plist".into(),
+                description: "Found legacy SING-BOX service".into(),
+            }],
+            system_proxy_state: DetectionState::Enabled,
+            conflict_detection_state: DetectionState::Enabled,
+        };
         let win_proxy = WinProxyStatus {
             applicable: true,
             state: DetectionState::Enabled,
             proxy_enable: Some(1),
             proxy_server_set: true,
             auto_config_url_set: false,
-            detail: "HKCU 系统代理已开启".into(),
+            detail: "HKCU Clash proxy active".into(),
         };
         let early = ClaudeEarlyLaunchStatus {
             needs_restart: true,
@@ -1128,19 +1703,242 @@ mod tests {
             message: Some("建议重启".into()),
         };
 
-        let alerts = build_alert_items(Some(&status), None, &win_proxy, None, None, &early);
-        let codes: Vec<&str> = alerts.iter().map(|a| a.code.as_str()).collect();
-        assert!(codes.contains(&"orphan_unconfirmed"));
-        assert!(codes.contains(&"killswitch_active"));
-        assert!(codes.contains(&"tun_interface_unconfirmed"));
-        assert!(codes.contains(&"system_proxy_conflict"));
-        assert!(codes.contains(&"early_claude_restart"));
+        let (groups, _) = sanitize_proxy_groups_with_map(ProxiesListResult {
+            groups: vec![ProxyGroupInfo {
+                name: "Proxy".into(),
+                group_type: "Selector".into(),
+                now: "Mihomo-Reality".into(),
+                all: vec!["Mihomo-Reality".into(), "TEAM-CLAUDE-EXIT".into()],
+            }],
+        });
 
-        // Sanitized message must NOT expose `mihomo`.
-        let err_alert = alerts
-            .iter()
-            .find(|a| a.code == "service_last_error")
-            .unwrap();
-        assert!(!err_alert.detail.to_ascii_lowercase().contains("mihomo"));
+        let snap = assemble_ui_snapshot(
+            7,
+            Some(status),
+            None,
+            None,
+            Some(Ok(env)),
+            win_proxy,
+            early,
+            false,
+            0,
+            groups,
+            None,
+        );
+
+        // Verify every UI-displayed field/text string across status errors, env findings, alerts,
+        // proxy groups, and win_proxy details contains zero forbidden engine/brand/policy names.
+        let mut displayed_texts = Vec::new();
+        if let Some(ref st) = snap.status {
+            if let Some(ref err) = st.last_error {
+                displayed_texts.push(err.as_str());
+            }
+        }
+        if let Some(ref e) = snap.env {
+            for p in &e.conflict_processes {
+                displayed_texts.push(p.name.as_str());
+                if let Some(ref d) = p.detail {
+                    displayed_texts.push(d.as_str());
+                }
+            }
+            for f in &e.legacy_rollout_findings {
+                displayed_texts.push(f.location.as_str());
+                displayed_texts.push(f.description.as_str());
+            }
+        }
+        displayed_texts.push(snap.win_proxy.detail.as_str());
+        for grp in &snap.proxy_groups {
+            displayed_texts.push(grp.name.as_str());
+            displayed_texts.push(grp.now.as_str());
+            for item in &grp.all {
+                displayed_texts.push(item.as_str());
+            }
+        }
+        for alert in &snap.alerts {
+            displayed_texts.push(alert.title.as_str());
+            displayed_texts.push(alert.detail.as_str());
+        }
+
+        let joined = displayed_texts.join("\n").to_ascii_lowercase();
+        for forbidden in [
+            "clash",
+            "mihomo",
+            "sing-box",
+            "dmit",
+            "vless",
+            "reality",
+            "team-claude-exit",
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "UiSnapshot user-visible text must not leak `{forbidden}`: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_4_env_inspect_failure_blocks_green_and_ordinary_launch() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(123),
+            active_member: Some("alice".into()),
+            expected_exit_ip: Some("198.51.100.1".into()),
+            dns_profile: Some(DnsProfile::Cn),
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+        let clean_win = WinProxyStatus {
+            applicable: false,
+            state: DetectionState::Disabled,
+            proxy_enable: None,
+            proxy_server_set: false,
+            auto_config_url_set: false,
+            detail: String::new(),
+        };
+        let no_early = ClaudeEarlyLaunchStatus {
+            needs_restart: false,
+            running_before_ready: false,
+            pre_ready_pids: vec![],
+            message: None,
+        };
+
+        let snap = assemble_ui_snapshot(
+            1,
+            Some(ready),
+            None,
+            None,
+            Some(Err("env.inspect timeout".into())),
+            clean_win,
+            no_early,
+            false,
+            0,
+            vec![],
+            None,
+        );
+        assert_ne!(snap.traffic_light, TrafficLight::Green);
+        assert!(!snap.ready_for_launch);
+        assert!(!snap.ready_for_restart);
+        assert!(snap.alerts.iter().any(|a| a.code == "env_inspect_failed"));
+    }
+
+    #[tokio::test]
+    async fn p1_3_confirmed_exit_fails_closed_and_preserves_tunnel_on_errors_or_cli() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+
+        // Case 1: active claude CLI MUST block tunnel_stop and return Err!
+        let stop_called = Arc::new(AtomicU64::new(0));
+        let stop_c1 = Arc::clone(&stop_called);
+        let res_cli = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async { Ok(vec![999]) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c1);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_cli.is_err());
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+
+        // Case 2: app termination failure MUST NOT stop tunnel!
+        let stop_c2 = Arc::clone(&stop_called);
+        let res_app_err = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async { Ok(vec![]) },
+            || async { Ok((vec![777], vec![])) },
+            || async { Err("failed SIGTERM".into()) },
+            move |_| {
+                let c = Arc::clone(&stop_c2);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_app_err.is_err());
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+
+        // Case 3: tunnel.stop failure / non-Stopped state keeps app alive (returns Err)
+        let res_stop_err = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async { Ok(vec![]) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            |_| async {
+                Ok(TunnelStopResult {
+                    ok: false,
+                    state: ServiceState::Alert,
+                })
+            },
+        )
+        .await;
+        assert!(res_stop_err.is_err());
+
+        // Case 4: clean apps + no CLI + tunnel.stop Stopped -> Ok(())
+        let res_ok = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async { Ok(vec![]) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            |_| async {
+                Ok(TunnelStopResult {
+                    ok: true,
+                    state: ServiceState::Stopped,
+                })
+            },
+        )
+        .await;
+        assert!(res_ok.is_ok());
+    }
+
+    #[test]
+    fn p2_6_subscription_url_validator_redacts_secrets_and_rejects_bad_schemes() {
+        assert!(validate_and_redact_subscription_url("").is_err());
+        assert!(validate_and_redact_subscription_url("file:///etc/passwd").is_err());
+        assert!(validate_and_redact_subscription_url("https://user:pass@sub.example.com/a").is_err());
+
+        let (parsed, redacted) =
+            validate_and_redact_subscription_url("https://sub.example.com/api/v1/client/subscribe?token=supersecret123")
+                .unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert!(!redacted.contains("supersecret123"));
+        assert!(!redacted.contains("subscribe"));
+        assert_eq!(redacted, "https://sub.example.com/***");
     }
 }

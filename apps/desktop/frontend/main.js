@@ -3,7 +3,9 @@ import {
   describeTrafficLightView,
   formatDnsProfileLabel,
   sanitizeProxyGroupsForDisplay,
+  shouldAcceptSnapshot,
   validatePersonalYamlLength,
+  validateSubscriptionUrl,
   validateTeamKeyFileMeta,
 } from "./state.js";
 
@@ -35,6 +37,8 @@ const el = {
   teamkeyLabel: document.getElementById("teamkey-label"),
   teamkeyFeedback: document.getElementById("teamkey-feedback"),
   subBadge: document.getElementById("sub-status-badge"),
+  subUrlInput: document.getElementById("sub-url-input"),
+  syncSubBtn: document.getElementById("sync-sub-btn"),
   yamlInput: document.getElementById("personal-yaml-input"),
   yamlFileInput: document.getElementById("yaml-file-input"),
   clearSubBtn: document.getElementById("clear-sub-btn"),
@@ -57,8 +61,10 @@ const el = {
 };
 
 let currentSnapshot = null;
+let lastSnapshotSeq = 0;
 let currentExitPrompt = null;
 let primaryBusy = false;
+let syncBusy = false;
 
 function showFeedback(node, msg, isError = false) {
   if (!msg) {
@@ -95,6 +101,9 @@ function renderFlags(snapshot) {
   } else if (st.stop_unconfirmed) {
     chips.push({ text: "stop_unconfirmed=true", ok: false });
   }
+  if (snapshot.env_state === "unknown") {
+    chips.push({ text: "env_state=unknown", ok: false });
+  }
 
   el.statusFlags.innerHTML = "";
   if (chips.length === 0) {
@@ -111,6 +120,23 @@ function renderFlags(snapshot) {
   }
 }
 
+function labelForAlertAction(action) {
+  switch (action) {
+    case "stop_force":
+      return "强制停止确认";
+    case "stop_reset":
+      return "停止并重置专线";
+    case "disable_proxy":
+      return "一键关闭系统代理";
+    case "stop_legacy":
+      return "停止旧版遗留进程";
+    case "restart_claude":
+      return "重启 Claude 桌面端";
+    default:
+      return "处理";
+  }
+}
+
 function renderAlerts(snapshot) {
   const alerts = Array.isArray(snapshot.alerts) ? snapshot.alerts : [];
   el.alertsList.innerHTML = "";
@@ -122,7 +148,8 @@ function renderAlerts(snapshot) {
   el.alertsList.hidden = false;
   for (const item of alerts) {
     const box = document.createElement("div");
-    const isWarn = item.code === "early_claude_restart";
+    const isWarn =
+      item.code === "early_claude_restart" || item.code === "env_inspect_failed";
     box.className = isWarn ? "alert-box warn" : "alert-box";
 
     const title = document.createElement("div");
@@ -142,29 +169,15 @@ function renderAlerts(snapshot) {
       btn.type = "button";
       btn.className = "btn btn-sm btn-secondary";
       btn.textContent = labelForAlertAction(item.action);
+      if (item.action === "restart_claude" && !snapshot.ready_for_restart) {
+        btn.disabled = true;
+      }
       btn.addEventListener("click", () => handleAlertAction(item.action));
       actionRow.appendChild(btn);
       box.appendChild(actionRow);
     }
 
     el.alertsList.appendChild(box);
-  }
-}
-
-function labelForAlertAction(action) {
-  switch (action) {
-    case "stop_force":
-      return "强制停止确认";
-    case "stop_reset":
-      return "停止并重置专线";
-    case "disable_proxy":
-      return "一键关闭系统代理";
-    case "stop_legacy":
-      return "停止旧版遗留进程";
-    case "restart_claude":
-      return "重启 Claude 桌面端";
-    default:
-      return "处理";
   }
 }
 
@@ -241,7 +254,17 @@ function renderProxyGroups(snapshot) {
 }
 
 function renderSnapshot(snapshot) {
+  if (!snapshot) {
+    return;
+  }
+  if (!shouldAcceptSnapshot(snapshot.snapshot_seq, lastSnapshotSeq)) {
+    return;
+  }
+  if (typeof snapshot.snapshot_seq === "number" && Number.isFinite(snapshot.snapshot_seq)) {
+    lastSnapshotSeq = snapshot.snapshot_seq;
+  }
   currentSnapshot = snapshot;
+
   const view = describeTrafficLightView(snapshot);
 
   el.trafficLight.className = `traffic-light light-${view.light}`;
@@ -282,16 +305,17 @@ function renderSnapshot(snapshot) {
     el.subBadge.textContent = `已缓存 (${Math.max(1, Math.round(snapshot.personal_yaml_bytes / 1024))} KiB)`;
     el.subBadge.classList.add("active");
   } else {
-    el.subBadge.textContent = "未配置（全部直连）";
+    el.subBadge.textContent = "未配置（海外留空）";
     el.subBadge.classList.remove("active");
   }
 
   renderProxyGroups(snapshot);
 
-  el.launchChromeBtn.disabled = !snapshot.ready_for_launch;
-  el.launchClaudeBtn.disabled = !snapshot.ready_for_launch;
+  const allowLaunch = Boolean(snapshot.ready_for_launch);
+  el.launchChromeBtn.disabled = !allowLaunch;
+  el.launchClaudeBtn.disabled = !allowLaunch;
   el.claudeInstallHint.textContent = snapshot.claude_install_path
-    ? "已就绪（零代理直启）"
+    ? "零代理直启 · 已检测到本地安装"
     : "未检测到本地安装";
 }
 
@@ -361,6 +385,52 @@ el.teamkeyInput.addEventListener("change", async (evt) => {
   }
 });
 
+el.syncSubBtn.addEventListener("click", async () => {
+  if (syncBusy) {
+    return;
+  }
+  const urlCheck = validateSubscriptionUrl(el.subUrlInput.value || "");
+  if (!urlCheck.ok) {
+    showFeedback(el.subFeedback, urlCheck.error, true);
+    return;
+  }
+  syncBusy = true;
+  el.syncSubBtn.disabled = true;
+  el.syncSubBtn.textContent = "同步中...";
+  showFeedback(el.subFeedback, "");
+  try {
+    const res = await invokeCmd("sync_subscription_url", {
+      subscriptionUrl: urlCheck.url,
+    });
+    // Clear raw URL containing query tokens immediately from UI state on success.
+    el.subUrlInput.value = "";
+    const applyRes = res.apply_result || {};
+    const warnText =
+      applyRes.warnings && applyRes.warnings.length > 0
+        ? `；提示：${applyRes.warnings.join("；")}`
+        : "";
+    showFeedback(
+      el.subFeedback,
+      `订阅同步成功并已缓存（来源：${res.source_label}，清洗 ${applyRes.stripped_claude_rules_count ?? 0} 条 Claude 规则${warnText}）`
+    );
+    try {
+      const savedYaml = await invokeCmd("load_personal_subscription_text");
+      if (savedYaml) {
+        el.yamlInput.value = savedYaml;
+      }
+    } catch {
+      // Optional refresh of advanced textarea.
+    }
+    await refreshSnapshot();
+  } catch (err) {
+    showFeedback(el.subFeedback, String(err), true);
+  } finally {
+    syncBusy = false;
+    el.syncSubBtn.disabled = false;
+    el.syncSubBtn.textContent = "同步订阅";
+  }
+});
+
 el.yamlFileInput.addEventListener("change", async (evt) => {
   const file = evt.target.files && evt.target.files[0];
   evt.target.value = "";
@@ -400,6 +470,7 @@ el.applySubBtn.addEventListener("click", async () => {
 el.clearSubBtn.addEventListener("click", async () => {
   try {
     el.yamlInput.value = "";
+    el.subUrlInput.value = "";
     await invokeCmd("clear_subscription");
     showFeedback(el.subFeedback, "已清空个人配置（非 Claude 网站将使用直连）");
     await refreshSnapshot();
@@ -413,6 +484,7 @@ el.launchChromeBtn.addEventListener("click", async () => {
   try {
     await invokeCmd("launch_isolated_chrome");
     showFeedback(el.actionFeedback, "已启动零代理隔离浏览器访问 claude.ai");
+    await refreshSnapshot();
   } catch (err) {
     showFeedback(el.actionFeedback, String(err), true);
   }
@@ -423,24 +495,25 @@ el.launchClaudeBtn.addEventListener("click", async () => {
   try {
     await invokeCmd("launch_claude_desktop");
     showFeedback(el.actionFeedback, "已启动 Claude 桌面端（零代理模式）");
-  } catch (err) {
-    showFeedback(el.actionFeedback, String(err), true);
-  }
-});
-
-el.disableProxyBtn.addEventListener("click", async () => {
-  showFeedback(el.actionFeedback, "");
-  try {
-    const msg = await invokeCmd("disable_system_proxy");
-    showFeedback(el.actionFeedback, msg);
     await refreshSnapshot();
   } catch (err) {
     showFeedback(el.actionFeedback, String(err), true);
   }
 });
 
+el.disableProxyBtn.addEventListener("click", async () => {
+  showFeedback(el.teamkeyFeedback, "");
+  try {
+    const msg = await invokeCmd("disable_system_proxy");
+    showFeedback(el.teamkeyFeedback, msg);
+    await refreshSnapshot();
+  } catch (err) {
+    showFeedback(el.teamkeyFeedback, String(err), true);
+  }
+});
+
 el.copyDiagBtn.addEventListener("click", async () => {
-  showFeedback(el.actionFeedback, "");
+  showFeedback(el.teamkeyFeedback, "");
   try {
     const report = await invokeCmd("collect_diagnostics");
     let copied = false;
@@ -455,9 +528,9 @@ el.copyDiagBtn.addEventListener("click", async () => {
     if (!copied) {
       await invokeCmd("copy_to_clipboard", { text: report.full_text });
     }
-    showFeedback(el.actionFeedback, "已复制脱敏诊断报告到剪贴板（不含任何敏感凭证）");
+    showFeedback(el.teamkeyFeedback, "已复制脱敏诊断报告到剪贴板（不含任何敏感凭证）");
   } catch (err) {
-    showFeedback(el.actionFeedback, `诊断复制失败：${err}`, true);
+    showFeedback(el.teamkeyFeedback, `诊断复制失败：${err}`, true);
   }
 });
 
@@ -468,17 +541,24 @@ function showExitModal(prompt) {
   showFeedback(el.exitModalError, "");
 
   const bullets = [];
-  if (prompt.tunnel_active) {
-    bullets.push("将停止新加坡固定出口专线并释放虚拟网卡");
+  if (prompt.status_unknown) {
+    bullets.push("无法读取守护服务实时状态，禁止静默退出以免残留断网隔离规则");
+  } else if (prompt.tunnel_active) {
+    bullets.push("将停止新加坡固定出口专线并确认虚拟网卡释放");
   }
   if (prompt.claude_desktop_pids && prompt.claude_desktop_pids.length > 0) {
-    bullets.push(`将关闭 Claude 桌面端进程 (${prompt.claude_desktop_pids.length} 个)`);
+    bullets.push(`将先关闭 Claude 桌面端进程 (${prompt.claude_desktop_pids.length} 个) 并确认退出`);
   }
   if (prompt.isolated_chrome_pids && prompt.isolated_chrome_pids.length > 0) {
-    bullets.push(`将关闭工作隔离浏览器 (${prompt.isolated_chrome_pids.length} 个，不关闭日常个人浏览器)`);
+    bullets.push(`将先关闭工作隔离浏览器 (${prompt.isolated_chrome_pids.length} 个，不关闭日常个人浏览器) 并确认退出`);
   }
-  if (prompt.claude_cli_pids && prompt.claude_cli_pids.length > 0) {
-    bullets.push(`检测到 ${prompt.claude_cli_pids.length} 个终端 claude CLI 进程，请在退出后手动关闭`);
+  if (prompt.blocked_by_cli && prompt.claude_cli_pids && prompt.claude_cli_pids.length > 0) {
+    bullets.push(`检测到 ${prompt.claude_cli_pids.length} 个终端 claude CLI 正在运行：请先关闭 CLI 再点退出`);
+  }
+  if (Array.isArray(prompt.process_scan_errors)) {
+    for (const scanErr of prompt.process_scan_errors) {
+      bullets.push(scanErr);
+    }
   }
 
   for (const text of bullets) {
@@ -487,6 +567,9 @@ function showExitModal(prompt) {
     el.exitModalList.appendChild(li);
   }
 
+  el.exitConfirmBtn.textContent = prompt.blocked_by_cli
+    ? "我已关闭 CLI，重试安全退出"
+    : "关闭关联应用并停止专线";
   el.exitModal.hidden = false;
 }
 
@@ -503,7 +586,7 @@ el.exitConfirmBtn.addEventListener("click", async () => {
   showFeedback(el.exitModalError, "");
   try {
     await invokeCmd("confirm_exit", {
-      stopTunnel: Boolean(currentExitPrompt.tunnel_active),
+      stopTunnel: Boolean(currentExitPrompt.tunnel_active || currentExitPrompt.status_unknown),
       closeApps: true,
       forceStop: Boolean(currentExitPrompt.stop_unconfirmed),
     });

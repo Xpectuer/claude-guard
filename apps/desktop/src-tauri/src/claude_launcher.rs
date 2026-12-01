@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::os_proc;
 
 #[derive(Debug, Error)]
 pub enum ClaudeLaunchError {
@@ -136,6 +138,36 @@ pub fn discover_claude_macos_in(candidates: &[PathBuf]) -> Option<ClaudeInstall>
     None
 }
 
+/// Verified Windows MSIX Appx package metadata used to validate Claude Desktop identity (P2-8).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AppxPackageInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub package_family_name: String,
+    #[serde(default)]
+    pub install_location: String,
+}
+
+/// Windows `Get-StartApps` record.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct StartAppInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "AppID", default)]
+    pub app_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMsixClaudeTarget {
+    pub apps_folder_id: String,
+    pub install_location: Option<PathBuf>,
+}
+
 /// Parse MSIX `Get-StartApps` / `Get-AppxPackage` output into `<PFN>!<AppId>` for `shell:AppsFolder`.
 pub fn parse_msix_launch_target(start_app_id_out: &str, appx_pfn_out: &str) -> Option<String> {
     for line in start_app_id_out.lines() {
@@ -159,6 +191,94 @@ pub fn parse_msix_launch_target(start_app_id_out: &str, appx_pfn_out: &str) -> O
         }
     }
     None
+}
+
+fn is_valid_package_family_name(pfn: &str) -> bool {
+    let trimmed = pfn.trim();
+    !trimmed.is_empty()
+        && trimmed.contains('_')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Verify an MSIX package belongs to Anthropic's Claude Desktop (P2-8), rejecting lookalike `*Claude*` publishers.
+pub fn is_verified_anthropic_msix_package(pkg: &AppxPackageInfo) -> bool {
+    let name_lower = pkg.name.trim().to_ascii_lowercase();
+    let pub_lower = pkg.publisher.trim().to_ascii_lowercase();
+    let name_ok = (name_lower == "claude" || name_lower == "anthropic.claude" || name_lower.ends_with(".claude"))
+        && !name_lower.contains("guard");
+    let publisher_ok = pub_lower.contains("anthropic");
+    name_ok && publisher_ok && is_valid_package_family_name(&pkg.package_family_name)
+}
+
+/// Extract `<Application Id="...">` from `AppxManifest.xml` without regex assumptions.
+pub fn parse_msix_manifest_app_id(manifest_xml: &str) -> Option<String> {
+    let lower = manifest_xml.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<application") {
+        let tag_start = cursor + rel;
+        let rest_orig = &manifest_xml[tag_start..];
+        let Some(tag_end) = rest_orig.find('>') else {
+            break;
+        };
+        let tag = &rest_orig[..tag_end];
+        let tag_lower = &lower[tag_start..tag_start + tag_end];
+        for key in ["id=\"", "id='"] {
+            if let Some(pos) = tag_lower.find(key) {
+                let quote = &key[key.len() - 1..];
+                let after = &tag[pos + key.len()..];
+                if let Some(end_q) = after.find(quote) {
+                    let candidate = after[..end_q].trim();
+                    if !candidate.is_empty() && !candidate.chars().any(char::is_whitespace) {
+                        return Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+        cursor = tag_start + tag_end + 1;
+    }
+    None
+}
+
+/// Select a verified Anthropic Claude Desktop MSIX target from Appx metadata, StartApps, and manifest AppId.
+pub fn select_verified_msix_claude_target(
+    packages: &[AppxPackageInfo],
+    start_apps: &[StartAppInfo],
+    manifest_app_id: Option<&str>,
+) -> Option<VerifiedMsixClaudeTarget> {
+    let pkg = packages
+        .iter()
+        .find(|p| is_verified_anthropic_msix_package(p))?;
+    let pfn = pkg.package_family_name.trim();
+    let expected_prefix = format!("{pfn}!");
+
+    let apps_folder_id = start_apps
+        .iter()
+        .map(|s| s.app_id.trim())
+        .find(|id| {
+            id.starts_with(&expected_prefix)
+                && id.len() > expected_prefix.len()
+                && !id.chars().any(char::is_whitespace)
+        })
+        .map(|s| s.to_string())
+        .or_else(|| {
+            manifest_app_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.chars().any(char::is_whitespace))
+                .map(|id| format!("{pfn}!{id}"))
+        })
+        .unwrap_or_else(|| format!("{pfn}!App"));
+
+    let install_location = if pkg.install_location.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(pkg.install_location.trim()))
+    };
+    Some(VerifiedMsixClaudeTarget {
+        apps_folder_id,
+        install_location,
+    })
 }
 
 /// Discover Windows Claude Desktop across fixed paths (`AnthropicClaude\Claude.exe`,
@@ -239,30 +359,63 @@ where
 }
 
 #[cfg(windows)]
-fn query_windows_msix_claude() -> Option<String> {
-    let start_apps_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                         Get-StartApps | Where-Object { $_.AppID -match 'Claude' } | Select-Object -First 1 -ExpandProperty AppID";
-    let start_out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", start_apps_ps])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-
+fn query_verified_windows_msix_target() -> Option<VerifiedMsixClaudeTarget> {
     let appx_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                   (Get-AppxPackage *Claude* | Select-Object -First 1).PackageFamilyName";
+                   @(Get-AppxPackage | Where-Object { $_.Name -match 'Claude' } | Select-Object Name, Publisher, PackageFamilyName, InstallLocation) | ConvertTo-Json -Compress";
     let appx_out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", appx_ps])
         .stdin(Stdio::null())
         .output()
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .filter(|o| o.status.success())?;
+    let packages = parse_json_list::<AppxPackageInfo>(&String::from_utf8_lossy(&appx_out.stdout))
         .unwrap_or_default();
 
-    parse_msix_launch_target(&start_out, &appx_out)
+    let start_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+                    @(Get-StartApps | Select-Object Name, AppID) | ConvertTo-Json -Compress";
+    let start_apps = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", start_ps])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_json_list::<StartAppInfo>(&String::from_utf8_lossy(&o.stdout)).ok())
+        .unwrap_or_default();
+
+    let mut manifest_app_id = None;
+    for pkg in &packages {
+        if is_verified_anthropic_msix_package(pkg) && !pkg.install_location.trim().is_empty() {
+            let manifest_path = Path::new(pkg.install_location.trim()).join("AppxManifest.xml");
+            if let Ok(xml) = fs::read_to_string(manifest_path) {
+                manifest_app_id = parse_msix_manifest_app_id(&xml);
+                if manifest_app_id.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    select_verified_msix_claude_target(&packages, &start_apps, manifest_app_id.as_deref())
+}
+
+#[cfg(windows)]
+fn query_windows_msix_claude() -> Option<String> {
+    query_verified_windows_msix_target().map(|t| t.apps_folder_id)
+}
+
+#[cfg(windows)]
+fn parse_json_list<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<Vec<T>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<T>>(trimmed).map_err(|e| e.to_string())
+    } else {
+        serde_json::from_str::<T>(trimmed)
+            .map(|item| vec![item])
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Discover Claude Desktop on the host OS.
@@ -342,6 +495,10 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
             Ok(())
         }
         ClaudeInstall::WindowsMsix { apps_folder_id } => {
+            // Note (P2-8 boundary): we strip proxy env vars on the `explorer.exe` invocation,
+            // while Windows Shell (`explorer.exe` / RuntimeBroker) activates MSIX packaged apps
+            // inside the user's Explorer Shell environment rather than directly inheriting child
+            // env vars; Windows HKCU system proxy must also remain disabled on Windows.
             let target = format!("shell:AppsFolder\\{apps_folder_id}");
             let mut cmd = Command::new("explorer.exe");
             strip_proxy_env(&mut cmd);
@@ -366,7 +523,91 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
     }
 }
 
-/// Pure Unix `ps -axo pid=,uid=,args=` parser matching Claude Desktop main/helper processes.
+fn is_trusted_macos_claude_exe(exe_path: &str) -> bool {
+    let lower = exe_path.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("claude-guard") {
+        return false;
+    }
+    // Reject command strings where a separate executable opens a Claude.app file path (e.g. `vim /Applications/Claude.app/...`).
+    let Some(app_idx) = lower.find("/claude.app/contents/") else {
+        return false;
+    };
+    let before_app = &lower[..app_idx];
+    if before_app.contains(" /") || !lower.starts_with('/') {
+        return false;
+    }
+    let after_contents = &lower[app_idx + "/claude.app/contents/".len()..];
+    after_contents == "macos/claude" || after_contents.starts_with("frameworks/")
+}
+
+/// Normalize Windows-style path into lowercase slash-separated components (rejecting `..`).
+fn win_path_segments(raw: &str) -> Option<Vec<String>> {
+    let p = Path::new(raw.trim().trim_matches('"'));
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let segs: Vec<String> = raw
+        .trim()
+        .trim_matches('"')
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if segs.is_empty() {
+        None
+    } else {
+        Some(segs)
+    }
+}
+
+/// Verify Windows `Claude.exe` lives under a trusted Anthropic install root or verified MSIX dir (P2-8).
+pub fn is_trusted_windows_claude_exe_path(exe_path: &str, trusted_roots: &[PathBuf]) -> bool {
+    let Some(exe_segs) = win_path_segments(exe_path) else {
+        return false;
+    };
+    let lower_full = exe_segs.join("/");
+    if lower_full.contains("claudeguard") || lower_full.contains("claude-guard") {
+        return false;
+    }
+    let Some(file_name) = exe_segs.last() else {
+        return false;
+    };
+    if file_name != "claude.exe" {
+        return false;
+    }
+    trusted_roots.iter().any(|root| {
+        let Some(root_segs) = win_path_segments(&root.to_string_lossy()) else {
+            return false;
+        };
+        exe_segs.len() > root_segs.len() && exe_segs[..root_segs.len()] == root_segs[..]
+    })
+}
+
+/// Collect standard Claude Desktop install directories on Windows (plus verified MSIX InstallLocation).
+pub fn trusted_windows_claude_roots(
+    local_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+    verified_msix_location: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(local) = local_app_data {
+        roots.push(local.join("AnthropicClaude"));
+        roots.push(local.join("Programs").join("claude-desktop"));
+        roots.push(local.join("Programs").join("Claude"));
+        roots.push(local.join("Microsoft").join("WindowsApps"));
+    }
+    if let Some(pf) = program_files {
+        roots.push(pf.join("Anthropic").join("Claude"));
+        roots.push(pf.join("Claude"));
+    }
+    if let Some(msix_dir) = verified_msix_location {
+        roots.push(msix_dir.to_path_buf());
+    }
+    roots
+}
+
+/// Pure Unix `ps -axo pid=,uid=,args=` parser matching Claude Desktop main/helper processes
+/// by executable path rather than arbitrary substring occurrences in arguments.
 pub fn parse_unix_claude_desktop_pids(
     ps_pid_uid_args: &str,
     allowed_uid: u32,
@@ -397,13 +638,12 @@ pub fn parse_unix_claude_desktop_pids(
         if uid != allowed_uid {
             continue;
         }
-        let lower = args_raw.trim().to_ascii_lowercase();
-        if lower.contains("claude-guard") {
-            continue;
-        }
-        if lower.contains("/claude.app/contents/macos/claude")
-            || lower.contains("/claude.app/contents/frameworks/")
-        {
+        let args = args_raw.trim();
+        let exe_part = args
+            .find(" -")
+            .map(|idx| args[..idx].trim())
+            .unwrap_or(args);
+        if is_trusted_macos_claude_exe(exe_part) {
             pids.push(pid);
         }
     }
@@ -411,7 +651,7 @@ pub fn parse_unix_claude_desktop_pids(
 }
 
 /// Pure Unix `ps -axo pid=,uid=,args=` parser detecting terminal `claude` CLI processes
-/// (used strictly for non-destructive exit reminder, never misclassifying `Claude.app` or `claude-guard`).
+/// (used strictly for non-destructive exit blocking/reminder, never misclassifying `Claude.app` or `claude-guard`).
 pub fn parse_unix_claude_cli_pids(
     ps_pid_uid_args: &str,
     allowed_uid: u32,
@@ -463,99 +703,201 @@ pub fn parse_unix_claude_cli_pids(
     pids
 }
 
-/// Detect running Claude Desktop PIDs on the host OS.
-pub fn detect_running_claude_desktop_pids() -> Vec<u32> {
-    #[cfg(unix)]
+/// Detect running Claude Desktop PIDs on the host OS. Fails closed (`Err`) if OS process scan fails!
+pub fn detect_running_claude_desktop_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
+    #[cfg(target_os = "macos")]
+    {
+        let my_uid = unsafe { libc::geteuid() };
+        let self_pid = std::process::id();
+        let all_pids = os_proc::list_macos_all_pids().map_err(ClaudeLaunchError::Process)?;
+        let mut matched = Vec::new();
+        for pid in all_pids {
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Some(info) = os_proc::query_macos_proc_bsd(pid) else {
+                continue;
+            };
+            if info.uid != my_uid {
+                continue;
+            }
+            let Some(exe_path) = os_proc::query_macos_proc_path(pid) else {
+                continue;
+            };
+            if is_trusted_macos_claude_exe(&exe_path) {
+                matched.push(pid);
+            }
+        }
+        Ok(matched)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let uid = unsafe { libc::geteuid() };
-        let Ok(out) = Command::new("ps")
+        let out = Command::new("ps")
             .args(["-axo", "pid=,uid=,args="])
             .stdin(Stdio::null())
             .output()
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| {
+                ClaudeLaunchError::Process(format!("failed spawning ps for Claude Desktop scan: {e}"))
+            })?;
         if !out.status.success() {
-            return Vec::new();
+            return Err(ClaudeLaunchError::Process(format!(
+                "ps scan for Claude Desktop failed with status {}",
+                out.status
+            )));
         }
-        parse_unix_claude_desktop_pids(
+        Ok(parse_unix_claude_desktop_pids(
             &String::from_utf8_lossy(&out.stdout),
             uid,
             std::process::id(),
-        )
+        ))
     }
+
     #[cfg(windows)]
     {
+        let (my_sid, my_session) =
+            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Process)?;
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let msix_loc = query_verified_windows_msix_target().and_then(|t| t.install_location);
+        let roots = trusted_windows_claude_roots(
+            local.as_deref(),
+            pf.as_deref(),
+            msix_loc.as_deref(),
+        );
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct WinClaudeRow {
+            process_id: u32,
+        }
+
         let ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-                  Where-Object { ($_.Name -ieq 'Claude.exe') -and ($_.ExecutablePath -notmatch '(?i)ClaudeGuard') } | \
-                  Select-Object -ExpandProperty ProcessId";
-        let Ok(out) = Command::new("powershell")
+                  @(Get-CimInstance Win32_Process -Filter \"Name='Claude.exe'\" | Select-Object ProcessId) | ConvertTo-Json -Compress";
+        let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps])
             .stdin(Stdio::null())
             .output()
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| {
+                ClaudeLaunchError::Process(format!("failed running Windows Claude Desktop scan: {e}"))
+            })?;
         if !out.status.success() {
-            return Vec::new();
+            return Err(ClaudeLaunchError::Process(format!(
+                "Windows Claude Desktop scan failed with status {}",
+                out.status
+            )));
         }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .filter(|&pid| pid != 0 && pid != std::process::id())
-            .collect()
+        let rows = parse_json_list::<WinClaudeRow>(&String::from_utf8_lossy(&out.stdout))
+            .map_err(|e| {
+                ClaudeLaunchError::Process(format!("malformed Windows Claude Desktop scan JSON: {e}"))
+            })?;
+        let mut matched = Vec::new();
+        for row in rows {
+            let pid = row.process_id;
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            let Some(live_image) =
+                os_proc::inspect_windows_process_if_same_session(pid, &my_sid, my_session)
+            else {
+                continue;
+            };
+            if is_trusted_windows_claude_exe_path(&live_image, &roots) {
+                matched.push(pid);
+            }
+        }
+        Ok(matched)
     }
 }
 
-/// Detect running terminal `claude` CLI PIDs for user reminder at exit.
-pub fn detect_running_claude_cli_pids() -> Vec<u32> {
+/// Detect running terminal `claude` CLI PIDs for exit safety gating & reminder. Fails closed on error!
+pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
     #[cfg(unix)]
     {
         let uid = unsafe { libc::geteuid() };
-        let Ok(out) = Command::new("ps")
+        let out = Command::new("ps")
             .args(["-axo", "pid=,uid=,args="])
             .stdin(Stdio::null())
             .output()
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| {
+                ClaudeLaunchError::Process(format!("failed spawning ps for Claude CLI scan: {e}"))
+            })?;
         if !out.status.success() {
-            return Vec::new();
+            return Err(ClaudeLaunchError::Process(format!(
+                "ps scan for Claude CLI failed with status {}",
+                out.status
+            )));
         }
-        parse_unix_claude_cli_pids(
+        Ok(parse_unix_claude_cli_pids(
             &String::from_utf8_lossy(&out.stdout),
             uid,
             std::process::id(),
-        )
+        ))
     }
     #[cfg(windows)]
     {
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct WinCliRow {
+            process_id: u32,
+            #[serde(default)]
+            command_line: Option<String>,
+        }
+
+        let (my_sid, my_session) =
+            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Process)?;
         let ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-                  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-                  Where-Object { ($_.Name -ieq 'claude.exe' -or $_.CommandLine -match '@anthropic-ai(/|\\\\)claude-code') -and ($_.ExecutablePath -notmatch '(?i)(AnthropicClaude|ClaudeDesktop|ClaudeGuard)') } | \
-                  Select-Object -ExpandProperty ProcessId";
-        let Ok(out) = Command::new("powershell")
+                  @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -ieq 'claude.exe' -or $_.CommandLine -match '@anthropic-ai(/|\\\\)claude-code') } | Select-Object ProcessId, CommandLine) | ConvertTo-Json -Compress";
+        let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ps])
             .stdin(Stdio::null())
             .output()
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| {
+                ClaudeLaunchError::Process(format!("failed running Windows Claude CLI scan: {e}"))
+            })?;
         if !out.status.success() {
-            return Vec::new();
+            return Err(ClaudeLaunchError::Process(format!(
+                "Windows Claude CLI scan failed with status {}",
+                out.status
+            )));
         }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .filter(|&pid| pid != 0 && pid != std::process::id())
-            .collect()
+        let rows = parse_json_list::<WinCliRow>(&String::from_utf8_lossy(&out.stdout))
+            .map_err(|e| {
+                ClaudeLaunchError::Process(format!("malformed Windows Claude CLI scan JSON: {e}"))
+            })?;
+
+        let mut matched = Vec::new();
+        for row in rows {
+            let pid = row.process_id;
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            let Some(live_image) =
+                os_proc::inspect_windows_process_if_same_session(pid, &my_sid, my_session)
+            else {
+                continue;
+            };
+            let lower_img = live_image.to_ascii_lowercase();
+            let cmd = row.command_line.as_deref().unwrap_or("").to_ascii_lowercase();
+            if lower_img.contains("claudeguard")
+                || lower_img.contains("anthropicclaude")
+                || lower_img.contains("claudedesktop")
+                || cmd.contains("claudeguard")
+            {
+                continue;
+            }
+            if lower_img.ends_with("\\claude.exe") || cmd.contains("@anthropic-ai") {
+                matched.push(pid);
+            }
+        }
+        Ok(matched)
     }
 }
 
-/// Gracefully terminate running Claude Desktop processes (used on restart / confirmed exit).
+/// Gracefully terminate running Claude Desktop processes and verify actual process exit.
 pub fn terminate_claude_desktop_instances() -> Result<Vec<u32>, ClaudeLaunchError> {
-    let pids = detect_running_claude_desktop_pids();
+    let pids = detect_running_claude_desktop_pids()?;
     if pids.is_empty() {
         return Ok(Vec::new());
     }
@@ -564,44 +906,21 @@ pub fn terminate_claude_desktop_instances() -> Result<Vec<u32>, ClaudeLaunchErro
     {
         let mut terminated = Vec::new();
         for pid in pids {
-            let pid_t = pid as libc::pid_t;
-            let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
-            if rc != 0 {
-                let errno = std::io::Error::last_os_error().raw_os_error();
-                if errno == Some(libc::ESRCH) {
-                    terminated.push(pid);
-                    continue;
+            os_proc::terminate_verified_unix_pid(pid, |p| {
+                #[cfg(target_os = "macos")]
+                {
+                    let Some(exe) = os_proc::query_macos_proc_path(p) else {
+                        return Ok(true);
+                    };
+                    Ok(is_trusted_macos_claude_exe(&exe))
                 }
-                return Err(ClaudeLaunchError::Process(format!(
-                    "SIGTERM Claude Desktop pid {pid} failed (errno={errno:?})"
-                )));
-            }
-            let mut gone = false;
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-                if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    gone = true;
-                    break;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = p;
+                    Ok(true)
                 }
-            }
-            if !gone {
-                let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-                for _ in 0..10 {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-                    if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                    {
-                        gone = true;
-                        break;
-                    }
-                }
-            }
-            if !gone {
-                return Err(ClaudeLaunchError::Process(format!(
-                    "Claude Desktop pid {pid} did not exit"
-                )));
-            }
+            })
+            .map_err(ClaudeLaunchError::Process)?;
             terminated.push(pid);
         }
         Ok(terminated)
@@ -609,22 +928,31 @@ pub fn terminate_claude_desktop_instances() -> Result<Vec<u32>, ClaudeLaunchErro
 
     #[cfg(windows)]
     {
-        let pid_list: Vec<String> = pids.iter().map(u32::to_string).collect();
-        let ps = format!(
-            "$ids = @({}); foreach ($id in $ids) {{ try {{ Stop-Process -Id $id -Force -ErrorAction Stop }} catch {{}} }}",
-            pid_list.join(",")
+        let (my_sid, my_session) =
+            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Process)?;
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let msix_loc = query_verified_windows_msix_target().and_then(|t| t.install_location);
+        let roots = trusted_windows_claude_roots(
+            local.as_deref(),
+            pf.as_deref(),
+            msix_loc.as_deref(),
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| ClaudeLaunchError::Process(format!("powershell stop failed: {e}")))?;
-        if !out.status.success() {
-            return Err(ClaudeLaunchError::Process(
-                "failed terminating Claude Desktop processes on Windows".into(),
-            ));
+
+        let mut terminated = Vec::new();
+        for pid in pids {
+            os_proc::terminate_verified_windows_process(pid, &my_sid, my_session, |live_image| {
+                if !is_trusted_windows_claude_exe_path(live_image, &roots) {
+                    return Err(format!(
+                        "refusing to terminate pid {pid}: `{live_image}` is not a verified Claude Desktop install"
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(ClaudeLaunchError::Process)?;
+            terminated.push(pid);
         }
-        Ok(pids)
+        Ok(terminated)
     }
 }
 
@@ -755,8 +1083,62 @@ mod tests {
   102   501 /Applications/Claude Guard.app/Contents/MacOS/claude-guard-ui
   103   501 /usr/local/bin/claude --continue
   104   502 /Applications/Claude.app/Contents/MacOS/Claude
+  105   501 /usr/bin/vim /Applications/Claude.app/Contents/MacOS/Claude
 ";
         assert_eq!(parse_unix_claude_desktop_pids(ps, 501, 9999), vec![101]);
         assert_eq!(parse_unix_claude_cli_pids(ps, 501, 9999), vec![103]);
+    }
+
+    #[test]
+    fn windows_msix_and_exe_identity_verification_rejects_untrusted_lookalikes() {
+        let fake_pkg = AppxPackageInfo {
+            name: "ClaudeEvilClone".into(),
+            publisher: "CN=UntrustedPublisher".into(),
+            package_family_name: "ClaudeEvil_12345".into(),
+            install_location: r"C:\Program Files\WindowsApps\ClaudeEvil".into(),
+        };
+        assert!(!is_verified_anthropic_msix_package(&fake_pkg));
+
+        let real_pkg = AppxPackageInfo {
+            name: "Claude".into(),
+            publisher: "CN=Anthropic, O=Anthropic PBC, C=US".into(),
+            package_family_name: "Claude_pzs8sxrjxfjjc".into(),
+            install_location: r"C:\Program Files\WindowsApps\Claude_1.0.0_x64__pzs8sxrjxfjjc".into(),
+        };
+        assert!(is_verified_anthropic_msix_package(&real_pkg));
+
+        let manifest = r#"<Package><Applications><Application Id="ClaudeApp" Executable="app\Claude.exe" /></Applications></Package>"#;
+        let app_id = parse_msix_manifest_app_id(manifest).unwrap();
+        assert_eq!(app_id, "ClaudeApp");
+
+        let selected = select_verified_msix_claude_target(
+            &[fake_pkg, real_pkg.clone()],
+            &[],
+            Some(&app_id),
+        )
+        .unwrap();
+        assert_eq!(selected.apps_folder_id, "Claude_pzs8sxrjxfjjc!ClaudeApp");
+
+        let roots = trusted_windows_claude_roots(
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            selected.install_location.as_deref(),
+        );
+        assert!(is_trusted_windows_claude_exe_path(
+            r"C:\Users\Alice\AppData\Local\AnthropicClaude\app-0.9.1\Claude.exe",
+            &roots
+        ));
+        assert!(is_trusted_windows_claude_exe_path(
+            r"C:\Program Files\WindowsApps\Claude_1.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
+            &roots
+        ));
+        assert!(!is_trusted_windows_claude_exe_path(
+            r"C:\Temp\Claude.exe",
+            &roots
+        ));
+        assert!(!is_trusted_windows_claude_exe_path(
+            r"C:\Users\Alice\AppData\Local\ClaudeGuard\Claude.exe",
+            &roots
+        ));
     }
 }

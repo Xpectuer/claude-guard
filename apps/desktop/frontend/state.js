@@ -56,6 +56,44 @@ export function validatePersonalYamlLength(text) {
 }
 
 /**
+ * Validate a personal subscription URL strictly for http:// or https:// without credentials.
+ */
+export function validateSubscriptionUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return { ok: false, error: "请输入个人机场订阅 URL" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, error: "订阅 URL 格式无效（仅支持 http:// 或 https://）" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "订阅 URL 仅支持 http:// 或 https:// 协议" };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "订阅 URL 不允许包含内嵌用户名或密码" };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: "订阅 URL 缺少有效主机名" };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+/**
+ * Enforce monotonic UI snapshot rendering so stale out-of-order snapshots cannot revert UI state.
+ */
+export function shouldAcceptSnapshot(nextSeq, lastSeq) {
+  if (typeof nextSeq !== "number" || !Number.isFinite(nextSeq)) {
+    return true;
+  }
+  if (typeof lastSeq !== "number" || !Number.isFinite(lastSeq)) {
+    return true;
+  }
+  return nextSeq >= lastSeq;
+}
+
+/**
  * Derive block 1 display headline, subtitle, and primary switch metadata from `UiSnapshot`.
  */
 export function describeTrafficLightView(snapshot) {
@@ -134,12 +172,24 @@ export function describeTrafficLightView(snapshot) {
       return {
         light: "yellow",
         headline: "新加坡固定出口已就绪 · 建议重启桌面端",
-        subline: "检测到专线就绪前已开启 Claude 桌面端，请重启以切换链路",
+        subline: "检测到专线就绪前已开启 Claude 桌面端，请先重启以切换链路",
         canStart: false,
         canStop: true,
         primaryAction: "stop",
         primaryLabel: "停止专线",
         primaryDisabled: false,
+      };
+    }
+    if (snapshot.env_state === "unknown" || snapshot.env_inspect_error) {
+      return {
+        light: "yellow",
+        headline: "环境检查未确认 · 新加坡固定出口",
+        subline: "系统代理或冲突检测结果未知，已禁用启动按钮直至恢复确认",
+        canStart: hasTeamKey && (!st || st.state === "STOPPED"),
+        canStop: Boolean(st && st.state !== "STOPPED"),
+        primaryAction: st && st.state !== "STOPPED" ? "stop" : "start",
+        primaryLabel: st && st.state !== "STOPPED" ? "停止专线" : (hasTeamKey ? "开启专线" : "请先导入凭证"),
+        primaryDisabled: !hasTeamKey && (!st || st.state === "STOPPED"),
       };
     }
     return {

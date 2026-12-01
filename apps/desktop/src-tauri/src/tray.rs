@@ -1,9 +1,11 @@
 use serde::Serialize;
-use shared_types::ipc::{ServiceState, ServiceStatusResult};
+use shared_types::ipc::{DetectionState, EnvInspectResult, ServiceState, ServiceStatusResult};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
+
+use crate::win_proxy::WinProxyStatus;
 
 pub const MENU_ID_STATUS: &str = "status";
 pub const MENU_ID_SHOW: &str = "show";
@@ -41,52 +43,165 @@ impl TrafficLight {
     }
 }
 
-/// Evaluate the honest 4-state traffic light from service status, IPC health, system proxy state,
-/// and Claude Desktop early-launch status.
+/// Aggregate host environment cleanliness derived from both daemon `env.inspect` and Windows HKCU check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvCheckState {
+    Clean,
+    Conflict,
+    Unknown,
+}
+
+/// Single source of truth governing traffic light, ordinary app launch, and explicit restart permission (P1-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LaunchReadiness {
+    pub traffic_light: TrafficLight,
+    pub ready_for_launch: bool,
+    pub ready_for_restart: bool,
+    pub env_state: EnvCheckState,
+}
+
+/// Single authoritative evaluator for `TrafficLight`, `ready_for_launch`, and `ready_for_restart`.
+///
+/// Fail-closed invariants:
+/// - Any environment check failure (`env_inspect_failed`, `env` missing while connected,
+///   `system_proxy_state == Unknown`, `conflict_detection_state == Unknown`, or Windows HKCU `Unknown`)
+///   or active conflict (`Conflict`) MUST prevent `Green` and MUST forbid ordinary launch.
+/// - `early_needs_restart == true` keeps traffic light `Yellow` and disables ordinary launch
+///   (`ready_for_launch = false`), enabling ONLY explicit `ready_for_restart = true` when core
+///   tunnel & environment checks are otherwise clean.
+pub fn evaluate_launch_readiness(
+    status: Option<&ServiceStatusResult>,
+    ipc_identity_or_auth_error: bool,
+    env: Option<&EnvInspectResult>,
+    env_inspect_failed: bool,
+    win_proxy: &WinProxyStatus,
+    early_needs_restart: bool,
+) -> LaunchReadiness {
+    let win_conflict = win_proxy.applicable && win_proxy.state == DetectionState::Enabled;
+    let win_unknown = win_proxy.applicable && win_proxy.state == DetectionState::Unknown;
+
+    let svc_proxy_conflict = env.is_some_and(|e| {
+        e.system_proxy_enabled || e.system_proxy_state == DetectionState::Enabled
+    });
+    let svc_proc_conflict = env.is_some_and(|e| !e.conflict_processes.is_empty());
+
+    let svc_unknown = env_inspect_failed
+        || (status.is_some() && env.is_none())
+        || env.is_some_and(|e| {
+            e.system_proxy_state == DetectionState::Unknown
+                || e.conflict_detection_state == DetectionState::Unknown
+        });
+
+    let env_state = if win_conflict || svc_proxy_conflict || svc_proc_conflict {
+        EnvCheckState::Conflict
+    } else if win_unknown || svc_unknown {
+        EnvCheckState::Unknown
+    } else {
+        EnvCheckState::Clean
+    };
+
+    let base_ready = status.is_some_and(|st| {
+        st.state == ServiceState::Ready
+            && st.tun_up
+            && st.tun_interface_confirmed
+            && !st.killswitch_active
+            && !st.stop_unconfirmed
+    });
+
+    let traffic_light = if ipc_identity_or_auth_error {
+        TrafficLight::Red
+    } else if let Some(st) = status {
+        if st.state == ServiceState::Alert || st.killswitch_active || st.stop_unconfirmed {
+            TrafficLight::Red
+        } else if st.state == ServiceState::Ready {
+            if !st.tun_up
+                || !st.tun_interface_confirmed
+                || env_state == EnvCheckState::Conflict
+            {
+                TrafficLight::Red
+            } else if env_state == EnvCheckState::Unknown || early_needs_restart {
+                TrafficLight::Yellow
+            } else {
+                TrafficLight::Green
+            }
+        } else if matches!(
+            st.state,
+            ServiceState::Precheck | ServiceState::Starting | ServiceState::Verifying
+        ) {
+            if env_state == EnvCheckState::Conflict {
+                TrafficLight::Red
+            } else {
+                TrafficLight::Yellow
+            }
+        } else if env_state != EnvCheckState::Clean {
+            TrafficLight::Yellow
+        } else {
+            TrafficLight::Gray
+        }
+    } else {
+        TrafficLight::Gray
+    };
+
+    let ready_for_launch = traffic_light == TrafficLight::Green
+        && base_ready
+        && env_state == EnvCheckState::Clean
+        && !early_needs_restart
+        && !ipc_identity_or_auth_error;
+
+    let ready_for_restart = !ipc_identity_or_auth_error
+        && base_ready
+        && env_state == EnvCheckState::Clean
+        && early_needs_restart;
+
+    LaunchReadiness {
+        traffic_light,
+        ready_for_launch,
+        ready_for_restart,
+        env_state,
+    }
+}
+
+/// Convenience traffic light helper backed directly by [`evaluate_launch_readiness`].
 pub fn compute_traffic_light(
     status: Option<&ServiceStatusResult>,
     ipc_identity_or_auth_error: bool,
     sys_proxy_conflict: bool,
     early_needs_restart: bool,
 ) -> TrafficLight {
-    if ipc_identity_or_auth_error {
-        return TrafficLight::Red;
-    }
-
-    let Some(st) = status else {
-        return TrafficLight::Gray;
+    let synthetic_win = WinProxyStatus {
+        applicable: sys_proxy_conflict,
+        state: if sys_proxy_conflict {
+            DetectionState::Enabled
+        } else {
+            DetectionState::Disabled
+        },
+        proxy_enable: None,
+        proxy_server_set: false,
+        auto_config_url_set: false,
+        detail: String::new(),
     };
-
-    if st.state == ServiceState::Alert || st.killswitch_active || st.stop_unconfirmed {
-        return TrafficLight::Red;
-    }
-
-    if st.state == ServiceState::Ready {
-        if !st.tun_up || !st.tun_interface_confirmed || sys_proxy_conflict {
-            return TrafficLight::Red;
-        }
-        if early_needs_restart {
-            return TrafficLight::Yellow;
-        }
-        return TrafficLight::Green;
-    }
-
-    if matches!(
-        st.state,
-        ServiceState::Precheck | ServiceState::Starting | ServiceState::Verifying
-    ) {
-        if sys_proxy_conflict {
-            return TrafficLight::Red;
-        }
-        return TrafficLight::Yellow;
-    }
-
-    // `Stopped`: warn Yellow if conflicting system proxy is currently enabled, otherwise Gray.
-    if sys_proxy_conflict {
-        TrafficLight::Yellow
-    } else {
-        TrafficLight::Gray
-    }
+    let clean_env = EnvInspectResult {
+        system_proxy_enabled: sys_proxy_conflict,
+        conflict_processes: Vec::new(),
+        tun_interfaces: Vec::new(),
+        legacy_rollout_findings: Vec::new(),
+        system_proxy_state: if sys_proxy_conflict {
+            DetectionState::Enabled
+        } else {
+            DetectionState::Disabled
+        },
+        conflict_detection_state: DetectionState::Disabled,
+    };
+    evaluate_launch_readiness(
+        status,
+        ipc_identity_or_auth_error,
+        status.map(|_| &clean_env),
+        false,
+        &synthetic_win,
+        early_needs_restart,
+    )
+    .traffic_light
 }
 
 /// Payload emitted to the UI when user requests quitting Claude Guard from the tray.
@@ -94,49 +209,90 @@ pub fn compute_traffic_light(
 pub struct ExitPromptPayload {
     pub requires_confirmation: bool,
     pub tunnel_active: bool,
+    pub status_unknown: bool,
     pub killswitch_active: bool,
     pub stop_unconfirmed: bool,
+    pub blocked_by_cli: bool,
+    pub process_scan_errors: Vec<String>,
     pub claude_desktop_pids: Vec<u32>,
     pub isolated_chrome_pids: Vec<u32>,
     pub claude_cli_pids: Vec<u32>,
     pub message: String,
 }
 
-/// Evaluate whether quitting requires user confirmation and what processes/tunnel need shutdown.
+/// Evaluate whether quitting requires confirmation or fails closed due to active CLI/unknown status/scan errors.
 pub fn evaluate_exit_plan(
-    status: Option<&ServiceStatusResult>,
-    claude_desktop_pids: Vec<u32>,
-    isolated_chrome_pids: Vec<u32>,
-    claude_cli_pids: Vec<u32>,
+    status_res: Result<&ServiceStatusResult, &str>,
+    claude_desktop_pids: Result<Vec<u32>, String>,
+    isolated_chrome_pids: Result<Vec<u32>, String>,
+    claude_cli_pids: Result<Vec<u32>, String>,
 ) -> ExitPromptPayload {
-    let tunnel_active = status.is_some_and(|s| {
+    let mut process_scan_errors = Vec::new();
+    let claude_desktop_pids = match claude_desktop_pids {
+        Ok(v) => v,
+        Err(e) => {
+            process_scan_errors.push(format!("Claude 桌面端进程扫描失败：{e}"));
+            Vec::new()
+        }
+    };
+    let isolated_chrome_pids = match isolated_chrome_pids {
+        Ok(v) => v,
+        Err(e) => {
+            process_scan_errors.push(format!("工作浏览器进程扫描失败：{e}"));
+            Vec::new()
+        }
+    };
+    let claude_cli_pids = match claude_cli_pids {
+        Ok(v) => v,
+        Err(e) => {
+            process_scan_errors.push(format!("Claude CLI 进程扫描失败：{e}"));
+            Vec::new()
+        }
+    };
+
+    let (status_unknown, status_opt) = match status_res {
+        Ok(st) => (false, Some(st)),
+        Err(err) => {
+            process_scan_errors.push(format!("读取守护服务状态失败（已阻止静默退出）：{err}"));
+            (true, None)
+        }
+    };
+
+    let tunnel_active = status_opt.is_some_and(|s| {
         s.tun_up
             || s.process_alive
             || s.killswitch_active
             || s.stop_unconfirmed
             || s.state != ServiceState::Stopped
     });
-    let killswitch_active = status.is_some_and(|s| s.killswitch_active);
-    let stop_unconfirmed = status.is_some_and(|s| s.stop_unconfirmed);
+    let killswitch_active = status_opt.is_some_and(|s| s.killswitch_active);
+    let stop_unconfirmed = status_opt.is_some_and(|s| s.stop_unconfirmed);
+    let blocked_by_cli = !claude_cli_pids.is_empty();
 
     let has_apps = !claude_desktop_pids.is_empty()
         || !isolated_chrome_pids.is_empty()
-        || !claude_cli_pids.is_empty();
-    let requires_confirmation = tunnel_active || has_apps;
+        || blocked_by_cli;
+    let requires_confirmation =
+        status_unknown || tunnel_active || has_apps || !process_scan_errors.is_empty();
 
     let mut parts = Vec::new();
-    if tunnel_active {
+    if status_unknown {
+        parts.push("无法确认守护服务状态，为防止残留孤儿进程与断网路由，禁止跳过停止检查直接退出".to_string());
+    } else if tunnel_active {
         if stop_unconfirmed {
-            parts.push("检测到后台专线内核停止尚未确认，退出前必须停止并确认内核退出");
+            parts.push("检测到后台专线内核停止尚未确认，退出前必须停止并确认内核退出".to_string());
         } else {
-            parts.push("当前新加坡固定出口专线仍在运行，退出前将调用停止专线");
+            parts.push("当前新加坡固定出口专线仍在运行，退出前将调用停止专线并确认退出".to_string());
         }
     }
     if !claude_desktop_pids.is_empty() || !isolated_chrome_pids.is_empty() {
-        parts.push("将自动关闭 Claude 桌面端与工作浏览器（不会关闭日常个人浏览器），防止切回本地宽带直连");
+        parts.push("退出前将先关闭 Claude 桌面端与工作浏览器并确认进程退出，再停止专线（不会关闭日常个人浏览器）".to_string());
     }
-    if !claude_cli_pids.is_empty() {
-        parts.push("检测到终端中仍有运行中的 claude CLI，请在退出后手动关闭对应终端会话");
+    if blocked_by_cli {
+        parts.push("检测到终端中仍有运行中的 claude CLI 会话：为防直连泄漏，请先手动关闭终端中的 claude CLI 后再确认退出".to_string());
+    }
+    for err in &process_scan_errors {
+        parts.push(err.clone());
     }
 
     let message = if parts.is_empty() {
@@ -148,8 +304,11 @@ pub fn evaluate_exit_plan(
     ExitPromptPayload {
         requires_confirmation,
         tunnel_active,
+        status_unknown,
         killswitch_active,
         stop_unconfirmed,
+        blocked_by_cli,
+        process_scan_errors,
         claude_desktop_pids,
         isolated_chrome_pids,
         claude_cli_pids,
@@ -401,21 +560,97 @@ mod tests {
     }
 
     #[test]
-    fn exit_plan_requires_confirmation_for_active_tunnel_or_managed_apps() {
+    fn unified_launch_readiness_fails_closed_on_unknown_env_and_early_launch() {
+        let mut ready = base_status(ServiceState::Ready);
+        ready.tun_up = true;
+        ready.tun_interface_confirmed = true;
+
+        let clean_env = EnvInspectResult {
+            system_proxy_enabled: false,
+            conflict_processes: Vec::new(),
+            tun_interfaces: vec!["utun4".into()],
+            legacy_rollout_findings: Vec::new(),
+            system_proxy_state: DetectionState::Disabled,
+            conflict_detection_state: DetectionState::Disabled,
+        };
+        let clean_win = WinProxyStatus {
+            applicable: true,
+            state: DetectionState::Disabled,
+            proxy_enable: Some(0),
+            proxy_server_set: false,
+            auto_config_url_set: false,
+            detail: String::new(),
+        };
+
+        // 1. Clean + Ready + no early launch -> Green + ready_for_launch
+        let ok = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false);
+        assert_eq!(ok.traffic_light, TrafficLight::Green);
+        assert!(ok.ready_for_launch);
+        assert!(!ok.ready_for_restart);
+
+        // 2. env.inspect failed -> NOT Green, launch BLOCKED!
+        let env_fail = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, false);
+        assert_ne!(env_fail.traffic_light, TrafficLight::Green);
+        assert!(!env_fail.ready_for_launch);
+        assert!(!env_fail.ready_for_restart);
+        assert_eq!(env_fail.env_state, EnvCheckState::Unknown);
+
+        // 3. Windows HKCU proxy Unknown -> NOT Green, launch BLOCKED!
+        let mut unknown_win = clean_win.clone();
+        unknown_win.state = DetectionState::Unknown;
+        let win_unk = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &unknown_win, false);
+        assert_ne!(win_unk.traffic_light, TrafficLight::Green);
+        assert!(!win_unk.ready_for_launch);
+
+        // 4. Service env conflict_detection_state Unknown -> NOT Green, launch BLOCKED!
+        let mut unk_env = clean_env.clone();
+        unk_env.conflict_detection_state = DetectionState::Unknown;
+        let proc_unk = evaluate_launch_readiness(Some(&ready), false, Some(&unk_env), false, &clean_win, false);
+        assert_ne!(proc_unk.traffic_light, TrafficLight::Green);
+        assert!(!proc_unk.ready_for_launch);
+
+        // 5. Early launch pending: Yellow + ordinary launch BLOCKED + explicit restart ALLOWED ONLY when env is clean!
+        let early = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true);
+        assert_eq!(early.traffic_light, TrafficLight::Yellow);
+        assert!(!early.ready_for_launch);
+        assert!(early.ready_for_restart);
+
+        // 6. Early launch pending + Unknown env -> BOTH launch AND restart blocked!
+        let early_unk = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, true);
+        assert!(!early_unk.ready_for_launch);
+        assert!(!early_unk.ready_for_restart);
+    }
+
+    #[test]
+    fn exit_plan_requires_confirmation_for_active_tunnel_apps_cli_or_errors() {
         let stopped = base_status(ServiceState::Stopped);
-        let clean = evaluate_exit_plan(Some(&stopped), vec![], vec![], vec![]);
+        let clean = evaluate_exit_plan(Ok(&stopped), Ok(vec![]), Ok(vec![]), Ok(vec![]));
         assert!(!clean.requires_confirmation);
         assert!(!clean.tunnel_active);
+        assert!(!clean.status_unknown);
+        assert!(!clean.blocked_by_cli);
 
         let mut ready = base_status(ServiceState::Ready);
         ready.tun_up = true;
         ready.process_alive = true;
-        let active = evaluate_exit_plan(Some(&ready), vec![101], vec![202], vec![303]);
+        let active = evaluate_exit_plan(Ok(&ready), Ok(vec![101]), Ok(vec![202]), Ok(vec![303]));
         assert!(active.requires_confirmation);
         assert!(active.tunnel_active);
+        assert!(active.blocked_by_cli);
         assert!(active.message.contains("停止专线"));
         assert!(active.message.contains("Claude 桌面端"));
         assert!(active.message.contains("claude CLI"));
+
+        // Unknown service status or failed process scan MUST fail closed to requires_confirmation = true!
+        let status_err = evaluate_exit_plan(
+            Err("ipc offline"),
+            Ok(vec![]),
+            Err("scan failed".into()),
+            Ok(vec![]),
+        );
+        assert!(status_err.requires_confirmation);
+        assert!(status_err.status_unknown);
+        assert_eq!(status_err.process_scan_errors.len(), 2);
     }
 
     #[test]
