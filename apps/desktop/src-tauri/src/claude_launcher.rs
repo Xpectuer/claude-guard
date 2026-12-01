@@ -880,71 +880,202 @@ pub fn is_trusted_windows_claude_exe_path(
     false
 }
 
-fn is_claude_code_runtime_entrypoint(entry: &str) -> bool {
-    let norm = entry.trim().to_ascii_lowercase().replace('\\', "/");
-    if norm.is_empty()
-        || norm.contains("claude-guard")
-        || norm.contains("claudeguard")
-        || norm.contains("claude.app")
-    {
-        return false;
+fn matches_exact_claude_pkg_spec(spec: &str) -> bool {
+    let normalized = spec.replace('\\', "/");
+    if let Some(after) = normalized.strip_prefix("@anthropic-ai/claude-code") {
+        after.is_empty() || after.starts_with('@') || after.starts_with('/')
+    } else {
+        false
     }
-    norm.contains("/@anthropic-ai/claude-code/")
-        || norm == "@anthropic-ai/claude-code"
-        || norm.starts_with("@anthropic-ai/claude-code@")
-        || norm.starts_with("@anthropic-ai/claude-code/")
-        || norm.ends_with("/@anthropic-ai/claude-code")
-        || norm.contains(":@anthropic-ai/claude-code")
-        || norm == "claude"
-        || norm.ends_with("/claude")
 }
 
-/// Extract the script entrypoint token for a JS/TS runtime (`node`/`bun`/`bunx`/`deno`) while
-/// skipping runtime subcommands (`bun run`, `bun x`, `deno run`) and runtime flags without ever
-/// letting user prompt arguments after the entrypoint suppress CLI detection (R4 P1-1).
+fn looks_like_inspect_endpoint(tok: &str) -> bool {
+    if tok.is_empty() || tok.starts_with('/') || tok.starts_with('\\') {
+        return false;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((_, port)) = tok.rsplit_once(':') {
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Strictly verify whether an extracted runtime entrypoint refers to Claude Code CLI without
+/// matching broad substrings or colon-containing filesystem paths as package specifiers (R5 P2-1).
+fn is_claude_code_runtime_entrypoint(entry: &str, is_windows: bool) -> bool {
+    let raw = entry.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+
+    // 1. Explicit `npm:` / `jsr:` specifier ONLY when anchored at the start of the token.
+    if let Some(spec) = lower
+        .strip_prefix("npm:")
+        .or_else(|| lower.strip_prefix("jsr:"))
+    {
+        return matches_exact_claude_pkg_spec(spec);
+    }
+
+    // 2. Bare scoped package specifier (e.g. `bun x @anthropic-ai/claude-code@latest`).
+    if lower.starts_with("@anthropic-ai/") || (is_windows && lower.starts_with("@anthropic-ai\\")) {
+        return matches_exact_claude_pkg_spec(&lower);
+    }
+
+    // 3. Filesystem entrypoint path matched strictly at path-component boundaries.
+    let segs: Vec<&str> = if is_windows {
+        lower
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect()
+    } else {
+        lower
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect()
+    };
+    if segs.is_empty() {
+        return false;
+    }
+    if segs.iter().any(|s| {
+        s.contains("claude-guard")
+            || s.contains("claudeguard")
+            || (!is_windows && *s == "claude.app")
+    }) {
+        return false;
+    }
+
+    segs.windows(2)
+        .any(|w| w[0] == "@anthropic-ai" && w[1] == "claude-code")
+        || segs.last().copied() == Some("claude")
+}
+
+/// Extract the script entrypoint token for a JS/TS runtime (`node`/`nodejs`/`bun`/`bunx`/`deno`),
+/// consuming runtime-specific standalone value flags, handling subcommands (`bun run`, `bun x`,
+/// `deno run`), treating `--` as end-of-runtime-options (`args.get(i + 1)`), and stopping cleanly at
+/// the script entrypoint so user arguments after `--` or after the script never trigger/suppress (R5 P1-1).
 fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Option<&'a str> {
     let base_no_ext = exe_base.strip_suffix(".exe").unwrap_or(exe_base);
     let is_deno = base_no_ext == "deno";
-    let is_bun = base_no_ext == "bun";
+    let is_bun = matches!(base_no_ext, "bun" | "bunx");
+    let is_node = matches!(base_no_ext, "node" | "nodejs");
     let mut skipped_subcommand = false;
     let mut idx = 1usize;
+
     while idx < argv.len() {
         let tok = argv[idx].as_str();
         if tok == "--" {
-            return None;
+            // `--` terminates runtime flags: the very next token (if non-empty) IS the entrypoint.
+            return argv.get(idx + 1).map(String::as_str).filter(|s| !s.is_empty());
         }
         if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
             return None;
         }
-        if !tok.contains('=')
-            && matches!(
-                tok,
-                "-r" | "--require"
-                    | "--import"
-                    | "--loader"
-                    | "--experimental-loader"
-                    | "--conditions"
-                    | "-C"
-                    | "--env-file"
-                    | "--cwd"
-                    | "--preload"
-                    | "--tsconfig"
-                    | "--tsconfig-override"
-                    | "--config"
-                    | "-c"
-                    | "--package"
-            )
-        {
-            idx += 2;
-            continue;
-        }
+
         if tok.starts_with('-') {
+            if !tok.contains('=') {
+                if matches!(tok, "--inspect" | "--inspect-brk" | "--inspect-wait") {
+                    if let Some(next_tok) = argv.get(idx + 1) {
+                        if looks_like_inspect_endpoint(next_tok) {
+                            idx += 2;
+                            continue;
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+
+                let takes_value = if is_bun {
+                    matches!(
+                        tok,
+                        "--port"
+                            | "--define"
+                            | "-d"
+                            | "--origin"
+                            | "--filter"
+                            | "--extension-order"
+                            | "--main-fields"
+                            | "--jsx-factory"
+                            | "--jsx-fragment"
+                            | "--jsx-import-source"
+                            | "--jsx-runtime"
+                            | "--cwd"
+                            | "--env-file"
+                            | "--preload"
+                            | "-r"
+                            | "--config"
+                            | "-c"
+                            | "--tsconfig"
+                            | "--tsconfig-override"
+                            | "--conditions"
+                            | "--package"
+                            | "--loader"
+                            | "--import"
+                            | "--require"
+                            | "-C"
+                    )
+                } else if is_deno {
+                    matches!(
+                        tok,
+                        "--config"
+                            | "-c"
+                            | "--import-map"
+                            | "--lock"
+                            | "--location"
+                            | "--seed"
+                            | "--v8-flags"
+                            | "--cert"
+                            | "--ext"
+                            | "--env-file"
+                    )
+                } else if is_node {
+                    matches!(
+                        tok,
+                        "-r" | "--require"
+                            | "--import"
+                            | "--loader"
+                            | "--experimental-loader"
+                            | "-C"
+                            | "--conditions"
+                            | "--env-file"
+                            | "--env-file-if-exists"
+                            | "--title"
+                            | "--diagnostic-dir"
+                            | "--redirect-warnings"
+                            | "--cpu-prof-dir"
+                            | "--cpu-prof-name"
+                            | "--cpu-prof-interval"
+                            | "--heap-prof-dir"
+                            | "--heap-prof-name"
+                            | "--heap-prof-interval"
+                            | "--inspect-port"
+                            | "--max-http-header-size"
+                            | "--heapsnapshot-near-heap-limit"
+                            | "--input-type"
+                            | "--test-name-pattern"
+                            | "--test-reporter"
+                            | "--test-reporter-destination"
+                            | "--watch-path"
+                    )
+                } else {
+                    false
+                };
+
+                if takes_value {
+                    idx += 2;
+                    continue;
+                }
+            }
             idx += 1;
             continue;
         }
+
         if !skipped_subcommand
             && ((is_deno && tok.eq_ignore_ascii_case("run"))
-                || (is_bun && (tok.eq_ignore_ascii_case("run") || tok.eq_ignore_ascii_case("x"))))
+                || (base_no_ext == "bun"
+                    && (tok.eq_ignore_ascii_case("run") || tok.eq_ignore_ascii_case("x"))))
         {
             skipped_subcommand = true;
             idx += 1;
@@ -957,7 +1088,7 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
 
 /// Determine whether a Unix process `(exe_path, argv)` is a terminal `claude` CLI session,
 /// enforcing strict mutual exclusion with macOS/Linux Claude Desktop and Claude Guard ONLY on
-/// the executable/entrypoint path — never dropping CLI sessions due to user prompt arguments (R4 P1-1).
+/// the executable/entrypoint path — never dropping CLI sessions due to user prompt arguments (R5 P1-1 / P2-1).
 pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) -> bool {
     let exe_trimmed = exe_path.trim();
     if exe_trimmed.is_empty() {
@@ -986,7 +1117,7 @@ pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) ->
         let Some(entry) = find_js_runtime_entrypoint_arg(&exe_base, argv) else {
             return false;
         };
-        return is_claude_code_runtime_entrypoint(entry);
+        return is_claude_code_runtime_entrypoint(entry, false);
     }
 
     false
@@ -1045,7 +1176,7 @@ pub fn evaluate_windows_cli_candidate(
         let Some(entry) = find_js_runtime_entrypoint_arg(exe_base, &parsed_argv) else {
             return Ok(false);
         };
-        return Ok(is_claude_code_runtime_entrypoint(entry));
+        return Ok(is_claude_code_runtime_entrypoint(entry, true));
     }
 
     Ok(false)
@@ -1953,12 +2084,23 @@ mod tests {
             "/Users/alice/Applications/Claude.app/Contents/MacOS/Claude",
             &["Claude".into()]
         ));
-        assert!(!classify_unix_claude_cli_exe_and_argv(
+        // `--` terminates runtime flags so `node -- <claude-code cli.js>` MUST match as CLI,
+        // while `node /tmp/unrelated.js -- <claude-code cli.js>` MUST NOT match!
+        assert!(classify_unix_claude_cli_exe_and_argv(
             "/usr/bin/node",
             &[
                 "node".into(),
                 "--".into(),
                 "/tmp/node_modules/@anthropic-ai/claude-code/cli.js".into()
+            ]
+        ));
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/usr/bin/node",
+            &[
+                "node".into(),
+                "/tmp/unrelated.js".into(),
+                "--".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into()
             ]
         ));
 
@@ -2274,5 +2416,148 @@ mod tests {
             base_ft as u64,
             &layout
         ).unwrap());
+    }
+
+    #[test]
+    fn r5_p1_1_and_p2_1_separate_value_flags_double_dash_and_exact_pkg_spec_boundaries() {
+        let layout = TrustedWindowsClaudeLayout::from_msix_target(
+            Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+            Some(Path::new(r"C:\Program Files")),
+            None,
+        );
+
+        // 1. Standalone and inline `--port` options + `bun run --port` + user args containing `claude-guard`.
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "--port".into(),
+                "3000".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "--port=3000".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "run".into(),
+                "--port".into(),
+                "3000".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+                "--prompt".into(),
+                "claude-guard".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "--inspect".into(),
+                "9229".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "--inspect".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+
+        // 2. `--` ends runtime options across node/bun/deno, while post-entrypoint `--` is ignored!
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/node",
+            &[
+                "node".into(),
+                "--cpu-prof-dir".into(),
+                "/tmp/prof".into(),
+                "--".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/deno",
+            &[
+                "deno".into(),
+                "run".into(),
+                "--import-map".into(),
+                "/tmp/map.json".into(),
+                "--".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/node",
+            &[
+                "node".into(),
+                "/tmp/unrelated.js".into(),
+                "--".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ]
+        ));
+
+        // 3. Colon in ancestor directory MUST NOT trigger package-specifier substring false positives!
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "run".into(),
+                "/tmp/dir:colon/@anthropic-ai/claude-code-tools/index.js".into(),
+            ]
+        ));
+
+        // 4. Exact `npm:` / `jsr:` package boundaries vs similar package names (`claude-code-tools`).
+        assert!(classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "x".into(),
+                "npm:@anthropic-ai/claude-code@1.0.0".into(),
+            ]
+        ));
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "x".into(),
+                "npm:@anthropic-ai/claude-code-tools@1.0.0".into(),
+            ]
+        ));
+        assert!(!classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bunx",
+            &["bunx".into(), "@anthropic-ai/claude-code-tools@1.0.0".into()]
+        ));
+
+        // 5. Windows standalone value options & `--` terminator consistency check.
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Users\Alice\.bun\bin\bun.exe",
+                Some(
+                    r#""C:\Users\Alice\.bun\bin\bun.exe" --port 3000 "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
+        assert!(
+            evaluate_windows_cli_candidate(
+                r"C:\Program Files\nodejs\node.exe",
+                Some(
+                    r#""C:\Program Files\nodejs\node.exe" -- "C:\Users\Alice\node_modules\@anthropic-ai\claude-code\cli.js""#
+                ),
+                &layout
+            )
+            .unwrap()
+        );
     }
 }

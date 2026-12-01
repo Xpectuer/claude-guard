@@ -2827,6 +2827,70 @@ mod tests {
         .await;
         assert!(res_blank.is_err());
         assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+
+        // Case C: `bun --port 3000 <cli.js>` AND `node -- <cli.js>` MUST block `tunnel.stop` (R5 P1-1)!
+        let stop_c3 = Arc::clone(&stop_called);
+        let bun_port_cli = claude_launcher::classify_unix_claude_cli_exe_and_argv(
+            "/opt/homebrew/bin/bun",
+            &[
+                "bun".into(),
+                "--port".into(),
+                "3000".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ],
+        );
+        assert!(bun_port_cli);
+        let res_bun_port = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async move { Ok(if bun_port_cli { vec![703] } else { vec![] }) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c3);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_bun_port.is_err());
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
+
+        let stop_c4 = Arc::clone(&stop_called);
+        let node_dash_cli = claude_launcher::classify_unix_claude_cli_exe_and_argv(
+            "/usr/bin/node",
+            &[
+                "node".into(),
+                "--".into(),
+                "/path/to/@anthropic-ai/claude-code/cli.js".into(),
+            ],
+        );
+        assert!(node_dash_cli);
+        let res_node_dash = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async move { Ok(if node_dash_cli { vec![704] } else { vec![] }) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c4);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(res_node_dash.is_err());
+        assert_eq!(stop_called.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
