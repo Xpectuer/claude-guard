@@ -1440,7 +1440,7 @@ pub fn detect_running_claude_desktop_instances(
                 pid,
                 my_uid,
                 None,
-                |p, _| os_proc::query_macos_proc_path_checked(p),
+                |p, stamp| os_proc::query_macos_proc_path_checked(p, my_uid, stamp),
             )
             .map_err(ClaudeLaunchError::Scan)?
             {
@@ -1621,7 +1621,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                 my_uid,
                 None,
                 |p, stamp| {
-                    let exe = match os_proc::query_macos_proc_path_checked(p)? {
+                    let exe = match os_proc::query_macos_proc_path_checked(p, my_uid, stamp)? {
                         os_proc::ProcInspectStatus::Alive(path) => path,
                         os_proc::ProcInspectStatus::Gone => {
                             return Ok(os_proc::ProcInspectStatus::Gone)
@@ -1838,7 +1838,8 @@ pub fn terminate_claude_desktop_instances() -> Result<Vec<u32>, ClaudeLaunchErro
             os_proc::terminate_verified_unix_pid(pid, Some(&inst.start_stamp), |p| {
                 #[cfg(target_os = "macos")]
                 {
-                    match os_proc::query_macos_proc_path_checked(p)? {
+                    let my_uid = unsafe { libc::geteuid() };
+                    match os_proc::query_macos_proc_path_checked(p, my_uid, &inst.start_stamp)? {
                         os_proc::ProcInspectStatus::Gone => {
                             Ok(os_proc::VerifyTargetResult::AlreadyExited)
                         }
@@ -2856,7 +2857,8 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_claude_scans_skip_unlinked_binary_enoent_and_exited_children() {
+    fn macos_claude_scans_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb() {
+        let _lock = crate::os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
         let dir = TempDir::new().unwrap();
         let ephemeral = dir.path().join("ephemeral-cli-helper");
         fs::copy("/bin/sleep", &ephemeral).unwrap();
@@ -2867,20 +2869,45 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let child_pid = child.id();
         fs::remove_file(&ephemeral).unwrap();
 
-        let desktop_res = detect_running_claude_desktop_instances();
-        let cli_res = detect_running_claude_cli_pids();
+        let desktop_err = detect_running_claude_desktop_instances()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            desktop_err.contains("ENOENT") && desktop_err.contains(&child_pid.to_string()),
+            "Claude Desktop scan must fail closed on live unlinked child, got: {desktop_err}"
+        );
+        let cli_err = detect_running_claude_cli_pids().unwrap_err().to_string();
+        assert!(
+            cli_err.contains("ENOENT") && cli_err.contains(&child_pid.to_string()),
+            "Claude CLI scan must fail closed on live unlinked child, got: {cli_err}"
+        );
+        assert!(matches!(child.try_wait(), Ok(None)));
+
         let _ = child.kill();
         let _ = child.wait();
 
+        // Real zombie (SZOMB) + exited child MUST NOT block either scan.
+        let mut zombie = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let desktop_ok = detect_running_claude_desktop_instances();
+        let cli_ok = detect_running_claude_cli_pids();
+        let _ = zombie.wait();
+
         assert!(
-            desktop_res.is_ok(),
-            "Claude Desktop scan must skip ENOENT/ESRCH ephemeral children, got: {desktop_res:?}"
+            desktop_ok.is_ok(),
+            "Claude Desktop scan must skip zombie/exited children, got: {desktop_ok:?}"
         );
         assert!(
-            cli_res.is_ok(),
-            "Claude CLI scan must skip ENOENT/ESRCH ephemeral children, got: {cli_res:?}"
+            cli_ok.is_ok(),
+            "Claude CLI scan must skip zombie/exited children, got: {cli_ok:?}"
         );
     }
 }

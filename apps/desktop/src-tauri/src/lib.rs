@@ -3202,4 +3202,198 @@ mod tests {
         assert!(commit_state.proxy_token_map.is_empty());
         assert!(snap.alerts.iter().any(|a| a.code == "ipc_identity_rejected"));
     }
+
+    #[tokio::test]
+    async fn proc_listpids_zero_or_incomplete_snapshot_blocks_confirmed_exit_and_stop_tunnel() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+
+        // 1. Simulated `proc_listpids` returning 0 bytes MUST reject and transmit 0 stop_tunnel calls.
+        let stop_calls_zero = Arc::new(AtomicU64::new(0));
+        let stop_c1 = Arc::clone(&stop_calls_zero);
+        let err_zero = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async {
+                os_proc::collect_macos_uid_pids_with(501, Some(100), 64, 4, |_| Ok(0))
+            },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c1);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_zero.contains("0 bytes"));
+        assert_eq!(stop_calls_zero.load(Ordering::SeqCst), 0);
+
+        // 2. Simulated incomplete snapshot missing current process self PID MUST block stop_tunnel.
+        let stop_calls_missing = Arc::new(AtomicU64::new(0));
+        let stop_c2 = Arc::clone(&stop_calls_missing);
+        let err_missing = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async { Ok(vec![]) },
+            || async {
+                let pids = os_proc::collect_macos_uid_pids_with(501, Some(777), 64, 4, |buf| {
+                    buf[0] = 101;
+                    Ok(std::mem::size_of::<i32>())
+                })?;
+                Ok((pids, vec![]))
+            },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c2);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_missing.contains("777"));
+        assert_eq!(stop_calls_missing.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_live_unlinked_child_blocks_exit_without_killing_and_gone_or_szomb_proceeds() {
+        use std::process::{Command, Stdio};
+        use tempfile::TempDir;
+
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let ephemeral = dir.path().join("ephemeral-exit-probe");
+        std::fs::copy("/bin/sleep", &ephemeral).unwrap();
+        let mut child = Command::new(&ephemeral)
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::remove_file(&ephemeral).unwrap();
+
+        let stop_calls = Arc::new(AtomicU64::new(0));
+        let stop_c = Arc::clone(&stop_calls);
+        let err = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async {
+                claude_launcher::detect_running_claude_cli_pids().map_err(|e| e.to_string())
+            },
+            || async {
+                let d = claude_launcher::detect_running_claude_desktop_pids()
+                    .map_err(|e| e.to_string())?;
+                Ok((d, vec![]))
+            },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("ENOENT"));
+        assert_eq!(
+            stop_calls.load(Ordering::SeqCst),
+            0,
+            "live unlinked binary MUST block stopping TUN"
+        );
+        // Must NOT kill unrelated live process on scan failure.
+        assert!(matches!(child.try_wait(), Ok(None)));
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Now spawn a short child that becomes an unreaped SZOMB zombie and verify clean exit succeeds!
+        let mut zombie = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let stop_after = Arc::new(AtomicU64::new(0));
+        let stop_ca = Arc::clone(&stop_after);
+        let ok_res = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async {
+                claude_launcher::detect_running_claude_cli_pids().map_err(|e| e.to_string())
+            },
+            || async {
+                let d = claude_launcher::detect_running_claude_desktop_pids()
+                    .map_err(|e| e.to_string())?;
+                Ok((d, vec![]))
+            },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_ca);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        let _ = zombie.wait();
+        assert!(
+            ok_res.is_ok(),
+            "exited/zombie processes must not block confirmed exit: {ok_res:?}"
+        );
+        assert_eq!(stop_after.load(Ordering::SeqCst), 1);
+    }
 }

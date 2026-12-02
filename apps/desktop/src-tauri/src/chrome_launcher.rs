@@ -773,7 +773,7 @@ fn query_macos_chrome_path_and_argv(
     expected_uid: u32,
     prior_stamp: &str,
 ) -> Result<os_proc::ProcInspectStatus<(String, Vec<String>)>, String> {
-    let exe_path = match os_proc::query_macos_proc_path_checked(pid)? {
+    let exe_path = match os_proc::query_macos_proc_path_checked(pid, expected_uid, prior_stamp)? {
         os_proc::ProcInspectStatus::Gone => return Ok(os_proc::ProcInspectStatus::Gone),
         os_proc::ProcInspectStatus::ForeignOrNonTarget => {
             return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
@@ -1538,9 +1538,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_chrome_scan_skips_unlinked_binary_enoent_and_exited_children() {
+    fn macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb() {
+        let _lock = crate::os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
         let dir = TempDir::new().unwrap();
         let profile = dir.path().join("ClaudeGuard").join("chrome-profile");
+
+        // 1. Live child with unlinked executable -> PROC_PIDTBSDINFO confirms still alive same instance
+        //    even though proc_pidpath returns ENOENT -> scan MUST fail closed (`Err`), never skip!
         let ephemeral = dir.path().join("ephemeral-helper");
         fs::copy("/bin/sleep", &ephemeral).unwrap();
         let mut child = Command::new(&ephemeral)
@@ -1550,15 +1554,34 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let child_pid = child.id();
         fs::remove_file(&ephemeral).unwrap();
 
-        let scan_res = detect_isolated_chrome_instances_for_profile(&profile);
+        let err_live = detect_isolated_chrome_instances_for_profile(&profile).unwrap_err();
+        let msg = err_live.to_string();
+        assert!(
+            msg.contains("ENOENT") && msg.contains(&child_pid.to_string()),
+            "isolated Chrome scan must fail closed on live unlinked pid, got: {msg}"
+        );
+        // Must NOT terminate the unknown live child process on scan error.
+        assert!(matches!(child.try_wait(), Ok(None)));
+
         let _ = child.kill();
         let _ = child.wait();
 
+        // 2. Real zombie (SZOMB, exited before wait) + normal clean process MUST NOT block scan!
+        let mut zombie = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let clean_scan = detect_isolated_chrome_instances_for_profile(&profile);
+        let _ = zombie.wait();
         assert!(
-            scan_res.is_ok(),
-            "isolated Chrome scan must skip ENOENT/ESRCH ephemeral children, got: {scan_res:?}"
+            clean_scan.is_ok(),
+            "isolated Chrome scan must not fail on zombie/exited child, got: {clean_scan:?}"
         );
     }
 }

@@ -462,6 +462,15 @@ impl ServiceConfig {
             user_home.as_deref(),
         )?;
 
+        if let Some(ref token_path) = self.peer_auth.handshake_token_path {
+            config_compiler::ensure_distinct_service_dirs(
+                &self.data_dir,
+                token_path,
+                &self.teamkey_path,
+            )
+            .map_err(ServiceError::from_dir_trust_error)?;
+        }
+
         if self.ipc.endpoint.trim().is_empty() {
             return Err(ServiceError::InvalidParams(
                 "IPC endpoint must be non-empty".into(),

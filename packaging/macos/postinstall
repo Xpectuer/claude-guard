@@ -121,6 +121,10 @@ harden_regular_file() {
         echo "ERROR: failed locking permissions on ${file_path}" >&2
         exit 1
     fi
+    if { [ "${mode}" = "0600" ] || [ "${mode}" = "0400" ]; } && [ $((mode_dec & 0077)) -ne 0 ]; then
+        echo "ERROR: failed enforcing secret permissions (0600/0400) on ${file_path} (mode=${mode_oct})" >&2
+        exit 1
+    fi
     check_no_allow_acl "${file_path}"
 }
 
@@ -188,7 +192,7 @@ verify_root_dir_component "/Library/LaunchDaemons" '^0$' 0
 verify_root_dir_component "/Applications" '^(0|80)$' 1
 verify_root_dir_component "/private" '^0$' 0
 verify_root_dir_component "/private/var" '^0$' 0
-verify_root_dir_component "${RUN_DIR}" '^(0|1|80)$' 1
+verify_root_dir_component "${RUN_DIR}" '^(0|1)$' 1
 
 # Defensive stop confirmation (in case postinstall runs directly without preinstall).
 if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
@@ -231,6 +235,11 @@ harden_regular_file "${DATA_DIR}/geoip.metadb" 0644
 harden_regular_file "${DATA_DIR}/geosite.dat" 0644
 harden_regular_file "${PLIST_PATH}" 0644
 plutil -lint "${PLIST_PATH}" >/dev/null
+for secret_file in "${SUPPORT_DIR}/teamkey.bin" "${DATA_DIR}/runtime.yaml" "${DATA_DIR}/mihomo.state.json"; do
+    if [ -L "${secret_file}" ] || [ -e "${secret_file}" ]; then
+        harden_regular_file "${secret_file}" 0600
+    fi
+done
 
 # Lock down UI app bundle safely without dereferencing external symlinks.
 if [ -e "${APP_PATH}" ]; then

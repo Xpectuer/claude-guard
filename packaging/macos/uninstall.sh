@@ -111,8 +111,12 @@ verify_root_file_if_exists() {
     check_no_allow_acl "${file_path}"
 }
 
-verify_handshake_token_file_if_exists() {
+verify_handshake_token_for_uninstall_if_exists() {
     local file_path="$1"
+    if [ "${file_path}" != "${SUPPORT_DIR}/ipc-handshake.token" ]; then
+        echo "ERROR: security boundary violation: unexpected handshake token path ${file_path}" >&2
+        exit 1
+    fi
     verify_no_symlink_if_exists "${file_path}"
     if [ ! -e "${file_path}" ]; then
         return 0
@@ -121,42 +125,17 @@ verify_handshake_token_file_if_exists() {
         echo "ERROR: expected regular file at ${file_path}" >&2
         exit 1
     fi
-    local uid gid mode_oct mode_dec
+    local uid mode_oct mode_dec
     uid="$(/usr/bin/stat -f '%u' "${file_path}")"
-    gid="$(/usr/bin/stat -f '%g' "${file_path}")"
     mode_oct="$(/usr/bin/stat -f '%OLp' "${file_path}")"
-    if [ "${uid}" -ne 0 ] || [ "${gid}" -ne 0 ]; then
-        echo "ERROR: untrusted owner/group (${uid}:${gid}) at ${file_path}" >&2
+    if [ "${uid}" -ne 0 ]; then
+        echo "ERROR: untrusted owner uid=${uid} at ${file_path} (expected root)" >&2
         exit 1
     fi
     mode_dec=$((8#${mode_oct}))
-    if [ $((mode_dec & 0077)) -ne 0 ]; then
-        echo "ERROR: overly permissive mode on ${file_path} (mode=${mode_oct})" >&2
+    if [ $((mode_dec & 0022)) -ne 0 ]; then
+        echo "ERROR: group/world-writable token file ${file_path} (mode=${mode_oct})" >&2
         exit 1
-    fi
-    local acl_out acl_rc acl_lines acl_count=0
-    set +e
-    acl_out="$(/bin/ls -lde "${file_path}" 2>&1)"
-    acl_rc=$?
-    set -e
-    if [ "${acl_rc}" -ne 0 ]; then
-        echo "ERROR: security boundary violation: failed inspecting ACL on ${file_path} (rc=${acl_rc}): ${acl_out}" >&2
-        exit 1
-    fi
-    acl_lines="$(printf '%s\n' "${acl_out}" | sed -n '2,$p')"
-    if [ -n "${acl_lines}" ]; then
-        while IFS= read -r acl_line; do
-            [ -z "${acl_line}" ] && continue
-            acl_count=$((acl_count + 1))
-            if [ "${acl_count}" -gt 1 ]; then
-                echo "ERROR: security boundary violation: unexpected extra ACL entries on ${file_path}" >&2
-                exit 1
-            fi
-            if ! printf '%s\n' "${acl_line}" | grep -Eq '^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$'; then
-                echo "ERROR: security boundary violation: unexpected ACL entry on ${file_path}: ${acl_line}" >&2
-                exit 1
-            fi
-        done <<< "${acl_lines}"
     fi
 }
 
@@ -252,7 +231,7 @@ verify_protected_subtree_if_exists() {
             verify_root_dir_component "${entry}" '^0$' 0
         elif [ -f "${entry}" ]; then
             if [ "${entry}" = "${SUPPORT_DIR}/ipc-handshake.token" ]; then
-                verify_handshake_token_file_if_exists "${entry}"
+                verify_handshake_token_for_uninstall_if_exists "${entry}"
             else
                 verify_root_file_if_exists "${entry}" '^0$'
             fi
@@ -279,7 +258,7 @@ verify_root_dir_component "/Library/LaunchDaemons" '^0$' 0
 verify_root_dir_component "/Applications" '^(0|80)$' 1
 verify_root_dir_component "/private" '^0$' 0
 verify_root_dir_component "/private/var" '^0$' 0
-verify_root_dir_component "${RUN_DIR}" '^(0|1|80)$' 1
+verify_root_dir_component "${RUN_DIR}" '^(0|1)$' 1
 verify_root_file_if_exists "${PLIST_PATH}" '^0$'
 verify_root_file_if_exists "${LEGACY_PLIST_PATH}" '^0$'
 verify_protected_subtree_if_exists "${SUPPORT_DIR}"

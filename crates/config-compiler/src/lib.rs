@@ -12,14 +12,16 @@ pub use error::CompileError;
 pub use fs_trust::{
     apply_protected_dir_acl, apply_traversable_service_dir_acl,
     apply_traversable_service_dir_acl_for_euid, build_windows_protected_file_sddl,
-    classify_windows_ace_type, open_and_verify_protected_file, verify_protected_dir_chain,
-    ProtectedFileAclPolicy, ProtectedTempFile, WindowsAceDecision,
+    classify_windows_ace_type, ensure_distinct_service_dirs, open_and_verify_protected_file,
+    reject_host_system_dir_target, validate_dedicated_product_dir_identity,
+    verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile, WindowsAceDecision,
+    ALLOWED_PRODUCT_DATA_DIR_NAMES, ALLOWED_PRODUCT_STATE_DIR_NAMES,
     WINDOWS_FILE_READONLY_ACCESS_MASK_HEX,
 };
 #[cfg(unix)]
 pub use fs_trust::{
     traversable_service_dir_mode_for_euid, verify_unix_ancestor_meta,
-    verify_unix_ancestor_meta_with_gid,
+    verify_unix_ancestor_meta_with_gid, ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES,
 };
 pub use validate::{
     copy_test_geo_assets_from_dir, find_mihomo_binary, find_test_geo_dir,

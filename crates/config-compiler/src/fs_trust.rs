@@ -151,21 +151,490 @@ pub fn verify_protected_dir_chain(dir: &Path, label: &str) -> Result<(), Compile
     }
 }
 
+/// Standard service `data_dir` leaf directory names permitted for runtime state & permission hardening.
+pub const ALLOWED_PRODUCT_DATA_DIR_NAMES: &[&str] = &["data", "claude-guard-data"];
+
+/// Standard service state / handshake-token parent directory leaf names permitted for service hardening.
+pub const ALLOWED_PRODUCT_STATE_DIR_NAMES: &[&str] = &["ClaudeGuard", "claude-guard", "state"];
+
+/// Unix existing directory modes permitted on product directories prior to ACL alignment (never `0555`,
+/// never group/world writable `0o022`, never setuid/setgid/sticky `0o7000`).
+#[cfg(unix)]
+pub const ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES: &[u32] = &[0o700, 0o711, 0o750, 0o755];
+
+/// Normalize an absolute path lexically (`CurDir` removed, `ParentDir` rejected).
+fn normalize_lexical_abs_path(path: &Path, label: &str) -> Result<PathBuf, CompileError> {
+    if !path.is_absolute() {
+        return Err(CompileError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: format!("{label} path must be absolute"),
+        });
+    }
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir => {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!("{label} path must not contain `..` parent traversal"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and re-append any not-yet-created components.
+fn resolve_existing_prefix_and_tail(path: &Path, label: &str) -> Result<PathBuf, CompileError> {
+    let norm = normalize_lexical_abs_path(path, label)?;
+    let mut cur: &Path = &norm;
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut resolved = fs::canonicalize(cur).map_err(|source| CompileError::Io {
+                    path: cur.to_path_buf(),
+                    source,
+                })?;
+                for part in missing_tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Ok(norm);
+                };
+                missing_tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return Ok(norm);
+                };
+                cur = parent;
+            }
+            Err(source) => {
+                return Err(CompileError::Io {
+                    path: cur.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn check_unix_host_system_dir_candidate(
+    candidate: &Path,
+    original: &Path,
+    label: &str,
+) -> Result<(), CompileError> {
+    let parts: Vec<&str> = candidate
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str(),
+            _ => None,
+        })
+        .collect();
+
+    if parts.len() < 3 {
+        return Err(CompileError::SecurityBoundary {
+            path: original.to_path_buf(),
+            reason: format!(
+                "{label} must target a dedicated product subdirectory (shallow or root host path rejected)"
+            ),
+        });
+    }
+
+    let effective: &[&str] = if parts.first().copied() == Some("private") && parts.len() > 1 {
+        &parts[1..]
+    } else {
+        &parts
+    };
+
+    let forbidden_prefix = matches!(
+        effective.first().copied(),
+        Some("bin" | "sbin" | "usr" | "etc" | "System" | "run")
+    ) || matches!(
+        effective.get(..2),
+        Some(["Library", "LaunchDaemons" | "LaunchAgents"]) | Some(["var", "run" | "db"])
+    );
+    let forbidden_exact =
+        matches!(effective, ["var", "tmp"] | ["tmp"] | ["var"] | ["var", "folders"])
+            || matches!(parts.as_slice(), ["Library", "Preferences" | "Caches"]);
+
+    if forbidden_prefix || forbidden_exact {
+        return Err(CompileError::SecurityBoundary {
+            path: original.to_path_buf(),
+            reason: format!(
+                "{label} points to or inside a host OS system directory; refusing directory target"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+/// Reject host OS system or shallow root-level directories so directory ACL/mode enforcement
+/// can never alter `/etc`, `/tmp`, `/var/run`, `/Library/Application Support`, or arbitrary host trees.
+pub fn reject_host_system_dir_target(dir: &Path, label: &str) -> Result<(), CompileError> {
+    let norm = normalize_lexical_abs_path(dir, label)?;
+    let resolved = resolve_existing_prefix_and_tail(&norm, label)?;
+
+    #[cfg(unix)]
+    {
+        check_unix_host_system_dir_candidate(&norm, dir, label)?;
+        check_unix_host_system_dir_candidate(&resolved, dir, label)?;
+    }
+
+    #[cfg(windows)]
+    {
+        for candidate in [&norm, &resolved] {
+            let parts: Vec<String> = candidate
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect();
+            if parts.len() < 2 {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir.to_path_buf(),
+                    reason: format!(
+                        "{label} must target a dedicated product subdirectory (shallow or root host path rejected)"
+                    ),
+                });
+            }
+            let first = parts[0].as_str();
+            let second = parts.get(1).map(|s| s.as_str());
+            if matches!(
+                first,
+                "windows" | "program files" | "program files (x86)" | "system32" | "syswow64"
+            ) || (first == "programdata" && second == Some("microsoft"))
+            {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir.to_path_buf(),
+                    reason: format!(
+                        "{label} points to or inside a host Windows system directory; refusing directory target"
+                    ),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (&norm, &resolved);
+    }
+
+    Ok(())
+}
+
+/// Validate that `dir` is a safe, dedicated product directory (trust chain + non-host-system path +
+/// allowed product leaf name + allowed existing permissions/DACL) BEFORE any directory creation or
+/// permission hardening runs. Rejects external or non-compliant dirs without modifying them.
+pub fn validate_dedicated_product_dir_identity(
+    dir: &Path,
+    allowed_leaf_names: &[&str],
+    allowed_existing_unix_modes: Option<&[u32]>,
+    label: &str,
+) -> Result<(), CompileError> {
+    verify_protected_dir_chain(dir, label)?;
+    reject_host_system_dir_target(dir, label)?;
+
+    let leaf = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!("{label} has no valid UTF-8 leaf directory name"),
+        })?;
+
+    let leaf_ok = if cfg!(windows) {
+        allowed_leaf_names
+            .iter()
+            .any(|allowed| leaf.eq_ignore_ascii_case(allowed))
+    } else {
+        allowed_leaf_names.contains(&leaf)
+    };
+    if !leaf_ok {
+        return Err(CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!(
+                "{label} leaf directory {leaf:?} is not a dedicated product directory name (expected one of: {})",
+                allowed_leaf_names.join(", ")
+            ),
+        });
+    }
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir.to_path_buf(),
+                    reason: format!("{label} must be an existing non-symlink directory"),
+                });
+            }
+            #[cfg(unix)]
+            if let Some(allowed_modes) = allowed_existing_unix_modes {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o7777;
+                if !allowed_modes.contains(&mode) {
+                    return Err(CompileError::SecurityBoundary {
+                        path: dir.to_path_buf(),
+                        reason: format!(
+                            "{label} has unexpected existing permissions {mode:04o}; refusing to modify external or non-compliant directory"
+                        ),
+                    });
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = allowed_existing_unix_modes;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(CompileError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn normalized_dir_is_same_or_within(candidate: &Path, dir: &Path) -> bool {
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        let mut norm_c: Vec<String> = Vec::new();
+        let mut norm_d: Vec<String> = Vec::new();
+        for (src, dst) in [(candidate, &mut norm_c), (dir, &mut norm_d)] {
+            for comp in src.components() {
+                match comp {
+                    Component::Prefix(p) => {
+                        let s = p.as_os_str().to_string_lossy().to_ascii_lowercase();
+                        dst.push(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+                    }
+                    Component::RootDir => dst.push("/".to_string()),
+                    Component::Normal(n) => dst.push(n.to_string_lossy().to_ascii_lowercase()),
+                    Component::CurDir | Component::ParentDir => {}
+                }
+            }
+        }
+        norm_c.len() >= norm_d.len() && norm_c[..norm_d.len()] == norm_d[..]
+    } else {
+        candidate.starts_with(dir)
+    }
+}
+
+/// Enforce clean separation between the private `0700` `data_dir` and the handshake-token parent
+/// directory (as well as `teamkey_path`), so hardening `token_parent` to `0755` can NEVER collide
+/// with or weaken `data_dir` or place secrets/tokens inside the wrong boundary.
+/// Note: `data_dir` (`<SUPPORT_DIR>/data`) MAY live beneath `token_parent` (`<SUPPORT_DIR>`),
+/// whereas `token_parent` must NEVER equal or reside inside `data_dir`.
+pub fn ensure_distinct_service_dirs(
+    data_dir: &Path,
+    handshake_token_path: &Path,
+    teamkey_path: &Path,
+) -> Result<(), CompileError> {
+    let norm_data = normalize_lexical_abs_path(data_dir, "mihomo data_dir")?;
+    let norm_token = normalize_lexical_abs_path(handshake_token_path, "IPC handshake token path")?;
+    let norm_teamkey = normalize_lexical_abs_path(teamkey_path, "teamkey_path")?;
+
+    let token_parent = norm_token
+        .parent()
+        .ok_or_else(|| CompileError::SecurityBoundary {
+            path: handshake_token_path.to_path_buf(),
+            reason: "IPC handshake token path has no parent directory".into(),
+        })?;
+
+    if normalized_dir_is_same_or_within(token_parent, &norm_data) {
+        return Err(CompileError::SecurityBoundary {
+            path: handshake_token_path.to_path_buf(),
+            reason: "handshake_token_file parent directory must be distinct from and outside data_dir"
+                .into(),
+        });
+    }
+
+    let resolved_data = resolve_existing_prefix_and_tail(&norm_data, "mihomo data_dir")?;
+    let resolved_token_parent =
+        resolve_existing_prefix_and_tail(token_parent, "IPC handshake token parent directory")?;
+    let resolved_token = resolve_existing_prefix_and_tail(&norm_token, "IPC handshake token path")?;
+    let resolved_teamkey = resolve_existing_prefix_and_tail(&norm_teamkey, "teamkey_path")?;
+
+    if normalized_dir_is_same_or_within(&resolved_token_parent, &resolved_data) {
+        return Err(CompileError::SecurityBoundary {
+            path: handshake_token_path.to_path_buf(),
+            reason: "resolved handshake_token_file parent directory coincides with or resides inside data_dir"
+                .into(),
+        });
+    }
+
+    if normalized_dir_is_same_or_within(&norm_teamkey, &norm_data)
+        || normalized_dir_is_same_or_within(&resolved_teamkey, &resolved_data)
+    {
+        return Err(CompileError::SecurityBoundary {
+            path: teamkey_path.to_path_buf(),
+            reason: "teamkey_path must reside outside data_dir".into(),
+        });
+    }
+
+    if ((cfg!(windows) || cfg!(target_os = "macos"))
+        && resolved_token
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&resolved_teamkey.to_string_lossy()))
+        || resolved_token == resolved_teamkey
+    {
+        return Err(CompileError::SecurityBoundary {
+            path: handshake_token_path.to_path_buf(),
+            reason: "handshake_token_file must not alias teamkey_path".into(),
+        });
+    }
+
+    #[cfg(unix)]
+    if let Ok(data_meta) = fs::symlink_metadata(&norm_data) {
+        use std::os::unix::fs::MetadataExt;
+        let data_id = (data_meta.dev(), data_meta.ino());
+        let mut cursor = Some(token_parent.to_path_buf());
+        while let Some(dir) = cursor {
+            if let Ok(m) = fs::symlink_metadata(&dir) {
+                if (m.dev(), m.ino()) == data_id {
+                    return Err(CompileError::SecurityBoundary {
+                        path: handshake_token_path.to_path_buf(),
+                        reason: "handshake_token_file parent directory resolves to the same Unix directory inode as data_dir"
+                            .into(),
+                    });
+                }
+            }
+            cursor = dir.parent().map(Path::to_path_buf);
+        }
+    }
+
+    Ok(())
+}
+
+/// Apply an exact Unix directory mode strictly handle-anchored (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+/// O_CLOEXEC`) after verifying the full trust chain, rejecting host system paths, validating owner/mode/ACL
+/// on the opened FD, and calling `libc::fchmod(fd, target_mode)` (never path-based `chmod`).
+#[cfg(unix)]
+fn apply_verified_unix_dir_mode_fd(
+    dir: &Path,
+    target_mode: u32,
+    label: &str,
+) -> Result<(), CompileError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    verify_protected_dir_chain(dir, label)?;
+    reject_host_system_dir_target(dir, label)?;
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!("{label} contains interior NUL byte"),
+        }
+    })?;
+
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(CompileError::Io {
+            path: dir.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `raw_fd` is a newly opened owned directory descriptor.
+    let dir_file = unsafe { File::from_raw_fd(raw_fd) };
+    let fd = dir_file.as_raw_fd();
+
+    let fd_meta = dir_file.metadata().map_err(|source| CompileError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if !fd_meta.is_dir() {
+        return Err(CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!("{label} opened descriptor is not a directory"),
+        });
+    }
+
+    let euid = unix_geteuid();
+    let owner = fd_meta.uid();
+    if owner != euid && owner != 0 {
+        return Err(CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!(
+                "{label} owned by untrusted uid {owner} (expected {euid} or root)"
+            ),
+        });
+    }
+
+    let current_mode = fd_meta.permissions().mode() & 0o7777;
+    if (current_mode & 0o7022) != 0 || (current_mode & 0o700) != 0o700 {
+        return Err(CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!(
+                "{label} has non-compliant mode {current_mode:04o}; refusing FD mode change"
+            ),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    verify_macos_fd_extended_acl(fd, dir, label, macos_acl::MacosAclPolicy::ForbidAll)?;
+
+    if current_mode != target_mode {
+        let rc = unsafe { libc::fchmod(fd, target_mode as libc::mode_t) };
+        if rc != 0 {
+            return Err(CompileError::Io {
+                path: dir.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+    }
+
+    let post_meta = dir_file.metadata().map_err(|source| CompileError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let post_mode = post_meta.permissions().mode() & 0o7777;
+    if post_mode != target_mode {
+        return Err(CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!(
+                "{label} mode verification mismatch after fchmod (expected {target_mode:04o}, got {post_mode:04o})"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 /// Apply service-only protected permissions/DACL to a newly created protected directory.
 pub fn apply_protected_dir_acl(dir: &Path) -> Result<(), CompileError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-            CompileError::Io {
-                path: dir.to_path_buf(),
-                source,
-            }
-        })?;
+        apply_verified_unix_dir_mode_fd(dir, 0o700, "protected service directory")?;
     }
     #[cfg(windows)]
     {
+        verify_protected_dir_chain(dir, "protected service directory")?;
+        reject_host_system_dir_target(dir, "protected service directory")?;
         windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
     }
     Ok(())
 }
@@ -194,18 +663,18 @@ pub fn apply_traversable_service_dir_acl_for_euid(
 ) -> Result<(), CompileError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mode = traversable_service_dir_mode_for_euid(euid);
-        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(|source| {
-            CompileError::Io {
-                path: dir.to_path_buf(),
-                source,
-            }
-        })?;
+        apply_verified_unix_dir_mode_fd(dir, mode, "traversable service directory")?;
     }
     #[cfg(windows)]
     {
+        verify_protected_dir_chain(dir, "traversable service directory")?;
+        reject_host_system_dir_target(dir, "traversable service directory")?;
         windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
     }
     Ok(())
 }
@@ -2372,5 +2841,173 @@ mod tests {
                 "expected rejection for {path} uid={uid} gid={gid} mode={mode:04o}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fchmod_dir_acl_rejects_host_system_symlinks_and_noncompliant_modes_without_modifying() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+
+        // 1. Host system & shallow directories MUST be rejected fail-closed before open/fchmod.
+        for bad in [
+            "/",
+            "/etc",
+            "/private/etc",
+            "/private/etc/ClaudeGuard",
+            "/tmp",
+            "/tmp/ClaudeGuard",
+            "/var/run",
+            "/private/var/run",
+            "/private/var/run/ClaudeGuard",
+            "/Library/Application Support",
+            "/System/Library/ClaudeGuard",
+        ] {
+            let p = Path::new(bad);
+            assert!(
+                matches!(
+                    reject_host_system_dir_target(p, "host dir check"),
+                    Err(CompileError::SecurityBoundary { .. })
+                ),
+                "expected host system dir rejection for {bad}"
+            );
+            assert!(
+                apply_protected_dir_acl(p).is_err(),
+                "apply_protected_dir_acl must reject host dir {bad}"
+            );
+            assert!(
+                apply_traversable_service_dir_acl_for_euid(p, 0).is_err(),
+                "apply_traversable_service_dir_acl_for_euid must reject host dir {bad}"
+            );
+        }
+
+        // 2. Non-compliant existing directory (`0555` read-only, `0775` group-writable, or `1755` sticky)
+        //    MUST be rejected without altering its permissions on disk!
+        for bad_mode in [0o555, 0o775, 0o1755] {
+            let ext = dir.path().join(format!("ext_{bad_mode:o}"));
+            let data = ext.join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::set_permissions(&data, fs::Permissions::from_mode(bad_mode)).unwrap();
+
+            let id_res = validate_dedicated_product_dir_identity(
+                &data,
+                ALLOWED_PRODUCT_DATA_DIR_NAMES,
+                Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+                "external data_dir",
+            );
+            assert!(
+                matches!(id_res, Err(CompileError::SecurityBoundary { .. })),
+                "expected SecurityBoundary for bad_mode={bad_mode:04o} (actual_on_disk={:04o}), got {id_res:?}",
+                fs::symlink_metadata(&data).unwrap().permissions().mode() & 0o7777
+            );
+            assert!(apply_protected_dir_acl(&data).is_err());
+            assert!(apply_traversable_service_dir_acl_for_euid(&data, 0).is_err());
+
+            // Permissions on disk MUST remain completely untouched (`bad_mode`)!
+            let observed = fs::symlink_metadata(&data).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                observed, bad_mode,
+                "rejected directory mode {bad_mode:04o} must never be modified"
+            );
+
+            // Restore write bit so TempDir cleanup can remove it cleanly.
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // 3. Symlinked target MUST be rejected without modifying the real target's permissions.
+        let real_data = dir.path().join("real_parent").join("data");
+        fs::create_dir_all(&real_data).unwrap();
+        fs::set_permissions(&real_data, fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_data = dir.path().join("sym_data");
+        symlink(&real_data, &sym_data).unwrap();
+        assert!(matches!(
+            apply_protected_dir_acl(&sym_data),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        assert_eq!(
+            fs::symlink_metadata(&real_data).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // 4. Non-product directory leaf name MUST be rejected by `validate_dedicated_product_dir_identity`.
+        let non_product = dir.path().join("ArbitraryExternalApp");
+        fs::create_dir_all(&non_product).unwrap();
+        fs::set_permissions(&non_product, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            validate_dedicated_product_dir_identity(
+                &non_product,
+                ALLOWED_PRODUCT_STATE_DIR_NAMES,
+                Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+                "external app dir",
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        assert_eq!(
+            fs::symlink_metadata(&non_product)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // 5. Separation between `data_dir` and `handshake_token_file.parent()` / `teamkey_path`.
+        let support = dir.path().join("ClaudeGuard");
+        let separate_data = support.join("data");
+        let sibling_state = dir.path().join("state");
+        fs::create_dir_all(&separate_data).unwrap();
+        fs::create_dir_all(&sibling_state).unwrap();
+
+        // Standard layout: `<SUPPORT_DIR>/data` (`0700`) inside `<SUPPORT_DIR>` (`0755`) is VALID.
+        assert!(ensure_distinct_service_dirs(
+            &separate_data,
+            &support.join("ipc-handshake.token"),
+            &support.join("teamkey.bin"),
+        )
+        .is_ok());
+
+        // Separate sibling dirs are VALID.
+        assert!(ensure_distinct_service_dirs(
+            &separate_data,
+            &sibling_state.join("ipc-handshake.token"),
+            &sibling_state.join("teamkey.bin"),
+        )
+        .is_ok());
+
+        // Coinciding `token_parent == data_dir` MUST be rejected!
+        assert!(matches!(
+            ensure_distinct_service_dirs(
+                &separate_data,
+                &separate_data.join("ipc-handshake.token"),
+                &support.join("teamkey.bin"),
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+
+        // Nested `token_parent` inside `data_dir` MUST be rejected!
+        let nested_state = separate_data.join("state");
+        fs::create_dir_all(&nested_state).unwrap();
+        assert!(matches!(
+            ensure_distinct_service_dirs(
+                &separate_data,
+                &nested_state.join("ipc-handshake.token"),
+                &support.join("teamkey.bin"),
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+
+        // Symlinked alias resolving `token_parent` to `data_dir` MUST also be rejected!
+        let sym_state = dir.path().join("state_alias");
+        symlink(&separate_data, &sym_state).unwrap();
+        assert!(matches!(
+            ensure_distinct_service_dirs(
+                &separate_data,
+                &sym_state.join("ipc-handshake.token"),
+                &support.join("teamkey.bin"),
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
     }
 }

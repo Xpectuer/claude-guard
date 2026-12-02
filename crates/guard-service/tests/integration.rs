@@ -7007,7 +7007,7 @@ async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
     let dir = TempDir::new().unwrap();
     let (_, vk) = generate_keypair().unwrap();
     let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
-    let token_path = dir.path().join("ipc-handshake.token");
+    let token_path = dir.path().join("state").join("ipc-handshake.token");
     let initial_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     fs::write(&token_path, initial_tok).unwrap();
     cfg.peer_auth.handshake_token = Some(Zeroizing::new(initial_tok.to_string()));
