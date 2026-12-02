@@ -2498,6 +2498,11 @@ param(
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
 '@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
+$script:FaultMode = $FaultMode
+$script:CommitFaultFired = $false
+$script:FaultBinDir = Join-Path $StateDir "bin"
+$script:FaultAppDir = $InstallDir
+$script:OrigWriteJournal = ${function:Write-InstallBackupJournalPayloadAtomic}
 function Write-InstallBackupJournalPayloadAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
