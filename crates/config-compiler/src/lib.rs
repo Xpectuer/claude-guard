@@ -12,11 +12,13 @@ pub use error::CompileError;
 pub use fs_trust::{
     apply_protected_dir_acl, apply_traversable_service_dir_acl,
     apply_traversable_service_dir_acl_for_euid, build_windows_protected_file_sddl,
-    classify_windows_ace_type, ensure_distinct_service_dirs, open_and_verify_protected_file,
+    classify_windows_ace_type, create_private_dir_all_0700, create_traversable_service_dir_all,
+    ensure_distinct_service_dirs, init_verified_product_root, open_and_verify_protected_file,
     reject_host_system_dir_target, validate_dedicated_product_dir_identity,
-    verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile, WindowsAceDecision,
-    ALLOWED_PRODUCT_DATA_DIR_NAMES, ALLOWED_PRODUCT_STATE_DIR_NAMES,
-    WINDOWS_FILE_READONLY_ACCESS_MASK_HEX,
+    verify_product_root_marker, verify_protected_dir_chain, write_product_root_marker,
+    ProductDirRole, ProtectedFileAclPolicy, ProtectedTempFile, WindowsAceDecision,
+    ALLOWED_PRODUCT_DATA_DIR_NAMES, ALLOWED_PRODUCT_STATE_DIR_NAMES, PRODUCT_ROOT_MARKER_CONTENT,
+    PRODUCT_ROOT_MARKER_FILENAME, WINDOWS_FILE_READONLY_ACCESS_MASK_HEX,
 };
 #[cfg(unix)]
 pub use fs_trust::{

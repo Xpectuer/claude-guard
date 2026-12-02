@@ -35,7 +35,7 @@ verify_no_symlink_if_exists() {
     fi
 }
 
-check_no_allow_acl() {
+inspect_extended_acl_lines() {
     local target="$1"
     local acl_out acl_rc
     set +e
@@ -46,8 +46,25 @@ check_no_allow_acl() {
         echo "ERROR: security boundary violation: failed inspecting ACL on ${target} (rc=${acl_rc}): ${acl_out}" >&2
         exit 1
     fi
-    if printf '%s\n' "${acl_out}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
+    printf '%s\n' "${acl_out}" | sed -n '2,$p'
+}
+
+check_no_allow_acl() {
+    local target="$1"
+    local acl_lines
+    acl_lines="$(inspect_extended_acl_lines "${target}")"
+    if printf '%s\n' "${acl_lines}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
+        exit 1
+    fi
+}
+
+check_no_extended_acl() {
+    local target="$1"
+    local acl_lines
+    acl_lines="$(inspect_extended_acl_lines "${target}")"
+    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+        echo "ERROR: security boundary violation: unexpected extended ACL entry on ${target}" >&2
         exit 1
     fi
 }
@@ -56,6 +73,8 @@ verify_root_dir_component() {
     local dir_path="$1"
     local allowed_gid_regex="$2"
     local allow_group_write="$3"
+    local require_gid_when_ro="${4:-1}"
+    local acl_policy="${5:-forbid_all}"
     verify_no_symlink_if_exists "${dir_path}"
     if [ ! -e "${dir_path}" ]; then
         return 0
@@ -68,8 +87,8 @@ verify_root_dir_component() {
     uid="$(/usr/bin/stat -f '%u' "${dir_path}")"
     gid="$(/usr/bin/stat -f '%g' "${dir_path}")"
     mode_oct="$(/usr/bin/stat -f '%OLp' "${dir_path}")"
-    if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
-        echo "ERROR: untrusted owner/group (${uid}:${gid}) at ${dir_path}" >&2
+    if [ "${uid}" -ne 0 ]; then
+        echo "ERROR: untrusted owner uid=${uid} at ${dir_path}" >&2
         exit 1
     fi
     mode_dec=$((8#${mode_oct}))
@@ -77,11 +96,26 @@ verify_root_dir_component() {
         echo "ERROR: world-writable directory ${dir_path} (mode=${mode_oct})" >&2
         exit 1
     fi
-    if [ "${allow_group_write}" -eq 0 ] && [ $((mode_dec & 0020)) -ne 0 ]; then
-        echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
-        exit 1
+    if [ $((mode_dec & 0020)) -ne 0 ]; then
+        if [ "${allow_group_write}" -eq 0 ]; then
+            echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
+            exit 1
+        fi
+        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+            echo "ERROR: untrusted group gid=${gid} on group-writable directory ${dir_path}" >&2
+            exit 1
+        fi
+    elif [ "${require_gid_when_ro}" -eq 1 ]; then
+        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+            echo "ERROR: untrusted group gid=${gid} at ${dir_path}" >&2
+            exit 1
+        fi
     fi
-    check_no_allow_acl "${dir_path}"
+    if [ "${acl_policy}" = "allow_deny_only" ]; then
+        check_no_allow_acl "${dir_path}"
+    else
+        check_no_extended_acl "${dir_path}"
+    fi
 }
 
 verify_root_file_if_exists() {
@@ -108,7 +142,7 @@ verify_root_file_if_exists() {
         echo "ERROR: writable file ${file_path} (mode=${mode_oct})" >&2
         exit 1
     fi
-    check_no_allow_acl "${file_path}"
+    check_no_extended_acl "${file_path}"
 }
 
 verify_handshake_token_for_uninstall_if_exists() {
@@ -228,7 +262,7 @@ verify_protected_subtree_if_exists() {
             break
         fi
         if [ -d "${entry}" ]; then
-            verify_root_dir_component "${entry}" '^0$' 0
+            verify_root_dir_component "${entry}" '^0$' 0 1 forbid_all
         elif [ -f "${entry}" ]; then
             if [ "${entry}" = "${SUPPORT_DIR}/ipc-handshake.token" ]; then
                 verify_handshake_token_for_uninstall_if_exists "${entry}"
@@ -247,18 +281,18 @@ verify_protected_subtree_if_exists() {
     fi
 }
 
-verify_root_dir_component "/Library" '^0$' 0
-verify_root_dir_component "/Library/Application Support" '^(0|80)$' 0
-verify_root_dir_component "${SUPPORT_DIR}" '^0$' 0
-verify_root_dir_component "${BIN_DIR}" '^0$' 0
-verify_root_dir_component "${DATA_DIR}" '^0$' 0
-verify_root_dir_component "/Library/Logs" '^(0|80)$' 0
-verify_root_dir_component "${LOG_DIR}" '^0$' 0
-verify_root_dir_component "/Library/LaunchDaemons" '^0$' 0
-verify_root_dir_component "/Applications" '^(0|80)$' 1
-verify_root_dir_component "/private" '^0$' 0
-verify_root_dir_component "/private/var" '^0$' 0
-verify_root_dir_component "${RUN_DIR}" '^(0|1)$' 1
+verify_root_dir_component "/Library" '^0$' 0 0 allow_deny_only
+verify_root_dir_component "/Library/Application Support" '^0$' 0 0 allow_deny_only
+verify_root_dir_component "${SUPPORT_DIR}" '^0$' 0 1 forbid_all
+verify_root_dir_component "${BIN_DIR}" '^0$' 0 1 forbid_all
+verify_root_dir_component "${DATA_DIR}" '^0$' 0 1 forbid_all
+verify_root_dir_component "/Library/Logs" '^0$' 0 0 allow_deny_only
+verify_root_dir_component "${LOG_DIR}" '^0$' 0 1 forbid_all
+verify_root_dir_component "/Library/LaunchDaemons" '^0$' 0 0 allow_deny_only
+verify_root_dir_component "/Applications" '^(0|80)$' 1 0 allow_deny_only
+verify_root_dir_component "/private" '^0$' 0 0 allow_deny_only
+verify_root_dir_component "/private/var" '^0$' 0 0 allow_deny_only
+verify_root_dir_component "${RUN_DIR}" '^(0|1)$' 1 0 forbid_all
 verify_root_file_if_exists "${PLIST_PATH}" '^0$'
 verify_root_file_if_exists "${LEGACY_PLIST_PATH}" '^0$'
 verify_protected_subtree_if_exists "${SUPPORT_DIR}"

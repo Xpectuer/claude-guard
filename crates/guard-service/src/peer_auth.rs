@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use config_compiler::ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES;
 use config_compiler::{
-    apply_traversable_service_dir_acl, open_and_verify_protected_file,
-    validate_dedicated_product_dir_identity, verify_protected_dir_chain, ProtectedFileAclPolicy,
-    ProtectedTempFile, ALLOWED_PRODUCT_STATE_DIR_NAMES,
+    apply_traversable_service_dir_acl, create_traversable_service_dir_all,
+    open_and_verify_protected_file, validate_dedicated_product_dir_identity,
+    verify_protected_dir_chain, write_product_root_marker, ProductDirRole, ProtectedFileAclPolicy,
+    ProtectedTempFile,
 };
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
@@ -919,12 +920,13 @@ fn ensure_verified_handshake_parent_dir(
     #[cfg(not(unix))]
     let allowed_modes: Option<&[u32]> = None;
 
-    // Validate trust chain, non-host-system path, dedicated product leaf name, and existing
-    // permissions BEFORE creating directories or touching any mode/ACL via fchmod.
+    // Validate trust chain, non-host-system path, dedicated product leaf name, existing
+    // permissions, AND explicit product-root ownership marker BEFORE creating dirs or calling fchmod.
     validate_dedicated_product_dir_identity(
         parent,
-        ALLOWED_PRODUCT_STATE_DIR_NAMES,
+        ProductDirRole::StateRoot,
         allowed_modes,
+        None,
         "IPC handshake token parent directory",
     )
     .map_err(ServiceError::from_dir_trust_error)?;
@@ -932,33 +934,16 @@ fn ensure_verified_handshake_parent_dir(
     match fs::symlink_metadata(parent) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if create_missing {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let target_mode = config_compiler::traversable_service_dir_mode_for_euid(
-                        platform_user::current_euid(),
-                    );
-                    fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(target_mode)
-                        .create(parent)
-                        .map_err(|source| ServiceError::Io {
-                            path: parent.to_path_buf(),
-                            source,
-                        })?;
-                }
-                #[cfg(not(unix))]
-                {
-                    fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    })?;
-                }
-                // Ensure Unix root creates a `0755` service directory via verified FD `fchmod` so the
-                // unprivileged desktop UI can traverse to `ipc-handshake.token` and `bin/`, while
-                // `data/` (`0700`) and `0600` `.teamkey`/`runtime.yaml` stay strictly private.
-                apply_traversable_service_dir_acl(parent)
-                    .map_err(ServiceError::from_dir_trust_error)?;
+                let euid = platform_user::current_euid();
+                create_traversable_service_dir_all(
+                    parent,
+                    euid,
+                    "IPC handshake token parent directory",
+                )
+                .map_err(ServiceError::from_dir_trust_error)?;
+                // Only after creating a brand-new verified product root directory ourselves,
+                // stamp its ServiceOnly product-root marker so future boots can verify ownership.
+                write_product_root_marker(parent).map_err(ServiceError::from_dir_trust_error)?;
             }
         }
         Err(source) => {
@@ -1812,8 +1797,8 @@ mod tests {
         use tempfile::TempDir;
 
         let dir = TempDir::new().unwrap();
-        let state_dir = dir.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let state_dir = dir.path().join("ClaudeGuard");
+        config_compiler::init_verified_product_root(&state_dir).unwrap();
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let tok_path = state_dir.join("ipc-handshake.token");
 
@@ -1854,8 +1839,9 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let support_dir = dir.path().join("ClaudeGuard");
+        config_compiler::init_verified_product_root(&support_dir).unwrap();
         let data_dir = support_dir.join("data");
-        fs::create_dir_all(&data_dir).unwrap();
+        config_compiler::create_private_dir_all_0700(&data_dir, "test data dir").unwrap();
         fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o700)).unwrap();
         apply_protected_dir_acl(&data_dir).unwrap();
 
@@ -1897,30 +1883,39 @@ mod tests {
         )
         .is_err());
 
-        // Non-product external dir or non-compliant `0555` product dir MUST be rejected before
-        // creating files or altering permissions on disk!
-        let external_dir = dir.path().join("external-non-product");
-        fs::create_dir_all(&external_dir).unwrap();
-        fs::set_permissions(&external_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            rotate_handshake_token_file(
-                &external_dir.join("ipc-handshake.token"),
-                &ProtectedFileAclPolicy::ServiceOnly
-            ),
-            Err(ServiceError::SecurityBoundary { .. })
-        ));
-        assert!(!external_dir.join("ipc-handshake.token").exists());
-        assert_eq!(
-            fs::symlink_metadata(&external_dir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
+        // External pre-existing directories named `state`, non-product names, unmarked `ClaudeGuard`,
+        // or non-compliant `0555` product dirs MUST all be rejected BEFORE creating files or altering
+        // permissions on disk!
+        for (subdir, mode) in [
+            ("state", 0o700),
+            ("external-non-product", 0o755),
+            ("ClaudeGuard", 0o700),
+        ] {
+            let wrap = dir.path().join(format!("wrap_{subdir}_{mode:o}"));
+            let ext_dir = wrap.join(subdir);
+            fs::create_dir_all(&ext_dir).unwrap();
+            fs::set_permissions(&ext_dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(
+                rotate_handshake_token_file(
+                    &ext_dir.join("ipc-handshake.token"),
+                    &ProtectedFileAclPolicy::ServiceOnly
+                ),
+                Err(ServiceError::SecurityBoundary { .. })
+            ));
+            assert!(!ext_dir.join("ipc-handshake.token").exists());
+            assert_eq!(
+                fs::symlink_metadata(&ext_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                mode,
+                "unverified external dir `{subdir}` permissions must remain untouched"
+            );
+        }
 
         let ro_state_container = dir.path().join("ro_container");
-        let ro_state = ro_state_container.join("state");
+        let ro_state = ro_state_container.join("ClaudeGuard");
         fs::create_dir_all(&ro_state).unwrap();
         fs::set_permissions(&ro_state, fs::Permissions::from_mode(0o555)).unwrap();
         let ro_res = rotate_handshake_token_file(

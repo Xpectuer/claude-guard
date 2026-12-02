@@ -154,8 +154,26 @@ pub fn verify_protected_dir_chain(dir: &Path, label: &str) -> Result<(), Compile
 /// Standard service `data_dir` leaf directory names permitted for runtime state & permission hardening.
 pub const ALLOWED_PRODUCT_DATA_DIR_NAMES: &[&str] = &["data", "claude-guard-data"];
 
-/// Standard service state / handshake-token parent directory leaf names permitted for service hardening.
-pub const ALLOWED_PRODUCT_STATE_DIR_NAMES: &[&str] = &["ClaudeGuard", "claude-guard", "state"];
+/// Standard service state / handshake-token parent directory leaf names permitted for service hardening
+/// (never generic `state` or `data` names that third-party services also use).
+pub const ALLOWED_PRODUCT_STATE_DIR_NAMES: &[&str] = &["ClaudeGuard", "claude-guard"];
+
+/// Product boundary marker written inside verified Claude Guard state roots by official installers
+/// and service bootstrap (`ServiceOnly` ACL/owner; never forgeable by unprivileged local users).
+pub const PRODUCT_ROOT_MARKER_FILENAME: &str = ".claude-guard-product-root";
+
+/// Exact content stored inside `PRODUCT_ROOT_MARKER_FILENAME`.
+pub const PRODUCT_ROOT_MARKER_CONTENT: &[u8] = b"claude-guard-product-root-v1\n";
+
+/// Role of a dedicated Claude Guard product directory validated prior to creation or ACL mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductDirRole {
+    /// Outer Claude Guard state directory (`ClaudeGuard` / `claude-guard`), holding
+    /// `ipc-handshake.token`, `teamkey.bin`, `.claude-guard-product-root`, and `bin/`.
+    StateRoot,
+    /// Private runtime data directory (`data` / `claude-guard-data`), `0700` ServiceOnly.
+    DataDir,
+}
 
 /// Unix existing directory modes permitted on product directories prior to ACL alignment (never `0555`,
 /// never group/world writable `0o022`, never setuid/setgid/sticky `0o7000`).
@@ -334,18 +352,7 @@ pub fn reject_host_system_dir_target(dir: &Path, label: &str) -> Result<(), Comp
     Ok(())
 }
 
-/// Validate that `dir` is a safe, dedicated product directory (trust chain + non-host-system path +
-/// allowed product leaf name + allowed existing permissions/DACL) BEFORE any directory creation or
-/// permission hardening runs. Rejects external or non-compliant dirs without modifying them.
-pub fn validate_dedicated_product_dir_identity(
-    dir: &Path,
-    allowed_leaf_names: &[&str],
-    allowed_existing_unix_modes: Option<&[u32]>,
-    label: &str,
-) -> Result<(), CompileError> {
-    verify_protected_dir_chain(dir, label)?;
-    reject_host_system_dir_target(dir, label)?;
-
+fn leaf_matches_allowed_names(dir: &Path, allowed_leaf_names: &[&str], label: &str) -> Result<(), CompileError> {
     let leaf = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -353,7 +360,6 @@ pub fn validate_dedicated_product_dir_identity(
             path: dir.to_path_buf(),
             reason: format!("{label} has no valid UTF-8 leaf directory name"),
         })?;
-
     let leaf_ok = if cfg!(windows) {
         allowed_leaf_names
             .iter()
@@ -365,12 +371,137 @@ pub fn validate_dedicated_product_dir_identity(
         return Err(CompileError::SecurityBoundary {
             path: dir.to_path_buf(),
             reason: format!(
-                "{label} leaf directory {leaf:?} is not a dedicated product directory name (expected one of: {})",
+                "{label} leaf directory {leaf:?} is not a dedicated Claude Guard product directory name (expected one of: {})",
                 allowed_leaf_names.join(", ")
             ),
         });
     }
+    Ok(())
+}
 
+fn same_directory_target(a: &Path, b: &Path, label: &str) -> Result<bool, CompileError> {
+    let norm_a = normalize_lexical_abs_path(a, label)?;
+    let norm_b = normalize_lexical_abs_path(b, label)?;
+    let res_a = resolve_existing_prefix_and_tail(&norm_a, label)?;
+    let res_b = resolve_existing_prefix_and_tail(&norm_b, label)?;
+    if normalized_dir_is_same_or_within(&res_a, &res_b)
+        && normalized_dir_is_same_or_within(&res_b, &res_a)
+    {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(&norm_a), fs::symlink_metadata(&norm_b)) {
+        use std::os::unix::fs::MetadataExt;
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_official_os_product_state_root(dir: &Path) -> bool {
+    let Ok(norm) = normalize_lexical_abs_path(dir, "official product root check") else {
+        return false;
+    };
+    let resolved = resolve_existing_prefix_and_tail(&norm, "official product root check")
+        .unwrap_or_else(|_| norm.clone());
+
+    #[cfg(target_os = "macos")]
+    {
+        let official = Path::new("/Library/Application Support/ClaudeGuard");
+        norm == official || resolved == official
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let official = Path::new("/var/lib/claude-guard");
+        norm == official || resolved == official
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates = vec![PathBuf::from(r"C:\ProgramData\ClaudeGuard")];
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            candidates.push(PathBuf::from(pd).join("ClaudeGuard"));
+        }
+        candidates.into_iter().any(|official| {
+            normalized_dir_is_same_or_within(&resolved, &official)
+                && normalized_dir_is_same_or_within(&official, &resolved)
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = resolved;
+        false
+    }
+}
+
+fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
+    const LEGACY_MARKERS: &[&str] = &[
+        "bin/claude-guard-service",
+        "bin/claude-guard-service.exe",
+        "assets-manifest.json",
+        "teamkey.bin",
+        "ipc-handshake.token",
+        "data/geoip.metadb",
+        "data/runtime.yaml",
+        "data/mihomo.state.json",
+    ];
+    if LEGACY_MARKERS.iter().any(|rel| {
+        fs::symlink_metadata(root_dir.join(rel)).is_ok_and(|m| !m.file_type().is_symlink())
+    }) {
+        return true;
+    }
+    fs::read_dir(root_dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+}
+
+/// Write the `ServiceOnly` product-root boundary marker inside a verified Claude Guard state root.
+pub fn write_product_root_marker(root_dir: &Path) -> Result<(), CompileError> {
+    verify_protected_dir_chain(root_dir, "Claude Guard product root")?;
+    reject_host_system_dir_target(root_dir, "Claude Guard product root")?;
+    leaf_matches_allowed_names(
+        root_dir,
+        ALLOWED_PRODUCT_STATE_DIR_NAMES,
+        "Claude Guard product root",
+    )?;
+
+    let marker_path = root_dir.join(PRODUCT_ROOT_MARKER_FILENAME);
+    let mut tmp =
+        ProtectedTempFile::create_in(root_dir, ".cg-root-marker.", ProtectedFileAclPolicy::ServiceOnly)?;
+    tmp.write_all_and_sync(PRODUCT_ROOT_MARKER_CONTENT)?;
+    tmp.persist_to(&marker_path)?;
+    Ok(())
+}
+
+/// Verify that `root_dir` carries a genuine, tamper-protected Claude Guard product-root marker
+/// (`ServiceOnly` ACL, root/euid owner, non-symlink, exact versioned marker content).
+pub fn verify_product_root_marker(root_dir: &Path, label: &str) -> Result<(), CompileError> {
+    use std::io::Read;
+    let marker_path = root_dir.join(PRODUCT_ROOT_MARKER_FILENAME);
+    let file = open_and_verify_protected_file(
+        &marker_path,
+        "Claude Guard product root marker",
+        &ProtectedFileAclPolicy::ServiceOnly,
+    )?;
+    let mut buf = Vec::new();
+    file.take(257).read_to_end(&mut buf).map_err(|source| CompileError::Io {
+        path: marker_path.clone(),
+        source,
+    })?;
+    if buf.as_slice() != PRODUCT_ROOT_MARKER_CONTENT {
+        return Err(CompileError::SecurityBoundary {
+            path: root_dir.to_path_buf(),
+            reason: format!("{label} contains invalid or unrecognized Claude Guard product marker"),
+        });
+    }
+    Ok(())
+}
+
+fn verify_existing_dir_metadata(
+    dir: &Path,
+    allowed_existing_unix_modes: Option<&[u32]>,
+    label: &str,
+) -> Result<bool, CompileError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -396,13 +527,146 @@ pub fn validate_dedicated_product_dir_identity(
             {
                 let _ = allowed_existing_unix_modes;
             }
+            Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CompileError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn validate_state_root_identity(
+    dir: &Path,
+    allowed_existing_unix_modes: Option<&[u32]>,
+    label: &str,
+) -> Result<(), CompileError> {
+    verify_protected_dir_chain(dir, label)?;
+    reject_host_system_dir_target(dir, label)?;
+    leaf_matches_allowed_names(dir, ALLOWED_PRODUCT_STATE_DIR_NAMES, label)?;
+
+    let exists = verify_existing_dir_metadata(dir, allowed_existing_unix_modes, label)?;
+    if exists {
+        let marker_ok = verify_product_root_marker(dir, label).is_ok();
+        let legacy_official_ok =
+            is_official_os_product_state_root(dir) && official_legacy_root_looks_genuine(dir);
+        if !marker_ok && !legacy_official_ok {
+            return Err(CompileError::SecurityBoundary {
+                path: dir.to_path_buf(),
+                reason: format!(
+                    "{label} is not a verified Claude Guard product root (missing verified {PRODUCT_ROOT_MARKER_FILENAME} marker); refusing to alter external directory"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate that `dir` is a safe, dedicated Claude Guard product directory (trust chain,
+/// non-host-system path, product-specific role leaf name, allowed existing permissions/DACL, and
+/// explicit product-root ownership marker/official root binding) BEFORE any directory creation or
+/// permission hardening runs. Rejects external or non-compliant dirs without modifying them.
+pub fn validate_dedicated_product_dir_identity(
+    dir: &Path,
+    role: ProductDirRole,
+    allowed_existing_unix_modes: Option<&[u32]>,
+    explicit_product_root: Option<&Path>,
+    label: &str,
+) -> Result<(), CompileError> {
+    if let Some(root) = explicit_product_root {
+        validate_state_root_identity(root, allowed_existing_unix_modes, "Claude Guard product root")?;
+    }
+
+    match role {
+        ProductDirRole::StateRoot => {
+            validate_state_root_identity(dir, allowed_existing_unix_modes, label)?;
+            if let Some(root) = explicit_product_root {
+                if !same_directory_target(dir, root, label)? {
+                    return Err(CompileError::SecurityBoundary {
+                        path: dir.to_path_buf(),
+                        reason: format!(
+                            "{label} does not match confirmed Claude Guard product root `{}`",
+                            root.display()
+                        ),
+                    });
+                }
+            }
+        }
+        ProductDirRole::DataDir => {
+            verify_protected_dir_chain(dir, label)?;
+            reject_host_system_dir_target(dir, label)?;
+            leaf_matches_allowed_names(dir, ALLOWED_PRODUCT_DATA_DIR_NAMES, label)?;
+
+            let parent_root = dir.parent().ok_or_else(|| CompileError::SecurityBoundary {
+                path: dir.to_path_buf(),
+                reason: format!("{label} has no parent product root directory"),
+            })?;
+            validate_state_root_identity(
+                parent_root,
+                allowed_existing_unix_modes,
+                "Claude Guard parent product root",
+            )?;
+            if let Some(root) = explicit_product_root {
+                if !same_directory_target(parent_root, root, label)? {
+                    return Err(CompileError::SecurityBoundary {
+                        path: dir.to_path_buf(),
+                        reason: format!(
+                            "{label} must reside directly inside confirmed Claude Guard product root `{}`",
+                            root.display()
+                        ),
+                    });
+                }
+            }
+
+            let data_exists = verify_existing_dir_metadata(dir, allowed_existing_unix_modes, label)?;
+            if data_exists && fs::symlink_metadata(parent_root).is_err() {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir.to_path_buf(),
+                    reason: format!("{label} parent product root does not exist"),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Initialize a fresh verified Claude Guard product root directory (in `StateRoot` mode) and seal its
+/// `PRODUCT_ROOT_MARKER_FILENAME` marker. Refuses to hijack any pre-existing directory that lacks a
+/// verified marker or official-root proof.
+pub fn init_verified_product_root(root_dir: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    let euid = unix_geteuid();
+    #[cfg(not(unix))]
+    let euid = 0;
+
+    validate_state_root_identity(
+        root_dir,
+        #[cfg(unix)]
+        Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+        #[cfg(not(unix))]
+        None,
+        "Claude Guard product root",
+    )?;
+
+    match fs::symlink_metadata(root_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            create_traversable_service_dir_all(root_dir, euid, "Claude Guard product root")?;
+            write_product_root_marker(root_dir)?;
+        }
         Err(source) => {
             return Err(CompileError::Io {
-                path: dir.to_path_buf(),
+                path: root_dir.to_path_buf(),
                 source,
             });
+        }
+        Ok(_) => {
+            // Existing official legacy directory without marker yet -> seal marker now;
+            // non-official existing dirs already passed or failed `verify_product_root_marker` above.
+            if verify_product_root_marker(root_dir, "Claude Guard product root").is_err() {
+                write_product_root_marker(root_dir)?;
+            }
         }
     }
 
@@ -620,16 +884,134 @@ fn apply_verified_unix_dir_mode_fd(
     Ok(())
 }
 
-/// Apply service-only protected permissions/DACL to a newly created protected directory.
+fn create_dir_chain_with_mode(
+    dir: &Path,
+    #[allow(unused_variables)] unix_mode: u32,
+    label: &str,
+) -> Result<(), CompileError> {
+    verify_protected_dir_chain(dir, label)?;
+    reject_host_system_dir_target(dir, label)?;
+    let norm = normalize_lexical_abs_path(dir, label)?;
+
+    let mut current = PathBuf::new();
+    for comp in norm.components() {
+        match comp {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(Path::new("/")),
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(_) => {
+                        // Never mutate already-existing ancestor directories.
+                        continue;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt;
+                            match fs::DirBuilder::new().mode(unix_mode).create(&current) {
+                                Ok(()) => {
+                                    apply_verified_unix_dir_mode_fd(&current, unix_mode, label)?;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    verify_protected_dir_chain(&current, label)?;
+                                }
+                                Err(source) => {
+                                    return Err(CompileError::Io {
+                                        path: current,
+                                        source,
+                                    });
+                                }
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            match fs::create_dir(&current) {
+                                Ok(()) => {
+                                    windows_trust::apply_protected_dacl_to_path(
+                                        &current, true, None,
+                                    )?;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    verify_protected_dir_chain(&current, label)?;
+                                }
+                                Err(source) => {
+                                    return Err(CompileError::Io {
+                                        path: current,
+                                        source,
+                                    });
+                                }
+                            }
+                        }
+                        #[cfg(not(any(unix, windows)))]
+                        fs::create_dir(&current).map_err(|source| CompileError::Io {
+                            path: current.clone(),
+                            source,
+                        })?;
+                    }
+                    Err(source) => {
+                        return Err(CompileError::Io {
+                            path: current,
+                            source,
+                        });
+                    }
+                }
+            }
+            Component::ParentDir => {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir.to_path_buf(),
+                    reason: format!("{label} path must not contain `..` parent traversal"),
+                });
+            }
+        }
+    }
+
+    verify_protected_dir_chain(dir, label)?;
+    Ok(())
+}
+
+/// Safely create missing private parent directories component-by-component with explicit `0o700`
+/// permissions from creation time (safe under `umask 0002`, NEVER relaxing existing dirs).
+pub fn create_private_dir_all_0700(dir: &Path, label: &str) -> Result<(), CompileError> {
+    create_dir_chain_with_mode(dir, 0o700, label)
+}
+
+/// Safely create missing traversable product root directories component-by-component with explicit
+/// `euid`-scoped mode (`0o755` for `root`, `0o700` otherwise) without creating `0775` under `umask 0002`.
+pub fn create_traversable_service_dir_all(
+    dir: &Path,
+    #[allow(unused_variables)] euid: u32,
+    label: &str,
+) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    let mode = traversable_service_dir_mode_for_euid(euid);
+    #[cfg(not(unix))]
+    let mode = 0o700;
+    create_dir_chain_with_mode(dir, mode, label)
+}
+
+/// Apply service-only protected permissions/DACL to a verified Claude Guard data directory (`DataDir`).
+/// Rejects external/unverified directories without altering their permissions.
 pub fn apply_protected_dir_acl(dir: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    let allowed_modes = Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES);
+    #[cfg(not(unix))]
+    let allowed_modes: Option<&[u32]> = None;
+
+    validate_dedicated_product_dir_identity(
+        dir,
+        ProductDirRole::DataDir,
+        allowed_modes,
+        None,
+        "protected service directory",
+    )?;
     #[cfg(unix)]
     {
         apply_verified_unix_dir_mode_fd(dir, 0o700, "protected service directory")?;
     }
     #[cfg(windows)]
     {
-        verify_protected_dir_chain(dir, "protected service directory")?;
-        reject_host_system_dir_target(dir, "protected service directory")?;
         windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
     }
     #[cfg(not(any(unix, windows)))]
@@ -656,11 +1038,23 @@ pub fn traversable_service_dir_mode_for_euid(euid: u32) -> u32 {
 }
 
 /// Apply traversable-by-client service directory permissions/DACL using an explicit effective UID
-/// (used directly by `apply_traversable_service_dir_acl` and root-behavior regression tests).
+/// after verifying Claude Guard product-root ownership (never alters external/unverified directories).
 pub fn apply_traversable_service_dir_acl_for_euid(
     dir: &Path,
     #[allow(unused_variables)] euid: u32,
 ) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    let allowed_modes = Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES);
+    #[cfg(not(unix))]
+    let allowed_modes: Option<&[u32]> = None;
+
+    validate_dedicated_product_dir_identity(
+        dir,
+        ProductDirRole::StateRoot,
+        allowed_modes,
+        None,
+        "traversable service directory",
+    )?;
     #[cfg(unix)]
     {
         let mode = traversable_service_dir_mode_for_euid(euid);
@@ -668,8 +1062,6 @@ pub fn apply_traversable_service_dir_acl_for_euid(
     }
     #[cfg(windows)]
     {
-        verify_protected_dir_chain(dir, "traversable service directory")?;
-        reject_host_system_dir_target(dir, "traversable service directory")?;
         windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
     }
     #[cfg(not(any(unix, windows)))]
@@ -2760,8 +3152,9 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let support_dir = dir.path().join("ClaudeGuard");
+        init_verified_product_root(&support_dir).unwrap();
         let data_dir = support_dir.join("data");
-        fs::create_dir_all(&data_dir).unwrap();
+        create_private_dir_all_0700(&data_dir, "mihomo data_dir").unwrap();
 
         // Simulate legacy 0o700 or broken 0o711 SUPPORT_DIR; alignment upgrades it to 0o755
         // while `apply_protected_dir_acl` keeps `data/` strictly locked at 0o700!
@@ -2884,17 +3277,20 @@ mod tests {
         }
 
         // 2. Non-compliant existing directory (`0555` read-only, `0775` group-writable, or `1755` sticky)
-        //    MUST be rejected without altering its permissions on disk!
+        //    under a verified product root MUST still be rejected without altering its permissions on disk!
         for bad_mode in [0o555, 0o775, 0o1755] {
             let ext = dir.path().join(format!("ext_{bad_mode:o}"));
-            let data = ext.join("data");
+            let root = ext.join("ClaudeGuard");
+            init_verified_product_root(&root).unwrap();
+            let data = root.join("data");
             fs::create_dir_all(&data).unwrap();
             fs::set_permissions(&data, fs::Permissions::from_mode(bad_mode)).unwrap();
 
             let id_res = validate_dedicated_product_dir_identity(
                 &data,
-                ALLOWED_PRODUCT_DATA_DIR_NAMES,
+                ProductDirRole::DataDir,
                 Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+                Some(&root),
                 "external data_dir",
             );
             assert!(
@@ -2903,7 +3299,6 @@ mod tests {
                 fs::symlink_metadata(&data).unwrap().permissions().mode() & 0o7777
             );
             assert!(apply_protected_dir_acl(&data).is_err());
-            assert!(apply_traversable_service_dir_acl_for_euid(&data, 0).is_err());
 
             // Permissions on disk MUST remain completely untouched (`bad_mode`)!
             let observed = fs::symlink_metadata(&data).unwrap().permissions().mode() & 0o7777;
@@ -2916,8 +3311,59 @@ mod tests {
             fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
         }
 
+        // 2b. External pre-existing directories named `state`, `data`, or unmarked `ClaudeGuard`
+        //     without a verified Claude Guard product-root marker MUST be rejected BEFORE any
+        //     fchmod / repair, leaving their existing permissions untouched!
+        let foreign_state = dir.path().join("foreign_state_wrap").join("state");
+        fs::create_dir_all(&foreign_state).unwrap();
+        fs::set_permissions(&foreign_state, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            apply_traversable_service_dir_acl_for_euid(&foreign_state, 0),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        assert_eq!(
+            fs::symlink_metadata(&foreign_state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let foreign_data = dir.path().join("foreign_other").join("data");
+        fs::create_dir_all(&foreign_data).unwrap();
+        fs::set_permissions(&foreign_data, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            apply_protected_dir_acl(&foreign_data),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        assert_eq!(
+            fs::symlink_metadata(&foreign_data).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let unmarked_cg = dir.path().join("third_party").join("ClaudeGuard");
+        fs::create_dir_all(&unmarked_cg).unwrap();
+        fs::set_permissions(&unmarked_cg, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            validate_dedicated_product_dir_identity(
+                &unmarked_cg,
+                ProductDirRole::StateRoot,
+                Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+                None,
+                "unmarked external ClaudeGuard",
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        assert!(apply_traversable_service_dir_acl_for_euid(&unmarked_cg, 0).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&unmarked_cg).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // `init_verified_product_root` must also refuse to claim a pre-existing unmarked dir!
+        assert!(init_verified_product_root(&unmarked_cg).is_err());
+        assert!(!unmarked_cg.join(PRODUCT_ROOT_MARKER_FILENAME).exists());
+
         // 3. Symlinked target MUST be rejected without modifying the real target's permissions.
-        let real_data = dir.path().join("real_parent").join("data");
+        let real_root = dir.path().join("real_parent").join("ClaudeGuard");
+        init_verified_product_root(&real_root).unwrap();
+        let real_data = real_root.join("data");
         fs::create_dir_all(&real_data).unwrap();
         fs::set_permissions(&real_data, fs::Permissions::from_mode(0o755)).unwrap();
         let sym_data = dir.path().join("sym_data");
@@ -2938,8 +3384,9 @@ mod tests {
         assert!(matches!(
             validate_dedicated_product_dir_identity(
                 &non_product,
-                ALLOWED_PRODUCT_STATE_DIR_NAMES,
+                ProductDirRole::StateRoot,
                 Some(ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+                None,
                 "external app dir",
             ),
             Err(CompileError::SecurityBoundary { .. })
@@ -3009,5 +3456,58 @@ mod tests {
             ),
             Err(CompileError::SecurityBoundary { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_all_0700_sets_0700_from_creation_even_under_umask_0002() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        if let Some(target_raw) = std::env::var_os("CG_UMASK_0002_CREATE_DIR_TARGET") {
+            unsafe { libc::umask(0o002) };
+            let target = PathBuf::from(target_raw);
+            create_private_dir_all_0700(&target, "umask-0002 private dir test").unwrap();
+            let sub_mode = fs::symlink_metadata(target.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let leaf_mode = fs::symlink_metadata(&target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sub_mode, 0o700);
+            assert_eq!(leaf_mode, 0o700);
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("nested").join("private");
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(&exe)
+            .args([
+                "--exact",
+                "fs_trust::tests::create_private_dir_all_0700_sets_0700_from_creation_even_under_umask_0002",
+                "--nocapture",
+            ])
+            .env("CG_UMASK_0002_CREATE_DIR_TARGET", &target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child umask 0002 check failed: {status}");
+        assert_eq!(
+            fs::symlink_metadata(target.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

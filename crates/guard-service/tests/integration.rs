@@ -527,13 +527,12 @@ fn build_test_service_config(
     use std::os::unix::fs::PermissionsExt;
 
     let bin_dir = dir.path().join("bin");
-    let data_dir = dir.path().join("data");
-    let state_dir = dir.path().join("state");
+    let state_dir = dir.path().join("ClaudeGuard");
+    let data_dir = state_dir.join("data");
     fs::create_dir_all(&bin_dir).unwrap();
-    fs::create_dir_all(&data_dir).unwrap();
-    fs::create_dir_all(&state_dir).unwrap();
     fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    config_compiler::init_verified_product_root(&state_dir).unwrap();
+    config_compiler::create_private_dir_all_0700(&data_dir, "test data dir").unwrap();
     fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mihomo_bin = create_mock_mihomo_binary(&bin_dir);
@@ -3672,7 +3671,7 @@ async fn r3_03_rotation_failure_suspends_handshakes_fail_closed_and_recovers_on_
     let (_sk, vk) = generate_keypair().unwrap();
     let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
 
-    let token_path = dir.path().join("state").join("ipc-handshake.token");
+    let token_path = dir.path().join("ClaudeGuard").join("ipc-handshake.token");
     let initial_tok = guard_service::load_or_create_handshake_token_file(
         &token_path,
         &config_compiler::ProtectedFileAclPolicy::ServiceOnly,
@@ -7007,7 +7006,7 @@ async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
     let dir = TempDir::new().unwrap();
     let (_, vk) = generate_keypair().unwrap();
     let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
-    let token_path = dir.path().join("state").join("ipc-handshake.token");
+    let token_path = dir.path().join("ClaudeGuard").join("ipc-handshake.token");
     let initial_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     fs::write(&token_path, initial_tok).unwrap();
     cfg.peer_auth.handshake_token = Some(Zeroizing::new(initial_tok.to_string()));

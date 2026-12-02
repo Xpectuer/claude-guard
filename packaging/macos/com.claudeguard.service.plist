@@ -21,6 +21,8 @@
 		<string>/Library/Application Support/ClaudeGuard/bin/mihomo</string>
 		<string>--mihomo-sha256</string>
 		<string>__MIHOMO_SHA256__</string>
+		<string>--product-root</string>
+		<string>/Library/Application Support/ClaudeGuard</string>
 		<string>--data-dir</string>
 		<string>/Library/Application Support/ClaudeGuard/data</string>
 		<string>--geoip-sha256</string>

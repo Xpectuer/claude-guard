@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use config_compiler::{
-    apply_protected_dir_acl, open_and_verify_protected_file, sanitize_subprocess_text,
+    create_private_dir_all_0700, open_and_verify_protected_file, sanitize_subprocess_text,
     verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile,
 };
 use rand::rngs::OsRng;
@@ -718,12 +718,18 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
     verify_protected_dir_chain(parent, "protected file parent directory")
         .map_err(ServiceError::from_dir_trust_error)?;
 
-    if fs::symlink_metadata(parent).is_err() {
-        fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        apply_protected_dir_acl(parent).map_err(ServiceError::from_dir_trust_error)?;
+    match fs::symlink_metadata(parent) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            create_private_dir_all_0700(parent, "protected file parent directory")
+                .map_err(ServiceError::from_dir_trust_error)?;
+        }
+        Err(source) => {
+            return Err(ServiceError::Io {
+                path: parent.to_path_buf(),
+                source,
+            });
+        }
+        Ok(_) => {}
     }
 
     // N-02 + N-05: Unified protected temporary file (Windows requests WRITE_DAC | DELETE so
@@ -2515,5 +2521,70 @@ mod tests {
             .expect("try_wait must succeed")
             .expect("child process must have exited");
         let _ = status;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_protected_file_creates_missing_parent_0700_under_umask_0002() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        if let Some(target_raw) = std::env::var_os("CG_UMASK_0002_MIHOMO_PROTECTED_TARGET") {
+            unsafe { libc::umask(0o002) };
+            let secret_path = PathBuf::from(target_raw);
+            atomic_write_protected_file(&secret_path, b"umask-0002-secret").unwrap();
+            let parent = secret_path.parent().unwrap();
+            assert_eq!(
+                fs::symlink_metadata(parent.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::symlink_metadata(parent).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::symlink_metadata(&secret_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let target = dir
+            .path()
+            .join("fresh_teamkey_wrap")
+            .join("ClaudeGuard")
+            .join("teamkey.bin");
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(&exe)
+            .args([
+                "--exact",
+                "mihomo::tests::atomic_write_protected_file_creates_missing_parent_0700_under_umask_0002",
+                "--nocapture",
+            ])
+            .env("CG_UMASK_0002_MIHOMO_PROTECTED_TARGET", &target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child mihomo umask 0002 check failed: {status}");
+
+        // Existing external 0o755 non-product directory MUST NOT be altered to 0700 by
+        // `atomic_write_protected_file`, and existing 0o775 dir MUST be rejected.
+        let bad_dir = dir.path().join("external_0775");
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(atomic_write_protected_file(&bad_dir.join("teamkey.bin"), b"nope").is_err());
+        assert_eq!(
+            fs::symlink_metadata(&bad_dir).unwrap().permissions().mode() & 0o777,
+            0o775
+        );
     }
 }

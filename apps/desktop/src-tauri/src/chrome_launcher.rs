@@ -321,19 +321,39 @@ pub fn launch_isolated_chrome_managed_with_gate<FGate>(
     browser_exe: &Path,
     profile_dir: &Path,
     known_managed: &[os_proc::ProcInstanceId],
-    mut pre_spawn_verify: FGate,
+    pre_spawn_verify: FGate,
 ) -> Result<ChromeLaunchOutcome, ChromeLaunchError>
 where
     FGate: FnMut() -> Result<(), String>,
 {
+    launch_isolated_chrome_managed_with_gate_and_scanner(
+        browser_exe,
+        profile_dir,
+        known_managed,
+        pre_spawn_verify,
+        detect_isolated_chrome_instances_for_profile,
+    )
+}
+
+fn launch_isolated_chrome_managed_with_gate_and_scanner<FGate, FDetect>(
+    browser_exe: &Path,
+    profile_dir: &Path,
+    known_managed: &[os_proc::ProcInstanceId],
+    mut pre_spawn_verify: FGate,
+    mut detect_instances: FDetect,
+) -> Result<ChromeLaunchOutcome, ChromeLaunchError>
+where
+    FGate: FnMut() -> Result<(), String>,
+    FDetect: FnMut(&Path) -> Result<Vec<os_proc::ProcInstanceId>, ChromeLaunchError>,
+{
     ensure_safe_dir(profile_dir)?;
-    let existing = detect_isolated_chrome_instances_for_profile(profile_dir)?;
+    let existing = detect_instances(profile_dir)?;
     let unmanaged = classify_unmanaged_chrome_instances(&existing, known_managed);
     let mut terminated_unmanaged = Vec::new();
     if !unmanaged.is_empty() {
         terminated_unmanaged = terminate_specific_isolated_chrome_instances(profile_dir, &unmanaged)?;
         // R2 P2-C: Rescan after cleanup to prove no unmanaged/reused Chrome instance still holds profile.
-        let post_clean = detect_isolated_chrome_instances_for_profile(profile_dir)?;
+        let post_clean = detect_instances(profile_dir)?;
         let still_unmanaged = classify_unmanaged_chrome_instances(&post_clean, known_managed);
         if !still_unmanaged.is_empty() {
             return Err(ChromeLaunchError::Process(format!(
@@ -370,7 +390,7 @@ where
             }
             // Browser handed off tab/window to an already-running managed Chrome instance: verify
             // at least one known managed instance is STILL live holding this profile!
-            let live_after = detect_isolated_chrome_instances_for_profile(profile_dir)?;
+            let live_after = detect_instances(profile_dir)?;
             let live_known: Vec<os_proc::ProcInstanceId> = live_after
                 .into_iter()
                 .filter(|inst| known_managed.contains(inst))
@@ -905,6 +925,39 @@ fn scan_windows_isolated_chrome_candidates(
     Ok(matched)
 }
 
+#[cfg(target_os = "macos")]
+fn scan_macos_isolated_chrome_instances_in_pids(
+    profile_dir: &Path,
+    my_uid: u32,
+    pids: &[u32],
+) -> Result<Vec<os_proc::ProcInstanceId>, ChromeLaunchError> {
+    let self_pid = std::process::id();
+    let mut matched = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let (start_stamp, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
+            pid,
+            my_uid,
+            None,
+            |p, stamp| query_macos_chrome_path_and_argv(p, my_uid, stamp),
+        )
+        .map_err(ChromeLaunchError::Scan)?
+        {
+            os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                continue;
+            }
+            os_proc::ProcInspectStatus::Alive(v) => v,
+        };
+        let flags = argv.get(1..).unwrap_or(&[]);
+        if browser_argv_matches_isolated_chrome(&exe_path, flags, Some(profile_dir), false) {
+            matched.push(os_proc::ProcInstanceId { pid, start_stamp });
+        }
+    }
+    Ok(matched)
+}
+
 /// Detect `(pid, start_stamp)` instances of running isolated Chrome processes using `profile_dir`.
 pub fn detect_isolated_chrome_instances_for_profile(
     profile_dir: &Path,
@@ -912,32 +965,8 @@ pub fn detect_isolated_chrome_instances_for_profile(
     #[cfg(target_os = "macos")]
     {
         let my_uid = unsafe { libc::geteuid() };
-        let self_pid = std::process::id();
         let uid_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ChromeLaunchError::Scan)?;
-        let mut matched = Vec::new();
-        for pid in uid_pids {
-            if pid == 0 || pid == self_pid {
-                continue;
-            }
-            let (start_stamp, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
-                pid,
-                my_uid,
-                None,
-                |p, stamp| query_macos_chrome_path_and_argv(p, my_uid, stamp),
-            )
-            .map_err(ChromeLaunchError::Scan)?
-            {
-                os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                    continue;
-                }
-                os_proc::ProcInspectStatus::Alive(v) => v,
-            };
-            let flags = argv.get(1..).unwrap_or(&[]);
-            if browser_argv_matches_isolated_chrome(&exe_path, flags, Some(profile_dir), false) {
-                matched.push(os_proc::ProcInstanceId { pid, start_stamp });
-            }
-        }
-        Ok(matched)
+        scan_macos_isolated_chrome_instances_in_pids(profile_dir, my_uid, &uid_pids)
     }
 
     #[cfg(target_os = "linux")]
@@ -1499,6 +1528,9 @@ mod tests {
     #[test]
     fn r3_p2_2_gate_runs_after_profile_prep_and_blocks_spawn_on_failure() {
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(target_os = "macos")]
+        let _lock = crate::os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+
         let dir = TempDir::new().unwrap();
         let profile = dir.path().join("chrome-profile");
         let marker = dir.path().join("spawned.txt");
@@ -1512,23 +1544,32 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&stub, perms).unwrap();
 
-        let err = launch_isolated_chrome_managed_with_gate(&stub, &profile, &[], || {
-            // By the time pre_spawn_verify executes, DoH & profile prep MUST already be complete!
-            assert!(profile.join("Local State").is_file());
-            assert!(profile.join("Default").join("Preferences").is_file());
-            Err("tunnel became unhealthy right before spawn".into())
-        })
+        let err = launch_isolated_chrome_managed_with_gate_and_scanner(
+            &stub,
+            &profile,
+            &[],
+            || {
+                // By the time pre_spawn_verify executes, DoH & profile prep MUST already be complete!
+                assert!(profile.join("Local State").is_file());
+                assert!(profile.join("Default").join("Preferences").is_file());
+                Err("tunnel became unhealthy right before spawn".into())
+            },
+            |_| Ok(Vec::new()),
+        )
         .unwrap_err();
         assert!(err.to_string().contains("unhealthy"));
         assert!(!marker.exists(), "stub executable MUST NOT be spawned when pre-spawn gate fails");
 
         // When gate passes but spawned process exits 0 immediately with NO active managed instance,
         // takeover verification MUST fail closed (`Err`) instead of falsely succeeding.
-        let exit_err =
-            launch_isolated_chrome_managed_with_gate(Path::new("/usr/bin/true"), &profile, &[], || {
-                Ok(())
-            })
-            .unwrap_err();
+        let exit_err = launch_isolated_chrome_managed_with_gate_and_scanner(
+            Path::new("/usr/bin/true"),
+            &profile,
+            &[],
+            || Ok(()),
+            |_| Ok(Vec::new()),
+        )
+        .unwrap_err();
         assert!(exit_err.to_string().contains("managed profile instance"));
 
         // Scan error variant formats without misleading/duplicated launch prefix.
@@ -1540,10 +1581,11 @@ mod tests {
     #[test]
     fn macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb() {
         let _lock = crate::os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let my_uid = unsafe { libc::geteuid() };
         let dir = TempDir::new().unwrap();
         let profile = dir.path().join("ClaudeGuard").join("chrome-profile");
 
-        // 1. Live child with unlinked executable -> PROC_PIDTBSDINFO confirms still alive same instance
+        // 1. Controlled live child with unlinked executable -> PROC_PIDTBSDINFO confirms still alive
         //    even though proc_pidpath returns ENOENT -> scan MUST fail closed (`Err`), never skip!
         let ephemeral = dir.path().join("ephemeral-helper");
         fs::copy("/bin/sleep", &ephemeral).unwrap();
@@ -1557,7 +1599,9 @@ mod tests {
         let child_pid = child.id();
         fs::remove_file(&ephemeral).unwrap();
 
-        let err_live = detect_isolated_chrome_instances_for_profile(&profile).unwrap_err();
+        let err_live =
+            scan_macos_isolated_chrome_instances_in_pids(&profile, my_uid, &[child_pid])
+                .unwrap_err();
         let msg = err_live.to_string();
         assert!(
             msg.contains("ENOENT") && msg.contains(&child_pid.to_string()),
@@ -1569,19 +1613,21 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        // 2. Real zombie (SZOMB, exited before wait) + normal clean process MUST NOT block scan!
+        // 2. Real zombie (SZOMB, exited before wait) controlled child MUST NOT block scan!
         let mut zombie = Command::new("/usr/bin/true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let zombie_pid = zombie.id();
         std::thread::sleep(std::time::Duration::from_millis(80));
-        let clean_scan = detect_isolated_chrome_instances_for_profile(&profile);
+        let clean_scan =
+            scan_macos_isolated_chrome_instances_in_pids(&profile, my_uid, &[zombie_pid]);
         let _ = zombie.wait();
         assert!(
             clean_scan.is_ok(),
-            "isolated Chrome scan must not fail on zombie/exited child, got: {clean_scan:?}"
+            "isolated Chrome scan must not fail on zombie/exited controlled child, got: {clean_scan:?}"
         );
     }
 }

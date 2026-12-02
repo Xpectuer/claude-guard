@@ -174,6 +174,114 @@ function Assert-SubtreeTrustedTopDown {
     }
 }
 
+function Assert-ProductDirectoryIdentity {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$OfficialDefaultPath,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [switch]$RequireExistingOwnershipProof
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or -not [System.IO.Path]::IsPathRooted($TargetPath)) {
+        throw "Security boundary violation ($Label): '$TargetPath' must be an absolute local drive path"
+    }
+    $full = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    if ($full.Length -le ($root.Length + 1)) {
+        throw "Security boundary violation ($Label): '$full' is too shallow"
+    }
+    $rel = $full.Substring($root.Length).TrimStart('\')
+    $parts = @($rel.Split('\', [System.StringSplitOptions]::RemoveEmptyEntries))
+    if ($parts.Count -lt 2) {
+        throw "Security boundary violation ($Label): '$full' must target a dedicated ClaudeGuard product subdirectory"
+    }
+    $firstLower = $parts[0].ToLowerInvariant()
+    $secondLower = if ($parts.Count -ge 2) { $parts[1].ToLowerInvariant() } else { "" }
+    if ($firstLower -in @("windows", "system32", "syswow64", "users") -or ($firstLower -eq "programdata" -and $secondLower -eq "microsoft")) {
+        throw "Security boundary violation ($Label): '$full' points inside a forbidden Windows OS or per-user directory"
+    }
+    $leaf = $parts[$parts.Count - 1]
+    if ($leaf.ToLowerInvariant() -notin @("claudeguard", "claude-guard")) {
+        throw "Security boundary violation ($Label): leaf directory '$leaf' is not a dedicated Claude Guard product root (expected ClaudeGuard or claude-guard)"
+    }
+    if (-not (Test-Path -LiteralPath $full)) {
+        return
+    }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or (Test-IsReparsePoint -Path $full)) {
+        throw "Security boundary violation ($Label): '$full' must be a non-reparse directory"
+    }
+    if (-not $RequireExistingOwnershipProof) {
+        return
+    }
+
+    $markerPath = Join-Path $full ".claude-guard-product-root"
+    if (Test-Path -LiteralPath $markerPath) {
+        if (Test-IsReparsePoint -Path $markerPath) {
+            throw "Security boundary violation ($Label): product marker '$markerPath' must not be a reparse point"
+        }
+        $mItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction Stop
+        if ($mItem.PSIsContainer) {
+            throw "Security boundary violation ($Label): product marker '$markerPath' must be a regular file"
+        }
+        Assert-PathDaclSafe -Path $markerPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "$Label product marker"
+        $markerText = ([System.IO.File]::ReadAllText($markerPath, [System.Text.Encoding]::ASCII)).Trim()
+        if ($markerText -cne "claude-guard-product-root-v1") {
+            throw "Security boundary violation ($Label): invalid Claude Guard product marker content at '$markerPath'"
+        }
+        return
+    }
+
+    $officialFull = [System.IO.Path]::GetFullPath($OfficialDefaultPath).TrimEnd('\')
+    $isOfficial = [string]::Equals($full, $officialFull, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($isOfficial) {
+        $legacyArtifacts = @(
+            "bin\claude-guard-service.exe",
+            "assets-manifest.json",
+            "teamkey.bin",
+            "ipc-handshake.token",
+            "data\geoip.metadb",
+            "data\runtime.yaml"
+        )
+        $hasArtifact = $false
+        foreach ($relArtifact in $legacyArtifacts) {
+            $cand = Join-Path $full $relArtifact
+            if ((Test-Path -LiteralPath $cand -PathType Leaf) -and -not (Test-IsReparsePoint -Path $cand)) {
+                $hasArtifact = $true
+                break
+            }
+        }
+        $isEmpty = (@(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count -eq 0)
+        if ($hasArtifact -or $isEmpty) {
+            return
+        }
+    }
+
+    throw "Security boundary violation ($Label): existing directory '$full' lacks verified .claude-guard-product-root ownership proof; refusing to stop service or alter directory permissions"
+}
+
+function Write-ProductRootMarkerAtomic {
+    param([Parameter(Mandatory = $true)][string]$StateDir)
+    $markerPath = Join-Path $StateDir ".claude-guard-product-root"
+    if ((Test-Path -LiteralPath $markerPath) -and (Test-IsReparsePoint -Path $markerPath)) {
+        throw "Refusing to overwrite reparse point product marker '$markerPath'"
+    }
+    $tmpMarker = Join-Path $StateDir (".cg-root-marker-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        [System.IO.File]::WriteAllText($tmpMarker, "claude-guard-product-root-v1`n", (New-Object System.Text.UTF8Encoding($false)))
+        Set-ExactProtectedFileAcl -Path $tmpMarker
+        if (Test-Path -LiteralPath $markerPath) {
+            [System.IO.File]::Replace($tmpMarker, $markerPath, $null, $true)
+        } else {
+            [System.IO.File]::Move($tmpMarker, $markerPath)
+        }
+        Set-ExactProtectedFileAcl -Path $markerPath
+    } finally {
+        if (Test-Path -LiteralPath $tmpMarker) {
+            Remove-Item -LiteralPath $tmpMarker -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Assert-TrustedTargetFromAncestors {
     param(
         [Parameter(Mandatory = $true)][string]$TargetPath,
@@ -904,8 +1012,15 @@ $PeerExePath = Join-Path $InstallDir "claude-guard-ui.exe"
 $DestManifest = Join-Path $StateDir "assets-manifest.json"
 $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 
-Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir (%ProgramData%\ClaudeGuard)"
-Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir (%ProgramFiles%\ClaudeGuard)"
+$ProductMarkerPath = Join-Path $StateDir ".claude-guard-product-root"
+
+Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof
+Assert-ProductDirectoryIdentity -TargetPath $InstallDir -OfficialDefaultPath (Join-Path $env:ProgramFiles "ClaudeGuard") -Label "InstallDir"
+Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir ($StateDir)"
+Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir ($InstallDir)"
+if ([string]::Equals(([System.IO.Path]::GetFullPath($StateDir).TrimEnd('\')), ([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')), [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Security boundary violation: StateDir and InstallDir must remain distinct directories"
+}
 
 # R4-P1-02 & R5-P1-02: Capture complete pre-upgrade SCM snapshot BEFORE entering transaction try/catch!
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
@@ -925,6 +1040,8 @@ try {
     Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
 
     Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
+    Write-ProductRootMarkerAtomic -StateDir $StateDir
+    Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof
     Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
     Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
     Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
@@ -961,7 +1078,7 @@ try {
     Assert-FileSha256 -Path $GeoipPath -ExpectedSha256 $GeoipSha256 -Label "installed geoip.metadb"
     Assert-FileSha256 -Path $GeositePath -ExpectedSha256 $GeositeSha256 -Label "installed geosite.dat"
 
-    $binPathCmd = "`"$ServiceExe`" --service --endpoint \\.\pipe\claude-guard --mihomo-bin `"$MihomoExe`" --mihomo-sha256 $MihomoSha256 --data-dir `"$DataDir`" --geoip-sha256 $GeoipSha256 --geosite-sha256 $GeositeSha256 --runtime-yaml `"$RuntimeYaml`" --teamkey-path `"$TeamkeyPath`" --handshake-token-file `"$HandshakeTokenPath`" --allow-peer-exe `"$PeerExePath`""
+    $binPathCmd = "`"$ServiceExe`" --service --endpoint \\.\pipe\claude-guard --mihomo-bin `"$MihomoExe`" --mihomo-sha256 $MihomoSha256 --product-root `"$StateDir`" --data-dir `"$DataDir`" --geoip-sha256 $GeoipSha256 --geosite-sha256 $GeositeSha256 --runtime-yaml `"$RuntimeYaml`" --teamkey-path `"$TeamkeyPath`" --handshake-token-file `"$HandshakeTokenPath`" --allow-peer-exe `"$PeerExePath`""
 
     $ScmReconfigured = $true
     if (-not $serviceAlreadyExists) {

@@ -3280,6 +3280,76 @@ mod tests {
         assert_eq!(stop_calls_missing.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn controlled_scan_errors_and_active_pids_block_exit_while_clean_scan_stops_tunnel() {
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+
+        // 1. Scan failure (e.g. ENOENT on live unlinked binary) MUST preserve TUN (`stop_calls == 0`).
+        let stop_err_calls = Arc::new(AtomicU64::new(0));
+        let stop_ec = Arc::clone(&stop_err_calls);
+        let err_scan = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async {
+                Err("proc_pidpath failed with ENOENT (2) while live process pid 9999 still present".into())
+            },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_ec);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_scan.contains("ENOENT"));
+        assert_eq!(stop_err_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Clean/empty controlled scan proceeds to terminate Chrome (0) and stop TUN once.
+        let stop_ok_calls = Arc::new(AtomicU64::new(0));
+        let stop_oc = Arc::clone(&stop_ok_calls);
+        let ok_res = execute_confirmed_exit_with(
+            false,
+            || async { Ok(ready.clone()) },
+            || async { Ok(vec![]) },
+            || async { Ok((vec![], vec![])) },
+            || async { Ok(()) },
+            move |_| {
+                let c = Arc::clone(&stop_oc);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(ok_res.is_ok(), "clean controlled scan must stop tunnel: {ok_res:?}");
+        assert_eq!(stop_ok_calls.load(Ordering::SeqCst), 1);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_live_unlinked_child_blocks_exit_without_killing_and_gone_or_szomb_proceeds() {
@@ -3287,6 +3357,7 @@ mod tests {
         use tempfile::TempDir;
 
         let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let my_uid = unsafe { libc::geteuid() };
         let ready = ServiceStatusResult {
             state: ServiceState::Ready,
             tun_up: true,
@@ -3313,6 +3384,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let child_pid = child.id();
         std::fs::remove_file(&ephemeral).unwrap();
 
         let stop_calls = Arc::new(AtomicU64::new(0));
@@ -3320,12 +3392,19 @@ mod tests {
         let err = execute_confirmed_exit_with(
             false,
             || async { Ok(ready.clone()) },
-            || async {
-                claude_launcher::detect_running_claude_cli_pids().map_err(|e| e.to_string())
+            || async move {
+                claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[child_pid])
+                    .map_err(|e| e.to_string())
             },
-            || async {
-                let d = claude_launcher::detect_running_claude_desktop_pids()
-                    .map_err(|e| e.to_string())?;
+            || async move {
+                let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
+                    my_uid,
+                    &[child_pid],
+                )
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|i| i.pid)
+                .collect();
                 Ok((d, vec![]))
             },
             || async { Ok(()) },
@@ -3354,13 +3433,14 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        // Now spawn a short child that becomes an unreaped SZOMB zombie and verify clean exit succeeds!
+        // Controlled SZOMB zombie PID MUST resolve as Gone and allow clean stop (independent of host user apps!).
         let mut zombie = Command::new("/usr/bin/true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let zombie_pid = zombie.id();
         std::thread::sleep(std::time::Duration::from_millis(80));
 
         let stop_after = Arc::new(AtomicU64::new(0));
@@ -3368,12 +3448,19 @@ mod tests {
         let ok_res = execute_confirmed_exit_with(
             false,
             || async { Ok(ready.clone()) },
-            || async {
-                claude_launcher::detect_running_claude_cli_pids().map_err(|e| e.to_string())
+            || async move {
+                claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[zombie_pid])
+                    .map_err(|e| e.to_string())
             },
-            || async {
-                let d = claude_launcher::detect_running_claude_desktop_pids()
-                    .map_err(|e| e.to_string())?;
+            || async move {
+                let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
+                    my_uid,
+                    &[zombie_pid],
+                )
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|i| i.pid)
+                .collect();
                 Ok((d, vec![]))
             },
             || async { Ok(()) },
@@ -3392,7 +3479,7 @@ mod tests {
         let _ = zombie.wait();
         assert!(
             ok_res.is_ok(),
-            "exited/zombie processes must not block confirmed exit: {ok_res:?}"
+            "controlled zombie/exited child must not block confirmed exit: {ok_res:?}"
         );
         assert_eq!(stop_after.load(Ordering::SeqCst), 1);
     }

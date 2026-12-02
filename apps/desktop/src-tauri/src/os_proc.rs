@@ -741,10 +741,88 @@ pub fn query_linux_proc_starttime(pid: u32) -> Result<ProcInspectStatus<String>,
         return Err(format!("malformed /proc/{pid}/stat"));
     };
     let rest = raw[rparen + 1..].trim_start();
-    let Some(start) = rest.split_whitespace().nth(19) else {
+    let mut fields = rest.split_whitespace();
+    let state = fields.next().unwrap_or("");
+    if state == "Z" || state == "X" {
+        return Ok(ProcInspectStatus::Gone);
+    }
+    let Some(start) = fields.nth(18) else {
         return Err(format!("missing start time field in /proc/{pid}/stat"));
     };
     Ok(ProcInspectStatus::Alive(start.to_string()))
+}
+
+/// Evaluate whether a single post-signal poll (`kill(pid, 0)` + OS live identity recheck) proves
+/// the original process instance has exited/zombified (`Gone`, `ForeignOrNonTarget`, `ESRCH`,
+/// or changed creation stamp). Cross-platform and unit-testable.
+pub(crate) fn evaluate_post_signal_exit_status<T>(
+    kill_zero_errno: Option<i32>,
+    inspect_res: Result<ProcInspectStatus<T>, String>,
+    is_same_stamp: impl FnOnce(&T) -> bool,
+) -> bool {
+    if kill_zero_errno == Some(3) {
+        // ESRCH
+        return true;
+    }
+    match inspect_res {
+        Ok(ProcInspectStatus::Gone) | Ok(ProcInspectStatus::ForeignOrNonTarget) => true,
+        Ok(ProcInspectStatus::Alive(info)) => !is_same_stamp(&info),
+        Err(_) => false,
+    }
+}
+
+/// Poll with bounded sleep up to `attempts` returning `true` immediately once `check_gone` proves
+/// the original process instance has exited (handles both `SIGTERM` and `SIGKILL` waits uniformly).
+pub(crate) fn poll_until_proc_gone_with(
+    attempts: usize,
+    interval: std::time::Duration,
+    mut check_gone: impl FnMut() -> bool,
+) -> bool {
+    for _ in 0..attempts {
+        if !interval.is_zero() {
+            std::thread::sleep(interval);
+        }
+        if check_gone() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn unix_pid_is_gone_after_signal(
+    pid: u32,
+    pid_t: libc::pid_t,
+    expected_uid: u32,
+    start_before: &str,
+) -> bool {
+    let alive = unsafe { libc::kill(pid_t, 0) } == 0;
+    let kill_errno = if alive {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        evaluate_post_signal_exit_status(
+            kill_errno,
+            query_macos_proc_bsd_checked(pid, expected_uid),
+            |now| now.start_stamp_string() == start_before,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = expected_uid;
+        evaluate_post_signal_exit_status(kill_errno, query_linux_proc_starttime(pid), |now| {
+            now == start_before
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, expected_uid, start_before);
+        kill_errno == Some(libc::ESRCH)
+    }
 }
 
 #[cfg(unix)]
@@ -840,39 +918,9 @@ pub fn terminate_verified_unix_pid(
         return Err(format!("SIGTERM pid {pid} failed (errno={errno:?})"));
     }
 
-    let mut gone = false;
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-        if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            gone = true;
-            break;
-        }
-        #[cfg(target_os = "macos")]
-        match query_macos_proc_bsd_checked(pid, my_uid) {
-            Ok(ProcInspectStatus::Gone) | Ok(ProcInspectStatus::ForeignOrNonTarget) => {
-                gone = true;
-                break;
-            }
-            Ok(ProcInspectStatus::Alive(now)) if now.start_stamp_string() != start_before => {
-                gone = true;
-                break;
-            }
-            _ => {}
-        }
-        #[cfg(target_os = "linux")]
-        match query_linux_proc_starttime(pid) {
-            Ok(ProcInspectStatus::Gone) => {
-                gone = true;
-                break;
-            }
-            Ok(ProcInspectStatus::Alive(now)) if now != start_before => {
-                gone = true;
-                break;
-            }
-            _ => {}
-        }
-    }
+    let mut gone = poll_until_proc_gone_with(30, std::time::Duration::from_millis(50), || {
+        unix_pid_is_gone_after_signal(pid, pid_t, my_uid, &start_before)
+    });
 
     if !gone {
         #[cfg(target_os = "macos")]
@@ -889,30 +937,20 @@ pub fn terminate_verified_unix_pid(
         let still_same = true;
 
         if still_same {
-            let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-                if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let kill_rc = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+            if kill_rc != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::ESRCH) {
                     gone = true;
-                    break;
+                } else {
+                    return Err(format!("SIGKILL pid {pid} failed (errno={errno:?})"));
                 }
-                #[cfg(target_os = "macos")]
-                if let Ok(ProcInspectStatus::Alive(now)) =
-                    query_macos_proc_bsd_checked(pid, my_uid)
-                {
-                    if now.start_stamp_string() != start_before {
-                        gone = true;
-                        break;
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                if let Ok(ProcInspectStatus::Alive(now)) = query_linux_proc_starttime(pid) {
-                    if now != start_before {
-                        gone = true;
-                        break;
-                    }
-                }
+            } else {
+                // Re-check with the SAME helper as SIGTERM so BSD SZOMB zombies (`kill(0) == 0`,
+                // `PROC_PIDTBSDINFO == Gone`), ESRCH, UID drift, and PID reuse exit cleanly without timeout!
+                gone = poll_until_proc_gone_with(20, std::time::Duration::from_millis(30), || {
+                    unix_pid_is_gone_after_signal(pid, pid_t, my_uid, &start_before)
+                });
             }
         } else {
             gone = true;
@@ -1725,5 +1763,85 @@ mod tests {
         let _ = zombie.wait();
         assert_eq!(z_bsd, ProcInspectStatus::Gone);
         assert_eq!(z_path, ProcInspectStatus::Gone);
+    }
+
+    #[test]
+    fn post_signal_exit_status_recognizes_zombie_gone_after_sigkill_and_blocks_persistent_alive() {
+        // Simulates XNU `kill(pid, 0) == 0` on an unreaped `SZOMB` zombie where
+        // `PROC_PIDTBSDINFO` returns `Gone`: poll MUST report exited cleanly immediately.
+        let mut polls = 0usize;
+        let gone_zombie = poll_until_proc_gone_with(5, std::time::Duration::ZERO, || {
+            polls += 1;
+            evaluate_post_signal_exit_status::<String>(
+                None, // kill(pid, 0) still succeeds on unreaped macOS SZOMB!
+                Ok(ProcInspectStatus::Gone),
+                |s| s == "100:1",
+            )
+        });
+        assert!(gone_zombie);
+        assert_eq!(polls, 1);
+
+        // UID change (`ForeignOrNonTarget`) or stamp reuse (`Alive(different)`) also proves original gone.
+        assert!(evaluate_post_signal_exit_status(
+            None,
+            Ok(ProcInspectStatus::<String>::ForeignOrNonTarget),
+            |s| s == "100:1",
+        ));
+        assert!(evaluate_post_signal_exit_status(
+            None,
+            Ok(ProcInspectStatus::Alive("200:9".to_string())),
+            |s| s == "100:1",
+        ));
+
+        // Same live instance (`Alive` with matching stamp and no ESRCH) or error MUST fail closed.
+        let still_alive = poll_until_proc_gone_with(3, std::time::Duration::ZERO, || {
+            evaluate_post_signal_exit_status(
+                None,
+                Ok(ProcInspectStatus::Alive("100:1".to_string())),
+                |s| s == "100:1",
+            )
+        });
+        assert!(!still_alive);
+        assert!(!evaluate_post_signal_exit_status::<String>(
+            Some(1), // EPERM
+            Err("EPERM".into()),
+            |_| true,
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sigkill_escalation_accepts_unreaped_szomb_zombie_without_timeout() {
+        use std::process::{Command, Stdio};
+
+        let _lock = MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let my_uid = unsafe { libc::geteuid() };
+
+        // Child ignores SIGTERM so `terminate_verified_unix_pid` MUST escalate to SIGKILL.
+        // We intentionally do NOT call `child.wait()` beforehand so on XNU the killed process
+        // remains an unreaped `SZOMB` zombie (`kill(pid, 0) == 0`, `PROC_PIDTBSDINFO == Gone`).
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; while :; do /bin/sleep 1; done"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let stamp = match query_macos_proc_bsd_checked(pid, my_uid).unwrap() {
+            ProcInspectStatus::Alive(b) => b.start_stamp_string(),
+            other => panic!("expected Alive SIGTERM-trapping child, got {other:?}"),
+        };
+
+        let term_res = terminate_verified_unix_pid(pid, Some(&stamp), |_| {
+            Ok(VerifyTargetResult::Confirmed)
+        });
+        let wait_res = child.wait();
+        assert!(
+            term_res.is_ok(),
+            "SIGKILL escalation on unreaped zombie must succeed without timeout: {term_res:?}"
+        );
+        assert!(wait_res.is_ok());
     }
 }
