@@ -456,8 +456,8 @@ function Test-WindowsPinnedOfficialAssets {
         $actualGeosite = (Get-FileHash -LiteralPath $geositeFile -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
         return (
             ($actualMihomo -eq "3252ed9449c0e904fd07452b18366b90da77e14a5696e567de11d7839d6cf4b6") -and
-            ($actualGeoip -eq "5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0") -and
-            ($actualGeosite -eq "914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4")
+            ($actualGeoip -eq "fd85e0deff7bd11d984a95062f13a02552c0349a1f3a9b245e71160ab3598367") -and
+            ($actualGeosite -eq "b17bad0a2b2a46d9cab7de45327a73e81aca9e362faf7c44c1430704acba86e3")
         )
     } catch {
         return $false

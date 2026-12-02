@@ -828,9 +828,9 @@ fn is_official_os_product_state_root(dir: &Path) -> bool {
 
 const BUILTIN_DEV_ADMIN_PUBKEY_B64: &str = "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=";
 const PINNED_GEOIP_METADB_SHA256: &str =
-    "5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0";
+    "fd85e0deff7bd11d984a95062f13a02552c0349a1f3a9b245e71160ab3598367";
 const PINNED_GEOSITE_DAT_SHA256: &str =
-    "914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4";
+    "b17bad0a2b2a46d9cab7de45327a73e81aca9e362faf7c44c1430704acba86e3";
 
 fn expected_mihomo_sha256_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
