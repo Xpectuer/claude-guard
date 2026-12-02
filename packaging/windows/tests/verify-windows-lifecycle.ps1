@@ -4208,6 +4208,34 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
     }
     Write-Output "  PASS (R15 static): installer ImagePath RegistryKey.GetValue uses DoNotExpandEnvironmentNames and no registry provider property reads"
 
+    $r16GuardName = "Assert-ExistingServiceBoundToRequestedStateDir"
+    $r16GuardAst = $r14FuncAsts[$r16GuardName]
+    $r16RestoreAst = $r14FuncAsts["Restore-PreviousScmServiceState"]
+    $r16UnifiedAst = $r14FuncAsts["Invoke-UnifiedScmRecovery"]
+    $r16RestoreGuards = @(Get-R14CommandAsts -Root $r16RestoreAst -Names @($r16GuardName))
+    $r16Restarts = @(Get-R14CommandAsts -Root $r16RestoreAst -Names @("Restart-ServiceAndConfirmRunning"))
+    if ($r14GuardIdx -lt 0 -or $r16RestoreGuards.Count -ne 1 -or $r16Restarts.Count -ne 1 -or
+        $r16RestoreGuards[0].Extent.StartOffset -ge $r16Restarts[0].Extent.StartOffset -or
+        @(Get-R14CommandAsts -Root $r16UnifiedAst -Names @("Restore-PreviousScmServiceState")).Count -ne 1) {
+        throw "FAIL (R16 static): install and restored SCM must use the same service executable guard before stop/restart"
+    }
+    $r16SegmentChecks = @($r16GuardAst.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Value -eq "Equals" -and
+            @($n.Arguments).Count -eq 3 -and $n.Arguments[2].Extent.Text -ceq '[System.StringComparison]::Ordinal' -and
+            (($n.Arguments[0].Extent.Text -ceq '$binSegment' -and $n.Arguments[1].Extent.Text -ceq '"bin"') -or
+             ($n.Arguments[0].Extent.Text -ceq '$exeSegment' -and $n.Arguments[1].Extent.Text -ceq '"claude-guard-service.exe"'))
+    }, $true))
+    $r16FoldedRecoveryChecks = @($r16RestoreAst.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $n.Extent.Text -match 'OrdinalIgnoreCase' -and $n.Extent.Text -match 'Exe|Img|ImagePath'
+    }, $true))
+    if ($r16SegmentChecks.Count -ne 2 -or $r16FoldedRecoveryChecks.Count -ne 0) {
+        throw "FAIL (R16 static): both fixed relative segments require Ordinal equality and recovery must have no independent case-insensitive executable path match"
+    }
+    Write-Output "  PASS (R16 static): pre-stop install and post-restore SCM share the executable guard, with Ordinal equality for both fixed segments"
+
     # --- R14 shared child: drives the REAL install entry statements (from `$StateDir = Assert-ProductDirectoryIdentity ...` through
     #     `exit 0`, extracted verbatim from install-service.ps1's AST) with mocked SCM/process boundaries and real file/journal I/O. ---
     $R14EntryScript = Join-Path $ChildScriptsDir "r14-real-install-entry.ps1"
@@ -4219,10 +4247,11 @@ param(
     [Parameter(Mandatory = $true)][string]$InstallDir,
     [Parameter(Mandatory = $true)][string]$ScmFile,
     [Parameter(Mandatory = $true)][string]$StageDir,
-    [Parameter(Mandatory = $true)][ValidateSet("none", "fail-second-publish", "crash-after-last-publish")][string]$FaultMode,
+    [Parameter(Mandatory = $true)][ValidateSet("none", "fail-second-publish", "crash-after-last-publish", "fail-start", "recover-only")][string]$FaultMode,
     [string]$RegistrySubKey = "",
     [string]$EnvironmentRoot = "",
-    [ValidateSet("native", "different", "missing")][string]$IdentityMode = "native"
+    [ValidateSet("native", "different", "missing")][string]$IdentityMode = "native",
+    [switch]$SkipSupportTreeCheck
 )
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
@@ -4235,6 +4264,32 @@ function Read-MockScm { return (Get-Content -LiteralPath $script:MockScmPath -Ra
 function Write-MockScm {
     param($Obj)
     [System.IO.File]::WriteAllText($script:MockScmPath, (($Obj | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+if ($SkipSupportTreeCheck) {
+    # Isolate the SCM gate from the earlier product-tree rejection for the native collision fixtures.
+    function Test-WindowsKnownSupportTreeEntries { param([string]$RootDir) return $true }
+    [Console]::Out.WriteLine("R16_SUPPORT_TREE_CHECK_BYPASSED_FOR_SCM_GATE_TEST")
+}
+$useProductionRestore = $FaultMode -in @("fail-start", "recover-only")
+$initialImagePath = [string](Read-MockScm).ImagePath
+$script:R16RegistryReads = 0
+if ($useProductionRestore) {
+    function Get-ScmRegistryConfiguration {
+        param([string]$Name)
+        if ($Name -cne $ServiceName) { throw "R14_UNEXPECTED_REAL_SCM_CALL: registry read for '$Name'" }
+        $s = Read-MockScm
+        $script:R16RegistryReads++
+        [Console]::Out.WriteLine("R16_SCM_REGISTRY_READ=$script:R16RegistryReads")
+        return @{
+            ImagePath = [string]$s.ImagePath
+            ImagePathValueKind = [Microsoft.Win32.RegistryValueKind]::String
+            Start = ConvertTo-ScmStartValueFromType -StartType ([string]$s.StartType)
+            ObjectName = [string]$s.ObjectName
+            Description = $s.Description
+            FailureActions = [Convert]::FromBase64String([string]$s.FailureActionsB64)
+            FailureActionsOnNonCrashFailures = $s.FailureFlag
+        }
+    }
 }
 $script:R15NativeDirectoryIdentity = ${function:Get-DirectoryIdentity}
 $script:R15RequestedRoot = [System.IO.Path]::GetFullPath($StateDir).TrimEnd('\', '/')
@@ -4327,8 +4382,13 @@ function Restart-ServiceAndConfirmRunning {
         Write-MockScm -Obj $s
     }
 }
+$productionRestore = ${function:Restore-PreviousScmServiceState}
 function Restore-PreviousScmServiceState {
     param([Parameter(Mandatory = $true)][string]$Name, [Parameter(Mandatory = $true)]$Snapshot, [switch]$AllowRestartPrevious)
+    if ($useProductionRestore) {
+        & $productionRestore @PSBoundParameters
+        return
+    }
     $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $Snapshot -DefaultServiceName $Name
     $s = Read-MockScm
     $s.RestoreCalls = [int]$s.RestoreCalls + 1
@@ -4384,12 +4444,20 @@ function Snapshot-ExistingScmServiceState {
 }
 function New-Service { throw "R14_UNEXPECTED_REAL_SCM_CALL: New-Service" }
 function Set-ItemProperty {
-    param([string]$LiteralPath, [string]$Name, [string]$Value, [string]$ErrorAction)
-    if ($FaultMode -ne "none" -or $LiteralPath -ne "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -or $Name -ne "ImagePath") {
+    param([string]$LiteralPath, [string]$Name, $Value, [string]$ErrorAction)
+    if (($FaultMode -ne "none" -and -not $useProductionRestore) -or $LiteralPath -ne "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName") {
         throw "R14_UNEXPECTED_REAL_SCM_CALL: Set-ItemProperty"
     }
     $s = Read-MockScm
-    $s.ImagePath = $Value
+    switch ($Name) {
+        "ImagePath" {
+            $s.ImagePath = [string]$Value
+            if ($FaultMode -eq "fail-start" -and $Value -ceq $initialImagePath) { $s.ConfigVersion = "v1" }
+        }
+        "FailureActions" { $s.FailureActionsB64 = [Convert]::ToBase64String($Value) }
+        "FailureActionsOnNonCrashFailures" { $s.FailureFlag = [int]$Value }
+        default { throw "R14_UNEXPECTED_REAL_SCM_CALL: Set-ItemProperty $Name" }
+    }
     Write-MockScm -Obj $s
 }
 function sc.exe {
@@ -4399,19 +4467,29 @@ function sc.exe {
         $global:LASTEXITCODE = 0
         return "        BINARY_PATH_NAME   : $((Read-MockScm).ImagePath)"
     }
-    if ($FaultMode -ne "none" -or $Name -ne $ServiceName) {
+    if (($FaultMode -ne "none" -and -not $useProductionRestore) -or $Name -ne $ServiceName) {
         throw "R14_UNEXPECTED_REAL_SCM_CALL: sc.exe $Operation"
     }
     $s = Read-MockScm
     switch ($Operation) {
+        "qc" {
+            $global:LASTEXITCODE = if ($s.Exists) { 0 } else { 1060 }
+            return
+        }
         "config" {
             $s.ConfigVersion = "v2"
             $s.ConfigCalls++
+            if ($useProductionRestore) { $s.DisplayName = [string]$args[5] }
         }
         "description" { $s.Description = [string]$args[0] }
         "failure" {}
         "failureflag" { $s.FailureFlag = [int]$args[0] }
         "start" {
+            if ($FaultMode -eq "fail-start") {
+                [Console]::Out.WriteLine("INJECTED_R16_START_FAILURE")
+                $global:LASTEXITCODE = 5
+                return
+            }
             $s.State = "Running"
             $s.StartCalls++
         }
@@ -4422,10 +4500,21 @@ function sc.exe {
 }
 function Get-CimInstance {
     param([string]$ClassName, [string]$Filter, [string]$ErrorAction)
-    if (($FaultMode -ne "none" -and -not $RegistrySubKey) -or $ClassName -ne "Win32_Service" -or $Filter -ne "Name='$ServiceName'") {
+    if (($FaultMode -ne "none" -and -not $RegistrySubKey -and -not $useProductionRestore) -or $ClassName -ne "Win32_Service" -or $Filter -ne "Name='$ServiceName'") {
         throw "R14_UNEXPECTED_REAL_SCM_CALL: Get-CimInstance"
     }
     return (Read-MockScm)
+}
+
+if ($FaultMode -eq "recover-only") {
+    try {
+        Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+        [Console]::Out.WriteLine("R16_CROSS_PROCESS_RECOVERY_COMPLETED")
+        [Environment]::Exit(0)
+    } catch {
+        [Console]::Out.WriteLine("R16_CROSS_PROCESS_RECOVERY_FAILED: " + $_.Exception.Message)
+        [Environment]::Exit(1)
+    }
 }
 
 $script:R14OrigPublish = ${function:Publish-VerifiedFileAtomic}
@@ -4512,7 +4601,7 @@ try {
         param(
             [Parameter(Mandatory = $true)]$Sb, [Parameter(Mandatory = $true)][string]$StateDirArg,
             [Parameter(Mandatory = $true)][string]$InstallDirArg, [Parameter(Mandatory = $true)][string]$Mode,
-            [string]$RegistrySubKey = "", [string]$EnvironmentRoot = "", [string]$IdentityMode = "native"
+            [string]$RegistrySubKey = "", [string]$EnvironmentRoot = "", [string]$IdentityMode = "native", [switch]$SkipSupportTreeCheck
         )
         $entryArgs = @(
             "-BootstrapPath", $ChildBootstrapPath,
@@ -4526,6 +4615,7 @@ try {
         )
         if ($RegistrySubKey) { $entryArgs += @("-RegistrySubKey", $RegistrySubKey) }
         if ($EnvironmentRoot) { $entryArgs += @("-EnvironmentRoot", $EnvironmentRoot) }
+        if ($SkipSupportTreeCheck) { $entryArgs += @("-SkipSupportTreeCheck") }
         $res = Invoke-IsolatedChildScript -ScriptPath $R14EntryScript -Arguments $entryArgs
         $res | Add-Member -NotePropertyName Norm -NotePropertyValue ($res.Output -replace "\s+", " ")
         return $res
@@ -4756,22 +4846,20 @@ try {
     Write-ProductRootMarkerAtomic -StateDir $xbState
     function Get-R14TreeHashes {
         param([Parameter(Mandatory = $true)][string[]]$Roots)
-        $map = @{}
+        $map = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
         foreach ($r in $Roots) {
             if (-not (Test-Path -LiteralPath $r)) { continue }
-            $map[$r.ToLowerInvariant() + "\"] = "<dir>"
-            foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -Force -File)) { $map[$f.FullName.ToLowerInvariant()] = Get-FileSha256Hex -Path $f.FullName }
-            foreach ($dd in @(Get-ChildItem -LiteralPath $r -Recurse -Force -Directory)) { $map[$dd.FullName.ToLowerInvariant() + "\"] = "<dir>" }
+            $map[$r + "\"] = "<dir>"
+            foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -Force -File)) { $map[$f.FullName] = Get-FileSha256Hex -Path $f.FullName }
+            foreach ($dd in @(Get-ChildItem -LiteralPath $r -Recurse -Force -Directory)) { $map[$dd.FullName + "\"] = "<dir>" }
         }
         return $map
     }
     function Assert-R14SameTree {
         param([Parameter(Mandatory = $true)]$Before, [Parameter(Mandatory = $true)]$After, [Parameter(Mandatory = $true)][string]$Label)
-        $bk = @($Before.Keys | Sort-Object)
-        $ak = @($After.Keys | Sort-Object)
-        if (($bk -join "|") -ne ($ak -join "|")) { throw "FAIL ($Label): tree entries changed: before=[$($bk -join ', ')] after=[$($ak -join ', ')]" }
-        foreach ($k in $bk) {
-            if ($Before[$k] -ne $After[$k]) { throw "FAIL ($Label): '$k' bytes changed" }
+        if ($Before.Count -ne $After.Count) { throw "FAIL ($Label): tree entry count changed" }
+        foreach ($k in $Before.Keys) {
+            if (-not $After.ContainsKey($k) -or $Before[$k] -cne $After[$k]) { throw "FAIL ($Label): '$k' was removed, renamed, or changed" }
         }
     }
     $xaBefore = Get-R14TreeHashes -Roots @($sbXA.State, $sbXA.App)
@@ -4836,7 +4924,8 @@ try {
     function Assert-R15RejectedWithoutMutation {
         param(
             $Sb, [string]$RequestedState, [string]$RequestedApp, [string]$Label, [string]$ExpectedError,
-            [string[]]$Evidence = @(), [string]$RegistrySubKey = "", [string]$EnvironmentRoot = "", [string]$IdentityMode = "native"
+            [string[]]$Evidence = @(), [string]$RegistrySubKey = "", [string]$EnvironmentRoot = "", [string]$IdentityMode = "native",
+            [switch]$ExpectTreeReject, [switch]$SkipSupportTreeCheck
         )
         $oldRoots = @($Sb.State, $Sb.App)
         $requestedRoots = @($RequestedState, $RequestedApp)
@@ -4844,20 +4933,21 @@ try {
         $requestedTree = Get-R14TreeHashes -Roots $requestedRoots
         $scmBefore = Read-R14Scm -Sb $Sb
         $result = Invoke-R14Entry -Sb $Sb -StateDirArg $RequestedState -InstallDirArg $RequestedApp -Mode "fail-second-publish" `
-            -RegistrySubKey $RegistrySubKey -EnvironmentRoot $EnvironmentRoot -IdentityMode $IdentityMode
+            -RegistrySubKey $RegistrySubKey -EnvironmentRoot $EnvironmentRoot -IdentityMode $IdentityMode -SkipSupportTreeCheck:$SkipSupportTreeCheck
         if ($result.ExitCode -ne 1 -or $result.Norm -notmatch "R14_REAL_ENTRY_STATEMENTS=" -or
             $result.Norm -notmatch "R14_INSTALL_FAILED: $ExpectedError" -or
             $result.Norm -match "INJECTED_R14_SECOND_PUBLISH_FAULT|R14_UNEXPECTED_REAL_SCM_CALL") {
-            throw "FAIL ($Label): install did not reject at the cross-root guard (rc=$($result.ExitCode)): $($result.Output)"
+            throw "FAIL ($Label): install did not reject at the expected gate (rc=$($result.ExitCode)): $($result.Output)"
         }
         foreach ($marker in $Evidence) {
             if ($result.Norm -notmatch $marker) { throw "FAIL ($Label): missing '$marker': $($result.Output)" }
         }
         $scmAfter = Read-R14Scm -Sb $Sb
-        if ($scmAfter.SnapshotCalls -ne ($scmBefore.SnapshotCalls + 1) -or $scmAfter.State -cne "Running" -or
+        $expectedSnapshots = $scmBefore.SnapshotCalls + [int](-not $ExpectTreeReject)
+        if ($scmAfter.SnapshotCalls -ne $expectedSnapshots -or $scmAfter.State -cne "Running" -or
             $scmAfter.StopCalls -ne 0 -or $scmAfter.ConfigCalls -ne 0 -or $scmAfter.DeleteCalls -ne 0 -or
             @(Get-R14StopEvents -Scm $scmAfter).Count -ne 0 -or @($scmAfter.ProcessStopEvents).Count -ne 0) {
-            throw "FAIL ($Label): expected one read-only SCM snapshot and no stops/config/deletes: $($scmAfter | ConvertTo-Json -Compress -Depth 6)"
+            throw "FAIL ($Label): expected snapshot count $expectedSnapshots and no stops/config/deletes: $($scmAfter | ConvertTo-Json -Compress -Depth 6)"
         }
         $scmAfter.SnapshotCalls = $scmBefore.SnapshotCalls
         if (($scmAfter | ConvertTo-Json -Compress -Depth 6) -cne ($scmBefore | ConvertTo-Json -Compress -Depth 6)) {
@@ -4937,20 +5027,142 @@ try {
     }
     Remove-R12Sandbox -Sb $sbR15Paths
 
-    $caseParent = Join-Path $Sandbox "R12R15NativeIdState"
-    Ensure-HardenedDirectory -Path $caseParent -Mode "AdminOnly"
-    try {
+    function Enable-CaseSensitiveTestDirectory {
+        param([string]$Path)
         $fsutilEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = "Continue"
-            $fsutilOutput = (& fsutil.exe file setCaseSensitiveInfo $caseParent enable 2>&1 | Out-String).Trim()
+            $fsutilOutput = (& fsutil.exe file setCaseSensitiveInfo $Path enable 2>&1 | Out-String).Trim()
             $fsutilExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $fsutilEap
             $global:LASTEXITCODE = 0
         }
-        if ($fsutilExit -ne 0) {
-            Write-Output "  SKIP (R15 native case-sensitive directory pair): fsutil exit=$fsutilExit, $fsutilOutput"
+        return [PSCustomObject]@{ ExitCode = $fsutilExit; Output = $fsutilOutput }
+    }
+    function Assert-R16RecoveryRejected {
+        param($Sb, [string]$RequestedState, [string]$ImagePath, [string]$Label, [string]$ExpectedError, [string]$IdentityMode = "native")
+        $scm = Read-R14Scm -Sb $Sb
+        $scm.ImagePath = $ImagePath
+        $scm.State = "Stopped"
+        [System.IO.File]::WriteAllText($Sb.Scm, (($scm | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        # WasRunning remains true in the recorded snapshot. The persisted journal models a prior process which stopped v1.
+        Write-InstallBackupJournalPayloadAtomic -JournalPath $Sb.Journal -Entries @() -ScmSnapshot $scm -RecoveryState "in_progress"
+        $result = Invoke-R14Entry -Sb $Sb -StateDirArg $RequestedState -InstallDirArg $Sb.App -Mode "recover-only" -IdentityMode $IdentityMode
+        $after = Read-R14Scm -Sb $Sb
+        $journal = Get-TrustedRecordedBackupEntries -RootDir $RequestedState -InstallDirPath $Sb.App
+        if ($result.ExitCode -ne 1 -or $result.Norm -notmatch 'R16_SCM_REGISTRY_READ=2' -or
+            $result.Norm -notmatch "R16_CROSS_PROCESS_RECOVERY_FAILED: .*$ExpectedError" -or
+            $after.RestartCalls -ne 0 -or $after.State -cne "Stopped" -or $after.ImagePath -cne $ImagePath -or
+            -not $journal.Valid -or -not $journal.Exists -or $journal.RecoveryState -cne "incomplete" -or
+            $journal.ScmSnapshot.ImagePath -cne $ImagePath) {
+            throw "FAIL ($Label): restored SCM verification must reject restart and retain the incomplete journal: $($result.Output)"
+        }
+        Write-Output "  PASS ($Label): post-restore SCM verification rejected, RestartCalls=0, service Stopped, incomplete journal retained"
+    }
+
+    $r16SegmentError = '.*ImagePath must use the exact relative path'
+    $r16TreeError = '.*mixed or unexpected non-product files'
+    $sbR16Strings = New-R14Sandbox -Tag "R16Strings"
+    foreach ($subpath in @('BIN\claude-guard-service.exe', 'bin\Claude-Guard-Service.exe')) {
+        $image = $sbR16Strings.V1ImagePath.Replace($sbR16Strings.Svc, (Join-Path $sbR16Strings.State $subpath))
+        Set-R15MockImagePath -Sb $sbR16Strings -ImagePath $image
+        Assert-R15RejectedWithoutMutation -Sb $sbR16Strings -RequestedState $sbR16Strings.State -RequestedApp $sbR16Strings.App `
+            -Label "R16 pre-stop string-only $subpath" -ExpectedError $r16SegmentError
+    }
+    Set-R15MockImagePath -Sb $sbR16Strings -ImagePath $sbR16Strings.V1ImagePath
+    $misCasedData = Join-Path $sbR16Strings.State "data\Runtime.yaml"
+    [System.IO.File]::WriteAllText($misCasedData, "r16-miscased-reserved-file", [System.Text.Encoding]::ASCII)
+    Set-ExactProtectedFileAcl -Path $misCasedData
+    Assert-R15RejectedWithoutMutation -Sb $sbR16Strings -RequestedState $sbR16Strings.State -RequestedApp $sbR16Strings.App `
+        -Label "R16 tree single mis-cased reserved file" -ExpectedError $r16TreeError -ExpectTreeReject
+    foreach ($subpath in @('BIN\claude-guard-service.exe', 'bin\Claude-Guard-Service.exe')) {
+        $image = $sbR16Strings.V1ImagePath.Replace($sbR16Strings.Svc, (Join-Path $sbR16Strings.State $subpath))
+        Assert-R16RecoveryRejected -Sb $sbR16Strings -RequestedState $sbR16Strings.State -ImagePath $image `
+            -Label "R16 recovery string-only $subpath" -ExpectedError $r16SegmentError
+    }
+    $r16StringLowerRoot = Join-Path (Split-Path -Parent $sbR16Strings.State) "claudeguard"
+    Assert-R16RecoveryRejected -Sb $sbR16Strings -RequestedState $r16StringLowerRoot -ImagePath $sbR16Strings.V1ImagePath `
+        -Label "R16 recovery injected different root FileIndex" -ExpectedError 'Case-only StateDir paths have different directory identities' -IdentityMode "different"
+    Remove-R12Sandbox -Sb $sbR16Strings
+
+    foreach ($variant in @("BinDirectory", "ExeFile")) {
+        $tag = "R16Native$variant"
+        $nativeState = Join-Path (Join-Path $Sandbox "R12${tag}State") "ClaudeGuard"
+        $caseDir = if ($variant -eq "BinDirectory") { $nativeState } else { Join-Path $nativeState "bin" }
+        [void][System.IO.Directory]::CreateDirectory($caseDir)
+        try {
+            $caseResult = Enable-CaseSensitiveTestDirectory -Path $caseDir
+            if ($caseResult.ExitCode -ne 0) {
+                if ($env:GITHUB_ACTIONS -eq "true") { throw "FAIL (R16 native $variant): fsutil exit=$($caseResult.ExitCode), $($caseResult.Output)" }
+                Write-Output "  SKIP (R16 native $variant): fsutil exit=$($caseResult.ExitCode), $($caseResult.Output)"
+                continue
+            }
+            $sbR16Native = New-R14Sandbox -Tag $tag
+            if ($variant -eq "BinDirectory") {
+                $oldBin = Join-Path $nativeState "bin"
+                $altBin = Join-Path $nativeState "BIN"
+                Ensure-HardenedDirectory -Path $altBin -Mode "UsersRx"
+                $altPath = Join-Path $altBin "claude-guard-service.exe"
+                $oldId = Get-DirectoryIdentity -DirPath $oldBin
+                $caseId = Get-DirectoryIdentity -DirPath $altBin
+            } else {
+                $altPath = Join-Path $caseDir "Claude-Guard-Service.exe"
+            }
+            [System.IO.File]::WriteAllText($altPath, "r16-distinct-$variant", [System.Text.Encoding]::ASCII)
+            Set-ExactProtectedFileAcl -Path $altPath -AllowUsersReadExecute
+            if ($variant -eq "ExeFile") {
+                $oldId = Get-FileIdentityAndSha256 -Path $sbR16Native.Svc
+                $caseId = Get-FileIdentityAndSha256 -Path $altPath
+            }
+            if ($oldId.VolumeSerialNumber -ne $caseId.VolumeSerialNumber -or
+                ($oldId.FileIndexHigh -eq $caseId.FileIndexHigh -and $oldId.FileIndexLow -eq $caseId.FileIndexLow)) {
+                throw "FAIL (R16 native $variant): expected a case-sensitive pair with different FileIndex values on the same volume"
+            }
+            Write-Output "  PASS (R16 native $variant FileIndex): volume $($oldId.VolumeSerialNumber), distinct $($oldId.FileIndexHigh):$($oldId.FileIndexLow) and $($caseId.FileIndexHigh):$($caseId.FileIndexLow)"
+
+            Assert-R15RejectedWithoutMutation -Sb $sbR16Native -RequestedState $nativeState -RequestedApp $sbR16Native.App `
+                -Label "R16 native $variant product tree with lowercase SCM" -ExpectedError $r16TreeError -ExpectTreeReject
+            $altImage = $sbR16Native.V1ImagePath.Replace($sbR16Native.Svc, $altPath)
+            Set-R15MockImagePath -Sb $sbR16Native -ImagePath $altImage
+            Assert-R15RejectedWithoutMutation -Sb $sbR16Native -RequestedState $nativeState -RequestedApp $sbR16Native.App `
+                -Label "R16 native $variant pre-stop SCM gate" -ExpectedError $r16SegmentError -SkipSupportTreeCheck `
+                -Evidence @('R16_SUPPORT_TREE_CHECK_BYPASSED_FOR_SCM_GATE_TEST')
+            Assert-R16RecoveryRejected -Sb $sbR16Native -RequestedState $nativeState -ImagePath $altImage `
+                -Label "R16 native $variant recovery" -ExpectedError $r16SegmentError
+            if ($variant -eq "ExeFile") {
+                [System.IO.File]::Delete($altPath)
+                Remove-Item -LiteralPath $sbR16Native.Journal -Force
+                $logs = Join-Path $nativeState "logs"
+                Ensure-HardenedDirectory -Path $logs -Mode "AdminOnly"
+                $logsCaseResult = Enable-CaseSensitiveTestDirectory -Path $logs
+                if ($logsCaseResult.ExitCode -ne 0) { throw "FAIL (R16 native log collision): fsutil exit=$($logsCaseResult.ExitCode), $($logsCaseResult.Output)" }
+                foreach ($logName in @("case.log", "CASE.log")) {
+                    $logPath = Join-Path $logs $logName
+                    [System.IO.File]::WriteAllText($logPath, $logName, [System.Text.Encoding]::ASCII)
+                    Set-ExactProtectedFileAcl -Path $logPath
+                    if ($logName -ceq "case.log" -and -not (Test-WindowsKnownSupportTreeEntries -RootDir $nativeState)) {
+                        throw "FAIL (R16 native log collision): single log must be accepted before creating its case-folded sibling"
+                    }
+                }
+                if (@(Get-ChildItem -LiteralPath $logs -File -Force).Count -ne 2 -or (Test-WindowsKnownSupportTreeEntries -RootDir $nativeState)) {
+                    throw "FAIL (R16 native log collision): two individually permitted log names must be rejected as case-folded siblings"
+                }
+                Write-Output "  PASS (R16 native log collision): individually permitted case.log and CASE.log rejected as case-folded siblings"
+            }
+            Remove-R12Sandbox -Sb $sbR16Native
+        } finally {
+            Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $nativeState)
+        }
+    }
+
+    $caseParent = Join-Path $Sandbox "R12R15NativeIdState"
+    Ensure-HardenedDirectory -Path $caseParent -Mode "AdminOnly"
+    try {
+        $caseResult = Enable-CaseSensitiveTestDirectory -Path $caseParent
+        if ($caseResult.ExitCode -ne 0) {
+            if ($env:GITHUB_ACTIONS -eq "true") { throw "FAIL (R16 native recovery root pair): fsutil exit=$($caseResult.ExitCode), $($caseResult.Output)" }
+            Write-Output "  SKIP (R15/R16 native case-sensitive directory pair): fsutil exit=$($caseResult.ExitCode), $($caseResult.Output)"
         } else {
             $sbNative = New-R14Sandbox -Tag "R15NativeId"
             $nativeRequested = Join-Path $caseParent "claudeguard"
@@ -4970,10 +5182,51 @@ try {
             Assert-R15RejectedWithoutMutation -Sb $sbNative -RequestedState $nativeRequested -RequestedApp $sbNative.App `
                 -Label "R15 native case-sensitive different directory FileIndex" -ExpectedError '.*Case-only StateDir paths have different directory identities'
             Write-Output "  PASS (R15 fsutil native evidence): same volume $($oldId.VolumeSerialNumber), distinct FileIndex $($oldId.FileIndexHigh):$($oldId.FileIndexLow) and $($newId.FileIndexHigh):$($newId.FileIndexLow)"
+            $nativeAltBin = Join-Path $nativeRequested "bin"
+            Ensure-HardenedDirectory -Path $nativeAltBin -Mode "UsersRx"
+            $nativeAltExe = Join-Path $nativeAltBin "claude-guard-service.exe"
+            [System.IO.File]::WriteAllText($nativeAltExe, "r16-different-root-service", [System.Text.Encoding]::ASCII)
+            Set-ExactProtectedFileAcl -Path $nativeAltExe -AllowUsersReadExecute
+            $nativeAltImage = $sbNative.V1ImagePath.Replace($sbNative.Svc, $nativeAltExe)
+            Assert-R16RecoveryRejected -Sb $sbNative -RequestedState $sbNative.State -ImagePath $nativeAltImage `
+                -Label "R16 native recovery different root FileIndex" -ExpectedError 'Case-only StateDir paths have different directory identities'
             Remove-R12Sandbox -Sb $sbNative
         }
     } finally {
         Remove-DirectoryTreeNoReparse -DirPath $caseParent
+    }
+
+    foreach ($mode in @("fail-start", "recover-only")) {
+        $tag = "R16CaseRoot-$mode"
+        $sbR16Case = New-R14Sandbox -Tag $tag
+        $lowerRoot = (Join-Path (Split-Path -Parent $sbR16Case.State) "claudeguard") + '\'
+        if ($mode -eq "recover-only") {
+            $crash = Invoke-R14Entry -Sb $sbR16Case -StateDirArg $sbR16Case.State -InstallDirArg $sbR16Case.App -Mode "crash-after-last-publish"
+            if ($crash.ExitCode -ne 47 -or $crash.Norm -notmatch 'R14_CRASHED_AFTER_LAST_PUBLISH' -or -not (Test-Path -LiteralPath $sbR16Case.Journal -PathType Leaf)) {
+                throw "FAIL (R16 case-equivalent cross-process recovery setup): previous process did not leave an interrupted upgrade: $($crash.Output)"
+            }
+        }
+        $result = Invoke-R14Entry -Sb $sbR16Case -StateDirArg $lowerRoot -InstallDirArg $sbR16Case.App -Mode $mode
+        if ($mode -eq "fail-start") {
+            $expectedExit = 1
+            $expectedOutput = 'INJECTED_R16_START_FAILURE.*R14_INSTALL_FAILED: sc\.exe start .* failed with exit code 5'
+            $expectedIdentityReads = 4
+        } else {
+            $expectedExit = 0
+            $expectedOutput = 'R16_CROSS_PROCESS_RECOVERY_COMPLETED'
+            $expectedIdentityReads = 2
+        }
+        $after = Read-R14Scm -Sb $sbR16Case
+        $identities = @([regex]::Matches($result.Output, 'R15_DIRECTORY_IDENTITY=(\d+:\d+:\d+)') | ForEach-Object { $_.Groups[1].Value })
+        if ($result.ExitCode -ne $expectedExit -or $result.Norm -notmatch $expectedOutput -or
+            $result.Norm -notmatch 'R16_SCM_REGISTRY_READ=2' -or $identities.Count -ne $expectedIdentityReads -or
+            @($identities | Select-Object -Unique).Count -ne 1 -or $after.RestartCalls -ne 1 -or
+            $after.State -cne "Running" -or $after.ImagePath -cne $sbR16Case.V1ImagePath) {
+            throw "FAIL (R16 case-equivalent $mode): expected the restored SCM path to pass native identity verification and restart v1: $($result.Output)"
+        }
+        Assert-R14V1Files -Sb $sbR16Case -Tag $tag -Label "R16 case-equivalent $mode"
+        Remove-R12Sandbox -Sb $sbR16Case
+        Write-Output "  PASS (R16 case-equivalent $mode): verified matching volume/FileIndex ($($identities[0])), restored v1 files and ImagePath, RestartCalls=1, service Running, journal removed"
     }
 
     # --- R14 P3: non-ASCII DisplayName/Description survive journal write -> read-back -> install/uninstall validators -> cross-process recovery ---

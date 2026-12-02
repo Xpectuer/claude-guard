@@ -394,19 +394,31 @@ function Assert-ExistingServiceBoundToRequestedStateDir {
         (($null -eq $kindInfo.Value -or $kindInfo.Value -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) -and $imgRaw.Contains('%'))) {
         throw "Security boundary violation: existing service '$Label' ImagePath contains an expandable environment reference; refusing to stop or reconfigure it (uninstall the existing installation first)"
     }
-    $boundExe = ConvertTo-CanonicalServiceExecutablePath -Path (Get-WindowsServiceExecutablePath -PathName $imgRaw)
+    $rawExe = Get-WindowsServiceExecutablePath -PathName $imgRaw
+    $boundExe = ConvertTo-CanonicalServiceExecutablePath -Path $rawExe
     if ([string]::IsNullOrWhiteSpace($boundExe)) {
         throw "Security boundary violation: existing service '$Label' ImagePath '$imgRaw' does not name a canonical local service executable; refusing to stop or reconfigure it (uninstall the existing installation first)"
     }
     $refusal = "Security boundary violation: existing service '$Label' is registered to '$boundExe' but this install targets '$requestedExe'. Refusing cross-root -StateDir change before stopping the service or touching SCM, files, or journals; uninstall the existing installation from its original StateDir first."
-    if (-not [string]::Equals($boundExe, $requestedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+    # Check the raw spelling so path normalization cannot hide a different fixed product segment.
+    $segments = @($rawExe -split '[\\/]')
+    $binSegment = $segments[-2]
+    $exeSegment = $segments[-1]
+    if (-not [string]::Equals($binSegment, "bin", [System.StringComparison]::Ordinal) -or
+        -not [string]::Equals($exeSegment, "claude-guard-service.exe", [System.StringComparison]::Ordinal)) {
+        throw "Security boundary violation: existing service '$Label' ImagePath must use the exact relative path 'bin\claude-guard-service.exe' (found '$binSegment\$exeSegment'); refusing to use it."
+    }
+    if (-not $requestedExe.EndsWith('\bin\claude-guard-service.exe', [System.StringComparison]::Ordinal)) {
+        throw "Security boundary violation: requested service executable '$requestedExe' must use the exact relative path 'bin\claude-guard-service.exe'"
+    }
+    $existingRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($boundExe))
+    $requestedRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($requestedExe))
+    if ([string]::Equals($existingRoot, $requestedRoot, [System.StringComparison]::Ordinal)) { return }
+    if (-not [string]::Equals($existingRoot, $requestedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw $refusal
     }
-    $boundRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($boundExe))
-    $requestedRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($requestedExe))
-    if ([string]::Equals($boundRoot, $requestedRoot, [System.StringComparison]::Ordinal)) { return }
     try {
-        $boundIdentity = Get-DirectoryIdentity -DirPath $boundRoot
+        $boundIdentity = Get-DirectoryIdentity -DirPath $existingRoot
         $requestedIdentity = Get-DirectoryIdentity -DirPath $requestedRoot
     } catch {
         throw "$refusal Could not verify case-only StateDir directory identity: $($_.Exception.Message)"
@@ -1608,16 +1620,15 @@ function Test-WindowsKnownSupportTreeEntries {
             }
         }
     }
-    $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
-    foreach ($entry in $entries) {
-        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    $rootNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)) {
+        if (-not $rootNames.Add($entry.Name) -or ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             return $false
         }
         $nameOrig = $entry.Name
-        $nameLower = $nameOrig.ToLowerInvariant()
         if (-not $entry.PSIsContainer) {
             $entryFullLower = [System.IO.Path]::GetFullPath($entry.FullName).TrimEnd('\').ToLowerInvariant()
-            $rootOk = ($nameLower -in @(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json")) -or
+            $rootOk = ([Array]::IndexOf(@(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json"), $nameOrig) -ge 0) -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-hs-token.") -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".claude-guard-protected.tmp.") -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.") -or
@@ -1627,24 +1638,24 @@ function Test-WindowsKnownSupportTreeEntries {
                 return $false
             }
         } else {
-            if ($nameLower -notin @("bin", "data", "scripts", "logs")) {
+            if ([Array]::IndexOf(@("bin", "data", "scripts", "logs"), $nameOrig) -lt 0) {
                 return $false
             }
+            $subNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($sub in @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction Stop)) {
-                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $sub.PSIsContainer) {
+                if (-not $subNames.Add($sub.Name) -or ($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $sub.PSIsContainer) {
                     return $false
                 }
                 $subOrig = $sub.Name
-                $subLower = $subOrig.ToLowerInvariant()
                 $subFullLower = [System.IO.Path]::GetFullPath($sub.FullName).TrimEnd('\').ToLowerInvariant()
                 $isRecordedBak = (Test-IsBakGuidName -Name $subOrig) -and $recordedBackupMap.ContainsKey($subFullLower)
                 $isRecordedTemp = (Test-IsPublishTempGuidName -Name $subOrig) -and $recordedTempMap.ContainsKey($subFullLower)
-                switch ($nameLower) {
+                switch ($nameOrig) {
                     "bin" {
-                        if (($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) -and (-not $isRecordedBak) -and (-not $isRecordedTemp)) { return $false }
+                        if ([Array]::IndexOf(@("claude-guard-service.exe", "mihomo.exe", "wintun.dll"), $subOrig) -lt 0 -and (-not $isRecordedBak) -and (-not $isRecordedTemp)) { return $false }
                     }
                     "data" {
-                        $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db", "install-backups.json")) -or
+                        $dataOk = ([Array]::IndexOf(@("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db", "install-backups.json"), $subOrig) -ge 0) -or
                             (Test-IsHex24TempName -Name $subOrig -Prefix "runtime.yaml.tmp.") -or
                             (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.") -or
                             $isRecordedBak -or
@@ -1654,10 +1665,10 @@ function Test-WindowsKnownSupportTreeEntries {
                         }
                     }
                     "scripts" {
-                        if (($subLower -ne "uninstall-cleanup.ps1") -and (-not $isRecordedBak) -and (-not $isRecordedTemp)) { return $false }
+                        if (-not [string]::Equals($subOrig, "uninstall-cleanup.ps1", [System.StringComparison]::Ordinal) -and (-not $isRecordedBak) -and (-not $isRecordedTemp)) { return $false }
                     }
                     "logs" {
-                        if (-not $subLower.EndsWith(".log")) { return $false }
+                        if (-not $subOrig.EndsWith(".log", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
                     }
                 }
             }
@@ -3417,7 +3428,7 @@ function Restore-PreviousScmServiceState {
     } else {
         (-not $curHasDesc) -or [string]::IsNullOrWhiteSpace($curDesc)
     }
-    $configAlreadyMatches = ($curImg -eq $targetImg) -and
+    $configAlreadyMatches = [string]::Equals($curImg, $targetImg, [System.StringComparison]::Ordinal) -and
         ($curStart -eq $targetStart) -and
         [string]::Equals($curObj, $targetObj, [System.StringComparison]::OrdinalIgnoreCase) -and
         ($curDisp -eq $targetDisp) -and
@@ -3488,7 +3499,11 @@ function Restore-PreviousScmServiceState {
 
     $postReg = Get-ScmRegistryConfiguration -Name $Name
     $postImg = [string]$postReg.ImagePath
-    if ($postImg -ne $targetImg) {
+    if ((Test-Path Variable:script:RecoveryExpectedServiceExePath) -and (-not [string]::IsNullOrWhiteSpace([string]$script:RecoveryExpectedServiceExePath))) {
+        $restoredSnapshot = @{ Exists = $true; ImagePath = $postImg; ImagePathValueKind = $postReg.ImagePathValueKind }
+        Assert-ExistingServiceBoundToRequestedStateDir -ScmSnapshot $restoredSnapshot -RequestedServiceExePath $script:RecoveryExpectedServiceExePath -Label $Name
+    }
+    if (-not [string]::Equals($postImg, $targetImg, [System.StringComparison]::Ordinal)) {
         throw "SCM rollback verification failed: restored ImagePath '$postImg' != expected '$targetImg'"
     }
     $postStart = if ($null -ne $postReg.Start) { [int]$postReg.Start } else { -1 }
@@ -3498,12 +3513,6 @@ function Restore-PreviousScmServiceState {
     $postExe = ConvertTo-CanonicalServiceExecutablePath -Path (Get-WindowsServiceExecutablePath -PathName $postImg)
     if ([string]::IsNullOrWhiteSpace($postExe) -or (Test-IsReparsePoint -Path $postExe) -or (-not (Test-Path -LiteralPath $postExe -PathType Leaf))) {
         throw "SCM rollback verification failed: restored service ImagePath executable '$postExe' is missing or invalid on disk"
-    }
-    if ((Test-Path Variable:script:RecoveryExpectedServiceExePath) -and (-not [string]::IsNullOrWhiteSpace([string]$script:RecoveryExpectedServiceExePath))) {
-        $normExpectExe = ConvertTo-CanonicalServiceExecutablePath -Path $script:RecoveryExpectedServiceExePath
-        if (-not [string]::Equals($postExe, $normExpectExe, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "SCM rollback verification failed: restored ImagePath executable '$postExe' != disk service binary '$normExpectExe'"
-        }
     }
 
     if ($AllowRestartPrevious -and $normSnap.WasRunning) {
