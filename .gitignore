@@ -22,6 +22,8 @@ target/
 node_modules/
 dist/
 *.log
+__pycache__/
+*.pyc
 
 # OS & editor artifacts
 .DS_Store
