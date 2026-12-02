@@ -98,19 +98,21 @@ $roots = $env:PSModulePath -split ';'
 $hasHome = $roots -contains "$PSHOME\Modules"
 $hasCore = [bool]($roots -match '\\PowerShell\\7[^\\]*\\Modules\\?$')
 $cmd = Get-Command Get-FileHash -ErrorAction SilentlyContinue
-# A WOW64 process can see its inbox modules via either spelling of the system
-# directory. Only accept an exact inbox module directory for this process.
+# Windows PowerShell can report PSHOME as the ModuleBase of a built-in
+# function. Verify the original resolution against the OS manifest's export.
 $moduleView = 'none'
 foreach ($view in $hostViews) {
-    if ($cmd.Module.ModuleBase -eq "$windows\$view\$winPS\Modules\$utility") { $moduleView = $view }
+    $engine = "$windows\$view\$winPS"
+    if ($cmd.Module.ModuleBase -in @($engine, "$engine\Modules\$utility")) { $moduleView = $view }
 }
-$inbox = $null -ne $cmd -and $cmd.ModuleName -eq $utility -and $moduleView -ne 'none'
-if ($cmd -and !$inbox) {
-    $base = [string]$cmd.Module.ModuleBase
-    if ($base -notmatch ('^' + [regex]::Escape($windows) + '\\(?:System32|SysWOW64)\\WindowsPowerShell\\v1\.0(?:\\[A-Za-z0-9._-]+)*$')) {
-        $base = 'outside-windows-powershell'
-    }
-    [Console]::WriteLine("module_probe unexpected_source kind=$($cmd.CommandType) utility_name=$($cmd.ModuleName -eq $utility) base=$base")
+$inbox = $false
+if ($cmd.CommandType -eq 'Function' -and $cmd.ModuleName -eq $utility -and $moduleView -ne 'none') {
+    $definition = $cmd.Definition
+    $manifest = "$PSHOME\Modules\$utility\$utility.psd1"
+    $reference = Import-Module -Name $manifest -Force -PassThru -ErrorAction Stop
+    $export = $reference.ExportedCommands['Get-FileHash']
+    $inbox = $reference.Name -eq $utility -and $export.CommandType -eq 'Function' -and
+        $definition -and $definition -ceq $export.Definition
 }
 $verified = $false
 if ($inbox) {
