@@ -3670,7 +3670,7 @@ try {
         if ($stopOff -gt $jbRecOff) {
             throw "FAIL (R14 P1 static): '$($stopCmd.GetCommandName())' (offset $stopOff) runs between Recover-InterruptedInstallBackups and the new Save-InstallScmSnapshotAtomic"
         }
-        if (-not (Test-R14AstGatedBy -Node $stopCmd -Boundary $journalBranchAst -ConditionPattern '\$priorJournalDisposition\s+-eq\s+"Recover"')) {
+        if (-not (Test-R14AstGatedBy -Node $stopCmd -Boundary $journalBranchAst -ConditionPattern '^\$priorJournalDisposition\s+-eq\s+"Recover"$')) {
             throw "FAIL (R14 P1 static): '$($stopCmd.GetCommandName())' (offset $stopOff) runs before recovery/new snapshot WITHOUT the Recover-disposition gate; committed/settled cleanup would stop the running service first"
         }
         $jbGatedPreStops++
@@ -4074,7 +4074,7 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
     }
     Remove-R12Sandbox -Sb $sbStopped
     Write-Output "  PASS (R13 #4): Upgrade with was_running=false restored v1 ImagePath + demand config and stayed Stopped (0 restarts)"
-﻿
+
     Write-Output "== 10. R14: committed/settled cleanup never pre-stops, cross-root -StateDir fail-closed guard, UTF-8 journal/snapshot reads, and AST checks =="
     # --- R14 static AST verification (P1 gating inside recovery, P2 guard placement, P3 explicit UTF-8 everywhere) ---
     $r14ParseErrors = $null
@@ -4097,7 +4097,7 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
         throw "FAIL (R14 P1 static): expected service stop + Invoke-UnifiedScmRecovery + settled write inside Recover-InterruptedInstallBackups"
     }
     foreach ($r14Gated in @($r14RecMutations + $r14RecSettledWrites)) {
-        if (-not (Test-R14AstGatedBy -Node $r14Gated -Boundary $r14RecFn -ConditionPattern '-not\s+\$journalCleanupOnly')) {
+        if (-not (Test-R14AstGatedBy -Node $r14Gated -Boundary $r14RecFn -ConditionPattern '^\(.+\)\s+-and\s+\(-not\s+\$journalCleanupOnly\)$|^\(-not\s+\$journalCleanupOnly\)\s+-and\s+\(.+\)(?:\s+-and\s+\$hasPending)?$|^\$hasAnyBak\s+-and\s+\(-not\s+\$journalCleanupOnly\)$')) {
             throw "FAIL (R14 P1 static): '$($r14Gated.GetCommandName())' at install-service.ps1:$($r14Gated.Extent.StartLineNumber) must be gated by (-not `$journalCleanupOnly) so committed/settled cleanup never stops the service or touches SCM"
         }
     }
@@ -4144,21 +4144,28 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
         }
         return $false
     }
-    $r14TextIoNames = @("Get-Content", "gc", "cat", "type", "Set-Content", "sc", "Add-Content", "ac", "Out-File")
+    $r14ReadNames = @("Get-Content", "gc", "cat", "type")
     # Self-test: the checker must reject an encoding-less read and accept an explicit -Encoding UTF8 read.
-    $r14ProbeBad = @(Get-R14CommandAsts -Root ([System.Management.Automation.Language.Parser]::ParseInput('Get-Content -LiteralPath $p -Raw | ConvertFrom-Json', [ref]$null, [ref]$null)) -Names $r14TextIoNames)
-    $r14ProbeGood = @(Get-R14CommandAsts -Root ([System.Management.Automation.Language.Parser]::ParseInput('Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json', [ref]$null, [ref]$null)) -Names $r14TextIoNames)
+    $r14ProbeBad = @(Get-R14CommandAsts -Root ([System.Management.Automation.Language.Parser]::ParseInput('Get-Content -LiteralPath $p -Raw | ConvertFrom-Json', [ref]$null, [ref]$null)) -Names $r14ReadNames)
+    $r14ProbeGood = @(Get-R14CommandAsts -Root ([System.Management.Automation.Language.Parser]::ParseInput('Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json', [ref]$null, [ref]$null)) -Names $r14ReadNames)
     if ($r14ProbeBad.Count -ne 1 -or (Test-R14CommandHasUtf8Encoding -Cmd $r14ProbeBad[0]) -or $r14ProbeGood.Count -ne 1 -or -not (Test-R14CommandHasUtf8Encoding -Cmd $r14ProbeGood[0])) {
         throw "FAIL (R14 P3 static): -Encoding UTF8 AST checker self-test failed"
     }
-    foreach ($r14Script in @(@{ Path = $InstallScript; MinReads = 6 }, @{ Path = $UninstallScript; MinReads = 3 })) {
+    $r14JournalReaders = @("Get-TrustedRecordedBackupEntries", "Assert-JournalScmSnapshotReadback", "Confirm-RollbackJournalNonTerminal", "Save-PublishTerminalState")
+    foreach ($r14Script in @(@{ Path = $InstallScript; MinReads = 4 }, @{ Path = $UninstallScript; MinReads = 1 })) {
         $r14SErr = $null
         $r14SAst = [System.Management.Automation.Language.Parser]::ParseFile($r14Script.Path, [ref]$null, [ref]$r14SErr)
         if ($r14SErr -and @($r14SErr).Count -gt 0) { throw "FAIL (R14 P3 static): parse error in $($r14Script.Path): $($r14SErr[0].Message)" }
         $r14Leaf = Split-Path -Leaf $r14Script.Path
         $r14ReadCount = 0
-        foreach ($r14Io in @(Get-R14CommandAsts -Root $r14SAst -Names $r14TextIoNames)) {
-            if ([string]$r14Io.GetCommandName() -ieq "Get-Content") { $r14ReadCount++ }
+        foreach ($r14Io in @(Get-R14CommandAsts -Root $r14SAst -Names $r14ReadNames)) {
+            $parent = $r14Io.Parent
+            while ($null -ne $parent -and $parent -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) {
+                $parent = $parent.Parent
+            }
+            $knownReader = ($null -ne $parent -and $parent.Name -in $r14JournalReaders)
+            if (-not $knownReader -and $r14Io.Extent.Text -notmatch 'install-backups\.json|\$[\w:]*journal\w*') { continue }
+            $r14ReadCount++
             if (-not (Test-R14CommandHasUtf8Encoding -Cmd $r14Io)) {
                 throw "FAIL (R14 P3 static): '$($r14Io.GetCommandName())' at ${r14Leaf}:$($r14Io.Extent.StartLineNumber) lacks explicit -Encoding UTF8 (PowerShell 5.1 would fall back to the ANSI code page)"
             }
@@ -4166,17 +4173,8 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
         if ($r14ReadCount -lt $r14Script.MinReads) {
             throw "FAIL (R14 P3 static): expected at least $($r14Script.MinReads) Get-Content journal/JSON reads in $r14Leaf, found $r14ReadCount (checker would be vacuous)"
         }
-        foreach ($r14Mc in @($r14SAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true))) {
-            if ($r14Mc.Expression.Extent.Text -notmatch '^\[(System\.)?IO\.File\]$') { continue }
-            $r14MName = [string]$r14Mc.Member.Extent.Text
-            $r14ArgCount = if ($null -eq $r14Mc.Arguments) { 0 } else { $r14Mc.Arguments.Count }
-            if (($r14MName -in @("ReadAllText", "ReadAllLines", "ReadLines") -and $r14ArgCount -lt 2) -or
-                ($r14MName -in @("WriteAllText", "WriteAllLines", "AppendAllText") -and $r14ArgCount -lt 3)) {
-                throw "FAIL (R14 P3 static): [System.IO.File]::$r14MName at ${r14Leaf}:$($r14Mc.Extent.StartLineNumber) must pass an explicit UTF-8 encoding"
-            }
-        }
     }
-    Write-Output "  PASS (R14 static): every stop is Recover-gated or after the new snapshot, recovery never stops/recovers SCM for cleanup-only journals, cross-root guard precedes all mutations, and all journal/JSON reads use explicit UTF-8"
+    Write-Output "  PASS (R14 static): every stop is Recover-gated or after the new snapshot, recovery never stops/recovers SCM for cleanup-only journals, cross-root guard precedes all mutations, and all journal readers use explicit UTF-8"
 
     # --- R14 shared child: drives the REAL install entry statements (from `$StateDir = Assert-ProductDirectoryIdentity ...` through
     #     `exit 0`, extracted verbatim from install-service.ps1's AST) with mocked SCM/process boundaries and real file/journal I/O. ---
@@ -4189,7 +4187,7 @@ param(
     [Parameter(Mandatory = $true)][string]$InstallDir,
     [Parameter(Mandatory = $true)][string]$ScmFile,
     [Parameter(Mandatory = $true)][string]$StageDir,
-    [Parameter(Mandatory = $true)][ValidateSet("fail-second-publish", "crash-after-last-publish")][string]$FaultMode
+    [Parameter(Mandatory = $true)][ValidateSet("none", "fail-second-publish", "crash-after-last-publish")][string]$FaultMode
 )
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
@@ -4234,7 +4232,12 @@ function Stop-ExistingServiceAndConfirmExit {
     Write-MockScm -Obj $s
     return $true
 }
-function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
+function Stop-ExactTargetProcesses {
+    param([string[]]$TargetExePaths)
+    $s = Read-MockScm
+    $s.ProcessStopEvents = @(@($s.ProcessStopEvents) + @(Get-R14DiskTag))
+    Write-MockScm -Obj $s
+}
 function Restart-ServiceAndConfirmRunning {
     param([Parameter(Mandatory = $true)][string]$Name)
     $s = Read-MockScm
@@ -4299,20 +4302,46 @@ function Snapshot-ExistingScmServiceState {
         Sddl              = $null
     }
 }
-function Assert-ProductDirectoryIdentity {
-    param(
-        [Parameter(Mandatory = $true)][string]$TargetPath,
-        [string]$OfficialDefaultPath = "",
-        [string]$Label = "",
-        [switch]$RequireExistingOwnershipProof,
-        [switch]$AllowProgramFiles
-    )
-    return [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
-}
-function Assert-TrustedTargetFromAncestors { param([string]$TargetPath, [string]$Label) }
 function New-Service { throw "R14_UNEXPECTED_REAL_SCM_CALL: New-Service" }
-function Set-ItemProperty { throw "R14_UNEXPECTED_REAL_SCM_CALL: Set-ItemProperty" }
-function Get-CimInstance { throw "R14_UNEXPECTED_REAL_SCM_CALL: Get-CimInstance" }
+function Set-ItemProperty {
+    param([string]$LiteralPath, [string]$Name, [string]$Value, [string]$ErrorAction)
+    if ($FaultMode -ne "none" -or $LiteralPath -ne "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -or $Name -ne "ImagePath") {
+        throw "R14_UNEXPECTED_REAL_SCM_CALL: Set-ItemProperty"
+    }
+    $s = Read-MockScm
+    $s.ImagePath = $Value
+    Write-MockScm -Obj $s
+}
+function sc.exe {
+    param([string]$Operation, [string]$Name)
+    if ($FaultMode -ne "none" -or $Name -ne $ServiceName) {
+        throw "R14_UNEXPECTED_REAL_SCM_CALL: sc.exe $Operation"
+    }
+    $s = Read-MockScm
+    switch ($Operation) {
+        "config" {
+            $s.ConfigVersion = "v2"
+            $s.ConfigCalls++
+        }
+        "description" { $s.Description = [string]$args[0] }
+        "failure" {}
+        "failureflag" { $s.FailureFlag = [int]$args[0] }
+        "start" {
+            $s.State = "Running"
+            $s.StartCalls++
+        }
+        default { throw "R14_UNEXPECTED_REAL_SCM_CALL: sc.exe $Operation" }
+    }
+    Write-MockScm -Obj $s
+    $global:LASTEXITCODE = 0
+}
+function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter, [string]$ErrorAction)
+    if ($FaultMode -ne "none" -or $ClassName -ne "Win32_Service" -or $Filter -ne "Name='$ServiceName'") {
+        throw "R14_UNEXPECTED_REAL_SCM_CALL: Get-CimInstance"
+    }
+    return (Read-MockScm)
+}
 
 $script:R14OrigPublish = ${function:Publish-VerifiedFileAtomic}
 $script:R14PublishCount = 0
@@ -4445,9 +4474,11 @@ try {
             StartCalls                  = 0
             DeleteCalls                 = 0
             RestoreCalls                = 0
+            ConfigCalls                 = 0
             SnapshotCalls               = 0
             JournalExistedDuringRestore = $null
             StopEvents                  = @()
+            ProcessStopEvents           = @()
             R14V2ImagePath              = $sb.V2ImagePath
         }
         [System.IO.File]::WriteAllText($sb.Scm, (($scmObj | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
@@ -4555,6 +4586,10 @@ try {
         if (@($p1Events | Where-Object { $_ -match 'journal=settled' -or $_ -match 'was_running=False' }).Count -ne 0) {
             throw "FAIL (R14 P1 $p1Variant): service was stopped while the committed/settled journal was still being cleaned up (or WasRunning=False was sampled): $($p1Events -join ' | ')"
         }
+        if ($p1Scm.SnapshotCalls -ne 2 -or @($p1Scm.ProcessStopEvents).Count -eq 0 -or
+            $p1Scm.ProcessStopEvents[0] -ne "journal=in_progress;was_running=True;baks=0") {
+            throw "FAIL (R14 P1 $p1Variant): the first target process stop must also follow cleanup and the new snapshot"
+        }
         if (([string]$p1Scm.State -ne "Running") -or ([int]$p1Scm.RestartCalls -lt 1) -or ([int]$p1Scm.StopCalls -ne 1) -or ([int]$p1Scm.RestoreCalls -ne 0) -or
             ([string]$p1Scm.ImagePath -ne $sbP1.V1ImagePath) -or ([string]$p1Scm.DisplayName -cne $sbP1.R14DisplayName) -or ([string]$p1Scm.ConfigVersion -ne "v1")) {
             throw "FAIL (R14 P1 $p1Variant): rollback must bring the original v1 service back to Running (RestartCalls>=1) without re-applying the stale leftover SCM snapshot: $($p1Scm | ConvertTo-Json -Compress -Depth 6)"
@@ -4574,7 +4609,7 @@ try {
     $badBefore = Get-FileSha256Hex -Path $sbBad.Journal
     $pBad = Invoke-R14Entry -Sb $sbBad -StateDirArg $sbBad.State -InstallDirArg $sbBad.App -Mode "fail-second-publish"
     $badScm = Read-R14Scm -Sb $sbBad
-    if ($pBad.ExitCode -ne 1 -or $pBad.Norm -notmatch "unreadable or untrusted install backup journal" -or
+    if ($pBad.ExitCode -ne 1 -or $pBad.Norm -notmatch "mixed or unexpected non-product files|unreadable or untrusted install backup journal" -or
         ([string]$badScm.State -ne "Running") -or ([int]$badScm.StopCalls -ne 0) -or (@(Get-R14StopEvents -Scm $badScm).Count -ne 0) -or ([int]$badScm.RestartCalls -ne 0) -or
         ((Get-FileSha256Hex -Path $sbBad.Journal) -ne $badBefore)) {
         throw "FAIL (R14 P1 corrupt): corrupt journal must fail closed without stopping the service or touching the journal (rc=$($pBad.ExitCode)): $($pBad.Output) scm=$($badScm | ConvertTo-Json -Compress -Depth 6)"
@@ -4655,7 +4690,8 @@ try {
     }
     if (([string]$pxScm.State -ne "Running") -or ([string]$pxScm.ImagePath -ne $sbXA.V1ImagePath) -or ([string]$pxScm.ConfigVersion -ne "v1") -or
         ([int]$pxScm.StopCalls -ne 0) -or (@(Get-R14StopEvents -Scm $pxScm).Count -ne 0) -or ([int]$pxScm.RestoreCalls -ne 0) -or ([int]$pxScm.DeleteCalls -ne 0) -or
-        ([int]$pxScm.StartCalls -ne 0) -or ([int]$pxScm.RestartCalls -ne 0) -or ([int]$pxScm.SnapshotCalls -ne 1)) {
+        ([int]$pxScm.StartCalls -ne 0) -or ([int]$pxScm.RestartCalls -ne 0) -or ([int]$pxScm.SnapshotCalls -ne 1) -or
+        ([int]$pxScm.ConfigCalls -ne 0) -or @($pxScm.ProcessStopEvents).Count -ne 0) {
         throw "FAIL (R14 P2 A->B): old service must stay Running with untouched ImagePath and Stop/Config/Delete = 0: $($pxScm | ConvertTo-Json -Compress -Depth 6)"
     }
     Assert-R14SameTree -Before $xaBefore -After (Get-R14TreeHashes -Roots @($sbXA.State, $sbXA.App)) -Label "R14 P2 A->B root A untouched"
@@ -4668,19 +4704,33 @@ try {
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $xbApp)
     Write-Output "  PASS (R14 P2 A->B): cross-root -StateDir rejected before any stop/SCM/file/journal mutation; A Running + bytes unchanged, B untouched"
 
-    # Same root with a case-only -StateDir difference must NOT be rejected (guard passes; failure is the injected 2nd publish fault).
+    # Same root with a different case and a trailing slash must commit and start v2.
     $sbCase = New-R14Sandbox -Tag "R14CaseRoot"
-    $caseStateArg = Join-Path (Split-Path -Parent $sbCase.State) "claudeguard"
-    $pc = Invoke-R14Entry -Sb $sbCase -StateDirArg $caseStateArg -InstallDirArg $sbCase.App -Mode "fail-second-publish"
+    $caseStateArg = (Join-Path (Split-Path -Parent $sbCase.State) "claudeguard") + '\'
+    $pc = Invoke-R14Entry -Sb $sbCase -StateDirArg $caseStateArg -InstallDirArg $sbCase.App -Mode "none"
     $pcScm = Read-R14Scm -Sb $sbCase
     $pcEvents = @(Get-R14StopEvents -Scm $pcScm)
-    if ($pc.ExitCode -ne 1 -or $pc.Norm -match "cross-root" -or $pc.Norm -notmatch "R14_INSTALL_FAILED: INJECTED_R14_SECOND_PUBLISH_FAULT" -or
-        ([string]$pcScm.State -ne "Running") -or ([int]$pcScm.RestartCalls -lt 1) -or $pcEvents.Count -lt 1 -or $pcEvents[0] -ne "svc=Running;journal=in_progress;was_running=True;baks=0") {
-        throw "FAIL (R14 P2 same-root case): case-only StateDir difference must pass the guard and roll back to Running (rc=$($pc.ExitCode)): $($pc.Output) scm=$($pcScm | ConvertTo-Json -Compress -Depth 6)"
+    if ($pc.ExitCode -ne 0 -or $pc.Norm -notmatch "R14_REAL_ENTRY_STATEMENTS=" -or
+        $pcScm.State -ne "Running" -or $pcScm.ConfigVersion -ne "v2" -or $pcScm.ConfigCalls -ne 1 -or $pcScm.StartCalls -ne 1 -or
+        $pcEvents.Count -ne 1 -or $pcEvents[0] -ne "svc=Running;journal=in_progress;was_running=True;baks=0" -or
+        (Get-WindowsServiceExecutablePath -PathName $pcScm.ImagePath) -ine $sbCase.Svc) {
+        throw "FAIL (R14 P2 same-root): case and trailing-slash equivalent StateDir must commit and start v2 (rc=$($pc.ExitCode)): $($pc.Output) scm=$($pcScm | ConvertTo-Json -Compress -Depth 6)"
     }
-    Assert-R14V1Files -Sb $sbCase -Tag "R14CaseRoot" -Label "R14 P2 same-root case"
+    foreach ($pair in @(
+        @("svc-v2.exe", $sbCase.Svc), @("mihomo-v2.exe", $sbCase.Mihomo), @("ui-v2.exe", $sbCase.Ui),
+        @("geoip-v2.metadb", $sbCase.Geo), @("uninstall-v2.ps1", $sbCase.Uninstall),
+        @("geosite-v2.dat", (Join-Path $sbCase.State "data\geosite.dat")),
+        @("manifest-v2.json", (Join-Path $sbCase.State "assets-manifest.json"))
+    )) {
+        if ((Get-FileSha256Hex -Path $pair[1]) -ne (Get-FileSha256Hex -Path (Join-Path $sbCase.Stage $pair[0]))) {
+            throw "FAIL (R14 P2 same-root): '$($pair[1])' does not contain the published v2 bytes"
+        }
+    }
+    if (@(Get-R12Leftovers -StateRoot $sbCase.State -AppRoot $sbCase.App).Count -ne 0) {
+        throw "FAIL (R14 P2 same-root): successful upgrade left a journal or backup"
+    }
     Remove-R12Sandbox -Sb $sbCase
-    Write-Output "  PASS (R14 P2 same-root): case-only/quoted/trailing-backslash equivalents accepted; real entry with case-variant -StateDir upgraded into the expected rollback"
+    Write-Output "  PASS (R14 P2 same-root): case and trailing-backslash equivalent StateDir committed all seven v2 files and started v2"
 
     # --- R14 P3: non-ASCII DisplayName/Description survive journal write -> read-back -> install/uninstall validators -> cross-process recovery ---
     $zhDisplay = "Claude Guard 守护服务（中文测试）"

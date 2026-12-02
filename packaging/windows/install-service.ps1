@@ -610,7 +610,7 @@ namespace ClaudeGuardNative {
         Add-Type -TypeDefinition $edSrc -ReferencedAssemblies @("System.Numerics") -ErrorAction Stop
     }
     try {
-        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -ErrorAction Stop | ConvertFrom-Json
         if ($null -eq $tkEnvelope.v -or ($tkEnvelope.v -is [bool]) -or ([int]$tkEnvelope.v -ne 1)) { return $false }
         $nonce = [Convert]::FromBase64String([string]$tkEnvelope.nonce)
         $ct = [Convert]::FromBase64String([string]$tkEnvelope.ciphertext)
@@ -3647,7 +3647,7 @@ foreach ($stagedFile in @($StagedManifest, $StagedServiceExe, $StagedMihomoExe, 
     }
 }
 
-$manifest = Get-Content -LiteralPath $StagedManifest -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+$manifest = Get-Content -LiteralPath $StagedManifest -Raw -ErrorAction Stop | ConvertFrom-Json
 if ([string]::IsNullOrWhiteSpace($MihomoSha256)) { $MihomoSha256 = $manifest.mihomo.targets.'windows-amd64'.binary_sha256 }
 if ([string]::IsNullOrWhiteSpace($GeoipSha256)) { $GeoipSha256 = $manifest.geo_databases.assets.'geoip.metadb'.sha256 }
 if ([string]::IsNullOrWhiteSpace($GeositeSha256)) { $GeositeSha256 = $manifest.geo_databases.assets.'geosite.dat'.sha256 }

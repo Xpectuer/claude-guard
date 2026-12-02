@@ -115,7 +115,7 @@ function Read-TrustedOwnershipMarker {
         return $null
     }
     Assert-PathDaclSafe -Path $MarkerPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "ownership marker"
-    return (Get-Content -LiteralPath $MarkerPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json)
+    return (Get-Content -LiteralPath $MarkerPath -Raw -ErrorAction Stop | ConvertFrom-Json)
 }
 
 function Ensure-ProcessGuardNativeType {
@@ -647,7 +647,7 @@ namespace ClaudeGuardNative {
         Add-Type -TypeDefinition $edSrc -ReferencedAssemblies @("System.Numerics") -ErrorAction Stop
     }
     try {
-        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -ErrorAction Stop | ConvertFrom-Json
         if ($null -eq $tkEnvelope.v -or ($tkEnvelope.v -is [bool]) -or ([int]$tkEnvelope.v -ne 1)) { return $false }
         $nonce = [Convert]::FromBase64String([string]$tkEnvelope.nonce)
         $ct = [Convert]::FromBase64String([string]$tkEnvelope.ciphertext)
