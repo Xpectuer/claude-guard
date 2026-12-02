@@ -88,7 +88,7 @@ extract_bash_funcs() {
     awk -v pat="${pattern}" '
         $0 ~ pat { in_fn = 1 }
         in_fn { print }
-        in_fn && /^\}/ { in_fn = 0; print "" }
+        in_fn && /^\}$/ { in_fn = 0; print "" }
     ' "${src}" | sed 's|/usr/bin/stat|fake_stat|g; s|/bin/ls|fake_ls|g; s|/usr/sbin/pkgutil|fake_pkgutil|g'
 }
 
@@ -103,6 +103,7 @@ UNINST_LIB="${TMP_ROOT}/uninst_lib.sh"
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
         verify_secret_file_if_exists verify_product_root_marker_exact \
         is_valid_macos_macho_binary is_exact_hex24_temp_name resolve_trusted_admin_pubkey_b64 \
+        verify_sip_system_tool \
         verify_pkg_receipt_bound_to_root verify_static_root_service_binary \
         verify_launchdaemon_bound_to_root verify_pinned_official_assets_in_root \
         verify_signed_teamkey_for_trust_root verify_known_support_tree_entries \
@@ -133,6 +134,7 @@ SHIM
         check_no_extended_acl verify_root_dir_component \
         verify_product_root_marker_exact is_valid_macos_macho_binary \
         is_exact_hex24_temp_name resolve_trusted_admin_pubkey_b64 \
+        verify_sip_system_tool \
         verify_pkg_receipt_bound_to_root verify_static_root_service_binary \
         verify_launchdaemon_bound_to_root verify_pinned_official_assets_in_root \
         verify_signed_teamkey_for_trust_root verify_known_support_tree_entries \
@@ -149,6 +151,7 @@ SHIM
         verify_no_symlink_if_exists inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
         is_valid_macos_macho_binary is_exact_hex24_temp_name resolve_trusted_admin_pubkey_b64 \
+        verify_sip_system_tool \
         resolve_pkg_receipt_rel_for_path verify_app_bundle_receipt_entries_clean \
         verify_app_bundle_no_receipt_entries_clean \
         verify_app_bundle_identity_if_exists verify_app_bundle_if_exists \
@@ -156,6 +159,7 @@ SHIM
         verify_static_root_service_binary verify_launchdaemon_bound_to_root \
         verify_pinned_official_assets_in_root verify_signed_teamkey_for_trust_root \
         verify_known_support_tree_entries verify_unmarked_legacy_support_proof \
+        ensure_product_root_marker_for_uninstall \
         prune_support_volatile_artifacts remove_known_claude_guard_support_tree \
         remove_known_claude_guard_log_dir remove_verified_app_bundle \
         perform_uninstall_cleanup_transaction verify_product_root_ownership_if_exists \
@@ -171,22 +175,32 @@ fake_stat() {
     real_val="\$(/usr/bin/stat -f "\${fmt}" "\${path}")"
     case "\${fmt}" in
         "%u")
-            if [ -n "\${FAKE_UID_OVERRIDE:-}" ]; then
-                printf '%s\n' "\${FAKE_UID_OVERRIDE}"
-            elif [ "\${real_val}" = "${MY_UID}" ]; then
-                printf '0\n'
-            else
-                printf '%s\n' "\${real_val}"
-            fi
+            case "\${path}" in
+                /System/*) printf '%s\n' "\${real_val}" ;;
+                *)
+                    if [ -n "\${FAKE_UID_OVERRIDE:-}" ]; then
+                        printf '%s\n' "\${FAKE_UID_OVERRIDE}"
+                    elif [ "\${real_val}" = "${MY_UID}" ]; then
+                        printf '0\n'
+                    else
+                        printf '%s\n' "\${real_val}"
+                    fi
+                    ;;
+            esac
             ;;
         "%g")
-            if [ -n "\${FAKE_TOKEN_GID:-}" ] && [ "\${path}" = "\${SUPPORT_DIR}/ipc-handshake.token" ]; then
-                printf '%s\n' "\${FAKE_TOKEN_GID}"
-            elif [ -n "\${FAKE_GID_OVERRIDE:-}" ]; then
-                printf '%s\n' "\${FAKE_GID_OVERRIDE}"
-            else
-                printf '0\n'
-            fi
+            case "\${path}" in
+                /System/*) printf '%s\n' "\${real_val}" ;;
+                *)
+                    if [ -n "\${FAKE_TOKEN_GID:-}" ] && [ "\${path}" = "\${SUPPORT_DIR}/ipc-handshake.token" ]; then
+                        printf '%s\n' "\${FAKE_TOKEN_GID}"
+                    elif [ -n "\${FAKE_GID_OVERRIDE:-}" ]; then
+                        printf '%s\n' "\${FAKE_GID_OVERRIDE}"
+                    else
+                        printf '0\n'
+                    fi
+                    ;;
+            esac
             ;;
         *)
             printf '%s\n' "\${real_val}"
@@ -1142,6 +1156,34 @@ assert_pass "uninstall persist_entry_progress updates JSON via plutil with zero 
     "
 [ ! -e "${PY_TRAP_FLAG}" ]
 [ "$(/usr/bin/plutil -extract owned_system_proxies.0.in_progress raw -o - "${OWNERSHIP_TEST_JSON}")" = "true" ]
+
+# 7a-sip: SIP-only jsc Ed25519 verification runs with ZERO python3/Homebrew fallback and rejects non-SIP tools!
+printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${TMP_ROOT}/tk_sip_valid.json"
+printf '%s\n' "${WRONG_TEAMKEY_JSON}" > "${TMP_ROOT}/tk_sip_wrong.json"
+for s_file in "${MACOS_PKG_DIR}/preinstall" "${MACOS_PKG_DIR}/postinstall" "${MACOS_PKG_DIR}/uninstall.sh"; do
+    if grep -Eq '/usr/local/bin/python3|/opt/homebrew/bin/python3|/usr/bin/python3|CommandLineTools' "${s_file}"; then
+        echo "FAIL: untrusted or python3 fallback path still referenced in ${s_file}" >&2
+        exit 1
+    fi
+done
+assert_fail "verify_sip_system_tool rejects non-SIP executable outside /System" \
+    run_pre_fn "" "0" verify_sip_system_tool "${TMP_ROOT}/trap_bin/python3"
+assert_fail "verify_sip_system_tool rejects non-SIP native executable in temp dir" \
+    run_pre_fn "" "0" verify_sip_system_tool "${CANARY_SVC_BIN}"
+assert_pass "preinstall verifies signed teamkey via SIP-protected jsc with zero python3 calls" \
+    bash -c "export PATH='${TMP_ROOT}/trap_bin:/bin:/usr/bin:/usr/sbin'; source '${TMP_ROOT}/common_shims.sh'; source '${PRE_LIB}'; verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_valid.json' '${TRUSTED_PK_B64}' && ! verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_wrong.json' '${TRUSTED_PK_B64}'"
+[ ! -e "${PY_TRAP_FLAG}" ]
+
+# 7a-unrendered: Running unrendered packaging scripts (especially uninstall.sh!) NEVER falls back to dev placeholder!
+assert_fail "unrendered source uninstall.sh fails immediately instead of falling back to dev placeholder key" \
+    bash "${MACOS_PKG_DIR}/uninstall.sh"
+assert_fail "unrendered preinstall resolve_trusted_admin_pubkey_b64 fails closed" \
+    run_pre_fn "" "0" resolve_trusted_admin_pubkey_b64
+assert_fail "unrendered postinstall resolve_trusted_admin_pubkey_b64 fails closed" \
+    run_post_fn "0" resolve_trusted_admin_pubkey_b64
+assert_fail "unrendered uninstall.sh resolve_trusted_admin_pubkey_b64 fails closed" \
+    run_uninst_fn "" "0" resolve_trusted_admin_pubkey_b64
+echo "  PASS: SIP-only Ed25519 verification passed with zero python3/Homebrew fallback and unrendered templates refused placeholder keys"
 rm -rf "${TMP_ROOT}/NoPySupport" "${TMP_ROOT}/trap_bin"
 
 # 7b. build-pkg.sh single-placeholder injection + positive/negative verification across ALL 3 rendered scripts!
@@ -1181,7 +1223,7 @@ for rendered_s in "${RENDERED_SCRIPTS_OUT}/preinstall" "${RENDERED_SCRIPTS_OUT}/
     {
         echo "set -euo pipefail"
         extract_bash_funcs "${rendered_s}" \
-            verify_no_symlink verify_no_symlink_if_exists resolve_trusted_admin_pubkey_b64 verify_signed_teamkey_for_trust_root
+            verify_no_symlink verify_no_symlink_if_exists verify_sip_system_tool resolve_trusted_admin_pubkey_b64 verify_signed_teamkey_for_trust_root
     } > "${R_LIB}"
     if ! bash -c "source '${TMP_ROOT}/common_shims.sh'; source '${R_LIB}'; [ \"\$(resolve_trusted_admin_pubkey_b64)\" = '${TRUSTED_PK_B64}' ] && verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' && ! verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_wrong.json'"; then
         echo "FAIL: rendered $(basename "${rendered_s}") fell back to wrong pubkey or failed verifying injected non-default pubkey" >&2
@@ -1282,5 +1324,76 @@ assert_pass "retry uninstall transaction completes full removal cleanly after bl
 [ ! -e "${REC_APP}" ]
 [ ! -e "${REC_PLIST_DIR}/com.claudeguard.service.plist" ]
 [ ! -e "${CANARY_EXECUTED_FLAG}" ]
+
+# 7d. R8 Item 6: Unmarked LaunchDaemon-plist-only legacy tree (no marker, no teamkey.bin, no pinned assets,
+#     no pkgutil receipt) MUST solidify `.claude-guard-product-root` BEFORE deleting plist/children, and
+#     keep `.claude-guard-product-root` until ALL subdirs/children are removed cleanly (late rmdir failure recovery!).
+P6_ROOT="${TMP_ROOT}/P6PlistOnly/ClaudeGuard"
+P6_LOG="${TMP_ROOT}/P6Logs/ClaudeGuard"
+P6_APP="${TMP_ROOT}/P6Apps/Claude Guard.app"
+P6_PLIST_DIR="${TMP_ROOT}/P6LaunchDaemons"
+P6_RUN_DIR="${TMP_ROOT}/P6Run"
+mkdir -p "${P6_ROOT}/bin" "${P6_ROOT}/data" "${P6_ROOT}/scripts" "${P6_LOG}" "${P6_PLIST_DIR}" "${P6_RUN_DIR}" "$(dirname "${P6_APP}")"
+chmod 0755 "${P6_ROOT}" "${P6_ROOT}/bin"
+chmod 0700 "${P6_ROOT}/data" "${P6_ROOT}/scripts" "${P6_LOG}"
+cp "${CANARY_SVC_BIN}" "${P6_ROOT}/bin/claude-guard-service"
+cp "${PINNED_STAGE_DIR}/geoip.metadb" "${P6_ROOT}/data/geoip.metadb"
+printf 'mixed-port: 0\n' > "${P6_ROOT}/data/runtime.yaml"
+cp "${RENDERED_SCRIPTS_OUT}/uninstall.sh" "${P6_ROOT}/scripts/uninstall.sh"
+chmod 0755 "${P6_ROOT}/bin/claude-guard-service"
+chmod 0644 "${P6_ROOT}/data/geoip.metadb"
+chmod 0600 "${P6_ROOT}/data/runtime.yaml"
+chmod 0700 "${P6_ROOT}/scripts/uninstall.sh"
+cat > "${P6_PLIST_DIR}/com.claudeguard.service.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>com.claudeguard.service</string><key>ProgramArguments</key><array><string>${P6_ROOT}/bin/claude-guard-service</string></array></dict></plist>
+PLIST
+chmod 0644 "${P6_PLIST_DIR}/com.claudeguard.service.plist"
+[ ! -e "${P6_ROOT}/.claude-guard-product-root" ]
+
+assert_fail "unmarked LaunchDaemon-plist-only uninstall fails late in final subdir rmdir after plist deleted (preserves solidified product marker!)" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${P6_ROOT}'; BIN_DIR='${P6_ROOT}/bin'; DATA_DIR='${P6_ROOT}/data'
+        LOG_DIR='${P6_LOG}'; APP_PATH='${P6_APP}'
+        PLIST_PATH='${P6_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${P6_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${P6_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${P6_RUN_DIR}/claude-guard.sock.lock'
+        rmdir() {
+            if [ \"\$1\" = \"${P6_ROOT}/bin\" ]; then
+                echo 'Simulated late rmdir lock on bin' >&2
+                return 1
+            fi
+            command rmdir \"\$@\"
+        }
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${P6_ROOT}' '${P6_LOG}' '${P6_APP}'
+    "
+[ ! -e "${P6_PLIST_DIR}/com.claudeguard.service.plist" ]
+[ ! -e "${P6_ROOT}/bin/claude-guard-service" ]
+[ ! -e "${P6_ROOT}/data/geoip.metadb" ]
+[ ! -e "${P6_ROOT}/scripts/uninstall.sh" ]
+[ -d "${P6_ROOT}/bin" ]
+[ -f "${P6_ROOT}/.claude-guard-product-root" ]
+printf 'claude-guard-product-root-v1\n' | cmp -s - "${P6_ROOT}/.claude-guard-product-root"
+assert_pass "uninstall ownership check STILL passes after plist deleted + late rmdir failure via solidified marker" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${P6_ROOT}'; BIN_DIR='${P6_ROOT}/bin'; DATA_DIR='${P6_ROOT}/data'; PLIST_PATH='${P6_PLIST_DIR}/com.claudeguard.service.plist'; LEGACY_PLIST_PATH='${P6_PLIST_DIR}/com.team.claude-guard.plist'; source '${UNINST_LIB}'; verify_protected_subtree_if_exists '${P6_ROOT}'"
+assert_pass "preinstall ownership check STILL passes after late rmdir failure via solidified marker" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${P6_ROOT}'; BIN_DIR='${P6_ROOT}/bin'; DATA_DIR='${P6_ROOT}/data'; PLIST_PATH='${P6_PLIST_DIR}/com.claudeguard.service.plist'; LEGACY_PLIST_PATH='${P6_PLIST_DIR}/com.team.claude-guard.plist'; source '${PRE_LIB}'; verify_dir_files_if_exists '${P6_ROOT}'"
+assert_pass "retry uninstall transaction after late rmdir fault clears finishes full removal cleanly" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${P6_ROOT}'; BIN_DIR='${P6_ROOT}/bin'; DATA_DIR='${P6_ROOT}/data'
+        LOG_DIR='${P6_LOG}'; APP_PATH='${P6_APP}'
+        PLIST_PATH='${P6_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${P6_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${P6_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${P6_RUN_DIR}/claude-guard.sock.lock'
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${P6_ROOT}' '${P6_LOG}' '${P6_APP}'
+    "
+[ ! -e "${P6_ROOT}" ]
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
+echo "  PASS: Unmarked LaunchDaemon-plist-only root solidified durable marker & survived late final-phase failure"
 
 echo "ALL_MACOS_PKG_LIFECYCLE_TESTS_PASSED"

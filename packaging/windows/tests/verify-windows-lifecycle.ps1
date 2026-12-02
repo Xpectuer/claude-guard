@@ -80,7 +80,8 @@ $ExpectedAdminPubkeyB64 = ""
     "Recover-InterruptedInstallBackups",
     "Publish-VerifiedFileAtomic",
     "Invoke-PublishRollback",
-    "Clear-PublishBackups"
+    "Clear-PublishBackups",
+    "Invoke-InstallFailureRollback"
 ))))
 
 . ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $UninstallScript -Names @(
@@ -94,6 +95,8 @@ $ExpectedAdminPubkeyB64 = ""
     "Get-CimProcessStrict",
     "Try-GetNetAdapterGuid",
     "Try-GetNetAdapterNetLuid",
+    "Set-UninstallProtectedFileAcl",
+    "Write-UninstallProductRootMarkerIfMissing",
     "Remove-StateDirVolatileArtifacts",
     "Remove-StateDirOwnershipProofLast",
     "Assert-StateRootIdentityBeforeDelete",
@@ -907,6 +910,7 @@ rules:
             if ($sub -eq "stop") { return 0 }
             if ($sub -eq "delete") {
                 if ($script:SimulateScmDelete1072) { return 1072 }
+                $script:ScmDeleteCount++
                 $script:ScmExists = $false
                 return 0
             }
@@ -928,6 +932,54 @@ rules:
         Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
         if (Test-Path -LiteralPath $OfficialSimRoot) { throw "StateRoot remained after retry cleanup" }
         Write-Output "  PASS: Windows uninstall kept ownership proof until very last step across post-network 1072 failure & completed on retry"
+
+        # Scenario 3E (R8 Item 6): Unmarked SCM+PE-only legacy tree (no marker, no teamkey.bin, no pinned assets)
+        # where SCM deletion SUCCEEDS and a late failure happens inside Remove-StateDirOwnershipProofLast
+        # (locked service.exe after geoip.metadb/uninstall-cleanup.ps1 removed):
+        # solidified `.claude-guard-product-root` MUST exist & survive until ALL children/subdirs are gone!
+        Ensure-HardenedDirectory -Path $OfficialSimRoot -Mode "StateRoot"
+        Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "bin") -Mode "UsersRx"
+        Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "data") -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "scripts") -Mode "AdminOnly"
+        $eSvc = Join-Path $OfficialSimRoot "bin\claude-guard-service.exe"
+        $eMihomo = Join-Path $OfficialSimRoot "bin\mihomo.exe"
+        $eGeo = Join-Path $OfficialSimRoot "data\geoip.metadb"
+        $eRetry = Join-Path $OfficialSimRoot "scripts\uninstall-cleanup.ps1"
+        [System.IO.File]::Copy($RealPeSvc, $eSvc, $true); Set-ExactProtectedFileAcl -Path $eSvc -AllowUsersReadExecute
+        [System.IO.File]::Copy($RealPeSvc, $eMihomo, $true); Set-ExactProtectedFileAcl -Path $eMihomo -AllowUsersReadExecute
+        [System.IO.File]::WriteAllText($eGeo, "geo", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $eGeo
+        [System.IO.File]::WriteAllText($eRetry, "# retry stub", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $eRetry
+        if (Test-Path -LiteralPath (Join-Path $OfficialSimRoot ".claude-guard-product-root")) {
+            throw "Unexpected initial marker in Scenario 3E"
+        }
+        $script:ScmExists = $true
+        $script:ScmState = "Stopped"
+        $script:ScmDeleteCount = 0
+        $lockStream = [System.IO.File]::Open($eSvc, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            Assert-ThrowsContaining "unmarked SCM+PE late final-phase delete fails cleanly after SCM delete while keeping solidified marker" {
+                Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
+            } "."
+        } finally {
+            $lockStream.Dispose()
+        }
+        if ($script:ScmExists -or $script:ScmDeleteCount -ne 1) {
+            throw "Scenario 3E expected sc.exe delete to have completed before final file lock failure!"
+        }
+        if (Test-Path -LiteralPath $eGeo) {
+            throw "Scenario 3E expected geoip.metadb to have been removed before locked service.exe!"
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $OfficialSimRoot ".claude-guard-product-root") -PathType Leaf)) {
+            throw "FAIL (Scenario 3E): solidified .claude-guard-product-root missing after SCM delete + late file failure!"
+        }
+        # Retry & upgrade gates MUST still accept the partial directory even with SCM gone!
+        [void](Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot)
+        [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+        Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
+        if (Test-Path -LiteralPath $OfficialSimRoot) {
+            throw "Scenario 3E root remained after unlocking & retrying uninstall"
+        }
+        Write-Output "  PASS: Unmarked SCM+PE-only uninstall solidified durable marker & survived post-SCM final-phase failure"
     } finally {
         Set-Item -Path Function:\Invoke-ScExe -Value $origInvokeScExe
         if (Test-Path -LiteralPath Function:\Get-CimInstance) {
@@ -954,6 +1006,33 @@ rules:
     [System.IO.File]::WriteAllText($bUi, "old-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $bUi -AllowUsersReadExecute
     [System.IO.File]::WriteAllText($bStagedNew, "new-svc-bytes", [System.Text.Encoding]::ASCII)
     [System.IO.File]::WriteAllText($bStagedUi, "new-ui-bytes", [System.Text.Encoding]::ASCII)
+
+    # R8 P1 #2: Missing install-backups.json MUST return Valid=$true, Exists=$false, Entries.Count=0 (NEVER $null!),
+    # allowing fresh install & upgrade gates to pass while corrupt/malformed journal returns Valid=$false and rejects!
+    $missingRes = Get-TrustedRecordedBackupEntries -RootDir $BakStateRoot -InstallDirPath $BakInstallRoot
+    if ($null -eq $missingRes -or (-not $missingRes.Valid) -or $missingRes.Exists -or $missingRes.Entries.Count -ne 0) {
+        throw "FAIL (R8 #2): missing install-backups.json did not return Valid=true, Exists=false, Entries.Count=0"
+    }
+    [void](Assert-ProductDirectoryIdentity -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+    [void](Assert-StateRootIdentityBeforeDelete -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot)
+
+    $corruptJrn = Join-Path (Join-Path $BakStateRoot "data") "install-backups.json"
+    [System.IO.File]::WriteAllText($corruptJrn, "{corrupt-json", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $corruptJrn
+    $badRes = Get-TrustedRecordedBackupEntries -RootDir $BakStateRoot -InstallDirPath $BakInstallRoot
+    if ($null -eq $badRes -or $badRes.Valid) {
+        throw "FAIL (R8 #2): corrupt install-backups.json was marked Valid=true!"
+    }
+    Assert-ThrowsContaining "rejects corrupt install-backups.json in Assert-ProductDirectoryIdentity" {
+        Assert-ProductDirectoryIdentity -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
+    } "mixed or unexpected"
+    Assert-ThrowsContaining "rejects corrupt install-backups.json in Assert-StateRootIdentityBeforeDelete" {
+        Assert-StateRootIdentityBeforeDelete -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot
+    } "mixed or unexpected"
+    Assert-ThrowsContaining "Recover-InterruptedInstallBackups rejects corrupt install-backups.json" {
+        Recover-InterruptedInstallBackups -StateDirPath $BakStateRoot -InstallDirPath $BakInstallRoot
+    } "unreadable or untrusted"
+    [System.IO.File]::Delete($corruptJrn)
+    Write-Output "  PASS (R8 #2): missing journal vs corrupt journal distinction verified"
 
     # Unrecorded `.bak-<32hex>` MUST be rejected & NEVER treated as ownership proof!
     $fakeUnrecordedBak = Join-Path (Join-Path $BakStateRoot "bin") ".bak-0123456789abcdef0123456789abcdef"
@@ -1019,6 +1098,145 @@ rules:
     if (-not (Test-Path -LiteralPath (Join-Path $BakStateRoot ".claude-guard-product-root") -PathType Leaf)) {
         throw "Remove-StateDirVolatileArtifacts must keep .claude-guard-product-root until final step"
     }
+
+    # R8 P1 #3: Failure during Recover-InterruptedInstallBackups MUST preserve PRIOR install-backups.json + .bak-<GUID>
+    # instead of outer Invoke-InstallFailureRollback calling Clear-PublishBackups with an empty current rollback log!
+    [System.IO.File]::Copy($RealPeSvc, $bSvc, $true); Set-ExactProtectedFileAcl -Path $bSvc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($bUi, "old-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $bUi -AllowUsersReadExecute
+    $priorBak = Join-Path (Join-Path $BakStateRoot "bin") ".bak-fedcba9876543210fedcba9876543210"
+    [System.IO.File]::Copy($RealPeSvc, $priorBak, $true); Set-ExactProtectedFileAcl -Path $priorBak
+    [System.IO.File]::WriteAllText(
+        $script:InstallBackupJournalPath,
+        "{`"v`":1,`"backups`":[{`"dest`":`"$($bSvc.Replace('\','\\'))`",`"backup`":`"$($priorBak.Replace('\','\\'))`",`"rx`":true,`"had_existing`":true,`"state`":`"applied`"}]}`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    Set-ExactProtectedFileAcl -Path $script:InstallBackupJournalPath
+    $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+    $script:CurrentRunModifiedBackupJournal = $false
+
+    $prevSnap = [PSCustomObject]@{ Exists = $true; WasRunning = $true; BinaryPathName = "`"$bSvc`""; DisplayName = "Claude Guard"; Description = "desc"; StartMode = "Auto"; StartName = "LocalSystem" }
+    $script:MockRestartCalls = 0
+    function Stop-ExistingServiceAndConfirmExit { param([string]$Name) return $true }
+    function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
+    function Restart-ServiceAndConfirmRunning { param([string]$Name) $script:MockRestartCalls++ }
+    function Restore-PreviousScmServiceState { param([string]$Name, $Snapshot, [bool]$AllowRestartPrevious = $false) if ($AllowRestartPrevious) { $script:MockRestartCalls++ } }
+    try {
+        [System.IO.File]::Delete($bSvc)
+        $lockPriorBak = [System.IO.File]::Open($priorBak, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $recovErr = $null
+        try {
+            Recover-InterruptedInstallBackups -StateDirPath $BakStateRoot -InstallDirPath $BakInstallRoot
+        } catch {
+            $recovErr = $_
+        } finally {
+            $lockPriorBak.Dispose()
+        }
+        if ($null -eq $recovErr) { throw "Expected locked prior .bak deletion to fail during recovery" }
+        Assert-ThrowsContaining "Invoke-InstallFailureRollback rethrows early recovery error cleanly" {
+            Invoke-InstallFailureRollback `
+                -InstallError $recovErr `
+                -SvcName $ServiceName `
+                -TargetExePaths @($bSvc, $bUi) `
+                -PreviousScmSnapshot $prevSnap `
+                -ServiceStopAttempted $true `
+                -FilesPublished $false `
+                -ScmReconfigured $false `
+                -BackupJournalPath $script:InstallBackupJournalPath
+        } "."
+        if (-not (Test-Path -LiteralPath $priorBak -PathType Leaf) -or (-not (Test-Path -LiteralPath $script:InstallBackupJournalPath -PathType Leaf))) {
+            throw "FAIL (R8 #3): outer catch deleted prior install-backups.json or left orphan .bak-<GUID>!"
+        }
+        if (-not (Test-WindowsKnownSupportTreeEntries -RootDir $BakStateRoot)) {
+            throw "FAIL (R8 #3): retained prior .bak + journal must remain valid in known tree!"
+        }
+        if ($script:MockRestartCalls -ne 1) {
+            throw "FAIL (R8 #3): untouched pre-upgrade service should have restarted ($($script:MockRestartCalls))"
+        }
+        Recover-InterruptedInstallBackups -StateDirPath $BakStateRoot -InstallDirPath $BakInstallRoot
+        if (-not (Test-WindowsNativePeBinary -Path $bSvc) -or (Test-Path -LiteralPath $priorBak) -or (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
+            throw "FAIL (R8 #3): retry Recover-InterruptedInstallBackups failed restoring or cleaning!"
+        }
+
+        # R8 P1 #4A: Failure BEFORE real File.Replace ("prepared" state, no .bak created) MUST NOT treat missing .bak
+        # as rollback failure — MUST leave original target intact AND restart previously Running service!
+        $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+        $script:CurrentRunModifiedBackupJournal = $false
+        $script:MockRestartCalls = 0
+        $origUiText = [System.IO.File]::ReadAllText($bUi)
+        $prepBak = Join-Path $BakInstallRoot (".bak-" + [Guid]::NewGuid().ToString("N"))
+        [void]$script:PublishedRollbackLog.Add(@{ Dest = $bUi; Backup = $prepBak; HadExisting = $true; State = "prepared"; Rx = $true; Restored = $false })
+        Save-InstallBackupJournalAtomic -JournalPath $script:InstallBackupJournalPath
+        Assert-ThrowsContaining "WAL prepared rollback succeeds & rethrows original install error" {
+            Invoke-InstallFailureRollback `
+                -InstallError "Simulated Save/Replace pre-replace error" `
+                -SvcName $ServiceName `
+                -TargetExePaths @($bSvc, $bUi) `
+                -PreviousScmSnapshot $prevSnap `
+                -ServiceStopAttempted $true `
+                -FilesPublished $true `
+                -ScmReconfigured $false `
+                -BackupJournalPath $script:InstallBackupJournalPath
+        } "pre-replace error"
+        if ([System.IO.File]::ReadAllText($bUi) -ne $origUiText -or $script:MockRestartCalls -ne 1 -or (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
+            throw "FAIL (R8 #4A): prepared-only failure blocked service restart ($($script:MockRestartCalls)) or left journal!"
+        }
+
+        # R8 P1 #4B: Failure AFTER real File.Replace on #1 ("applied") + pre-replace on #2 ("prepared") MUST restore #1
+        # from `.bak-<GUID>`, keep #2 untouched, AND restart previously Running service cleanly!
+        $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+        $script:CurrentRunModifiedBackupJournal = $false
+        $script:MockRestartCalls = 0
+        Publish-VerifiedFileAtomic -SourcePath $bStagedNew -DestinationPath $bSvc -BackupJournalPath $script:InstallBackupJournalPath -AllowUsersReadExecute
+        if ([System.IO.File]::ReadAllText($bSvc) -ne "new-svc-bytes") { throw "Expected applied replacement on bSvc" }
+        $prepBak2 = Join-Path $BakInstallRoot (".bak-" + [Guid]::NewGuid().ToString("N"))
+        [void]$script:PublishedRollbackLog.Add(@{ Dest = $bUi; Backup = $prepBak2; HadExisting = $true; State = "prepared"; Rx = $true; Restored = $false })
+        Save-InstallBackupJournalAtomic -JournalPath $script:InstallBackupJournalPath
+        Assert-ThrowsContaining "WAL applied+prepared rollback succeeds cleanly" {
+            Invoke-InstallFailureRollback `
+                -InstallError "Simulated failure before second File.Replace" `
+                -SvcName $ServiceName `
+                -TargetExePaths @($bSvc, $bUi) `
+                -PreviousScmSnapshot $prevSnap `
+                -ServiceStopAttempted $true `
+                -FilesPublished $true `
+                -ScmReconfigured $false `
+                -BackupJournalPath $script:InstallBackupJournalPath
+        } "before second File.Replace"
+        if (-not (Test-WindowsNativePeBinary -Path $bSvc) -or [System.IO.File]::ReadAllText($bUi) -ne $origUiText -or $script:MockRestartCalls -ne 1) {
+            throw "FAIL (R8 #4B): applied+prepared rollback did not restore PE + preserve UI + restart service ($($script:MockRestartCalls))"
+        }
+        if ((Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
+            throw "FAIL (R8 #4B): applied+prepared rollback left orphaned backups/journal!"
+        }
+
+        # Negative R8 #4C: Applied item whose `.bak` was genuinely lost MUST refuse restarting potentially corrupt service!
+        $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+        $script:CurrentRunModifiedBackupJournal = $false
+        $script:MockRestartCalls = 0
+        [void]$script:PublishedRollbackLog.Add(@{ Dest = $bSvc; Backup = (Join-Path (Join-Path $BakStateRoot "bin") ".bak-missing000000000000000000000000"); HadExisting = $true; State = "applied"; Rx = $true; Restored = $false })
+        Assert-ThrowsContaining "applied missing backup MUST fail closed and refuse service restart" {
+            Invoke-InstallFailureRollback `
+                -InstallError "Simulated later error" `
+                -SvcName $ServiceName `
+                -TargetExePaths @($bSvc, $bUi) `
+                -PreviousScmSnapshot $prevSnap `
+                -ServiceStopAttempted $true `
+                -FilesPublished $true `
+                -ScmReconfigured $false `
+                -BackupJournalPath $script:InstallBackupJournalPath
+        } "File rollback failures"
+        if ($script:MockRestartCalls -ne 0) {
+            throw "FAIL (R8 #4C): service was restarted despite applied backup rollback failure!"
+        }
+        Write-Output "  PASS (R8 #3 & #4): Prior journal preservation, WAL prepared vs applied rollback, and service recovery verified"
+    } finally {
+        foreach ($fnName in @("Stop-ExistingServiceAndConfirmExit", "Stop-ExactTargetProcesses", "Restart-ServiceAndConfirmRunning", "Restore-PreviousScmServiceState")) {
+            if (Test-Path -LiteralPath "Function:\$fnName") {
+                Remove-Item -LiteralPath "Function:\$fnName" -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)
     Write-Output "  PASS: Install backup journal enabled crash/rollback recovery, prevented unrecorded .bak forgery, and kept ownership until final cleanup"

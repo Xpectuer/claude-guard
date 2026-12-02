@@ -510,7 +510,7 @@ trap 'rm -f "${eval_lib}"' EXIT
 awk '
     /^(resolve_trusted_admin_pubkey_b64|verify_pinned_official_assets_in_root)\(\) \{/ { in_fn = 1 }
     in_fn { print }
-    in_fn && /^\}/ { in_fn = 0; print "" }
+    in_fn && /^\}$/ { in_fn = 0; print "" }
 ' "${script_path}" > "${eval_lib}"
 
 verify_static_root_service_binary() { return 0; }
@@ -546,13 +546,25 @@ if [ -n "${RENDER_SCRIPTS_DIR}" ]; then
     chmod 0755 "${RENDER_SCRIPTS_DIR}/preinstall" "${RENDER_SCRIPTS_DIR}/postinstall" "${RENDER_SCRIPTS_DIR}/uninstall.sh"
 fi
 
+PAYLOAD_SCRIPTS_DIR="${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard/scripts"
+PAYLOAD_UNINSTALL="${PAYLOAD_SCRIPTS_DIR}/uninstall.sh"
+mkdir -p "${PAYLOAD_SCRIPTS_DIR}"
+chmod 0700 "${PAYLOAD_SCRIPTS_DIR}"
+cp "${RENDERED_UNINSTALL}" "${PAYLOAD_UNINSTALL}"
+chmod 0700 "${PAYLOAD_UNINSTALL}"
+if [ -L "${PAYLOAD_UNINSTALL}" ] || [ ! -f "${PAYLOAD_UNINSTALL}" ] || ! cmp -s "${RENDERED_UNINSTALL}" "${PAYLOAD_UNINSTALL}"; then
+    echo "ERROR: staged payload uninstall.sh verification failed at ${PAYLOAD_UNINSTALL}" >&2
+    exit 1
+fi
+
 if [ "${VALIDATE_ONLY}" -eq 1 ]; then
     echo "Validation dry-run succeeded for ${ARCH}:"
-    echo "  mihomo_sha256  = ${MIHOMO_SHA256}"
-    echo "  geoip_sha256   = ${GEOIP_SHA256}"
-    echo "  geosite_sha256 = ${GEOSITE_SHA256}"
-    echo "  scripts        = preinstall, postinstall, uninstall.sh"
-    echo "  rendered plist = lint OK"
+    echo "  mihomo_sha256     = ${MIHOMO_SHA256}"
+    echo "  geoip_sha256      = ${GEOIP_SHA256}"
+    echo "  geosite_sha256    = ${GEOSITE_SHA256}"
+    echo "  scripts           = preinstall, postinstall, uninstall.sh"
+    echo "  payload_uninstall = /Library/Application Support/ClaudeGuard/scripts/uninstall.sh"
+    echo "  rendered plist    = lint OK"
     exit 0
 fi
 
@@ -605,4 +617,6 @@ productbuild \
     "${FINAL_PKG}"
 
 echo "Built unsigned beta macOS installer: ${FINAL_PKG}"
+echo "Rendered companion uninstall script: ${FINAL_UNINSTALL}"
+echo "Installed in-package uninstall script: /Library/Application Support/ClaudeGuard/scripts/uninstall.sh"
 echo "Reminder: see packaging/BETA-INSTALL-GUIDE.md for first-run quarantine removal / Gatekeeper instructions."

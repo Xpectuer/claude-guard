@@ -1480,6 +1480,9 @@ where
                 ),
                 "scripts" => inspect_legacy_subdir_entries(
                     &path,
+                    #[cfg(unix)]
+                    &["uninstall.sh"],
+                    #[cfg(not(unix))]
                     &["uninstall-cleanup.ps1"],
                     &[],
                     false,

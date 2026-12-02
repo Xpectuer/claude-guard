@@ -604,24 +604,24 @@ function Get-TrustedRecordedBackupEntries {
     )
     $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
     if (Test-IsReparsePoint -Path $journalPath) {
-        return $null
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
     }
     $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
     if ($null -eq $jItem) {
-        return @()
+        return [PSCustomObject]@{ Valid = $true; Exists = $false; Entries = @() }
     }
     if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
-        return $null
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
     }
     try {
         Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
         $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($null -eq $doc) { return $null }
+        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
         $vProp = $doc.PSObject.Properties['v']
         $bProp = $doc.PSObject.Properties['backups']
-        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return $null }
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
-            return $null
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
         }
         $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
         $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
@@ -636,22 +636,27 @@ function Get-TrustedRecordedBackupEntries {
             $bakProp = $entry.PSObject.Properties['backup']
             $rxProp = $entry.PSObject.Properties['rx']
             $hadProp = $entry.PSObject.Properties['had_existing']
+            $stateProp = $entry.PSObject.Properties['state']
             if ($null -eq $destProp -or $null -eq $bakProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value) -or [string]::IsNullOrWhiteSpace([string]$bakProp.Value)) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+            }
+            $stateVal = if ($null -ne $stateProp -and -not [string]::IsNullOrWhiteSpace([string]$stateProp.Value)) { ([string]$stateProp.Value).ToLowerInvariant() } else { "applied" }
+            if ($stateVal -notin @("prepared", "applied")) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
             $bakRaw = [string]$bakProp.Value
-            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return $null }
+            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
             $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
             $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
             $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
             $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
             if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $bakName = Split-Path -Leaf $bakFull
             if (-not (Test-IsBakGuidName -Name $bakName)) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
             $parentOk = $false
@@ -691,12 +696,12 @@ function Get-TrustedRecordedBackupEntries {
                 }
             }
             if (-not $parentOk) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
-            if (Test-IsReparsePoint -Path $bakFull) { return $null }
+            if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
             if (Test-Path -LiteralPath $bakFull) {
                 $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
-                if ($null -eq $bItem -or $bItem.PSIsContainer) { return $null }
+                if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
                 Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
             }
             $rxVal = if ($null -ne $rxProp -and $null -ne $rxProp.Value) { [bool]$rxProp.Value } else { $false }
@@ -707,22 +712,23 @@ function Get-TrustedRecordedBackupEntries {
                 BackupLower = $bakFull.ToLowerInvariant()
                 Rx          = $rxVal
                 HadExisting = $hadVal
+                State       = $stateVal
             })
         }
-        return ,$validated.ToArray()
+        return [PSCustomObject]@{ Valid = $true; Exists = $true; Entries = @($validated.ToArray()) }
     } catch {
-        return $null
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
     }
 }
 
 function Test-WindowsKnownSupportTreeEntries {
     param([Parameter(Mandatory = $true)][string]$RootDir)
-    $recordedBackups = Get-TrustedRecordedBackupEntries -RootDir $RootDir -AllowAnyClaudeGuardInstallDir
-    if ($null -eq $recordedBackups) {
+    $backupRes = Get-TrustedRecordedBackupEntries -RootDir $RootDir -AllowAnyClaudeGuardInstallDir
+    if ($null -eq $backupRes -or (-not $backupRes.Valid)) {
         return $false
     }
     $recordedBackupMap = @{}
-    foreach ($rb in @($recordedBackups)) {
+    foreach ($rb in @($backupRes.Entries)) {
         $recordedBackupMap[$rb.BackupLower] = $true
     }
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
@@ -1066,6 +1072,7 @@ function Set-ExactProtectedFileAcl {
 # R2-P1-01: Same-volume atomic file replacement via File.Replace() + transaction journal rollback.
 $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
 $script:InstallBackupJournalPath = ""
+$script:CurrentRunModifiedBackupJournal = $false
 
 function Save-InstallBackupJournalAtomic {
     param([Parameter(Mandatory = $true)][string]$JournalPath)
@@ -1080,11 +1087,13 @@ function Save-InstallBackupJournalAtomic {
     if (Test-Path Variable:script:PublishedRollbackLog) {
         foreach ($item in $script:PublishedRollbackLog) {
             if ($null -ne $item.Backup) {
+                $itemState = if ($item.ContainsKey('State') -and -not [string]::IsNullOrWhiteSpace([string]$item.State)) { [string]$item.State } else { "prepared" }
                 $entriesOut += [PSCustomObject]@{
                     dest         = [string]$item.Dest
                     backup       = [string]$item.Backup
                     rx           = [bool]$item.Rx
                     had_existing = [bool]$item.HadExisting
+                    state        = $itemState
                 }
             }
         }
@@ -1103,6 +1112,7 @@ function Save-InstallBackupJournalAtomic {
         } else {
             [System.IO.File]::Move($tmpJournal, $JournalPath)
         }
+        $script:CurrentRunModifiedBackupJournal = $true
         Set-ExactProtectedFileAcl -Path $JournalPath
     } finally {
         if (Test-Path -LiteralPath $tmpJournal) {
@@ -1117,14 +1127,14 @@ function Recover-InterruptedInstallBackups {
         [string]$InstallDirPath = ""
     )
     $journalPath = Join-Path (Join-Path $StateDirPath "data") "install-backups.json"
-    if (-not (Test-Path -LiteralPath $journalPath)) {
-        return
-    }
-    $entries = Get-TrustedRecordedBackupEntries -RootDir $StateDirPath -InstallDirPath $InstallDirPath
-    if ($null -eq $entries) {
+    $backupRes = Get-TrustedRecordedBackupEntries -RootDir $StateDirPath -InstallDirPath $InstallDirPath
+    if ($null -eq $backupRes -or (-not $backupRes.Valid)) {
         throw "Security boundary violation: unreadable or untrusted install backup journal at '$journalPath'"
     }
-    foreach ($entry in @($entries)) {
+    if (-not $backupRes.Exists) {
+        return
+    }
+    foreach ($entry in @($backupRes.Entries)) {
         $bak = $entry.Backup
         $dst = $entry.Dest
         if (Test-Path -LiteralPath $bak -PathType Leaf) {
@@ -1147,7 +1157,9 @@ function Recover-InterruptedInstallBackups {
             Remove-Item -LiteralPath $bak -Force -ErrorAction Stop
         }
     }
-    Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $journalPath) {
+        Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+    }
 }
 
 function Publish-VerifiedFileAtomic {
@@ -1182,17 +1194,40 @@ function Publish-VerifiedFileAtomic {
         [System.IO.File]::Copy($SourcePath, $tmpPath, $true)
         Set-ExactProtectedFileAcl -Path $tmpPath -AllowUsersReadExecute:$AllowUsersReadExecute
         if (Test-Path -LiteralPath $DestinationPath) {
-            # Persist trusted transaction record BEFORE File.Replace creates `.bak-<GUID>` so any crash
-            # or lock interrupting cleanup/rollback still identifies the exact backup artifact!
-            $entry = @{ Dest = $DestinationPath; Backup = $bakPath; HadExisting = $true; Rx = [bool]$AllowUsersReadExecute; Restored = $false }
+            # WAL phase 1 ("prepared"): persist journal entry BEFORE File.Replace mutates the destination.
+            $entry = @{ Dest = $DestinationPath; Backup = $bakPath; HadExisting = $true; State = "prepared"; Rx = [bool]$AllowUsersReadExecute; Restored = $false }
             [void]$script:PublishedRollbackLog.Add($entry)
             if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
                 Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
             }
-            [System.IO.File]::Replace($tmpPath, $DestinationPath, $bakPath, $true)
+            try {
+                [System.IO.File]::Replace($tmpPath, $DestinationPath, $bakPath, $true)
+            } catch {
+                if (Test-Path -LiteralPath $bakPath -PathType Leaf) {
+                    $entry.State = "applied"
+                    if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                        try { Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal } catch { Write-Warning "Failed recording applied journal state for '$DestinationPath': $_" }
+                    }
+                }
+                throw
+            }
+            # WAL phase 2 ("applied"): File.Replace committed on disk and materialized `.bak-<GUID>`.
+            $entry.State = "applied"
+            if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
+            }
         } else {
-            [System.IO.File]::Move($tmpPath, $DestinationPath)
-            [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $null; HadExisting = $false; Rx = [bool]$AllowUsersReadExecute; Restored = $false })
+            $entry = @{ Dest = $DestinationPath; Backup = $null; HadExisting = $false; State = "prepared"; Rx = [bool]$AllowUsersReadExecute; Restored = $false }
+            [void]$script:PublishedRollbackLog.Add($entry)
+            try {
+                [System.IO.File]::Move($tmpPath, $DestinationPath)
+            } catch {
+                if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+                    $entry.State = "applied"
+                }
+                throw
+            }
+            $entry.State = "applied"
         }
         Set-ExactProtectedFileAcl -Path $DestinationPath -AllowUsersReadExecute:$AllowUsersReadExecute
     } finally {
@@ -1211,9 +1246,19 @@ function Invoke-PublishRollback {
         $item = $script:PublishedRollbackLog[$i]
         $restoreTmp = $null
         try {
+            $itemState = if ($item.ContainsKey('State') -and -not [string]::IsNullOrWhiteSpace([string]$item.State)) { ([string]$item.State).ToLowerInvariant() } else { "applied" }
             if ($item.HadExisting) {
-                if ($null -eq $item.Backup -or -not (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
-                    throw "Pre-existing file '$($item.Dest)' cannot be rolled back because backup '$($item.Backup)' is missing; refusing to delete live file"
+                $bakPresent = ($null -ne $item.Backup) -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)
+                if ($itemState -eq "prepared" -and (-not $bakPresent)) {
+                    if ((Test-Path -LiteralPath $item.Dest -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $item.Dest))) {
+                        # Replacement failed before File.Replace created `.bak-<GUID>`; original file is intact!
+                        $item.Restored = $true
+                        continue
+                    }
+                    throw "Prepared file '$($item.Dest)' cannot verify intact original target and backup '$($item.Backup)' is absent"
+                }
+                if (-not $bakPresent) {
+                    throw "Pre-existing file '$($item.Dest)' cannot be rolled back because backup '$($item.Backup)' is missing (state='$itemState'); refusing to delete live file"
                 }
                 if (Test-IsReparsePoint -Path $item.Backup) {
                     throw "Backup file '$($item.Backup)' became a reparse point"
@@ -1233,6 +1278,10 @@ function Invoke-PublishRollback {
                 Set-ExactProtectedFileAcl -Path $item.Dest -AllowUsersReadExecute:($item.Rx)
                 $item.Restored = $true
             } else {
+                if ($itemState -eq "prepared" -and (-not (Test-Path -LiteralPath $item.Dest))) {
+                    $item.Restored = $true
+                    continue
+                }
                 if (Test-Path -LiteralPath $item.Dest) {
                     if (Test-IsReparsePoint -Path $item.Dest) {
                         throw "Newly created file '$($item.Dest)' became a reparse point"
@@ -1243,7 +1292,7 @@ function Invoke-PublishRollback {
             }
         } catch {
             $item.Restored = $false
-            $diag = "Rollback failure restoring '$($item.Dest)' (HadExisting=$($item.HadExisting), Backup='$($item.Backup)'): $_"
+            $diag = "Rollback failure restoring '$($item.Dest)' (HadExisting=$($item.HadExisting), State=$($item.State), Backup='$($item.Backup)'): $_"
             [void]$rollbackFailures.Add($diag)
             Write-Warning $diag
         } finally {
@@ -1264,17 +1313,96 @@ function Clear-PublishBackups {
     } else {
         ""
     }
+    $removedAllTrackedBackups = $true
     if (Test-Path Variable:script:PublishedRollbackLog) {
         foreach ($item in $script:PublishedRollbackLog) {
             if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
                 Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Stop
             }
+            if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup)) {
+                $removedAllTrackedBackups = $false
+            }
         }
     }
-    # Remove the trusted backup journal STRICTLY AFTER all recorded `.bak-<GUID>` files are deleted!
-    if (-not [string]::IsNullOrWhiteSpace($effectiveJournal) -and (Test-Path -LiteralPath $effectiveJournal)) {
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+    # Remove the trusted backup journal ONLY if this transaction actually created/updated it AND all tracked backups were removed!
+    if ($ownsJournal -and $removedAllTrackedBackups -and (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) -and (Test-Path -LiteralPath $effectiveJournal)) {
         Remove-Item -LiteralPath $effectiveJournal -Force -ErrorAction Stop
+        $script:CurrentRunModifiedBackupJournal = $false
     }
+}
+
+function Invoke-InstallFailureRollback {
+    param(
+        [Parameter(Mandatory = $true)]$InstallError,
+        [Parameter(Mandatory = $true)][string]$SvcName,
+        [Parameter(Mandatory = $true)][string[]]$TargetExePaths,
+        [Parameter(Mandatory = $true)]$PreviousScmSnapshot,
+        [bool]$ServiceStopAttempted = $false,
+        [bool]$FilesPublished = $false,
+        [bool]$ScmReconfigured = $false,
+        [string]$BackupJournalPath = "",
+        [string]$PreserveDirsNote = ""
+    )
+    $stopNewError = $null
+    $scmRollbackError = $null
+    $fileRollbackFailures = @()
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+
+    if ($FilesPublished -or $ScmReconfigured) {
+        try {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $SvcName)
+            Stop-ExactTargetProcesses -TargetExePaths $TargetExePaths
+        } catch {
+            $stopNewError = $_
+        }
+
+        if ($null -eq $stopNewError -and $FilesPublished) {
+            $fileRollbackFailures = @(Invoke-PublishRollback)
+        } elseif ($null -ne $stopNewError -and $FilesPublished) {
+            $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
+        }
+
+        if ($null -eq $stopNewError) {
+            $canRestartPrev = ($fileRollbackFailures.Count -eq 0)
+            try {
+                if ($ScmReconfigured) {
+                    Restore-PreviousScmServiceState -Name $SvcName -Snapshot $PreviousScmSnapshot -AllowRestartPrevious:$canRestartPrev
+                } elseif ($canRestartPrev -and $PreviousScmSnapshot.Exists -and $PreviousScmSnapshot.WasRunning) {
+                    Restart-ServiceAndConfirmRunning -Name $SvcName
+                }
+            } catch {
+                $scmRollbackError = $_
+            }
+        }
+    } elseif ($ServiceStopAttempted -and $PreviousScmSnapshot.Exists -and $PreviousScmSnapshot.WasRunning) {
+        try {
+            Restart-ServiceAndConfirmRunning -Name $SvcName
+        } catch {
+            $scmRollbackError = "Failed restarting untouched pre-upgrade service after early failure: $_"
+        }
+    }
+
+    if ($ownsJournal) {
+        if ($null -eq $stopNewError -and $null -eq $scmRollbackError -and $fileRollbackFailures.Count -eq 0) {
+            try {
+                Clear-PublishBackups -BackupJournalPath $BackupJournalPath
+            } catch {
+                Write-Warning "Post-rollback backup cleanup warning: $_"
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace($PreserveDirsNote)) {
+            Write-Warning "Preserving publish backups under $PreserveDirsNote because rollback was incomplete."
+        }
+    }
+
+    if ($null -ne $stopNewError -or $null -ne $scmRollbackError -or $fileRollbackFailures.Count -gt 0) {
+        $details = @("Install failed: $InstallError")
+        if ($null -ne $stopNewError) { $details += "Stopping new service failed: $stopNewError" }
+        if ($null -ne $scmRollbackError) { $details += "SCM rollback/recovery failed: $scmRollbackError" }
+        if ($fileRollbackFailures.Count -gt 0) { $details += ("File rollback failures (backups preserved): " + ($fileRollbackFailures -join " | ")) }
+        throw ($details -join "; ")
+    }
+    throw $InstallError
 }
 
 # R3-P1-04: Win32 process handle guard binding OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | QUERY_LIMITED_INFORMATION)
@@ -1784,7 +1912,9 @@ $DestManifest = Join-Path $StateDir "assets-manifest.json"
 $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 
 $ProductMarkerPath = Join-Path $StateDir ".claude-guard-product-root"
+$script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
 $script:InstallBackupJournalPath = Join-Path $DataDir "install-backups.json"
+$script:CurrentRunModifiedBackupJournal = $false
 
 # R4-P1-02 & R5-P1-02: Capture complete pre-upgrade SCM snapshot BEFORE entering transaction try/catch!
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
@@ -1894,68 +2024,16 @@ try {
         }
     }
 } catch {
-    $installError = $_
-    $stopNewError = $null
-    $scmRollbackError = $null
-    $fileRollbackFailures = @()
-
-    if ($FilesPublished -or $ScmReconfigured) {
-        # R4-P1-02 rollback sequence: 1) stop any newly started service/processes FIRST before touching files;
-        # 2) rollback files safely via backup copy + ACL + File.Replace; 3) restore SCM config (or restart pre-existing untouched service).
-        try {
-            [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
-            Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
-        } catch {
-            $stopNewError = $_
-        }
-
-        if ($null -eq $stopNewError -and $FilesPublished) {
-            $fileRollbackFailures = @(Invoke-PublishRollback)
-        } elseif ($null -ne $stopNewError -and $FilesPublished) {
-            $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
-        }
-
-        if ($null -eq $stopNewError) {
-            $canRestartPrev = ($fileRollbackFailures.Count -eq 0)
-            try {
-                if ($ScmReconfigured) {
-                    Restore-PreviousScmServiceState -Name $ServiceName -Snapshot $previousScmSnapshot -AllowRestartPrevious:$canRestartPrev
-                } elseif ($canRestartPrev -and $previousScmSnapshot.Exists -and $previousScmSnapshot.WasRunning) {
-                    Restart-ServiceAndConfirmRunning -Name $ServiceName
-                }
-            } catch {
-                $scmRollbackError = $_
-            }
-        }
-    } elseif ($ServiceStopAttempted -and $previousScmSnapshot.Exists -and $previousScmSnapshot.WasRunning) {
-        # R5-P1-02: Failure occurred after stopping (or requesting stop of) the pre-upgrade service,
-        # BEFORE any payload files or SCM settings were modified -> recover prior service back to Running!
-        try {
-            Restart-ServiceAndConfirmRunning -Name $ServiceName
-        } catch {
-            $scmRollbackError = "Failed restarting untouched pre-upgrade service after early failure: $_"
-        }
-    }
-
-    if ($null -eq $stopNewError -and $null -eq $scmRollbackError -and $fileRollbackFailures.Count -eq 0) {
-        try {
-            Clear-PublishBackups
-        } catch {
-            Write-Warning "Post-rollback backup cleanup warning: $_"
-        }
-    } else {
-        # R3-P1-01 & R4-P1-02: NEVER invoke Clear-PublishBackups when any stop, file, or SCM rollback step fails!
-        Write-Warning "Preserving publish backups under '$BinDir', '$DataDir', '$StateDir', '$InstallDir' because rollback was incomplete."
-    }
-
-    if ($null -ne $stopNewError -or $null -ne $scmRollbackError -or $fileRollbackFailures.Count -gt 0) {
-        $details = @("Install failed: $installError")
-        if ($null -ne $stopNewError) { $details += "Stopping new service failed: $stopNewError" }
-        if ($null -ne $scmRollbackError) { $details += "SCM rollback/recovery failed: $scmRollbackError" }
-        if ($fileRollbackFailures.Count -gt 0) { $details += ("File rollback failures (backups preserved): " + ($fileRollbackFailures -join " | ")) }
-        throw ($details -join "; ")
-    }
-    throw
+    Invoke-InstallFailureRollback `
+        -InstallError $_ `
+        -SvcName $ServiceName `
+        -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath) `
+        -PreviousScmSnapshot $previousScmSnapshot `
+        -ServiceStopAttempted $ServiceStopAttempted `
+        -FilesPublished $FilesPublished `
+        -ScmReconfigured $ScmReconfigured `
+        -BackupJournalPath $script:InstallBackupJournalPath `
+        -PreserveDirsNote "'$BinDir', '$DataDir', '$StateDir', '$InstallDir'"
 }
 
 # 6. Post-commit best-effort backup cleanup OUTSIDE transaction try/catch (warnings never trigger rollback!).

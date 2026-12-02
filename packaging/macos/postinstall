@@ -241,9 +241,10 @@ resolve_trusted_admin_pubkey_b64() {
     local pfx="__"
     if [ -n "${pinned}" ] && [ "${pinned}" != "${pfx}CLAUDE_GUARD_ADMIN_PUBKEY_B64__" ]; then
         printf '%s\n' "${pinned}"
-    else
-        printf '%s\n' "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
+        return 0
     fi
+    echo "ERROR: postinstall template has not been rendered with an injected admin verifying key" >&2
+    return 1
 }
 
 verify_static_root_service_binary() {
@@ -326,130 +327,303 @@ verify_pinned_official_assets_in_root() {
     [ "${actual_geoip}" = "${pinned_geoip}" ] && [ "${actual_geosite}" = "${pinned_geosite}" ]
 }
 
+verify_sip_system_tool() {
+    local tool_path="$1"
+    [ -n "${tool_path}" ] && [ -e "${tool_path}" ] && [ -x "${tool_path}" ] || return 1
+    case "${tool_path}" in
+        /System/*) ;;
+        *) return 1 ;;
+    esac
+    local walk="${tool_path}" uid gid mode_oct mode_dec
+    while [ "${walk}" != "/" ]; do
+        [ -e "${walk}" ] || [ -L "${walk}" ] || return 1
+        uid="$(/usr/bin/stat -f '%u' "${walk}" 2>/dev/null || echo 99999)"
+        gid="$(/usr/bin/stat -f '%g' "${walk}" 2>/dev/null || echo 99999)"
+        mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
+        mode_dec=$((8#${mode_oct}))
+        [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+        walk="$(dirname "${walk}")"
+    done
+    local tool_dir tool_base resolved_dir resolved_tool
+    tool_dir="$(dirname "${tool_path}")"
+    tool_base="$(basename "${tool_path}")"
+    resolved_dir="$(cd "${tool_dir}" 2>/dev/null && pwd -P)" || return 1
+    resolved_tool="${resolved_dir}/${tool_base}"
+    [ ! -L "${resolved_tool}" ] && [ -f "${resolved_tool}" ] && [ -x "${resolved_tool}" ] || return 1
+    case "${resolved_tool}" in
+        /System/*) ;;
+        *) return 1 ;;
+    esac
+    walk="${resolved_tool}"
+    while [ "${walk}" != "/" ]; do
+        uid="$(/usr/bin/stat -f '%u' "${walk}" 2>/dev/null || echo 99999)"
+        gid="$(/usr/bin/stat -f '%g' "${walk}" 2>/dev/null || echo 99999)"
+        mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
+        mode_dec=$((8#${mode_oct}))
+        [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+        walk="$(dirname "${walk}")"
+    done
+    local flags_hex parent_flags_hex
+    flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_tool}" 2>/dev/null || echo 0)"
+    parent_flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_dir}" 2>/dev/null || echo 0)"
+    # 0x80000 = SF_RESTRICTED (SIP protected)
+    [ $((16#${flags_hex} & 0x80000)) -ne 0 ] || return 1
+    [ $((16#${parent_flags_hex} & 0x80000)) -ne 0 ] || return 1
+    printf '%s\n' "${resolved_tool}"
+}
+
 verify_signed_teamkey_for_trust_root() {
     local tk_path="$1"
-    local trusted_pubkey_b64="${2:-$(resolve_trusted_admin_pubkey_b64)}"
+    local trusted_pubkey_b64="${2:-}"
+    if [ -z "${trusted_pubkey_b64}" ]; then
+        trusted_pubkey_b64="$(resolve_trusted_admin_pubkey_b64 2>/dev/null)" || return 1
+    fi
     verify_no_symlink "${tk_path}"
     [ -f "${tk_path}" ] || return 1
     local tk_size
     tk_size="$(/usr/bin/stat -f '%z' "${tk_path}" 2>/dev/null || echo 0)"
     [ "${tk_size}" -gt 0 ] && [ "${tk_size}" -le 1048576 ] || return 1
-    local py_cmd=""
-    if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then
-        py_cmd="/usr/bin/python3"
-    elif [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ]; then
-        py_cmd="/Library/Developer/CommandLineTools/usr/bin/python3"
-    elif [ -x /usr/local/bin/python3 ]; then
-        py_cmd="/usr/local/bin/python3"
-    elif [ -x /opt/homebrew/bin/python3 ]; then
-        py_cmd="/opt/homebrew/bin/python3"
-    fi
-    [ -n "${py_cmd}" ] || return 1
-    "${py_cmd}" - "${tk_path}" "${trusted_pubkey_b64}" <<'PY' >/dev/null 2>&1
-import base64, hashlib, json, sys
+    local jsc_bin
+    jsc_bin="$(verify_sip_system_tool "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")" || return 1
+    local js_code
+    read -r -d '' js_code <<'JS' || true
+(function(cliArgs) {
+  const M64 = (1n << 64n) - 1n;
+  function rotr(x, n) { return ((x >> BigInt(n)) | (x << BigInt(64 - n))) & M64; }
+  const K = [
+    0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+    0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+    0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+    0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+    0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+    0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+    0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+    0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+    0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+    0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+    0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+    0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+    0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+    0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+    0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+    0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+    0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+    0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+    0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+    0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n
+  ];
+  function sha512(bytes) {
+    const bitLen = BigInt(bytes.length) * 8n;
+    const rem = (bytes.length + 17) % 128;
+    const zeroPad = rem === 0 ? 0 : 128 - rem;
+    const total = bytes.length + 1 + zeroPad + 16;
+    const buf = new Uint8Array(total);
+    buf.set(bytes, 0);
+    buf[bytes.length] = 0x80;
+    let bl = bitLen;
+    for (let i = 0; i < 16; i++) { buf[total - 1 - i] = Number(bl & 0xffn); bl >>= 8n; }
+    let h0 = 0x6a09e667f3bcc908n, h1 = 0xbb67ae8584caa73bn, h2 = 0x3c6ef372fe94f82bn, h3 = 0xa54ff53a5f1d36f1n;
+    let h4 = 0x510e527fade682d1n, h5 = 0x9b05688c2b3e6c1fn, h6 = 0x1f83d9abfb41bd6bn, h7 = 0x5be0cd19137e2179n;
+    const W = new Array(80);
+    for (let off = 0; off < total; off += 128) {
+      for (let i = 0; i < 16; i++) {
+        let v = 0n;
+        for (let b = 0; b < 8; b++) v = (v << 8n) | BigInt(buf[off + i * 8 + b]);
+        W[i] = v;
+      }
+      for (let i = 16; i < 80; i++) {
+        const s0 = rotr(W[i - 15], 1) ^ rotr(W[i - 15], 8) ^ (W[i - 15] >> 7n);
+        const s1 = rotr(W[i - 2], 19) ^ rotr(W[i - 2], 61) ^ (W[i - 2] >> 6n);
+        W[i] = (W[i - 16] + s0 + W[i - 7] + s1) & M64;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 80; i++) {
+        const S1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41);
+        const ch = (e & f) ^ ((~e & M64) & g);
+        const t1 = (h + S1 + ch + K[i] + W[i]) & M64;
+        const S0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) & M64;
+        h = g; g = f; f = e; e = (d + t1) & M64;
+        d = c; c = b; b = a; a = (t1 + t2) & M64;
+      }
+      h0 = (h0 + a) & M64; h1 = (h1 + b) & M64; h2 = (h2 + c) & M64; h3 = (h3 + d) & M64;
+      h4 = (h4 + e) & M64; h5 = (h5 + f) & M64; h6 = (h6 + g) & M64; h7 = (h7 + h) & M64;
+    }
+    const out = new Uint8Array(64);
+    const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
+    for (let i = 0; i < 8; i++) {
+      let v = hs[i];
+      for (let b = 7; b >= 0; b--) { out[i * 8 + b] = Number(v & 0xffn); v >>= 8n; }
+    }
+    return out;
+  }
+  function modPow(base, exp, mod) {
+    let res = 1n, b = ((base % mod) + mod) % mod, e = exp;
+    while (e > 0n) { if (e & 1n) res = (res * b) % mod; b = (b * b) % mod; e >>= 1n; }
+    return res;
+  }
+  function invMod(x, mod) { return modPow(x, mod - 2n, mod); }
+  const q = (1n << 255n) - 19n;
+  const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+  const d = ((-121665n * invMod(121666n, q)) % q + q) % q;
+  const I = modPow(2n, (q - 1n) >> 2n, q);
+  function xrecover(y) {
+    const yy = (y * y) % q;
+    const xx = (((yy - 1n + q) % q) * invMod((d * yy + 1n) % q, q)) % q;
+    let x = modPow(xx, (q + 3n) >> 3n, q);
+    if ((x * x - xx) % q !== 0n) x = (x * I) % q;
+    if ((x & 1n) !== 0n) x = q - x;
+    return x;
+  }
+  const By = (4n * invMod(5n, q)) % q;
+  const Bx = xrecover(By);
+  const B = [Bx, By, 1n, (Bx * By) % q];
+  function edAdd(P, Q) {
+    const [x1, y1, z1, t1] = P, [x2, y2, z2, t2] = Q;
+    const A = ((y1 - x1 + q) * (y2 - x2 + q)) % q;
+    const B_ = ((y1 + x1) * (y2 + x2)) % q;
+    const C = (t1 * 2n * d % q * t2) % q;
+    const D = (z1 * 2n * z2) % q;
+    const E = (B_ - A + q) % q;
+    const F = (D - C + q) % q;
+    const G = (D + C) % q;
+    const H = (B_ + A) % q;
+    return [(E * F) % q, (G * H) % q, (F * G) % q, (E * H) % q];
+  }
+  function scalarmult(P, e) {
+    let R = [0n, 1n, 1n, 0n], Q = P, k = e;
+    while (k > 0n) { if (k & 1n) R = edAdd(R, Q); Q = edAdd(Q, Q); k >>= 1n; }
+    return R;
+  }
+  function intLE(bytes) {
+    let v = 0n;
+    for (let i = bytes.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(bytes[i]);
+    return v;
+  }
+  function encodePoint(P) {
+    const zi = invMod(P[2], q);
+    const x = (P[0] * zi) % q;
+    const y = (P[1] * zi) % q;
+    let n = y | ((x & 1n) << 255n);
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) { out[i] = Number(n & 0xffn); n >>= 8n; }
+    return out;
+  }
+  function decodePoint(bytes) {
+    if (bytes.length !== 32) return null;
+    const y = intLE(bytes) & ((1n << 255n) - 1n);
+    if (y >= q) return null;
+    const signBit = (bytes[31] >> 7) & 1;
+    const yy = (y * y) % q;
+    const u = (yy - 1n + q) % q;
+    const v = (d * yy + 1n) % q;
+    let x = (u * modPow(v, 3n, q) % q * modPow((u * modPow(v, 7n, q)) % q, (q - 5n) >> 3n, q)) % q;
+    const vx2 = (v * x % q * x) % q;
+    if (vx2 !== u) {
+      if (vx2 === ((-u % q) + q) % q) x = (x * I) % q;
+      else return null;
+    }
+    if (x === 0n && signBit === 1) return null;
+    if (Number(x & 1n) !== signBit) x = q - x;
+    return [x, y, 1n, (x * y) % q];
+  }
+  function bytesEq(a, b) {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= (a[i] ^ b[i]);
+    return diff === 0;
+  }
+  function isSmallOrder(P) {
+    const Q = scalarmult(P, 8n);
+    const enc = encodePoint(Q);
+    const id = new Uint8Array(32); id[0] = 1;
+    return bytesEq(enc, id);
+  }
+  function verifyStrict(pk, msg, sig) {
+    if (pk.length !== 32 || sig.length !== 64) return false;
+    const A = decodePoint(pk);
+    const rBytes = sig.slice(0, 32);
+    const R = decodePoint(rBytes);
+    const s = intLE(sig.slice(32, 64));
+    if (!A || !R || s >= L) return false;
+    if (isSmallOrder(A) || isSmallOrder(R)) return false;
+    if (!bytesEq(encodePoint(A), pk) || !bytesEq(encodePoint(R), rBytes)) return false;
+    const hIn = new Uint8Array(64 + msg.length);
+    hIn.set(rBytes, 0); hIn.set(pk, 32); hIn.set(msg, 64);
+    const h = intLE(sha512(hIn)) % L;
+    const lhs1 = encodePoint(scalarmult(B, s));
+    const rhs1Pt = edAdd(R, scalarmult(A, h));
+    const rhs1 = encodePoint(rhs1Pt);
+    if (!bytesEq(lhs1, rhs1)) return false;
+    const lhs8 = encodePoint(scalarmult(B, 8n * s));
+    const rhs8 = encodePoint(scalarmult(rhs1Pt, 8n));
+    return bytesEq(lhs8, rhs8);
+  }
+  function decodeBase64Strict(str) {
+    if (typeof str !== "string") throw new Error("b64");
+    const s = str.trim();
+    if (s.length === 0 || (s.length % 4) !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) throw new Error("b64fmt");
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    if (btoa(bin) !== s) throw new Error("b64canon");
+    return out;
+  }
+  function decodeUtf8(bytes) {
+    let out = "", i = 0;
+    while (i < bytes.length) {
+      const b0 = bytes[i++];
+      if (b0 < 0x80) { out += String.fromCharCode(b0); }
+      else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+        const b1 = bytes[i++]; if ((b1 & 0xc0) !== 0x80) throw new Error("utf8");
+        const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f); if (cp < 0x80) throw new Error("utf8");
+        out += String.fromCharCode(cp);
+      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+        const b1 = bytes[i++], b2 = bytes[i++];
+        if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new Error("utf8");
+        const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+        if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) throw new Error("utf8");
+        out += String.fromCharCode(cp);
+      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+        const b1 = bytes[i++], b2 = bytes[i++], b3 = bytes[i++];
+        if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) throw new Error("utf8");
+        const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+        if (cp < 0x10000 || cp > 0x10ffff) throw new Error("utf8");
+        const u = cp - 0x10000;
+        out += String.fromCharCode(0xd800 | (u >> 10), 0xdc00 | (u & 0x3ff));
+      } else throw new Error("utf8");
+    }
+    return out;
+  }
+  function pushBe32(arr, off, val) {
+    arr[off] = (val >>> 24) & 0xff; arr[off + 1] = (val >>> 16) & 0xff;
+    arr[off + 2] = (val >>> 8) & 0xff; arr[off + 3] = val & 0xff;
+  }
 
-q = 2**255 - 19
-L = 2**252 + 27742317777372353535851937790883648493
-d = (-121665 * pow(121666, q - 2, q)) % q
-I = pow(2, (q - 1) // 4, q)
-
-def xrecover(y):
-    xx = (y * y - 1) * pow(d * y * y + 1, q - 2, q)
-    x = pow(xx, (q + 3) // 8, q)
-    if (x * x - xx) % q != 0:
-        x = (x * I) % q
-    if x % 2 != 0:
-        x = q - x
-    return x
-
-By = (4 * pow(5, q - 2, q)) % q
-Bx = xrecover(By)
-
-def edwards_add(P, Q):
-    x1, y1, z1, t1 = P
-    x2, y2, z2, t2 = Q
-    A = ((y1 - x1) * (y2 - x2)) % q
-    B = ((y1 + x1) * (y2 + x2)) % q
-    C = (t1 * 2 * d * t2) % q
-    D = (z1 * 2 * z2) % q
-    E = (B - A) % q
-    F = (D - C) % q
-    G = (D + C) % q
-    H = (B + A) % q
-    return ((E * F) % q, (G * H) % q, (F * G) % q, (E * H) % q)
-
-def scalarmult(P, e):
-    R = (0, 1, 1, 0)
-    while e > 0:
-        if e & 1:
-            R = edwards_add(R, P)
-        P = edwards_add(P, P)
-        e >>= 1
-    return R
-
-def decode_point(b):
-    if len(b) != 32:
-        return None
-    y_raw = int.from_bytes(b, "little")
-    sign = y_raw >> 255
-    y = y_raw & ((1 << 255) - 1)
-    if y >= q:
-        return None
-    u = (y * y - 1) % q
-    v = (d * y * y + 1) % q
-    xx = (u * pow(v, q - 2, q)) % q
-    x = pow(xx, (q + 3) // 8, q)
-    if (x * x - xx) % q != 0:
-        x = (x * I) % q
-    if (x * x - xx) % q != 0:
-        return None
-    if (x & 1) != sign:
-        if x == 0:
-            return None
-        x = q - x
-    return (x, y, 1, (x * y) % q)
-
-def encode_point(P):
-    x, y, z, _ = P
-    zi = pow(z, q - 2, q)
-    x = (x * zi) % q
-    y = (y * zi) % q
-    return (y | ((x & 1) << 255)).to_bytes(32, "little")
-
-def is_small_order(P):
-    return encode_point(scalarmult(P, 8)) == encode_point((0, 1, 1, 0))
-
-def verify_strict(pk_bytes, msg, sig_bytes):
-    if len(pk_bytes) != 32 or len(sig_bytes) != 64:
-        return False
-    A = decode_point(pk_bytes)
-    R = decode_point(sig_bytes[:32])
-    s = int.from_bytes(sig_bytes[32:], "little")
-    if A is None or R is None or s >= L:
-        return False
-    if is_small_order(A) or is_small_order(R):
-        return False
-    if encode_point(A) != pk_bytes or encode_point(R) != sig_bytes[:32]:
-        return False
-    h = int.from_bytes(hashlib.sha512(sig_bytes[:32] + pk_bytes + msg).digest(), "little") % L
-    B = (Bx, By, 1, (Bx * By) % q)
-    return encode_point(scalarmult(B, s)) == encode_point(edwards_add(R, scalarmult(A, h))) and encode_point(scalarmult(B, 8 * s)) == encode_point(scalarmult(edwards_add(R, scalarmult(A, h)), 8))
-
-tk_path, pk_b64 = sys.argv[1], sys.argv[2].strip()
-pk_bytes = base64.b64decode(pk_b64, validate=True)
-with open(tk_path, "rb") as f:
-    env = json.loads(f.read().decode("utf-8"))
-v = env.get("v")
-if not isinstance(v, int) or isinstance(v, bool) or v != 1:
-    sys.exit(1)
-nonce = base64.b64decode(env["nonce"], validate=True)
-ct = base64.b64decode(env["ciphertext"], validate=True)
-sig = base64.b64decode(env["signature"], validate=True)
-if len(nonce) != 12 or len(ct) < 16 or len(sig) != 64:
-    sys.exit(1)
-msg = b"claude-guard.teamkey.v1\0" + v.to_bytes(4, "big") + len(nonce).to_bytes(4, "big") + nonce + len(ct).to_bytes(4, "big") + ct
-sys.exit(0 if verify_strict(pk_bytes, msg, sig) else 1)
-PY
+  const tkPath = cliArgs[0], pkB64 = cliArgs[1];
+  const pkBytes = decodeBase64Strict(pkB64);
+  if (pkBytes.length !== 32) throw new Error("pklen");
+  const raw = read(tkPath, "binary");
+  const env = JSON.parse(decodeUtf8(raw));
+  if (!env || typeof env !== "object" || Array.isArray(env) || env.v !== 1 || typeof env.v !== "number") throw new Error("v");
+  const nonce = decodeBase64Strict(env.nonce);
+  const ct = decodeBase64Strict(env.ciphertext);
+  const sig = decodeBase64Strict(env.signature);
+  if (nonce.length !== 12 || ct.length < 16 || sig.length !== 64) throw new Error("len");
+  const dom = "claude-guard.teamkey.v1\0";
+  const msg = new Uint8Array(dom.length + 12 + nonce.length + ct.length);
+  for (let i = 0; i < dom.length; i++) msg[i] = dom.charCodeAt(i);
+  let off = dom.length;
+  pushBe32(msg, off, 1); off += 4;
+  pushBe32(msg, off, nonce.length); off += 4;
+  msg.set(nonce, off); off += nonce.length;
+  pushBe32(msg, off, ct.length); off += 4;
+  msg.set(ct, off);
+  if (!verifyStrict(pkBytes, msg, sig)) throw new Error("sig");
+  })(typeof arguments !== "undefined" ? arguments : []);
+JS
+    /usr/bin/env -i LC_ALL=C PATH=/bin:/usr/bin:/usr/sbin "${jsc_bin}" -e "${js_code}" -- "${tk_path}" "${trusted_pubkey_b64}" >/dev/null 2>&1
 }
 
 verify_known_support_tree_entries() {
@@ -469,7 +643,7 @@ verify_known_support_tree_entries() {
         rel="${entry#"${support_dir}/"}"
         if [ -d "${entry}" ]; then
             case "${rel}" in
-                bin|data) ;;
+                bin|data|scripts) ;;
                 *)
                     scan_err="ERROR: security boundary violation: unexpected subdirectory '${rel}' inside ${support_dir}"
                     break
@@ -477,7 +651,7 @@ verify_known_support_tree_entries() {
             esac
         elif [ -f "${entry}" ]; then
             case "${rel}" in
-                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db) ;;
+                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db|scripts/uninstall.sh) ;;
                 data/runtime.yaml.tmp.*)
                     is_exact_hex24_temp_name "${rel}" "data/runtime.yaml.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
                     ;;
@@ -557,7 +731,7 @@ verify_known_log_dir_entries() {
 
 verify_unmarked_legacy_support_proof() {
     local support_dir="${1:-${SUPPORT_DIR}}"
-    local trusted_pubkey_b64="${2:-$(resolve_trusted_admin_pubkey_b64)}"
+    local trusted_pubkey_b64="${2:-}"
     if verify_pkg_receipt_bound_to_root "${support_dir}"; then
         return 0
     fi
@@ -565,7 +739,10 @@ verify_unmarked_legacy_support_proof() {
         return 0
     fi
     if verify_static_root_service_binary "${support_dir}/bin/claude-guard-service"; then
-        if verify_signed_teamkey_for_trust_root "${support_dir}/teamkey.bin" "${trusted_pubkey_b64}"; then
+        if [ -z "${trusted_pubkey_b64}" ]; then
+            trusted_pubkey_b64="$(resolve_trusted_admin_pubkey_b64 2>/dev/null || true)"
+        fi
+        if [ -n "${trusted_pubkey_b64}" ] && verify_signed_teamkey_for_trust_root "${support_dir}/teamkey.bin" "${trusted_pubkey_b64}"; then
             return 0
         fi
         if verify_pinned_official_assets_in_root "${support_dir}"; then
@@ -679,6 +856,7 @@ verify_existing_install_dirs_and_ownership_before_mutate() {
     verify_root_dir_component "${SUPPORT_DIR}" '^0$' 0 1 forbid_all
     verify_root_dir_component "${BIN_DIR}" '^0$' 0 1 forbid_all
     verify_root_dir_component "${DATA_DIR}" '^0$' 0 1 forbid_all
+    verify_root_dir_component "${SUPPORT_DIR}/scripts" '^0$' 0 1 forbid_all
     verify_root_dir_component "${LOG_DIR}" '^0$' 0 1 forbid_all
     verify_existing_support_children_before_ownership "${SUPPORT_DIR}"
     verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
@@ -832,6 +1010,7 @@ fi
 ensure_trusted_dir "${SUPPORT_DIR}" 0755
 ensure_trusted_dir "${BIN_DIR}" 0755
 ensure_trusted_dir "${DATA_DIR}" 0700
+ensure_trusted_dir "${SUPPORT_DIR}/scripts" 0700
 ensure_trusted_dir "${LOG_DIR}" 0700
 
 create_product_root_marker_atomic() {
@@ -872,6 +1051,9 @@ harden_regular_file "${BIN_DIR}/mihomo" 0755
 harden_regular_file "${DATA_DIR}/geoip.metadb" 0644
 harden_regular_file "${DATA_DIR}/geosite.dat" 0644
 harden_regular_file "${PLIST_PATH}" 0644
+if [ -L "${SUPPORT_DIR}/scripts/uninstall.sh" ] || [ -e "${SUPPORT_DIR}/scripts/uninstall.sh" ]; then
+    harden_regular_file "${SUPPORT_DIR}/scripts/uninstall.sh" 0700
+fi
 plutil -lint "${PLIST_PATH}" >/dev/null
 for secret_file in "${SUPPORT_DIR}/teamkey.bin" "${DATA_DIR}/runtime.yaml" "${DATA_DIR}/mihomo.state.json"; do
     if [ -L "${secret_file}" ] || [ -e "${secret_file}" ]; then

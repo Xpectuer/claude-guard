@@ -695,24 +695,24 @@ function Get-TrustedRecordedBackupEntries {
     )
     $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
     if (Test-IsReparsePoint -Path $journalPath) {
-        return $null
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
     }
     $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
     if ($null -eq $jItem) {
-        return @()
+        return [PSCustomObject]@{ Valid = $true; Exists = $false; Entries = @() }
     }
     if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
-        return $null
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
     }
     try {
         Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
         $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($null -eq $doc) { return $null }
+        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
         $vProp = $doc.PSObject.Properties['v']
         $bProp = $doc.PSObject.Properties['backups']
-        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return $null }
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
-            return $null
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
         }
         $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
         $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
@@ -725,22 +725,27 @@ function Get-TrustedRecordedBackupEntries {
         foreach ($entry in @($bProp.Value)) {
             $destProp = $entry.PSObject.Properties['dest']
             $bakProp = $entry.PSObject.Properties['backup']
+            $stateProp = $entry.PSObject.Properties['state']
             if ($null -eq $destProp -or $null -eq $bakProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value) -or [string]::IsNullOrWhiteSpace([string]$bakProp.Value)) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+            }
+            $stateVal = if ($null -ne $stateProp -and -not [string]::IsNullOrWhiteSpace([string]$stateProp.Value)) { ([string]$stateProp.Value).ToLowerInvariant() } else { "applied" }
+            if ($stateVal -notin @("prepared", "applied")) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
             $bakRaw = [string]$bakProp.Value
-            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return $null }
+            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
             $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
             $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
             $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
             $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
             if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $bakName = Split-Path -Leaf $bakFull
             if (-not (Test-IsBakGuidName -Name $bakName)) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
             $parentOk = $false
@@ -778,34 +783,35 @@ function Get-TrustedRecordedBackupEntries {
                 }
             }
             if (-not $parentOk) {
-                return $null
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
-            if (Test-IsReparsePoint -Path $bakFull) { return $null }
+            if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
             if (Test-Path -LiteralPath $bakFull) {
                 $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
-                if ($null -eq $bItem -or $bItem.PSIsContainer) { return $null }
+                if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
                 Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
             }
             [void]$validated.Add([PSCustomObject]@{
                 Dest        = $destFull
                 Backup      = $bakFull
                 BackupLower = $bakFull.ToLowerInvariant()
+                State       = $stateVal
             })
         }
-        return ,$validated.ToArray()
+        return [PSCustomObject]@{ Valid = $true; Exists = $true; Entries = @($validated.ToArray()) }
     } catch {
-        return $null
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
     }
 }
 
 function Test-WindowsKnownSupportTreeEntries {
     param([Parameter(Mandatory = $true)][string]$RootDir)
-    $recordedBackups = Get-TrustedRecordedBackupEntries -RootDir $RootDir -AllowAnyClaudeGuardInstallDir
-    if ($null -eq $recordedBackups) {
+    $backupRes = Get-TrustedRecordedBackupEntries -RootDir $RootDir -AllowAnyClaudeGuardInstallDir
+    if ($null -eq $backupRes -or (-not $backupRes.Valid)) {
         return $false
     }
     $recordedBackupMap = @{}
-    foreach ($rb in @($recordedBackups)) {
+    foreach ($rb in @($backupRes.Entries)) {
         $recordedBackupMap[$rb.BackupLower] = $true
     }
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
@@ -1360,10 +1366,66 @@ function Remove-StateDirVolatileArtifacts {
     }
 }
 
+function Set-UninstallProtectedFileAcl {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-IsReparsePoint -Path $Path) {
+        throw "Refusing to set ACL on reparse point file '$Path'"
+    }
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $acl.SetOwner($SidAdmins)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($existing in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        [void]$acl.RemoveAccessRuleAll($existing)
+    }
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $noneInh = [System.Security.AccessControl.InheritanceFlags]::None
+    $noneProp = [System.Security.AccessControl.PropagationFlags]::None
+    [void]$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SidSystem, $full, $noneInh, $noneProp, $allow)))
+    [void]$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($SidAdmins, $full, $noneInh, $noneProp, $allow)))
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    Assert-PathDaclSafe -Path $Path -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "uninstall protected file"
+}
+
+function Write-UninstallProductRootMarkerIfMissing {
+    param([Parameter(Mandatory = $true)][string]$StateDirPath)
+    if (-not (Test-Path -LiteralPath $StateDirPath -PathType Container)) { return }
+    if (Test-IsReparsePoint -Path $StateDirPath) {
+        throw "Security boundary violation: StateDir '$StateDirPath' became a reparse point"
+    }
+    $entries = @(Get-ChildItem -LiteralPath $StateDirPath -Force -ErrorAction Stop)
+    if ($entries.Count -eq 0) {
+        return
+    }
+    $markerPath = Join-Path $StateDirPath $ProductMarkerFileName
+    if (Test-Path -LiteralPath $markerPath) {
+        return
+    }
+    if (Test-IsReparsePoint -Path $markerPath) {
+        throw "Security boundary violation: reparse point at product marker '$markerPath'"
+    }
+    # Solidify verified legacy/SCM/teamkey/pinned-asset ownership into durable `.claude-guard-product-root`
+    # BEFORE stopping/deleting SCM service or child files so any late interruption remains retryable.
+    $tmpMarker = Join-Path $StateDirPath (".cg-root-marker." + ([Guid]::NewGuid().ToString("N").Substring(0, 24)))
+    try {
+        [System.IO.File]::WriteAllText($tmpMarker, "claude-guard-product-root-v1`n", (New-Object System.Text.UTF8Encoding($false)))
+        Set-UninstallProtectedFileAcl -Path $tmpMarker
+        [System.IO.File]::Move($tmpMarker, $markerPath)
+        Set-UninstallProtectedFileAcl -Path $markerPath
+    } finally {
+        if (Test-Path -LiteralPath $tmpMarker) {
+            Remove-Item -LiteralPath $tmpMarker -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Remove-StateDirOwnershipProofLast {
     param([Parameter(Mandatory = $true)][string]$DirPath)
     if (-not (Test-Path -LiteralPath $DirPath)) { return }
     Assert-PathDaclSafe -Path $DirPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "final cleanup dir"
+
+    # 1) Remove child binaries, assets, teamkey, and companion uninstall script BEFORE removing subdirs
+    #    or `.claude-guard-product-root`.
     $proofOrder = @(
         "data\geoip.metadb",
         "data\geosite.dat",
@@ -1371,8 +1433,7 @@ function Remove-StateDirOwnershipProofLast {
         "bin\mihomo.exe",
         "scripts\uninstall-cleanup.ps1",
         "teamkey.bin",
-        "bin\claude-guard-service.exe",
-        ".claude-guard-product-root"
+        "bin\claude-guard-service.exe"
     )
     foreach ($rel in $proofOrder) {
         $p = Join-Path $DirPath $rel
@@ -1382,6 +1443,36 @@ function Remove-StateDirOwnershipProofLast {
         if (Test-Path -LiteralPath $p -PathType Leaf) {
             [System.IO.File]::Delete($p)
         }
+    }
+
+    # 2) Remove all known subdirectories strictly BEFORE deleting `.claude-guard-product-root`.
+    foreach ($subName in @("logs", "data", "bin", "scripts")) {
+        $subPath = Join-Path $DirPath $subName
+        if (Test-IsReparsePoint -Path $subPath) {
+            throw "Security boundary violation: refusing to remove reparse point directory '$subPath'"
+        }
+        if (Test-Path -LiteralPath $subPath) {
+            Remove-DirectoryTreeNoReparse -DirPath $subPath
+        }
+    }
+
+    # Verify nothing remains in StateDir besides the product root marker before deleting final proof!
+    foreach ($rem in @(Get-ChildItem -LiteralPath $DirPath -Force -ErrorAction Stop)) {
+        if (($rem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Security boundary violation: unexpected reparse point '$($rem.FullName)' before final proof deletion"
+        }
+        if ($rem.Name.ToLowerInvariant() -ne $ProductMarkerFileName) {
+            throw "Unexpected remaining entry '$($rem.FullName)' inside StateDir; preserving '$ProductMarkerFileName' for retry"
+        }
+    }
+
+    # 3) Remove `.claude-guard-product-root` ONLY as the very last file step, then empty root dir.
+    $markerPath = Join-Path $DirPath $ProductMarkerFileName
+    if (Test-IsReparsePoint -Path $markerPath) {
+        throw "Security boundary violation: refusing to remove reparse point '$markerPath'"
+    }
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) {
+        [System.IO.File]::Delete($markerPath)
     }
     Remove-DirectoryTreeNoReparse -DirPath $DirPath
 }
@@ -1415,6 +1506,7 @@ function Invoke-WindowsUninstallTransaction {
     $productMarkerFilePath = Join-Path $resolvedStateDir $ProductMarkerFileName
 
     $ownershipStateObj = Read-TrustedOwnershipMarker -MarkerPath $ownershipMarkerFilePath
+    Write-UninstallProductRootMarkerIfMissing -StateDirPath $resolvedStateDir
     Stop-ClaudeGuardScmAndProcesses -SvcName $ServiceName -BinDirPath $binDirPath -InstallDirPath $resolvedInstallDir
 
     # Run network ownership cleanup BEFORE removing SCM or product ownership proofs so failures preserve
