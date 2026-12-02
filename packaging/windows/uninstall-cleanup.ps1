@@ -10,11 +10,7 @@ $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 $ServiceName = "ClaudeGuardService"
-$BinDir = Join-Path $StateDir "bin"
-$DataDir = Join-Path $StateDir "data"
-$ScriptsDir = Join-Path $StateDir "scripts"
-$OwnershipMarkerPath = Join-Path $DataDir "managed-network-state.json"
-$RetryScriptPath = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
+$ProductMarkerFileName = ".claude-guard-product-root"
 
 $SidSystem = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
 $SidAdmins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
@@ -219,12 +215,12 @@ function Remove-StateDirExceptRetainedPaths {
         [Parameter(Mandatory = $true)][string]$RootDir,
         [Parameter(Mandatory = $true)][string[]]$PathsToKeep
     )
-    if (-not (Test-Path -LiteralPath $RootDir)) { return }
+    if ($null -eq (Get-Item -LiteralPath $RootDir -Force -ErrorAction SilentlyContinue)) { return }
     $normKeepSet = @()
     $normKeepDirSet = @()
     foreach ($kp in $PathsToKeep) {
         if ([string]::IsNullOrWhiteSpace($kp)) { continue }
-        if (Test-Path -LiteralPath $kp) {
+        if ($null -ne (Get-Item -LiteralPath $kp -Force -ErrorAction SilentlyContinue)) {
             $normFull = [System.IO.Path]::GetFullPath($kp).TrimEnd('\').ToLowerInvariant()
             $normKeepSet += $normFull
             $curParent = Split-Path -Parent $normFull
@@ -273,12 +269,84 @@ function Try-GetNetAdapterNetLuid {
     return $null
 }
 
-function Assert-StateRootIdentityBeforeDelete {
-    param([Parameter(Mandatory = $true)][string]$TargetPath)
-    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or -not [System.IO.Path]::IsPathRooted($TargetPath)) {
-        throw "Security boundary violation (StateDir): '$TargetPath' must be an absolute local drive path"
+function Resolve-ValidatedLocalAbsolutePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or ($TargetPath -notmatch '^[A-Za-z]:[\\/]')) {
+        throw "Security boundary violation ($Label): '$TargetPath' must be a full drive-rooted local path (neither UNC nor drive-relative)"
+    }
+    $rawSegments = @($TargetPath.Substring(3).Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries))
+    foreach ($seg in $rawSegments) {
+        if ($seg -eq '..' -or $seg -eq '.') {
+            throw "Security boundary violation ($Label): '$TargetPath' must not contain '.' or '..' traversal segments"
+        }
     }
     $full = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+    if ($full -notmatch '^[A-Za-z]:\\') {
+        throw "Security boundary violation ($Label): '$full' is not a canonical local drive path"
+    }
+    return $full
+}
+
+function Test-WindowsLegacyRootLooksGenuine {
+    param([Parameter(Mandatory = $true)][string]$RootDir)
+    $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
+    if ($entries.Count -eq 0) {
+        return $true
+    }
+    $hasUnmistakableProof = $false
+    foreach ($entry in $entries) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $false
+        }
+        $nameLower = $entry.Name.ToLowerInvariant()
+        if (-not $entry.PSIsContainer) {
+            if ($nameLower -in @("teamkey.bin", "ipc-handshake.token")) {
+                $hasUnmistakableProof = $true
+            } elseif ($nameLower -eq "assets-manifest.json") {
+                # Generic manifest alone is not unmistakable proof.
+            } else {
+                return $false
+            }
+        } else {
+            if ($nameLower -notin @("bin", "data", "scripts", "logs")) {
+                return $false
+            }
+            foreach ($sub in @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction Stop)) {
+                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $sub.PSIsContainer) {
+                    return $false
+                }
+                $subLower = $sub.Name.ToLowerInvariant()
+                switch ($nameLower) {
+                    "bin" {
+                        if ($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) { return $false }
+                        if ($subLower -eq "claude-guard-service.exe") { $hasUnmistakableProof = $true }
+                    }
+                    "data" {
+                        if ($subLower -notin @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json")) { return $false }
+                        if ($subLower -in @("runtime.yaml", "mihomo.state.json")) { $hasUnmistakableProof = $true }
+                    }
+                    "scripts" {
+                        if ($subLower -ne "uninstall-cleanup.ps1") { return $false }
+                    }
+                    "logs" {
+                        if (-not $subLower.EndsWith(".log")) { return $false }
+                    }
+                }
+            }
+        }
+    }
+    return $hasUnmistakableProof
+}
+
+function Assert-StateRootIdentityBeforeDelete {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [string]$OfficialDefaultPath = (Join-Path $env:ProgramData "ClaudeGuard")
+    )
+    $full = Resolve-ValidatedLocalAbsolutePath -TargetPath $TargetPath -Label "StateDir"
     $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
     if ($full.Length -le ($root.Length + 1)) {
         throw "Security boundary violation (StateDir): '$full' is too shallow"
@@ -308,7 +376,7 @@ function Assert-StateRootIdentityBeforeDelete {
         throw "Security boundary violation (StateDir): leaf directory '$leaf' is not ClaudeGuard/claude-guard"
     }
     $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
-    if ($null -eq $item) { return }
+    if ($null -eq $item) { return $full }
     if (-not $item.PSIsContainer -or (Test-IsReparsePoint -Path $full)) {
         throw "Security boundary violation (StateDir): '$full' must be a non-reparse directory"
     }
@@ -333,35 +401,30 @@ function Assert-StateRootIdentityBeforeDelete {
                 throw "Security boundary violation (StateDir): invalid Claude Guard product marker content at '$markerPath'"
             }
         }
-        return
+        return $full
     }
 
-    $officialFull = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramData "ClaudeGuard")).TrimEnd('\')
-    if ([string]::Equals($full, $officialFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $legacyArtifacts = @(
-            "bin\claude-guard-service.exe",
-            "assets-manifest.json",
-            "teamkey.bin",
-            "ipc-handshake.token",
-            "data\geoip.metadb",
-            "data\runtime.yaml"
-        )
-        foreach ($relArtifact in $legacyArtifacts) {
-            $cand = Join-Path $full $relArtifact
-            $candItem = Get-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
-            if (($null -ne $candItem) -and (-not $candItem.PSIsContainer) -and (-not (Test-IsReparsePoint -Path $cand))) {
-                return
-            }
-        }
-        if (@(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count -eq 0) {
-            return
-        }
+    $officialFull = [System.IO.Path]::GetFullPath($OfficialDefaultPath).TrimEnd('\')
+    if ([string]::Equals($full, $officialFull, [System.StringComparison]::OrdinalIgnoreCase) -and
+        (Test-WindowsLegacyRootLooksGenuine -RootDir $full)) {
+        return $full
     }
 
     throw "Security boundary violation (StateDir): refusing to stop service or delete unverified directory '$full' lacking valid .claude-guard-product-root"
 }
 
-Assert-StateRootIdentityBeforeDelete -TargetPath $StateDir
+$StateDir = Assert-StateRootIdentityBeforeDelete -TargetPath $StateDir
+if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = Resolve-ValidatedLocalAbsolutePath -TargetPath $InstallDir -Label "InstallDir"
+}
+
+$BinDir = Join-Path $StateDir "bin"
+$DataDir = Join-Path $StateDir "data"
+$ScriptsDir = Join-Path $StateDir "scripts"
+$OwnershipMarkerPath = Join-Path $DataDir "managed-network-state.json"
+$RetryScriptPath = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
+$ProductMarkerPath = Join-Path $StateDir $ProductMarkerFileName
+
 Assert-TrustedChain -TargetPath $StateDir -Label "StateDir"
 if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
     Assert-TrustedChain -TargetPath $InstallDir -Label "InstallDir"
@@ -526,97 +589,128 @@ try {
 }
 
 # R2-P1-04 & R3-P1-03: Strict schema + AND (interface_guid AND interface_luid when both present)
-# + ErrorAction Stop on Get-NetRoute / Remove-NetRoute, always preserving marker on failure!
-Write-Output "==> Checking Claude Guard network ownership record before route cleanup..."
-try {
-    if ($null -ne $ownershipState) {
-        $routesProp = $ownershipState.PSObject.Properties['owned_tun_routes']
-        if ($null -eq $routesProp -or $null -eq $routesProp.Value -or -not ($routesProp.Value -is [System.Collections.IEnumerable]) -or ($routesProp.Value -is [string])) {
-            throw "Invalid schema in managed-network-state.json: owned_tun_routes array is required"
-        }
-        $ownedRoutes = @($routesProp.Value)
-        if ($ownedRoutes.Count -gt 0) {
-            $allAdapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
-            foreach ($entry in $ownedRoutes) {
-                $guidProp = $entry.PSObject.Properties['interface_guid']
-                $luidProp = $entry.PSObject.Properties['interface_luid']
-                $prefixProp = $entry.PSObject.Properties['destination_prefix']
-                $nextHopProp = $entry.PSObject.Properties['next_hop']
-                $reqGuid = if ($null -ne $guidProp -and $null -ne $guidProp.Value) { [string]$guidProp.Value } else { "" }
-                $reqLuid = if ($null -ne $luidProp -and $null -ne $luidProp.Value) { [string]$luidProp.Value } else { "" }
-                $prefix = if ($null -ne $prefixProp -and $null -ne $prefixProp.Value) { [string]$prefixProp.Value } else { "" }
-                $nextHop = if ($null -ne $nextHopProp -and $null -ne $nextHopProp.Value) { [string]$nextHopProp.Value } else { "" }
+# + ErrorAction Stop on Get-NetRoute / Remove-NetRoute, always preserving product marker/legacy proof
+# AND ownership marker + retry script on failure!
+function Invoke-WindowsNetworkOwnershipCleanup {
+    param(
+        $OwnershipState,
+        [Parameter(Mandatory = $true)][string]$StateDirPath,
+        [Parameter(Mandatory = $true)][string]$BinDirPath,
+        [Parameter(Mandatory = $true)][string]$DataDirPath,
+        [Parameter(Mandatory = $true)][string]$OwnershipMarkerFilePath,
+        [Parameter(Mandatory = $true)][string]$RetryScriptFilePath,
+        [Parameter(Mandatory = $true)][string]$ProductMarkerFilePath
+    )
+    try {
+        if ($null -ne $OwnershipState) {
+            $routesProp = $OwnershipState.PSObject.Properties['owned_tun_routes']
+            if ($null -eq $routesProp -or $null -eq $routesProp.Value -or -not ($routesProp.Value -is [System.Collections.IEnumerable]) -or ($routesProp.Value -is [string])) {
+                throw "Invalid schema in managed-network-state.json: owned_tun_routes array is required"
+            }
+            $ownedRoutes = @($routesProp.Value)
+            if ($ownedRoutes.Count -gt 0) {
+                $allAdapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop)
+                foreach ($entry in $ownedRoutes) {
+                    $guidProp = $entry.PSObject.Properties['interface_guid']
+                    $luidProp = $entry.PSObject.Properties['interface_luid']
+                    $prefixProp = $entry.PSObject.Properties['destination_prefix']
+                    $nextHopProp = $entry.PSObject.Properties['next_hop']
+                    $reqGuid = if ($null -ne $guidProp -and $null -ne $guidProp.Value) { [string]$guidProp.Value } else { "" }
+                    $reqLuid = if ($null -ne $luidProp -and $null -ne $luidProp.Value) { [string]$luidProp.Value } else { "" }
+                    $prefix = if ($null -ne $prefixProp -and $null -ne $prefixProp.Value) { [string]$prefixProp.Value } else { "" }
+                    $nextHop = if ($null -ne $nextHopProp -and $null -ne $nextHopProp.Value) { [string]$nextHopProp.Value } else { "" }
 
-                $hasGuid = -not [string]::IsNullOrWhiteSpace($reqGuid)
-                $hasLuid = -not [string]::IsNullOrWhiteSpace($reqLuid)
-                if ((-not $hasGuid -and -not $hasLuid) -or [string]::IsNullOrWhiteSpace($prefix) -or [string]::IsNullOrWhiteSpace($nextHop)) {
-                    throw "Malformed route ownership entry missing interface_guid/interface_luid, destination_prefix, or next_hop"
-                }
-
-                $parsedGuid = [Guid]::Empty
-                if ($hasGuid -and -not [Guid]::TryParse($reqGuid, [ref]$parsedGuid)) {
-                    throw "Invalid interface_guid '$reqGuid' in managed-network-state.json"
-                }
-                [uint64]$parsedLuid = 0
-                if ($hasLuid -and -not [uint64]::TryParse($reqLuid, [ref]$parsedLuid)) {
-                    throw "Invalid interface_luid '$reqLuid' in managed-network-state.json"
-                }
-
-                if ($hasGuid -and $hasLuid) {
-                    $guidOnlyConflicts = @($allAdapters | Where-Object {
-                        $ag = Try-GetNetAdapterGuid -Adapter $_
-                        $al = Try-GetNetAdapterNetLuid -Adapter $_
-                        ($null -ne $ag) -and ($ag -eq $parsedGuid) -and (($null -eq $al) -or ($al -ne $parsedLuid))
-                    })
-                    $luidOnlyConflicts = @($allAdapters | Where-Object {
-                        $ag = Try-GetNetAdapterGuid -Adapter $_
-                        $al = Try-GetNetAdapterNetLuid -Adapter $_
-                        ($null -ne $al) -and ($al -eq $parsedLuid) -and (($null -eq $ag) -or ($ag -ne $parsedGuid))
-                    })
-                    if ($guidOnlyConflicts.Count -gt 0 -or $luidOnlyConflicts.Count -gt 0) {
-                        throw "Self-inconsistent adapter identity in managed-network-state.json: interface_guid '$reqGuid' and interface_luid '$reqLuid' do not map to the same MSFT_NetAdapter"
+                    $hasGuid = -not [string]::IsNullOrWhiteSpace($reqGuid)
+                    $hasLuid = -not [string]::IsNullOrWhiteSpace($reqLuid)
+                    if ((-not $hasGuid -and -not $hasLuid) -or [string]::IsNullOrWhiteSpace($prefix) -or [string]::IsNullOrWhiteSpace($nextHop)) {
+                        throw "Malformed route ownership entry missing interface_guid/interface_luid, destination_prefix, or next_hop"
                     }
-                    $matchedAdapters = @($allAdapters | Where-Object {
-                        $ag = Try-GetNetAdapterGuid -Adapter $_
-                        $al = Try-GetNetAdapterNetLuid -Adapter $_
-                        ($null -ne $ag) -and ($ag -eq $parsedGuid) -and ($null -ne $al) -and ($al -eq $parsedLuid)
-                    })
-                } elseif ($hasGuid) {
-                    $matchedAdapters = @($allAdapters | Where-Object {
-                        $ag = Try-GetNetAdapterGuid -Adapter $_
-                        ($null -ne $ag) -and ($ag -eq $parsedGuid)
-                    })
-                } else {
-                    $matchedAdapters = @($allAdapters | Where-Object {
-                        $al = Try-GetNetAdapterNetLuid -Adapter $_
-                        ($null -ne $al) -and ($al -eq $parsedLuid)
-                    })
-                }
 
-                foreach ($adp in $matchedAdapters) {
-                    $ifIndex = if ($adp.PSObject.Properties['InterfaceIndex'] -and $null -ne $adp.InterfaceIndex) { [int]$adp.InterfaceIndex } else { [int]$adp.ifIndex }
-                    $ifaceRoutes = @(Get-NetRoute -InterfaceIndex $ifIndex -ErrorAction Stop)
-                    $matchingRoutes = @($ifaceRoutes | Where-Object {
-                        ($_.DestinationPrefix -eq $prefix) -and ($_.NextHop -eq $nextHop)
-                    })
-                    foreach ($r in $matchingRoutes) {
-                        Remove-NetRoute -InterfaceIndex $ifIndex -DestinationPrefix $r.DestinationPrefix -NextHop $r.NextHop -Confirm:$false -ErrorAction Stop
+                    $parsedGuid = [Guid]::Empty
+                    if ($hasGuid -and -not [Guid]::TryParse($reqGuid, [ref]$parsedGuid)) {
+                        throw "Invalid interface_guid '$reqGuid' in managed-network-state.json"
+                    }
+                    [uint64]$parsedLuid = 0
+                    if ($hasLuid -and -not [uint64]::TryParse($reqLuid, [ref]$parsedLuid)) {
+                        throw "Invalid interface_luid '$reqLuid' in managed-network-state.json"
+                    }
+
+                    if ($hasGuid -and $hasLuid) {
+                        $guidOnlyConflicts = @($allAdapters | Where-Object {
+                            $ag = Try-GetNetAdapterGuid -Adapter $_
+                            $al = Try-GetNetAdapterNetLuid -Adapter $_
+                            ($null -ne $ag) -and ($ag -eq $parsedGuid) -and (($null -eq $al) -or ($al -ne $parsedLuid))
+                        })
+                        $luidOnlyConflicts = @($allAdapters | Where-Object {
+                            $ag = Try-GetNetAdapterGuid -Adapter $_
+                            $al = Try-GetNetAdapterNetLuid -Adapter $_
+                            ($null -ne $al) -and ($al -eq $parsedLuid) -and (($null -eq $ag) -or ($ag -ne $parsedGuid))
+                        })
+                        if ($guidOnlyConflicts.Count -gt 0 -or $luidOnlyConflicts.Count -gt 0) {
+                            throw "Self-inconsistent adapter identity in managed-network-state.json: interface_guid '$reqGuid' and interface_luid '$reqLuid' do not map to the same MSFT_NetAdapter"
+                        }
+                        $matchedAdapters = @($allAdapters | Where-Object {
+                            $ag = Try-GetNetAdapterGuid -Adapter $_
+                            $al = Try-GetNetAdapterNetLuid -Adapter $_
+                            ($null -ne $ag) -and ($ag -eq $parsedGuid) -and ($null -ne $al) -and ($al -eq $parsedLuid)
+                        })
+                    } elseif ($hasGuid) {
+                        $matchedAdapters = @($allAdapters | Where-Object {
+                            $ag = Try-GetNetAdapterGuid -Adapter $_
+                            ($null -ne $ag) -and ($ag -eq $parsedGuid)
+                        })
+                    } else {
+                        $matchedAdapters = @($allAdapters | Where-Object {
+                            $al = Try-GetNetAdapterNetLuid -Adapter $_
+                            ($null -ne $al) -and ($al -eq $parsedLuid)
+                        })
+                    }
+
+                    foreach ($adp in $matchedAdapters) {
+                        $ifIndex = if ($adp.PSObject.Properties['InterfaceIndex'] -and $null -ne $adp.InterfaceIndex) { [int]$adp.InterfaceIndex } else { [int]$adp.ifIndex }
+                        $ifaceRoutes = @(Get-NetRoute -InterfaceIndex $ifIndex -ErrorAction Stop)
+                        $matchingRoutes = @($ifaceRoutes | Where-Object {
+                            ($_.DestinationPrefix -eq $prefix) -and ($_.NextHop -eq $nextHop)
+                        })
+                        foreach ($r in $matchingRoutes) {
+                            Remove-NetRoute -InterfaceIndex $ifIndex -DestinationPrefix $r.DestinationPrefix -NextHop $r.NextHop -Confirm:$false -ErrorAction Stop
+                        }
                     }
                 }
             }
+        } else {
+            Write-Output "INFO: no Claude Guard managed-network-state.json ownership record found; preserving existing third-party VPN/TUN adapters and routes."
         }
-    } else {
-        Write-Output "INFO: no Claude Guard managed-network-state.json ownership record found; preserving existing third-party VPN/TUN adapters and routes."
+    } catch {
+        # Preserve product-root ownership marker (or legacy ownership proof files when unmarked) alongside
+        # managed-network-state.json and retry script so retry uninstall OR reinstall keeps passing strict gates!
+        $keepPaths = @(
+            $ProductMarkerFilePath,
+            $OwnershipMarkerFilePath,
+            $RetryScriptFilePath,
+            (Join-Path $BinDirPath "claude-guard-service.exe"),
+            (Join-Path $StateDirPath "teamkey.bin"),
+            (Join-Path $StateDirPath "ipc-handshake.token"),
+            (Join-Path $DataDirPath "geoip.metadb"),
+            (Join-Path $DataDirPath "runtime.yaml"),
+            (Join-Path $DataDirPath "mihomo.state.json")
+        )
+        if ($null -ne (Get-Item -LiteralPath $OwnershipMarkerFilePath -Force -ErrorAction SilentlyContinue)) {
+            Remove-StateDirExceptRetainedPaths -RootDir $StateDirPath -PathsToKeep $keepPaths
+        }
+        throw "Route ownership cleanup failed; retained $OwnershipMarkerFilePath, ownership proof, and $RetryScriptFilePath for retry: $_"
     }
-} catch {
-    # R4-P1-04: Preserve BOTH managed-network-state.json AND the installed manual retry script
-    # (%ProgramData%\ClaudeGuard\scripts\uninstall-cleanup.ps1) when route cleanup fails!
-    $keepPaths = @($OwnershipMarkerPath, $RetryScriptPath)
-    if (Test-Path -LiteralPath $OwnershipMarkerPath -PathType Leaf) {
-        Remove-StateDirExceptRetainedPaths -RootDir $StateDir -PathsToKeep $keepPaths
-    }
-    throw "Route ownership cleanup failed; retained $OwnershipMarkerPath and $RetryScriptPath for retry: $_"
 }
+
+Write-Output "==> Checking Claude Guard network ownership record before route cleanup..."
+Invoke-WindowsNetworkOwnershipCleanup `
+    -OwnershipState $ownershipState `
+    -StateDirPath $StateDir `
+    -BinDirPath $BinDir `
+    -DataDirPath $DataDir `
+    -OwnershipMarkerFilePath $OwnershipMarkerPath `
+    -RetryScriptFilePath $RetryScriptPath `
+    -ProductMarkerFilePath $ProductMarkerPath
 
 Write-Output "==> Removing protected state directory '$StateDir'..."
 Remove-DirectoryTreeNoReparse -DirPath $StateDir

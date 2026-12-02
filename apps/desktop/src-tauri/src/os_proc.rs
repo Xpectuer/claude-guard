@@ -1815,13 +1815,10 @@ mod tests {
     #[test]
     fn macos_sigkill_escalation_accepts_unreaped_szomb_zombie_without_timeout() {
         use std::os::unix::process::ExitStatusExt;
-        use std::process::{Command, Stdio};
+        use std::process::{Child, Command, ExitStatus, Stdio};
         use std::time::{Duration, Instant};
 
-        fn bounded_try_wait(
-            child: &mut std::process::Child,
-            timeout: Duration,
-        ) -> std::process::ExitStatus {
+        fn bounded_try_wait(child: &mut Child, timeout: Duration) -> ExitStatus {
             let deadline = Instant::now() + timeout;
             loop {
                 match child.try_wait() {
@@ -1831,10 +1828,50 @@ mod tests {
                     }
                     Ok(None) => {
                         let _ = child.kill();
-                        let _ = child.try_wait();
+                        let kill_deadline = Instant::now() + Duration::from_secs(1);
+                        while matches!(child.try_wait(), Ok(None)) && Instant::now() < kill_deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                         panic!("child failed to terminate within bounded wait ({timeout:?})");
                     }
                     Err(e) => panic!("try_wait failed: {e}"),
+                }
+            }
+        }
+
+        struct BoundedChildGuard {
+            child: Option<Child>,
+        }
+
+        impl BoundedChildGuard {
+            fn new(child: Child) -> Self {
+                Self { child: Some(child) }
+            }
+
+            fn pid(&self) -> u32 {
+                self.child.as_ref().expect("child still owned").id()
+            }
+
+            fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+                self.child.as_mut().expect("child still owned").try_wait()
+            }
+
+            fn wait_bounded(mut self, timeout: Duration) -> ExitStatus {
+                let mut child = self.child.take().expect("child still owned");
+                bounded_try_wait(&mut child, timeout)
+            }
+        }
+
+        impl Drop for BoundedChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let _ = child.kill();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
         }
@@ -1846,26 +1883,26 @@ mod tests {
 
         // Child arms `trap '' TERM` first, then creates `ready_file` to signal readiness so
         // `terminate_verified_unix_pid` is guaranteed to hit the trap and escalate to SIGKILL.
-        // We intentionally do NOT reap `child` beforehand so on XNU the killed process remains an
-        // unreaped `SZOMB` zombie (`kill(pid, 0) == 0`, `PROC_PIDTBSDINFO == Gone`).
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; : > \"$1\"; while :; do /bin/sleep 1; done", "sh"])
-            .arg(&ready_file)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
+        // `BoundedChildGuard` guarantees bounded kill+reap on any assertion/BSD query panic, while
+        // NOT reaping beforehand so on XNU the killed child remains an unreaped `SZOMB` zombie.
+        let mut child_guard = BoundedChildGuard::new(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; : > \"$1\"; while :; do /bin/sleep 1; done", "sh"])
+                .arg(&ready_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child_guard.pid();
 
         let ready_deadline = Instant::now() + Duration::from_secs(2);
         while !ready_file.exists() {
-            if let Ok(Some(early)) = child.try_wait() {
+            if let Ok(Some(early)) = child_guard.try_wait() {
                 panic!("SIGTERM-trapping test child exited prematurely with {early:?}");
             }
             if Instant::now() >= ready_deadline {
-                let _ = child.kill();
-                let _ = bounded_try_wait(&mut child, Duration::from_secs(1));
                 panic!("child failed to signal SIGTERM trap readiness within 2s");
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1873,17 +1910,13 @@ mod tests {
 
         let stamp = match query_macos_proc_bsd_checked(pid, my_uid).unwrap() {
             ProcInspectStatus::Alive(b) => b.start_stamp_string(),
-            other => {
-                let _ = child.kill();
-                let _ = bounded_try_wait(&mut child, Duration::from_secs(1));
-                panic!("expected Alive SIGTERM-trapping child, got {other:?}");
-            }
+            other => panic!("expected Alive SIGTERM-trapping child, got {other:?}"),
         };
 
         let term_res = terminate_verified_unix_pid(pid, Some(&stamp), |_| {
             Ok(VerifyTargetResult::Confirmed)
         });
-        let status = bounded_try_wait(&mut child, Duration::from_secs(3));
+        let status = child_guard.wait_bounded(Duration::from_secs(3));
         assert!(
             term_res.is_ok(),
             "SIGKILL escalation on unreaped zombie must succeed without timeout: {term_res:?}"

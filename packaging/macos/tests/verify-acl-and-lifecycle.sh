@@ -43,8 +43,8 @@ UNINST_LIB="${TMP_ROOT}/uninst_lib.sh"
         verify_no_symlink_if_exists inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
         verify_secret_file_if_exists verify_product_root_marker_exact \
-        verify_product_root_ownership_if_exists verify_handshake_token_file_if_exists \
-        verify_dir_files_if_exists
+        verify_known_support_tree_entries verify_product_root_ownership_if_exists \
+        verify_handshake_token_file_if_exists verify_dir_files_if_exists
 } > "${PRE_LIB}"
 
 {
@@ -65,7 +65,8 @@ SHIM
     extract_bash_funcs "${MACOS_PKG_DIR}/postinstall" \
         verify_no_symlink inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component \
-        verify_product_root_marker_exact verify_product_root_ownership_if_exists \
+        verify_product_root_marker_exact verify_known_support_tree_entries \
+        verify_product_root_ownership_if_exists \
         verify_existing_install_dirs_and_ownership_before_mutate \
         ensure_trusted_dir harden_regular_file
 } > "${POST_LIB}"
@@ -75,7 +76,8 @@ SHIM
     extract_bash_funcs "${MACOS_PKG_DIR}/uninstall.sh" \
         verify_no_symlink_if_exists inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
-        verify_product_root_marker_exact verify_product_root_ownership_if_exists \
+        verify_product_root_marker_exact verify_known_support_tree_entries \
+        remove_known_claude_guard_support_tree verify_product_root_ownership_if_exists \
         verify_handshake_token_for_uninstall_if_exists verify_protected_subtree_if_exists
 } > "${UNINST_LIB}"
 
@@ -440,17 +442,58 @@ assert_fail "uninstall rejects unmarked SUPPORT_DIR containing only unrelated fi
 [ "$(cat "${SUPPORT_DIR}/unrelated-root-file.txt")" = "keep-this-intact" ]
 echo "  PASS: rejected unmarked dir retained 0700 mode, unrelated file intact, and no marker written"
 
-# 5c. Legacy genuine Claude Guard artifact without marker -> accepted!
-rm -f "${SUPPORT_DIR}/unrelated-root-file.txt"
+# 5b-mixed. REAL MIXED TREE (genuine product binary + secrets + unrelated sibling file AND unknown subdir)!
+# Must NOT delete unrelated file before creating stub product files: test BOTH together!
+mkdir -p "${BIN_DIR}" "${SUPPORT_DIR}/foreign-app-dir"
+chmod 0755 "${BIN_DIR}" "${SUPPORT_DIR}/foreign-app-dir"
+printf 'binary-stub' > "${BIN_DIR}/claude-guard-service"
+chmod 0755 "${BIN_DIR}/claude-guard-service"
+printf 'foreign-sub-data\n' > "${SUPPORT_DIR}/foreign-app-dir/notes.txt"
+chmod 0600 "${SUPPORT_DIR}/foreign-app-dir/notes.txt"
+
+assert_fail "preinstall rejects mixed unmarked dir (claude-guard-service + unrelated file/dir)" \
+    run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+assert_fail "postinstall rejects mixed unmarked dir BEFORE ensure_trusted_dir or marker write" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${SUPPORT_DIR}'
+        BIN_DIR='${BIN_DIR}'
+        DATA_DIR='${DATA_DIR}'
+        LOG_DIR='${LOG_DIR}'
+        source '${POST_LIB}'
+        verify_existing_install_dirs_and_ownership_before_mutate
+        ensure_trusted_dir '${SUPPORT_DIR}' 0755
+    "
+assert_fail "uninstall rejects mixed unmarked dir without deleting anything" \
+    run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
+assert_fail "remove_known_claude_guard_support_tree refuses to delete mixed dir with unknown sibling" \
+    run_uninst_fn "" "0" remove_known_claude_guard_support_tree "${SUPPORT_DIR}"
+[ "$(/usr/bin/stat -f '%OLp' "${SUPPORT_DIR}")" = "700" ]
+[ ! -e "${SUPPORT_DIR}/.claude-guard-product-root" ]
+[ "$(cat "${SUPPORT_DIR}/unrelated-root-file.txt")" = "keep-this-intact" ]
+[ "$(/usr/bin/stat -f '%Mp%OLp' "${SUPPORT_DIR}/unrelated-root-file.txt")" = "0600" ]
+[ "$(cat "${SUPPORT_DIR}/foreign-app-dir/notes.txt")" = "foreign-sub-data" ]
+[ -f "${BIN_DIR}/claude-guard-service" ]
+echo "  PASS: mixed unmarked tree rejected across all 3 scripts with unrelated file & dir 100% intact"
+
+# Also reject generic assets-manifest.json even alone (must never be treated as Claude Guard ownership proof).
+rm -rf "${BIN_DIR}" "${SUPPORT_DIR}/foreign-app-dir" "${SUPPORT_DIR}/unrelated-root-file.txt"
+printf '{}' > "${SUPPORT_DIR}/assets-manifest.json"
+chmod 0600 "${SUPPORT_DIR}/assets-manifest.json"
+assert_fail "preinstall rejects generic assets-manifest.json inside SUPPORT_DIR" \
+    run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+rm -f "${SUPPORT_DIR}/assets-manifest.json"
+
+# 5c. Clean legacy genuine Claude Guard installation (no unknown sibling entries) without marker -> accepted!
 mkdir -p "${BIN_DIR}"
 chmod 0755 "${BIN_DIR}"
 printf 'binary-stub' > "${BIN_DIR}/claude-guard-service"
 chmod 0755 "${BIN_DIR}/claude-guard-service"
-assert_pass "preinstall accepts genuine legacy installation without marker yet" \
+assert_pass "preinstall accepts clean genuine legacy installation without marker yet" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
-assert_pass "postinstall accepts genuine legacy/unpacked installation before sealing marker" \
+assert_pass "postinstall accepts clean genuine legacy/unpacked installation before sealing marker" \
     run_post_fn "0" verify_existing_install_dirs_and_ownership_before_mutate
-assert_pass "uninstall accepts genuine legacy installation without marker yet" \
+assert_pass "uninstall accepts clean genuine legacy installation without marker yet" \
     run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
 
 # 5d. Corrupt or wrong-content marker EVEN alongside legacy artifacts MUST fail before chmod/overwrite/removal!
@@ -476,7 +519,7 @@ assert_fail "uninstall rejects corrupt marker before rm" \
 [ "$(/usr/bin/stat -f '%z' "${SUPPORT_DIR}/.claude-guard-product-root")" = "28" ]
 echo "  PASS: corrupt marker left dir mode 0700 and corrupt bytes untouched"
 
-# 5e. Exact valid marker passes across all three scripts.
+# 5e. Exact valid marker passes across all three scripts and remove_known_claude_guard_support_tree cleans up cleanly.
 printf 'claude-guard-product-root-v1\n' > "${SUPPORT_DIR}/.claude-guard-product-root"
 chmod 0600 "${SUPPORT_DIR}/.claude-guard-product-root"
 assert_pass "preinstall accepts exact 29-byte marker" \
@@ -485,5 +528,9 @@ assert_pass "postinstall accepts exact 29-byte marker" \
     run_post_fn "0" verify_existing_install_dirs_and_ownership_before_mutate
 assert_pass "uninstall accepts exact 29-byte marker" \
     run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
+assert_pass "uninstall targeted cleanup removes clean known tree completely via rmdir" \
+    run_uninst_fn "" "0" remove_known_claude_guard_support_tree "${SUPPORT_DIR}"
+[ ! -e "${SUPPORT_DIR}" ]
+echo "  PASS: targeted uninstall removed clean SUPPORT_DIR via rmdir without blind rm -rf"
 
 echo "ALL_MACOS_PKG_LIFECYCLE_TESTS_PASSED"

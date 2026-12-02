@@ -117,6 +117,12 @@ jobs:
         run: |
           ./.github/scripts/windows-package.ps1 -Mode Parse
 
+      - name: Test Windows packaging lifecycle
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          ./packaging/windows/tests/verify-windows-lifecycle.ps1
+
       - name: Run pinned kernel configuration check
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' }}
         run: |

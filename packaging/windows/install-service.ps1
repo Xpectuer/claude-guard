@@ -189,6 +189,78 @@ function Test-ExactProductRootMarkerBytes {
     return $true
 }
 
+function Resolve-ValidatedLocalAbsolutePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or ($TargetPath -notmatch '^[A-Za-z]:[\\/]')) {
+        throw "Security boundary violation ($Label): '$TargetPath' must be a full drive-rooted local path (neither UNC nor drive-relative)"
+    }
+    $rawSegments = @($TargetPath.Substring(3).Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries))
+    foreach ($seg in $rawSegments) {
+        if ($seg -eq '..' -or $seg -eq '.') {
+            throw "Security boundary violation ($Label): '$TargetPath' must not contain '.' or '..' traversal segments"
+        }
+    }
+    $full = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+    if ($full -notmatch '^[A-Za-z]:\\') {
+        throw "Security boundary violation ($Label): '$full' is not a canonical local drive path"
+    }
+    return $full
+}
+
+function Test-WindowsLegacyRootLooksGenuine {
+    param([Parameter(Mandatory = $true)][string]$RootDir)
+    $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
+    if ($entries.Count -eq 0) {
+        return $true
+    }
+    $hasUnmistakableProof = $false
+    foreach ($entry in $entries) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $false
+        }
+        $nameLower = $entry.Name.ToLowerInvariant()
+        if (-not $entry.PSIsContainer) {
+            if ($nameLower -in @("teamkey.bin", "ipc-handshake.token")) {
+                $hasUnmistakableProof = $true
+            } elseif ($nameLower -eq "assets-manifest.json") {
+                # Generic manifest alone is not unmistakable proof.
+            } else {
+                return $false
+            }
+        } else {
+            if ($nameLower -notin @("bin", "data", "scripts", "logs")) {
+                return $false
+            }
+            foreach ($sub in @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction Stop)) {
+                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $sub.PSIsContainer) {
+                    return $false
+                }
+                $subLower = $sub.Name.ToLowerInvariant()
+                switch ($nameLower) {
+                    "bin" {
+                        if ($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) { return $false }
+                        if ($subLower -eq "claude-guard-service.exe") { $hasUnmistakableProof = $true }
+                    }
+                    "data" {
+                        if ($subLower -notin @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json")) { return $false }
+                        if ($subLower -in @("runtime.yaml", "mihomo.state.json")) { $hasUnmistakableProof = $true }
+                    }
+                    "scripts" {
+                        if ($subLower -ne "uninstall-cleanup.ps1") { return $false }
+                    }
+                    "logs" {
+                        if (-not $subLower.EndsWith(".log")) { return $false }
+                    }
+                }
+            }
+        }
+    }
+    return $hasUnmistakableProof
+}
+
 function Assert-ProductDirectoryIdentity {
     param(
         [Parameter(Mandatory = $true)][string]$TargetPath,
@@ -197,10 +269,7 @@ function Assert-ProductDirectoryIdentity {
         [switch]$RequireExistingOwnershipProof,
         [switch]$AllowProgramFiles
     )
-    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or -not [System.IO.Path]::IsPathRooted($TargetPath)) {
-        throw "Security boundary violation ($Label): '$TargetPath' must be an absolute local drive path"
-    }
-    $full = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+    $full = Resolve-ValidatedLocalAbsolutePath -TargetPath $TargetPath -Label $Label
     $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
     if ($full.Length -le ($root.Length + 1)) {
         throw "Security boundary violation ($Label): '$full' is too shallow"
@@ -234,13 +303,13 @@ function Assert-ProductDirectoryIdentity {
     }
     $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
     if ($null -eq $item) {
-        return
+        return $full
     }
     if (-not $item.PSIsContainer -or (Test-IsReparsePoint -Path $full)) {
         throw "Security boundary violation ($Label): '$full' must be a non-reparse directory"
     }
     if (-not $RequireExistingOwnershipProof) {
-        return
+        return $full
     }
 
     $markerPath = Join-Path $full ".claude-guard-product-root"
@@ -256,33 +325,13 @@ function Assert-ProductDirectoryIdentity {
         if (-not (Test-ExactProductRootMarkerBytes -MarkerPath $markerPath)) {
             throw "Security boundary violation ($Label): invalid Claude Guard product marker content at '$markerPath'"
         }
-        return
+        return $full
     }
 
     $officialFull = [System.IO.Path]::GetFullPath($OfficialDefaultPath).TrimEnd('\')
     $isOfficial = [string]::Equals($full, $officialFull, [System.StringComparison]::OrdinalIgnoreCase)
-    if ($isOfficial) {
-        $legacyArtifacts = @(
-            "bin\claude-guard-service.exe",
-            "assets-manifest.json",
-            "teamkey.bin",
-            "ipc-handshake.token",
-            "data\geoip.metadb",
-            "data\runtime.yaml"
-        )
-        $hasArtifact = $false
-        foreach ($relArtifact in $legacyArtifacts) {
-            $cand = Join-Path $full $relArtifact
-            $candItem = Get-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
-            if (($null -ne $candItem) -and (-not $candItem.PSIsContainer) -and (-not (Test-IsReparsePoint -Path $cand))) {
-                $hasArtifact = $true
-                break
-            }
-        }
-        $isEmpty = (@(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count -eq 0)
-        if ($hasArtifact -or $isEmpty) {
-            return
-        }
+    if ($isOfficial -and (Test-WindowsLegacyRootLooksGenuine -RootDir $full)) {
+        return $full
     }
 
     throw "Security boundary violation ($Label): existing directory '$full' lacks verified .claude-guard-product-root ownership proof; refusing to stop service or alter directory permissions"
@@ -1037,7 +1086,15 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedPubkeySha256)) {
     }
 }
 
-# 3. Validate existing targets top-down and confirm prior service (no 1072!) & processes exited BEFORE modifying files!
+# 3. Canonicalize and validate targets top-down BEFORE deriving child paths, stopping prior service, or modifying files!
+$StateDir = Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof
+$InstallDir = Assert-ProductDirectoryIdentity -TargetPath $InstallDir -OfficialDefaultPath (Join-Path $env:ProgramFiles "ClaudeGuard") -Label "InstallDir" -AllowProgramFiles
+Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir ($StateDir)"
+Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir ($InstallDir)"
+if ([string]::Equals($StateDir, $InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Security boundary violation: StateDir and InstallDir must remain distinct directories"
+}
+
 $BinDir = Join-Path $StateDir "bin"
 $DataDir = Join-Path $StateDir "data"
 $LogsDir = Join-Path $StateDir "logs"
@@ -1055,14 +1112,6 @@ $DestManifest = Join-Path $StateDir "assets-manifest.json"
 $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 
 $ProductMarkerPath = Join-Path $StateDir ".claude-guard-product-root"
-
-Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof
-Assert-ProductDirectoryIdentity -TargetPath $InstallDir -OfficialDefaultPath (Join-Path $env:ProgramFiles "ClaudeGuard") -Label "InstallDir" -AllowProgramFiles
-Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir ($StateDir)"
-Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir ($InstallDir)"
-if ([string]::Equals(([System.IO.Path]::GetFullPath($StateDir).TrimEnd('\')), ([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')), [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Security boundary violation: StateDir and InstallDir must remain distinct directories"
-}
 
 # R4-P1-02 & R5-P1-02: Capture complete pre-upgrade SCM snapshot BEFORE entering transaction try/catch!
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
@@ -1083,7 +1132,7 @@ try {
 
     Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
     Write-ProductRootMarkerAtomic -StateDir $StateDir
-    Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof
+    [void](Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof)
     Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
     Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
     Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"

@@ -267,6 +267,85 @@ verify_product_root_marker_exact() {
     fi
 }
 
+verify_known_support_tree_entries() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    local scan_list scan_err="" entry rel
+    scan_list="$(mktemp /tmp/cg-uninst-known-scan.XXXXXX)"
+    if ! find "${support_dir}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${support_dir}" >&2
+        exit 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected symlink inside ${support_dir}: ${entry}"
+            break
+        fi
+        rel="${entry#"${support_dir}/"}"
+        if [ -d "${entry}" ]; then
+            case "${rel}" in
+                bin|data) ;;
+                *)
+                    scan_err="ERROR: security boundary violation: unexpected subdirectory '${rel}' inside ${support_dir}"
+                    break
+                    ;;
+            esac
+        elif [ -f "${entry}" ]; then
+            case "${rel}" in
+                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json) ;;
+                *)
+                    scan_err="ERROR: security boundary violation: unexpected unknown file '${rel}' inside ${support_dir}; refusing to uninstall or delete mixed directory"
+                    break
+                    ;;
+            esac
+        else
+            scan_err="ERROR: security boundary violation: unexpected non-regular entry '${rel}' inside ${support_dir}"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
+}
+
+remove_known_claude_guard_support_tree() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    verify_no_symlink_if_exists "${support_dir}"
+    if [ ! -e "${support_dir}" ]; then
+        return 0
+    fi
+    if [ ! -d "${support_dir}" ]; then
+        echo "ERROR: expected directory at ${support_dir}, found non-directory" >&2
+        exit 1
+    fi
+    verify_known_support_tree_entries "${support_dir}"
+
+    local rel
+    for rel in \
+        ".claude-guard-product-root" \
+        "teamkey.bin" \
+        "ipc-handshake.token" \
+        "bin/claude-guard-service" \
+        "bin/mihomo" \
+        "data/geoip.metadb" \
+        "data/geosite.dat" \
+        "data/runtime.yaml" \
+        "data/mihomo.state.json" \
+        "data/managed-network-state.json"; do
+        if [ -e "${support_dir}/${rel}" ]; then
+            rm -f "${support_dir}/${rel}"
+        fi
+    done
+    for sub in "bin" "data"; do
+        if [ -d "${support_dir}/${sub}" ]; then
+            rmdir "${support_dir}/${sub}"
+        fi
+    done
+    rmdir "${support_dir}"
+}
+
 verify_product_root_ownership_if_exists() {
     local support_dir="${1:-${SUPPORT_DIR}}"
     verify_no_symlink_if_exists "${support_dir}"
@@ -280,23 +359,13 @@ verify_product_root_ownership_if_exists() {
     local marker_path="${support_dir}/.claude-guard-product-root"
     if [ -L "${marker_path}" ] || [ -e "${marker_path}" ]; then
         verify_product_root_marker_exact "${marker_path}"
+        verify_known_support_tree_entries "${support_dir}"
         return 0
     fi
 
-    local rel_top rel_pair cand sub_dir sub_file first_entry
-    for rel_top in assets-manifest.json teamkey.bin ipc-handshake.token; do
-        cand="${support_dir}/${rel_top}"
-        if [ ! -L "${cand}" ] && [ -f "${cand}" ]; then
-            return 0
-        fi
-    done
-    for rel_pair in "bin/claude-guard-service" "data/geoip.metadb" "data/runtime.yaml" "data/mihomo.state.json"; do
-        sub_dir="${support_dir}/${rel_pair%%/*}"
-        sub_file="${support_dir}/${rel_pair}"
-        if [ ! -L "${sub_dir}" ] && [ -d "${sub_dir}" ] && [ ! -L "${sub_file}" ] && [ -f "${sub_file}" ]; then
-            return 0
-        fi
-    done
+    # Marker absent: allow ONLY (a) completely empty directory, OR (b) clean legacy installation
+    # with zero unknown sibling files/dirs AND unmistakable Claude Guard product files.
+    local first_entry
     if ! first_entry="$(find "${support_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
         echo "ERROR: security boundary violation: failed checking contents of ${support_dir}" >&2
         exit 1
@@ -304,6 +373,31 @@ verify_product_root_ownership_if_exists() {
     if [ -z "${first_entry}" ]; then
         return 0
     fi
+
+    verify_known_support_tree_entries "${support_dir}"
+
+    local has_proof=0 rel_top rel_pair cand sub_dir sub_file
+    for rel_top in teamkey.bin ipc-handshake.token; do
+        cand="${support_dir}/${rel_top}"
+        if [ ! -L "${cand}" ] && [ -f "${cand}" ]; then
+            has_proof=1
+            break
+        fi
+    done
+    if [ "${has_proof}" -eq 0 ]; then
+        for rel_pair in "bin/claude-guard-service" "data/runtime.yaml" "data/mihomo.state.json"; do
+            sub_dir="${support_dir}/${rel_pair%%/*}"
+            sub_file="${support_dir}/${rel_pair}"
+            if [ ! -L "${sub_dir}" ] && [ -d "${sub_dir}" ] && [ ! -L "${sub_file}" ] && [ -f "${sub_file}" ]; then
+                has_proof=1
+                break
+            fi
+        done
+    fi
+    if [ "${has_proof}" -eq 1 ]; then
+        return 0
+    fi
+
     echo "ERROR: security boundary violation: ${support_dir} lacks verified .claude-guard-product-root ownership proof; refusing to uninstall or remove external directory" >&2
     exit 1
 }
@@ -941,7 +1035,8 @@ fi
 
 echo "==> Removing LaunchDaemon plists, socket, protected state, logs, and app bundle..."
 rm -f "${PLIST_PATH}" "${LEGACY_PLIST_PATH}" "${SOCKET_PATH}" "${SOCKET_LOCK_PATH}"
-rm -rf "${SUPPORT_DIR}" "${LOG_DIR}" "${APP_PATH}"
+remove_known_claude_guard_support_tree "${SUPPORT_DIR}"
+rm -rf "${LOG_DIR}" "${APP_PATH}"
 
 echo "==> Flushing macOS DNS cache..."
 dscacheutil -flushcache >/dev/null 2>&1 || true
