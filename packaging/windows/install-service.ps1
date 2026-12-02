@@ -442,7 +442,7 @@ function Set-ExactProtectedDirectoryAcl {
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
     $acl.SetOwner($SidAdmins)
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($existing in @($acl.GetAccessRules($true, $true, [System.Security.Principal.IdentityReference]))) {
+    foreach ($existing in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
         [void]$acl.RemoveAccessRuleAll($existing)
     }
     foreach ($desired in $DesiredRules) {
@@ -487,7 +487,7 @@ function Set-ExactProtectedFileAcl {
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
     $acl.SetOwner($SidAdmins)
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($existing in @($acl.GetAccessRules($true, $true, [System.Security.Principal.IdentityReference]))) {
+    foreach ($existing in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
         [void]$acl.RemoveAccessRuleAll($existing)
     }
     $allow = [System.Security.AccessControl.AccessControlType]::Allow
