@@ -560,6 +560,7 @@ fn component_eq_under_case(
     ca: Component<'_>,
     cb: Component<'_>,
     case_sensitive: Option<bool>,
+    fold_when_unknown: bool,
 ) -> bool {
     match (ca, cb) {
         (Component::Prefix(pa), Component::Prefix(pb)) => {
@@ -571,10 +572,15 @@ fn component_eq_under_case(
         (Component::CurDir, Component::CurDir) => true,
         (Component::ParentDir, Component::ParentDir) => true,
         (Component::Normal(na), Component::Normal(nb)) => {
-            if case_sensitive == Some(true) {
-                na == nb
-            } else {
+            let ignore_case = match case_sensitive {
+                Some(false) => true,
+                Some(true) => false,
+                None => fold_when_unknown,
+            };
+            if ignore_case {
                 na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
+            } else {
+                na == nb
             }
         }
         _ => false,
@@ -586,8 +592,14 @@ fn path_starts_with_case_policy(
     candidate: &Path,
     dir: &Path,
     case_sensitive: Option<bool>,
+    fold_when_unknown: bool,
 ) -> bool {
-    if case_sensitive == Some(true) {
+    let ignore_case = match case_sensitive {
+        Some(false) => true,
+        Some(true) => false,
+        None => fold_when_unknown,
+    };
+    if !ignore_case {
         return candidate.starts_with(dir);
     }
     let cand_comps: Vec<Component<'_>> = candidate.components().collect();
@@ -598,13 +610,13 @@ fn path_starts_with_case_policy(
     cand_comps
         .iter()
         .zip(dir_comps.iter())
-        .all(|(&ca, &cb)| component_eq_under_case(ca, cb, case_sensitive))
+        .all(|(&ca, &cb)| component_eq_under_case(ca, cb, case_sensitive, fold_when_unknown))
 }
 
 #[cfg(windows)]
 fn paths_equal_under_case_policy(a: &Path, b: &Path, case_sensitive: Option<bool>) -> bool {
-    path_starts_with_case_policy(a, b, case_sensitive)
-        && path_starts_with_case_policy(b, a, case_sensitive)
+    path_starts_with_case_policy(a, b, case_sensitive, false)
+        && path_starts_with_case_policy(b, a, case_sensitive, false)
 }
 
 /// Compare two resolved paths geometrically:
@@ -612,9 +624,12 @@ fn paths_equal_under_case_policy(a: &Path, b: &Path, case_sensitive: Option<bool
 ///    another mount/side is case-insensitive, preventing distinct mount points from aliasing).
 /// 2) Only the remaining missing tail past the matched existing prefix is compared using the
 ///    case-sensitivity property of that shared existing prefix directory.
+///    Callers checking exclusion/collision set `fold_when_unknown = true` (fail-closed); callers
+///    checking affirmative identity set `fold_when_unknown = false` (never alias unknown case).
 fn resolved_paths_overlap_prefix_with_probe<F>(
     candidate: &ResolvedPathParts,
     dir: &ResolvedPathParts,
+    fold_when_unknown: bool,
     case_probe: &mut F,
 ) -> bool
 where
@@ -641,7 +656,7 @@ where
         if !cand_comps[..common_existing_len]
             .iter()
             .zip(dir_comps[..common_existing_len].iter())
-            .all(|(&ca, &cb)| component_eq_under_case(ca, cb, Some(false)))
+            .all(|(&ca, &cb)| component_eq_under_case(ca, cb, Some(false), false))
         {
             return false;
         }
@@ -652,14 +667,14 @@ where
         return cand_comps[common_existing_len..k]
             .iter()
             .zip(dir_comps[common_existing_len..k].iter())
-            .all(|(&ca, &cb)| component_eq_under_case(ca, cb, tail_case));
+            .all(|(&ca, &cb)| component_eq_under_case(ca, cb, tail_case, fold_when_unknown));
     }
 
     let tail_case = case_probe(&candidate.resolved);
     cand_comps[..k]
         .iter()
         .zip(dir_comps[..k].iter())
-        .all(|(&ca, &cb)| component_eq_under_case(ca, cb, tail_case))
+        .all(|(&ca, &cb)| component_eq_under_case(ca, cb, tail_case, fold_when_unknown))
 }
 
 fn ensure_no_non_ascii_missing_tail(
@@ -693,6 +708,19 @@ fn ensure_no_non_ascii_missing_tail(
 }
 
 fn same_directory_target(a: &Path, b: &Path, label: &str) -> Result<bool, CompileError> {
+    let mut probe = host_prefix_is_case_sensitive;
+    same_directory_target_with_probe(a, b, label, &mut probe)
+}
+
+fn same_directory_target_with_probe<F>(
+    a: &Path,
+    b: &Path,
+    label: &str,
+    case_probe: &mut F,
+) -> Result<bool, CompileError>
+where
+    F: FnMut(&Path) -> Option<bool>,
+{
     let norm_a = normalize_lexical_abs_path(a, label)?;
     let norm_b = normalize_lexical_abs_path(b, label)?;
     let parts_a = resolve_existing_prefix_and_tail_parts(&norm_a)?;
@@ -721,9 +749,10 @@ fn same_directory_target(a: &Path, b: &Path, label: &str) -> Result<bool, Compil
         }
     }
 
-    let mut probe = host_prefix_is_case_sensitive;
-    Ok(resolved_paths_overlap_prefix_with_probe(&parts_a, &parts_b, &mut probe)
-        && resolved_paths_overlap_prefix_with_probe(&parts_b, &parts_a, &mut probe))
+    Ok(
+        resolved_paths_overlap_prefix_with_probe(&parts_a, &parts_b, false, case_probe)
+            && resolved_paths_overlap_prefix_with_probe(&parts_b, &parts_a, false, case_probe),
+    )
 }
 
 fn is_official_os_product_state_root(dir: &Path) -> bool {
@@ -760,10 +789,52 @@ fn is_official_os_product_state_root(dir: &Path) -> bool {
     }
 }
 
+const BUILTIN_DEV_ADMIN_PUBKEY_B64: &str = "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=";
+const PINNED_GEOIP_METADB_SHA256: &str =
+    "5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0";
+const PINNED_GEOSITE_DAT_SHA256: &str =
+    "914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4";
+
+fn expected_mihomo_sha256_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34",
+            "47e7907accf265c611d7a16ff1e922b25c080bb18f42de7d51f6714ac52065f9",
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &["3252ed9449c0e904fd07452b18366b90da77e14a5696e567de11d7839d6cf4b6"]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        &[]
+    }
+}
+
+fn builtin_legacy_trust_root_verifying_key() -> Option<shared_types::VerifyingKey> {
+    let b64 = option_env!("CLAUDE_GUARD_ADMIN_PUBKEY_B64")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BUILTIN_DEV_ADMIN_PUBKEY_B64);
+    shared_types::decode_verifying_key(b64).ok()
+}
+
+fn is_exact_hex24_temp_name(name: &str, prefix: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.len() == 24
+        && suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn inspect_legacy_subdir_entries(
     sub_dir: &Path,
     allowed_names: &[&str],
-    allowed_prefixes: &[&str],
+    allowed_hex24_prefixes: &[&str],
     allow_log_files: bool,
 ) -> bool {
     let Ok(rd) = fs::read_dir(sub_dir) else {
@@ -784,9 +855,9 @@ fn inspect_legacy_subdir_entries(
             return false;
         };
         let allowed = allowed_names.contains(&name.as_str())
-            || allowed_prefixes
+            || allowed_hex24_prefixes
                 .iter()
-                .any(|prefix| name.starts_with(prefix))
+                .any(|prefix| is_exact_hex24_temp_name(&name, prefix))
             || (allow_log_files
                 && Path::new(&name)
                     .extension()
@@ -864,92 +935,49 @@ fn is_valid_native_executable(path: &Path) -> bool {
     }
 }
 
-fn file_contains_all_subsequences(path: &Path, markers: &[&[u8]], max_bytes: usize) -> bool {
+fn file_sha256_hex_matches(path: &Path, expected_hexes: &[&str]) -> bool {
+    use sha2::{Digest, Sha256};
     use std::io::Read;
-    let Ok(f) = File::open(path) else {
-        return false;
-    };
-    let mut buf = Vec::new();
-    if f.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+    if expected_hexes.is_empty() {
         return false;
     }
-    markers
-        .iter()
-        .all(|needle| buf.windows(needle.len()).any(|w| w == *needle))
-}
-
-#[derive(Debug, Clone)]
-struct VerifiedServiceBinaryInfo {
-    verifying_key_b64: String,
-}
-
-#[derive(serde::Deserialize)]
-struct RawBuildInfoJson {
-    target_os: String,
-    trust_root_mode: String,
-    pubkey_sha256: String,
-    builtin_pubkey_b64: String,
-}
-
-fn verify_native_service_build_info(svc_bin: &Path) -> Option<VerifiedServiceBinaryInfo> {
-    if !is_valid_native_executable(svc_bin) {
-        return None;
-    }
-    // Require embedded Claude Guard identity bytes BEFORE ever spawning the binary.
-    if !file_contains_all_subsequences(
-        svc_bin,
-        &[b"release_trust_root", b"builtin_pubkey_b64"],
-        64 * 1024 * 1024,
-    ) {
-        return None;
-    }
-    let out = std::process::Command::new(svc_bin)
-        .arg("--print-build-info")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = std::str::from_utf8(&out.stdout).ok()?;
-    let info: RawBuildInfoJson = serde_yaml::from_str(stdout).ok()?;
-    if info.target_os != std::env::consts::OS {
-        return None;
-    }
-    if info.trust_root_mode != "release" && info.trust_root_mode != "dev" {
-        return None;
-    }
-    if info.pubkey_sha256.len() != 64 || !info.pubkey_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    shared_types::decode_verifying_key(&info.builtin_pubkey_b64).ok()?;
-    Some(VerifiedServiceBinaryInfo {
-        verifying_key_b64: info.builtin_pubkey_b64,
-    })
-}
-
-fn verify_geoip_mmdb_file(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 1024 {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
     }
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let tail_len = meta.len().min(128 * 1024);
-    if f.seek(SeekFrom::End(-(tail_len as i64))).is_err() {
-        return false;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
     }
-    let mut buf = Vec::with_capacity(tail_len as usize);
-    if f.read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    let magic = b"\xab\xcd\xefMaxMind.com";
-    buf.windows(magic.len()).any(|w| w == magic)
+    let actual_hex = hex::encode(hasher.finalize());
+    expected_hexes
+        .iter()
+        .any(|exp| actual_hex.eq_ignore_ascii_case(exp))
+}
+
+fn verify_pinned_official_assets(root_dir: &Path) -> bool {
+    let mihomo_name = if cfg!(windows) {
+        "mihomo.exe"
+    } else {
+        "mihomo"
+    };
+    let mihomo_path = root_dir.join("bin").join(mihomo_name);
+    let geoip_path = root_dir.join("data").join("geoip.metadb");
+    let geosite_path = root_dir.join("data").join("geosite.dat");
+    is_valid_native_executable(&mihomo_path)
+        && file_sha256_hex_matches(&mihomo_path, expected_mihomo_sha256_candidates())
+        && file_sha256_hex_matches(&geoip_path, &[PINNED_GEOIP_METADB_SHA256])
+        && file_sha256_hex_matches(&geosite_path, &[PINNED_GEOSITE_DAT_SHA256])
 }
 
 #[cfg(target_os = "macos")]
@@ -1033,8 +1061,10 @@ fn verify_macos_pkgutil_receipt_bound_to_root(root_dir: &Path) -> bool {
     let has_bound_payload = files_str.lines().any(|line| {
         let trimmed = line.trim().trim_start_matches('/');
         let p = Path::new(trimmed);
-        (p == expected_svc_rel && is_valid_native_executable(&root_dir.join("bin").join("claude-guard-service")))
-            || (p == expected_mihomo_rel && is_valid_native_executable(&root_dir.join("bin").join("mihomo")))
+        (p == expected_svc_rel
+            && is_valid_native_executable(&root_dir.join("bin").join("claude-guard-service")))
+            || (p == expected_mihomo_rel
+                && is_valid_native_executable(&root_dir.join("bin").join("mihomo")))
     });
     has_bound_payload
 }
@@ -1044,28 +1074,42 @@ fn verify_macos_pkgutil_receipt_bound_to_root(_root_dir: &Path) -> bool {
     false
 }
 
+#[cfg(windows)]
+fn verify_windows_receipt_or_scm_bound_to_root(root_dir: &Path) -> bool {
+    let svc_path = root_dir.join("bin").join("claude-guard-service.exe");
+    is_valid_native_executable(&svc_path)
+        && windows_trust::verify_windows_scm_service_bound_to_root(root_dir)
+}
+
+#[cfg(not(windows))]
+fn verify_windows_receipt_or_scm_bound_to_root(_root_dir: &Path) -> bool {
+    false
+}
+
+fn verify_os_receipt_or_service_bound_to_root(root_dir: &Path) -> bool {
+    verify_macos_pkgutil_receipt_bound_to_root(root_dir)
+        || verify_windows_receipt_or_scm_bound_to_root(root_dir)
+}
+
 fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
+    let trusted_vk = builtin_legacy_trust_root_verifying_key();
     official_legacy_root_looks_genuine_with(
         root_dir,
-        verify_macos_pkgutil_receipt_bound_to_root,
-        verify_native_service_build_info,
-        is_valid_native_executable,
-        verify_geoip_mmdb_file,
+        verify_os_receipt_or_service_bound_to_root,
+        verify_pinned_official_assets,
+        trusted_vk.as_ref(),
     )
 }
 
-fn official_legacy_root_looks_genuine_with<R, S, M, G>(
+fn official_legacy_root_looks_genuine_with<R, A>(
     root_dir: &Path,
     mut receipt_checker: R,
-    mut service_verifier: S,
-    mut mihomo_verifier: M,
-    mut geoip_verifier: G,
+    mut pinned_assets_verifier: A,
+    trusted_verifying_key: Option<&shared_types::VerifyingKey>,
 ) -> bool
 where
     R: FnMut(&Path) -> bool,
-    S: FnMut(&Path) -> Option<VerifiedServiceBinaryInfo>,
-    M: FnMut(&Path) -> bool,
-    G: FnMut(&Path) -> bool,
+    A: FnMut(&Path) -> bool,
 {
     let Ok(rd) = fs::read_dir(root_dir) else {
         return false;
@@ -1089,9 +1133,14 @@ where
         };
 
         if meta.is_file() {
-            match name.as_str() {
-                "teamkey.bin" | "ipc-handshake.token" | "assets-manifest.json" => {}
-                _ => return false,
+            let allowed_root_file = matches!(
+                name.as_str(),
+                "teamkey.bin" | "ipc-handshake.token" | "assets-manifest.json"
+            ) || is_exact_hex24_temp_name(&name, ".cg-hs-token.")
+                || is_exact_hex24_temp_name(&name, ".claude-guard-protected.tmp.")
+                || is_exact_hex24_temp_name(&name, ".cg-root-marker.");
+            if !allowed_root_file {
+                return false;
             }
         } else if meta.is_dir() {
             let sub_ok = match name.as_str() {
@@ -1119,7 +1168,12 @@ where
                         // once root ownership is independently verified; NEVER proof themselves.
                         "cache.db",
                     ],
-                    &["runtime.yaml.tmp."],
+                    &[
+                        "runtime.yaml.tmp.",
+                        ".claude-guard-protected.tmp.",
+                        #[cfg(unix)]
+                        ".managed-network-state.tmp.",
+                    ],
                     false,
                 ),
                 "scripts" => {
@@ -1140,39 +1194,39 @@ where
         return true;
     }
 
+    // Check independent trusted evidence WITHOUT executing any candidate binary:
+    // 1) Bound OS receipt (`pkgutil`) or Windows SCM service registration pointing to this root.
     if receipt_checker(root_dir) {
         return true;
     }
 
+    // Without receipt/SCM registration, require a valid static native `claude-guard-service` header
+    // paired with EITHER an offline-verified Ed25519 `teamkey.bin` against the independent
+    // fixed trust-root public key (NEVER read from the candidate binary) OR SHA-256 pinned official assets.
     let svc_name = if cfg!(windows) {
         "claude-guard-service.exe"
     } else {
         "claude-guard-service"
     };
     let svc_path = root_dir.join("bin").join(svc_name);
-    let Some(build_info) = service_verifier(&svc_path) else {
+    if !is_valid_native_executable(&svc_path) {
         return false;
-    };
+    }
 
-    // Require either a cryptographically verifiable signed `teamkey.bin` OR a verified native
-    // `mihomo` + `geoip.metadb` asset pair alongside the verified `claude-guard-service` binary.
-    let teamkey_path = root_dir.join("teamkey.bin");
-    if let Ok(teamkey_bytes) = fs::read(&teamkey_path) {
-        if let Ok(vk) = shared_types::decode_verifying_key(&build_info.verifying_key_b64) {
-            if shared_types::open_teamkey_from_bytes(&teamkey_bytes, &vk).is_ok() {
-                return true;
+    if let Some(trusted_vk) = trusted_verifying_key {
+        let teamkey_path = root_dir.join("teamkey.bin");
+        if let Ok(tk_meta) = fs::symlink_metadata(&teamkey_path) {
+            if !tk_meta.file_type().is_symlink() && tk_meta.is_file() && tk_meta.len() <= 1024 * 1024 {
+                if let Ok(teamkey_bytes) = fs::read(&teamkey_path) {
+                    if shared_types::open_teamkey_from_bytes(&teamkey_bytes, trusted_vk).is_ok() {
+                        return true;
+                    }
+                }
             }
         }
     }
 
-    let mihomo_name = if cfg!(windows) {
-        "mihomo.exe"
-    } else {
-        "mihomo"
-    };
-    let mihomo_path = root_dir.join("bin").join(mihomo_name);
-    let geoip_path = root_dir.join("data").join("geoip.metadb");
-    mihomo_verifier(&mihomo_path) && geoip_verifier(&geoip_path)
+    pinned_assets_verifier(root_dir)
 }
 
 /// Write the `ServiceOnly` product-root boundary marker inside a verified Claude Guard state root.
@@ -1501,7 +1555,7 @@ where
     }
 
     if token_parent.starts_with(&norm_data)
-        || resolved_paths_overlap_prefix_with_probe(&parts_token_parent, &parts_data, case_probe)
+        || resolved_paths_overlap_prefix_with_probe(&parts_token_parent, &parts_data, true, case_probe)
     {
         return Err(CompileError::SecurityBoundary {
             path: handshake_token_path.to_path_buf(),
@@ -1511,7 +1565,7 @@ where
     }
 
     if norm_teamkey.starts_with(&norm_data)
-        || resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_data, case_probe)
+        || resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_data, true, case_probe)
     {
         return Err(CompileError::SecurityBoundary {
             path: teamkey_path.to_path_buf(),
@@ -1522,17 +1576,18 @@ where
     #[cfg(unix)]
     let same_token_and_teamkey = unix_same_inode(&parts_token.resolved, &parts_teamkey.resolved)
         .unwrap_or_else(|| {
-            resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, case_probe)
+            resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, true, case_probe)
                 && resolved_paths_overlap_prefix_with_probe(
                     &parts_teamkey,
                     &parts_token,
+                    true,
                     case_probe,
                 )
         });
     #[cfg(not(unix))]
     let same_token_and_teamkey =
-        resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, case_probe)
-            && resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_token, case_probe);
+        resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, true, case_probe)
+            && resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_token, true, case_probe);
 
     if same_token_and_teamkey {
         return Err(CompileError::SecurityBoundary {
@@ -3198,6 +3253,15 @@ mod windows_trust {
             dw_acl_information_class: u32,
         ) -> i32;
         fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
     }
 
     struct LocalMemGuard(*mut c_void);
@@ -3743,6 +3807,71 @@ mod windows_trust {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn verify_windows_scm_service_bound_to_root(root_dir: &Path) -> bool {
+        const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+        const HKEY_LOCAL_MACHINE: *mut c_void = (-2147483646i32 as isize) as *mut c_void;
+
+        let subkey: Vec<u16> = std::ffi::OsStr::new(r"SYSTEM\CurrentControlSet\Services\ClaudeGuardService")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = std::ffi::OsStr::new("ImagePath")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut bytes_len: u32 = 0;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut bytes_len,
+            )
+        };
+        if rc != 0 || !(2..=65536).contains(&bytes_len) {
+            return false;
+        }
+        let u16_len = (bytes_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; u16_len];
+        let rc2 = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut bytes_len,
+            )
+        };
+        if rc2 != 0 {
+            return false;
+        }
+        let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..nul_pos]);
+        let trimmed = raw.trim();
+        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        if exe_part.is_empty() {
+            return false;
+        }
+        let expected_svc = root_dir.join("bin").join("claude-guard-service.exe");
+        let Ok(canon_actual) = fs::canonicalize(exe_part) else {
+            return false;
+        };
+        let Ok(canon_expected) = fs::canonicalize(&expected_svc) else {
+            return false;
+        };
+        canon_actual == canon_expected
     }
 }
 
@@ -4443,8 +4572,11 @@ mod tests {
             0o700
         );
 
-        // Plain `data/runtime.yaml` + `data/cache.db` + `data/runtime.yaml.tmp.*` + `assets-manifest.json`
-        // ALONE (with no pkg receipt and no verified binary) MUST NEVER count as ownership proof!
+        // Plain `data/runtime.yaml` + `data/cache.db` + exact 24-hex temp files + `assets-manifest.json`
+        // ALONE (with no pkg receipt/SCM and no verified binary/signed teamkey/pinned assets) MUST NEVER
+        // count as ownership proof!
+        let hex24_a = "0123456789abcdef01234567";
+        let hex24_b = "fedcba987654321001234567";
         let plain_yaml_only = dir.path().join("plain_yaml_only").join("ClaudeGuard");
         fs::create_dir_all(plain_yaml_only.join("data")).unwrap();
         let plain_yaml = plain_yaml_only.join("data").join("runtime.yaml");
@@ -4452,7 +4584,35 @@ mod tests {
         fs::set_permissions(&plain_yaml, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(plain_yaml_only.join("data").join("mihomo.state.json"), b"{}").unwrap();
         fs::write(plain_yaml_only.join("data").join("cache.db"), b"bolt").unwrap();
-        fs::write(plain_yaml_only.join("data").join("runtime.yaml.tmp.999"), b"tmp").unwrap();
+        fs::write(
+            plain_yaml_only
+                .join("data")
+                .join(format!("runtime.yaml.tmp.{hex24_a}")),
+            b"tmp",
+        )
+        .unwrap();
+        fs::write(
+            plain_yaml_only
+                .join("data")
+                .join(format!(".claude-guard-protected.tmp.{hex24_b}")),
+            b"tmp",
+        )
+        .unwrap();
+        fs::write(
+            plain_yaml_only.join(format!(".cg-hs-token.{hex24_a}")),
+            b"tok",
+        )
+        .unwrap();
+        fs::write(
+            plain_yaml_only.join(format!(".claude-guard-protected.tmp.{hex24_b}")),
+            b"tmp",
+        )
+        .unwrap();
+        fs::write(
+            plain_yaml_only.join(format!(".cg-root-marker.{hex24_a}")),
+            b"mrk",
+        )
+        .unwrap();
         fs::write(plain_yaml_only.join("assets-manifest.json"), b"{}").unwrap();
         fs::set_permissions(&plain_yaml_only, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!official_legacy_root_looks_genuine(&plain_yaml_only));
@@ -4472,9 +4632,39 @@ mod tests {
         fs::remove_file(&unrelated).unwrap();
         assert!(!official_legacy_root_looks_genuine(&foreign));
 
-        // Genuine verified legacy root: verified service binary + cryptographically signed `teamkey.bin`
-        // (and runtime-generated `data/cache.db` + `data/runtime.yaml.tmp.*`) MUST pass, while a wrong
-        // signing key or ANY unknown sibling entry MUST fail!
+        // Build/use a native executable candidate and prove it is NEVER executed during legacy proof!
+        // On Unix with `cc`, compile a canary Mach-O/ELF binary containing `"release_trust_root"` +
+        // `"builtin_pubkey_b64"` that writes `canary_sentinel` if ever spawned.
+        let canary_sentinel = dir.path().join("canary-executed.flag");
+        let canary_src = dir.path().join("canary_svc.c");
+        let canary_bin = dir.path().join("canary_svc");
+        let c_code = format!(
+            "#include <stdio.h>\n#include <stdlib.h>\nconst char *m1 = \"release_trust_root\";\nconst char *m2 = \"builtin_pubkey_b64\";\nint main(void) {{ FILE *f = fopen({:?}, \"w\"); if (f) {{ fputs(\"EXECUTED\", f); fclose(f); }} printf(\"{{\\\"target_os\\\":\\\"macos\\\",\\\"trust_root_mode\\\":\\\"dev\\\",\\\"pubkey_sha256\\\":\\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\\",\\\"builtin_pubkey_b64\\\":\\\"WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=\\\"}}\\n\"); return 0; }}\n",
+            canary_sentinel.to_string_lossy()
+        );
+        fs::write(&canary_src, c_code).unwrap();
+        let cc_status = std::process::Command::new("cc")
+            .args([
+                "-O2",
+                canary_src.to_str().unwrap(),
+                "-o",
+                canary_bin.to_str().unwrap(),
+            ])
+            .status();
+        let native_svc_fixture = match cc_status {
+            Ok(st) if st.success() => canary_bin.clone(),
+            _ => std::env::current_exe().unwrap(),
+        };
+        fs::copy(&native_svc_fixture, foreign.join("bin").join("claude-guard-service")).unwrap();
+        fs::set_permissions(
+            foreign.join("bin").join("claude-guard-service"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // Genuine verified legacy root: static native service binary + cryptographically signed
+        // `teamkey.bin` verified against an INDEPENDENT fixed trust root (NEVER executed or read
+        // from candidate binary!), alongside exact 24-hex temp files + `data/cache.db`.
         let (sk, vk) = shared_types::generate_keypair().unwrap();
         let (other_sk, _) = shared_types::generate_keypair().unwrap();
         let pub_b64 = base64::Engine::encode(
@@ -4511,93 +4701,129 @@ mod tests {
         let wrong_signed_bytes = shared_types::seal_teamkey_to_json(&tk, &other_sk)
             .unwrap()
             .into_bytes();
-        let vk_b64 = shared_types::encode_verifying_key(&vk);
 
         fs::write(foreign.join("teamkey.bin"), &wrong_signed_bytes).unwrap();
         assert!(
             !official_legacy_root_looks_genuine_with(
                 &foreign,
                 |_| false,
-                |_| Some(VerifiedServiceBinaryInfo {
-                    verifying_key_b64: vk_b64.clone(),
-                }),
                 |_| false,
-                |_| false,
+                Some(&vk),
             ),
             "teamkey signed by untrusted key must not validate legacy ownership"
         );
+        assert!(!canary_sentinel.exists(), "candidate binary MUST NEVER be executed");
 
         fs::write(foreign.join("teamkey.bin"), &signed_bytes).unwrap();
         fs::write(foreign.join("data").join("cache.db"), b"bbolt-cache").unwrap();
-        fs::write(foreign.join("data").join("runtime.yaml.tmp.4242"), b"yaml-tmp").unwrap();
+        fs::write(
+            foreign
+                .join("data")
+                .join(format!("runtime.yaml.tmp.{hex24_a}")),
+            b"yaml-tmp",
+        )
+        .unwrap();
+        fs::write(
+            foreign
+                .join("data")
+                .join(format!(".claude-guard-protected.tmp.{hex24_b}")),
+            b"state-tmp",
+        )
+        .unwrap();
+        fs::write(foreign.join(format!(".cg-hs-token.{hex24_a}")), b"hs-tmp").unwrap();
+        fs::write(
+            foreign.join(format!(".claude-guard-protected.tmp.{hex24_b}")),
+            b"tk-tmp",
+        )
+        .unwrap();
+        fs::write(
+            foreign.join(format!(".cg-root-marker.{hex24_a}")),
+            b"mrk-tmp",
+        )
+        .unwrap();
         assert!(
             official_legacy_root_looks_genuine_with(
                 &foreign,
                 |_| false,
-                |_| Some(VerifiedServiceBinaryInfo {
-                    verifying_key_b64: vk_b64.clone(),
-                }),
                 |_| false,
-                |_| false,
+                Some(&vk),
             ),
-            "verified service binary + Ed25519-signed teamkey + cache.db/runtime.yaml.tmp.* must pass"
+            "static native service + Ed25519-signed teamkey (independent trust root) + cache.db/24-hex temp files must pass"
+        );
+        assert!(
+            !canary_sentinel.exists(),
+            "candidate binary MUST NEVER be executed even when legacy check passes"
         );
 
-        // Bound receipt succeeds even without teamkey.bin; unbound receipt + only cache.db fails.
+        // Non-24-hex temporary suffixes (short numeric, uppercase hex, non-hex) MUST all be rejected!
+        for bad_rel in [
+            vec!["data", "runtime.yaml.tmp.4242"],
+            vec!["data", "runtime.yaml.tmp.1111111111ABCDEF11111111"],
+            vec!["data", "runtime.yaml.tmp.0123456789abcdef0123456z"],
+            vec![".cg-hs-token.short"],
+            vec![".claude-guard-protected.tmp.42"],
+            vec![".cg-root-marker.bad"],
+        ] {
+            let mut p = foreign.clone();
+            for seg in &bad_rel {
+                p.push(seg);
+            }
+            fs::write(&p, b"bad-tmp").unwrap();
+            assert!(
+                !official_legacy_root_looks_genuine_with(&foreign, |_| false, |_| false, Some(&vk)),
+                "non-24-hex temp file `{}` must be rejected",
+                p.display()
+            );
+            fs::remove_file(&p).unwrap();
+        }
+
+        // Bound receipt succeeds without teamkey.bin; pinned assets without valid teamkey also succeeds ONLY when
+        // static native service binary is valid (and candidate still never executes!).
         assert!(official_legacy_root_looks_genuine_with(
             &plain_yaml_only,
             |_| true,
-            |_| None,
             |_| false,
-            |_| false,
+            None,
         ));
         assert!(!official_legacy_root_looks_genuine_with(
             &plain_yaml_only,
             |_| false,
-            |_| None,
-            |_| false,
-            |_| false,
+            |_| true,
+            Some(&vk), // plain_yaml_only has NO bin/claude-guard-service!
         ));
+        assert!(official_legacy_root_looks_genuine_with(
+            &foreign,
+            |_| false,
+            |_| true,
+            None,
+        ));
+        assert!(!canary_sentinel.exists(), "candidate binary MUST NEVER be executed");
 
         // Adding a foreign sibling alongside cache.db + signed teamkey MUST still reject!
         fs::write(foreign.join("data").join("unexpected-foreign.bin"), b"nope").unwrap();
         assert!(!official_legacy_root_looks_genuine_with(
             &foreign,
             |_| true,
-            |_| Some(VerifiedServiceBinaryInfo {
-                verifying_key_b64: vk_b64.clone(),
-            }),
-            |_| false,
-            |_| false,
+            |_| true,
+            Some(&vk),
         ));
 
-        // Verify real host native-executable & GeoIP checks (text scripts and unrelated OS binaries never pass).
+        // Verify static executable & SHA-256 asset checks (shell scripts & fake MaxMind bytes never pass).
         let cur_exe = std::env::current_exe().unwrap();
         assert!(is_valid_native_executable(&cur_exe));
-        assert!(verify_native_service_build_info(&cur_exe).is_none());
-        let unrelated_bin = Path::new("/usr/bin/true");
-        if unrelated_bin.exists() {
-            assert!(!file_contains_all_subsequences(
-                unrelated_bin,
-                &[b"release_trust_root", b"builtin_pubkey_b64"],
-                1024 * 1024,
-            ));
-            assert!(verify_native_service_build_info(unrelated_bin).is_none());
-        }
+        let cur_sha_mismatch = file_sha256_hex_matches(&cur_exe, &["00".repeat(32).as_str()]);
+        assert!(!cur_sha_mismatch);
         let shell_stub = dir.path().join("fake-script.sh");
         fs::write(&shell_stub, b"#!/bin/sh\necho fake\n").unwrap();
         fs::set_permissions(&shell_stub, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!is_valid_native_executable(&shell_stub));
-        assert!(verify_native_service_build_info(&shell_stub).is_none());
 
-        let mmdb_ok = dir.path().join("valid.metadb");
-        let mut mmdb_bytes = vec![0u8; 2048];
-        mmdb_bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com\0");
-        fs::write(&mmdb_ok, &mmdb_bytes).unwrap();
-        assert!(verify_geoip_mmdb_file(&mmdb_ok));
-        let mmdb_bad = dir.path().join("bad.metadb");
-        fs::write(&mmdb_bad, b"plain-text-not-mmdb").unwrap();
-        assert!(!verify_geoip_mmdb_file(&mmdb_bad));
+        let fake_mmdb = dir.path().join("fake.metadb");
+        let mut fake_bytes = vec![0u8; 2048];
+        fake_bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com\0");
+        fs::write(&fake_mmdb, &fake_bytes).unwrap();
+        assert!(!file_sha256_hex_matches(&fake_mmdb, &[PINNED_GEOIP_METADB_SHA256]));
+        assert!(!verify_pinned_official_assets(&foreign));
     }
 
     #[cfg(unix)]
@@ -4702,13 +4928,41 @@ mod tests {
             ));
         }
 
-        // Explicit unit coverage of case-policy prefix matching across all 3 volume modes:
-        // case-sensitive (`Some(true)`), case-insensitive (`Some(false)`), and unknown (`None`).
+        // Explicit unit coverage of case-policy prefix matching across all 3 volume modes AND
+        // exclusion (`fold_when_unknown=true`) vs affirmative identity (`fold_when_unknown=false`).
         let p_lower = Path::new("/tmp/root/ClaudeGuard/data");
         let p_upper = Path::new("/tmp/root/ClaudeGuard/DATA/ipc-handshake.token");
-        assert!(!path_starts_with_case_policy(p_upper, p_lower, Some(true)));
-        assert!(path_starts_with_case_policy(p_upper, p_lower, Some(false)));
-        assert!(path_starts_with_case_policy(p_upper, p_lower, None));
+        assert!(!path_starts_with_case_policy(p_upper, p_lower, Some(true), true));
+        assert!(!path_starts_with_case_policy(p_upper, p_lower, Some(true), false));
+        assert!(path_starts_with_case_policy(p_upper, p_lower, Some(false), true));
+        assert!(path_starts_with_case_policy(p_upper, p_lower, Some(false), false));
+        assert!(path_starts_with_case_policy(p_upper, p_lower, None, true));
+        assert!(!path_starts_with_case_policy(p_upper, p_lower, None, false));
+
+        // Same-directory affirmative identity (`same_directory_target_with_probe`) MUST distinguish
+        // confirmed case-insensitive (`Some(false)` -> true) from unknown (`None` -> false), while
+        // exclusion (`ensure_distinct_service_dirs_with_case_probe`) still rejects collisions when `None`!
+        let missing_case_base = dir.path().join("UnknownCaseIdentityRoot");
+        fs::create_dir_all(&missing_case_base).unwrap();
+        let miss_a = missing_case_base.join("ClaudeGuard");
+        let miss_b = missing_case_base.join("claudeguard");
+        let mut ci_probe_miss = |_: &Path| Some(false);
+        let mut unknown_probe_miss = |_: &Path| None;
+        assert!(same_directory_target_with_probe(&miss_a, &miss_b, "ci missing", &mut ci_probe_miss).unwrap());
+        assert!(
+            !same_directory_target_with_probe(&miss_a, &miss_b, "unknown case missing", &mut unknown_probe_miss).unwrap(),
+            "unknown volume case sensitivity (`None`) must NEVER affirm two differing-case missing targets are identical"
+        );
+        assert!(matches!(
+            ensure_distinct_service_dirs_with_case_probe(
+                &missing_case_base.join("data"),
+                &missing_case_base.join("DATA").join("ipc-handshake.token"),
+                &support.join("teamkey.bin"),
+                false,
+                &mut unknown_probe_miss,
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
 
         // Missing-tail overlap detection on the real host filesystem (`fpathconf(_PC_CASE_SENSITIVE)`).
         let missing_base = dir.path().join("MissingTailRoot");
@@ -4775,19 +5029,40 @@ mod tests {
             !resolved_paths_overlap_prefix_with_probe(
                 &parts_existing_file,
                 &parts_missing_lower_data,
+                true,
                 &mut cs_probe,
             ),
             "case-sensitive volume must allow existing regular file `DATA` beside missing `data`"
         );
-        // Case-insensitive volume (`Some(false)`) or unknown (`None`): `DATA` collides with missing `data`!
+        // Case-insensitive volume (`Some(false)`) folds; unknown (`None`) folds ONLY when `fold_when_unknown=true`!
         let mut ci_probe = |_: &Path| Some(false);
+        let mut unknown_probe = |_: &Path| None;
         assert!(
             resolved_paths_overlap_prefix_with_probe(
                 &parts_existing_file,
                 &parts_missing_lower_data,
+                false,
                 &mut ci_probe,
             ),
             "case-insensitive volume must reject existing regular file `DATA` overlapping missing `data`"
+        );
+        assert!(
+            resolved_paths_overlap_prefix_with_probe(
+                &parts_existing_file,
+                &parts_missing_lower_data,
+                true,
+                &mut unknown_probe,
+            ),
+            "unknown volume case sensitivity folds conservatively for exclusion checks"
+        );
+        assert!(
+            !resolved_paths_overlap_prefix_with_probe(
+                &parts_existing_file,
+                &parts_missing_lower_data,
+                false,
+                &mut unknown_probe,
+            ),
+            "unknown volume case sensitivity must not fold for affirmative identity checks"
         );
         // Also verify real on-disk `ensure_distinct_service_dirs` honors host volume case policy.
         let missing_lower_data = reg_vol_dir.join("data");
@@ -4829,6 +5104,7 @@ mod tests {
         assert!(!resolved_paths_overlap_prefix_with_probe(
             &parts_mount_a_sub,
             &parts_sibling_b_sub,
+            true,
             &mut ci_probe,
         ));
         // Missing tail `mounta/sub` inside case-sensitive `CaseSensParent` uses parent's `Some(true)`,
@@ -4841,6 +5117,7 @@ mod tests {
             !resolved_paths_overlap_prefix_with_probe(
                 &parts_mount_a_sub,
                 &parts_mounta_missing_sub,
+                true,
                 &mut mixed_vol_probe,
             ),
             "case-insensitive child mount must not collapse distinct-case path on case-sensitive parent"

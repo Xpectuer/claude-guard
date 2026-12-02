@@ -236,6 +236,7 @@ chmod 0644 "${PAYLOAD_GEOIP}" "${PAYLOAD_GEOSITE}"
 # R2-P1-06: Copy claude-guard-service ONCE into the isolated build directory BEFORE running all
 # architecture, `--print-build-info`, placeholder, and SHA-256 checks exclusively on `${PAYLOAD_SERVICE}`.
 EXPECTED_SERVICE_SHA256=""
+SERVICE_ADMIN_PUBKEY_B64=""
 if [ -n "${SERVICE_BIN}" ]; then
     cp "${SERVICE_BIN}" "${PAYLOAD_SERVICE}"
     chmod 0755 "${PAYLOAD_SERVICE}"
@@ -258,7 +259,7 @@ if [ -n "${SERVICE_BIN}" ]; then
         exit 1
     fi
 
-    python3 - "${BUILD_INFO_JSON}" "${EXPECTED_RUST_ARCH}" "${ALLOW_DEV_SERVICE}" "${EXPECTED_PUBKEY_SHA256}" <<'PY'
+    SERVICE_ADMIN_PUBKEY_B64="$(python3 - "${BUILD_INFO_JSON}" "${EXPECTED_RUST_ARCH}" "${ALLOW_DEV_SERVICE}" "${EXPECTED_PUBKEY_SHA256}" <<'PY'
 import json
 import sys
 
@@ -295,9 +296,12 @@ if expected_sha and actual_sha != expected_sha:
 
 print(
     f"  OK  service build-info: os={info['target_os']} arch={info['target_arch']} "
-    f"mode={info.get('trust_root_mode')} release_trust_root={info.get('release_trust_root')} pubkey_sha256={actual_sha[:16]}..."
+    f"mode={info.get('trust_root_mode')} release_trust_root={info.get('release_trust_root')} pubkey_sha256={actual_sha[:16]}...",
+    file=sys.stderr,
 )
+print(actual_b64)
 PY
+)"
 fi
 
 if [ -n "${APP_BUNDLE}" ]; then
@@ -364,7 +368,22 @@ PY
 
 cp "${PREINSTALL_SRC}" "${SCRIPTS_DIR}/preinstall"
 cp "${POSTINSTALL_SRC}" "${SCRIPTS_DIR}/postinstall"
+python3 - "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${SERVICE_ADMIN_PUBKEY_B64}" "${MIHOMO_SHA256}" "${GEOIP_SHA256}" "${GEOSITE_SHA256}" <<'PY'
+import sys
+from pathlib import Path
+
+pre_p, post_p, pub_b64, mihomo_sha, geoip_sha, geosite_sha = sys.argv[1:7]
+for p_str in (pre_p, post_p):
+    text = Path(p_str).read_text(encoding="utf-8")
+    if pub_b64:
+        text = text.replace("__CLAUDE_GUARD_ADMIN_PUBKEY_B64__", pub_b64)
+    text = text.replace("__PINNED_MIHOMO_SHA256__", mihomo_sha.lower())
+    text = text.replace("__PINNED_GEOIP_SHA256__", geoip_sha.lower())
+    text = text.replace("__PINNED_GEOSITE_SHA256__", geosite_sha.lower())
+    Path(p_str).write_text(text, encoding="utf-8")
+PY
 chmod 0755 "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall"
+bash -n "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall"
 
 if [ "${VALIDATE_ONLY}" -eq 1 ]; then
     echo "Validation dry-run succeeded for ${ARCH}:"

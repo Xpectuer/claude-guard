@@ -7,6 +7,7 @@ param(
     [string]$StateDir = (Join-Path $env:ProgramData "ClaudeGuard"),
     [string]$ExpectedServiceSha256 = "",
     [string]$ExpectedPubkeySha256 = "",
+    [string]$ExpectedAdminPubkeyB64 = "",
     [string]$MihomoSha256 = "",
     [string]$GeoipSha256 = "",
     [string]$GeositeSha256 = "",
@@ -260,6 +261,9 @@ function Resolve-ValidatedLocalAbsolutePath {
     if ($drv.DosTarget -like "\??\*") {
         throw "Security boundary violation ($Label): '$full' resolves through a per-session subst drive mapping ($driveRoot -> $($drv.DosTarget)), invisible to LocalSystem"
     }
+    if ([string]::IsNullOrWhiteSpace($drv.DosTarget)) {
+        throw "Security boundary violation ($Label): failed resolving DOS device target for '$driveRoot' via QueryDosDeviceW (empty/unknown volume mapping), refusing to proceed"
+    }
     if (($drv.Win32DriveType -ne 3) -or ($drv.DriveType -ne "Fixed")) {
         throw "Security boundary violation ($Label): '$full' must reside on a local fixed drive (got $driveRoot DriveType=$($drv.DriveType), Win32=$($drv.Win32DriveType))"
     }
@@ -291,40 +295,297 @@ function Test-WindowsNativePeBinary {
     }
 }
 
-function Test-VerifiedWindowsServiceBinary {
+function Test-IsHex24TempName {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Prefix
+    )
+    if (-not $Name.StartsWith($Prefix, [System.StringComparison]::Ordinal)) {
+        return $false
+    }
+    $suffix = $Name.Substring($Prefix.Length)
+    return ($suffix -cmatch '^[0-9a-f]{24}$')
+}
+
+function Get-TrustedAdminPubkeyB64 {
+    param([string]$OverridePubkeyB64 = "")
+    if (-not [string]::IsNullOrWhiteSpace($OverridePubkeyB64)) {
+        return $OverridePubkeyB64.Trim()
+    }
+    $varObj = Get-Variable -Name ExpectedAdminPubkeyB64 -ErrorAction SilentlyContinue
+    if ($null -ne $varObj -and -not [string]::IsNullOrWhiteSpace([string]$varObj.Value)) {
+        return ([string]$varObj.Value).Trim()
+    }
+    return "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
+}
+
+function Get-WindowsServiceExecutablePath {
+    param([string]$PathName)
+    if ([string]::IsNullOrWhiteSpace($PathName)) { return "" }
+    $trimmed = $PathName.Trim()
+    if ($trimmed.StartsWith('"')) {
+        $qEnd = $trimmed.IndexOf('"', 1)
+        if ($qEnd -gt 1) { return $trimmed.Substring(1, $qEnd - 1) }
+        return ""
+    }
+    return $trimmed.Split(' ')[0]
+}
+
+function Test-WindowsServiceScmBoundToRoot {
     param([Parameter(Mandatory = $true)][string]$SvcExePath)
     if (-not (Test-WindowsNativePeBinary -Path $SvcExePath)) { return $false }
     try {
-        $rawBytes = [System.IO.File]::ReadAllBytes($SvcExePath)
-        $asciiText = [System.Text.Encoding]::ASCII.GetString($rawBytes)
-        if (-not ($asciiText.Contains("release_trust_root") -and $asciiText.Contains("builtin_pubkey_b64"))) {
-            return $false
-        }
-        $outRaw = & $SvcExePath --print-build-info 2>$null
-        if ($LASTEXITCODE -ne 0) { return $false }
-        $info = ($outRaw | Out-String) | ConvertFrom-Json
-        if ($info.target_os -ne "windows") { return $false }
-        if ($info.trust_root_mode -notin @("release", "dev")) { return $false }
-        if ([string]::IsNullOrWhiteSpace($info.pubkey_sha256) -or ($info.pubkey_sha256 -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
-        if ([string]::IsNullOrWhiteSpace($info.builtin_pubkey_b64)) { return $false }
-        $vkBytes = [Convert]::FromBase64String([string]$info.builtin_pubkey_b64)
-        return ($vkBytes.Length -eq 32)
+        $svcVar = Get-Variable -Name ServiceName -ErrorAction SilentlyContinue
+        $targetSvcName = if ($null -ne $svcVar -and -not [string]::IsNullOrWhiteSpace([string]$svcVar.Value)) { [string]$svcVar.Value } else { "ClaudeGuardService" }
+        $svcCim = Get-CimInstance Win32_Service -Filter "Name='$targetSvcName'" -ErrorAction Stop
+        if ($null -eq $svcCim -or [string]::IsNullOrWhiteSpace($svcCim.PathName)) { return $false }
+        $boundRaw = Get-WindowsServiceExecutablePath -PathName $svcCim.PathName
+        if ([string]::IsNullOrWhiteSpace($boundRaw)) { return $false }
+        $boundFull = [System.IO.Path]::GetFullPath($boundRaw).TrimEnd('\')
+        $svcExeFull = [System.IO.Path]::GetFullPath($SvcExePath).TrimEnd('\')
+        return [string]::Equals($boundFull, $svcExeFull, [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Test-WindowsPinnedOfficialAssets {
+    param([Parameter(Mandatory = $true)][string]$RootDir)
+    $mihomoExe = Join-Path $RootDir "bin\mihomo.exe"
+    $geoipFile = Join-Path $RootDir "data\geoip.metadb"
+    $geositeFile = Join-Path $RootDir "data\geosite.dat"
+    if (-not (Test-WindowsNativePeBinary -Path $mihomoExe)) { return $false }
+    foreach ($asset in @($geoipFile, $geositeFile)) {
+        if (Test-IsReparsePoint -Path $asset) { return $false }
+        if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { return $false }
+    }
+    try {
+        $actualMihomo = (Get-FileHash -LiteralPath $mihomoExe -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $actualGeoip = (Get-FileHash -LiteralPath $geoipFile -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        $actualGeosite = (Get-FileHash -LiteralPath $geositeFile -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        return (
+            ($actualMihomo -eq "3252ed9449c0e904fd07452b18366b90da77e14a5696e567de11d7839d6cf4b6") -and
+            ($actualGeoip -eq "5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0") -and
+            ($actualGeosite -eq "914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4")
+        )
     } catch {
         return $false
     }
 }
 
 function Test-SignedTeamkeyEnvelopeFile {
-    param([Parameter(Mandatory = $true)][string]$TeamkeyPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$TeamkeyPath,
+        [string]$TrustedAdminPubkeyB64 = ""
+    )
     if (Test-IsReparsePoint -Path $TeamkeyPath) { return $false }
-    if (-not (Test-Path -LiteralPath $TeamkeyPath -PathType Leaf)) { return $false }
+    $tkItem = Get-Item -LiteralPath $TeamkeyPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $tkItem -or $tkItem.PSIsContainer -or $tkItem.Length -le 0 -or $tkItem.Length -gt 1048576) { return $false }
+    if (-not ([System.Management.Automation.PSTypeName]'ClaudeGuardNative.Ed25519Verifier').Type) {
+        $edSrc = @"
+using System;
+using System.Numerics;
+using System.Security.Cryptography;
+
+namespace ClaudeGuardNative {
+    public sealed class EdPoint {
+        public BigInteger X;
+        public BigInteger Y;
+        public BigInteger Z;
+        public BigInteger T;
+        public EdPoint(BigInteger x, BigInteger y, BigInteger z, BigInteger t) {
+            X = x; Y = y; Z = z; T = t;
+        }
+    }
+
+    public static class Ed25519Verifier {
+        private static readonly BigInteger Q;
+        private static readonly BigInteger L;
+        private static readonly BigInteger D;
+        private static readonly BigInteger I;
+        private static readonly BigInteger Bx;
+        private static readonly BigInteger By;
+        private static readonly byte[] ZeroPointBytes;
+
+        static Ed25519Verifier() {
+            Q = BigInteger.Pow(2, 255) - 19;
+            L = BigInteger.Pow(2, 252) + BigInteger.Parse("27742317777372353535851937790883648493");
+            D = ModQ((-121665) * BigInteger.ModPow(121666, Q - 2, Q));
+            I = BigInteger.ModPow(2, (Q - 1) / 4, Q);
+            By = ModQ(4 * BigInteger.ModPow(5, Q - 2, Q));
+            Bx = RecoverX(By);
+            ZeroPointBytes = new byte[32];
+            ZeroPointBytes[0] = 1;
+        }
+
+        private static BigInteger ModQ(BigInteger x) {
+            BigInteger r = x % Q;
+            return r.Sign < 0 ? r + Q : r;
+        }
+
+        private static BigInteger ModL(BigInteger x) {
+            BigInteger r = x % L;
+            return r.Sign < 0 ? r + L : r;
+        }
+
+        private static BigInteger FromLeUnsigned(byte[] b, int offset, int len) {
+            byte[] ext = new byte[len + 1];
+            Array.Copy(b, offset, ext, 0, len);
+            return new BigInteger(ext);
+        }
+
+        private static BigInteger RecoverX(BigInteger y) {
+            BigInteger y2 = ModQ(y * y);
+            BigInteger xx = ModQ(ModQ(y2 - 1) * BigInteger.ModPow(ModQ(D * y2 + 1), Q - 2, Q));
+            BigInteger x = BigInteger.ModPow(xx, (Q + 3) / 8, Q);
+            if (ModQ(x * x - xx) != BigInteger.Zero) {
+                x = ModQ(x * I);
+            }
+            if (!x.IsEven) {
+                x = Q - x;
+            }
+            return x;
+        }
+
+        private static EdPoint Add(EdPoint p1, EdPoint p2) {
+            BigInteger a = ModQ((p1.Y - p1.X) * (p2.Y - p2.X));
+            BigInteger b = ModQ((p1.Y + p1.X) * (p2.Y + p2.X));
+            BigInteger c = ModQ(p1.T * 2 * D * p2.T);
+            BigInteger d = ModQ(p1.Z * 2 * p2.Z);
+            BigInteger e = ModQ(b - a);
+            BigInteger f = ModQ(d - c);
+            BigInteger g = ModQ(d + c);
+            BigInteger h = ModQ(b + a);
+            return new EdPoint(ModQ(e * f), ModQ(g * h), ModQ(f * g), ModQ(e * h));
+        }
+
+        private static EdPoint ScalarMult(EdPoint p, BigInteger e) {
+            EdPoint r = new EdPoint(BigInteger.Zero, BigInteger.One, BigInteger.One, BigInteger.Zero);
+            EdPoint cur = p;
+            BigInteger k = e;
+            while (k.Sign > 0) {
+                if (!k.IsEven) {
+                    r = Add(r, cur);
+                }
+                cur = Add(cur, cur);
+                k >>= 1;
+            }
+            return r;
+        }
+
+        private static EdPoint DecodePoint(byte[] b) {
+            if (b == null || b.Length != 32) return null;
+            BigInteger yRaw = FromLeUnsigned(b, 0, 32);
+            bool sign = (b[31] & 0x80) != 0;
+            BigInteger y = yRaw & ((BigInteger.One << 255) - 1);
+            if (y >= Q) return null;
+            BigInteger y2 = ModQ(y * y);
+            BigInteger u = ModQ(y2 - 1);
+            BigInteger v = ModQ(D * y2 + 1);
+            BigInteger xx = ModQ(u * BigInteger.ModPow(v, Q - 2, Q));
+            BigInteger x = BigInteger.ModPow(xx, (Q + 3) / 8, Q);
+            if (ModQ(x * x - xx) != BigInteger.Zero) {
+                x = ModQ(x * I);
+            }
+            if (ModQ(x * x - xx) != BigInteger.Zero) return null;
+            if ((!x.IsEven) != sign) {
+                if (x.IsZero) return null;
+                x = Q - x;
+            }
+            return new EdPoint(x, y, BigInteger.One, ModQ(x * y));
+        }
+
+        private static byte[] EncodePoint(EdPoint p) {
+            BigInteger zi = BigInteger.ModPow(p.Z, Q - 2, Q);
+            BigInteger x = ModQ(p.X * zi);
+            BigInteger y = ModQ(p.Y * zi);
+            byte[] yLe = y.ToByteArray();
+            byte[] outBytes = new byte[32];
+            int copyLen = Math.Min(yLe.Length, 32);
+            Array.Copy(yLe, 0, outBytes, 0, copyLen);
+            if (!x.IsEven) {
+                outBytes[31] |= 0x80;
+            }
+            return outBytes;
+        }
+
+        private static bool BytesEqual(byte[] a, byte[] b) {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        private static bool IsSmallOrder(EdPoint p) {
+            return BytesEqual(EncodePoint(ScalarMult(p, new BigInteger(8))), ZeroPointBytes);
+        }
+
+        public static bool VerifyStrict(byte[] pk, byte[] msg, byte[] sig) {
+            if (pk == null || pk.Length != 32 || sig == null || sig.Length != 64 || msg == null) {
+                return false;
+            }
+            byte[] rBytes = new byte[32];
+            Array.Copy(sig, 0, rBytes, 0, 32);
+            EdPoint aPt = DecodePoint(pk);
+            EdPoint rPt = DecodePoint(rBytes);
+            BigInteger s = FromLeUnsigned(sig, 32, 32);
+            if (aPt == null || rPt == null || s >= L) return false;
+            if (IsSmallOrder(aPt) || IsSmallOrder(rPt)) return false;
+            if (!BytesEqual(EncodePoint(aPt), pk) || !BytesEqual(EncodePoint(rPt), rBytes)) return false;
+
+            byte[] digestInput = new byte[32 + 32 + msg.Length];
+            Array.Copy(rBytes, 0, digestInput, 0, 32);
+            Array.Copy(pk, 0, digestInput, 32, 32);
+            Array.Copy(msg, 0, digestInput, 64, msg.Length);
+            byte[] digest;
+            using (SHA512 sha = SHA512.Create()) {
+                digest = sha.ComputeHash(digestInput);
+            }
+            BigInteger h = ModL(FromLeUnsigned(digest, 0, 64));
+            EdPoint bPt = new EdPoint(Bx, By, BigInteger.One, ModQ(Bx * By));
+            EdPoint lhs1 = ScalarMult(bPt, s);
+            EdPoint rhs1 = Add(rPt, ScalarMult(aPt, h));
+            if (!BytesEqual(EncodePoint(lhs1), EncodePoint(rhs1))) return false;
+            EdPoint lhs8 = ScalarMult(bPt, s * 8);
+            EdPoint rhs8 = ScalarMult(rhs1, 8);
+            return BytesEqual(EncodePoint(lhs8), EncodePoint(rhs8));
+        }
+    }
+}
+"@
+        Add-Type -TypeDefinition $edSrc -ReferencedAssemblies @("System.Numerics") -ErrorAction Stop
+    }
     try {
         $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ([int]$tkEnvelope.v -ne 1) { return $false }
+        if ($null -eq $tkEnvelope.v -or ($tkEnvelope.v -is [bool]) -or ([int]$tkEnvelope.v -ne 1)) { return $false }
         $nonce = [Convert]::FromBase64String([string]$tkEnvelope.nonce)
         $ct = [Convert]::FromBase64String([string]$tkEnvelope.ciphertext)
         $sig = [Convert]::FromBase64String([string]$tkEnvelope.signature)
-        return ($nonce.Length -eq 12 -and $ct.Length -ge 16 -and $sig.Length -eq 64)
+        if ($nonce.Length -ne 12 -or $ct.Length -lt 16 -or $sig.Length -ne 64) { return $false }
+        $pkB64 = Get-TrustedAdminPubkeyB64 -OverridePubkeyB64 $TrustedAdminPubkeyB64
+        $pkBytes = [Convert]::FromBase64String($pkB64)
+        if ($pkBytes.Length -ne 32) { return $false }
+
+        $ms = New-Object System.IO.MemoryStream
+        try {
+            $domainBytes = [byte[]](0x63,0x6c,0x61,0x75,0x64,0x65,0x2d,0x67,0x75,0x61,0x72,0x64,0x2e,0x74,0x65,0x61,0x6d,0x6b,0x65,0x79,0x2e,0x76,0x31,0x00)
+            $ms.Write($domainBytes, 0, $domainBytes.Length)
+            $vInt = [uint32]1
+            $nLen = [uint32]$nonce.Length
+            $cLen = [uint32]$ct.Length
+            foreach ($u in @($vInt, $nLen)) {
+                $be = [byte[]]((($u -shr 24) -band 0xff), (($u -shr 16) -band 0xff), (($u -shr 8) -band 0xff), ($u -band 0xff))
+                $ms.Write($be, 0, 4)
+            }
+            $ms.Write($nonce, 0, $nonce.Length)
+            $cBe = [byte[]]((($cLen -shr 24) -band 0xff), (($cLen -shr 16) -band 0xff), (($cLen -shr 8) -band 0xff), ($cLen -band 0xff))
+            $ms.Write($cBe, 0, 4)
+            $ms.Write($ct, 0, $ct.Length)
+            $msgBytes = $ms.ToArray()
+        } finally {
+            $ms.Dispose()
+        }
+        return [ClaudeGuardNative.Ed25519Verifier]::VerifyStrict($pkBytes, $msgBytes, $sig)
     } catch {
         return $false
     }
@@ -337,9 +598,14 @@ function Test-WindowsKnownSupportTreeEntries {
         if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             return $false
         }
-        $nameLower = $entry.Name.ToLowerInvariant()
+        $nameOrig = $entry.Name
+        $nameLower = $nameOrig.ToLowerInvariant()
         if (-not $entry.PSIsContainer) {
-            if ($nameLower -notin @(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json")) {
+            $rootOk = ($nameLower -in @(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json")) -or
+                (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-hs-token.") -or
+                (Test-IsHex24TempName -Name $nameOrig -Prefix ".claude-guard-protected.tmp.") -or
+                (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.")
+            if (-not $rootOk) {
                 return $false
             }
         } else {
@@ -350,14 +616,17 @@ function Test-WindowsKnownSupportTreeEntries {
                 if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $sub.PSIsContainer) {
                     return $false
                 }
-                $subLower = $sub.Name.ToLowerInvariant()
+                $subOrig = $sub.Name
+                $subLower = $subOrig.ToLowerInvariant()
                 switch ($nameLower) {
                     "bin" {
                         if ($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) { return $false }
                     }
                     "data" {
-                        if (($subLower -notin @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db")) -and
-                            (-not ($subLower.StartsWith("runtime.yaml.tmp.") -and $subLower.Length -gt "runtime.yaml.tmp.".Length))) {
+                        $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db")) -or
+                            (Test-IsHex24TempName -Name $subOrig -Prefix "runtime.yaml.tmp.") -or
+                            (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.")
+                        if (-not $dataOk) {
                             return $false
                         }
                     }
@@ -375,7 +644,10 @@ function Test-WindowsKnownSupportTreeEntries {
 }
 
 function Test-WindowsLegacyRootLooksGenuine {
-    param([Parameter(Mandatory = $true)][string]$RootDir)
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [string]$TrustedAdminPubkeyB64 = ""
+    )
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
     if ($entries.Count -eq 0) {
         return $true
@@ -385,30 +657,20 @@ function Test-WindowsLegacyRootLooksGenuine {
     }
 
     $svcExe = Join-Path $RootDir "bin\claude-guard-service.exe"
-    if (-not (Test-VerifiedWindowsServiceBinary -SvcExePath $svcExe)) {
+    if (-not (Test-WindowsNativePeBinary -Path $svcExe)) {
         return $false
     }
-    if (Test-SignedTeamkeyEnvelopeFile -TeamkeyPath (Join-Path $RootDir "teamkey.bin")) {
+    Assert-PathDaclSafe -Path $svcExe -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "legacy service binary"
+
+    if (Test-WindowsServiceScmBoundToRoot -SvcExePath $svcExe) {
         return $true
     }
-    $mihomoExe = Join-Path $RootDir "bin\mihomo.exe"
-    $geoipFile = Join-Path $RootDir "data\geoip.metadb"
-    if ((Test-WindowsNativePeBinary -Path $mihomoExe) -and (Test-Path -LiteralPath $geoipFile -PathType Leaf)) {
-        $geoText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($geoipFile))
-        if ($geoText.Contains("MaxMind.com")) {
-            return $true
-        }
+    if (Test-SignedTeamkeyEnvelopeFile -TeamkeyPath (Join-Path $RootDir "teamkey.bin") -TrustedAdminPubkeyB64 $TrustedAdminPubkeyB64) {
+        return $true
     }
-    try {
-        $targetSvcName = if ($null -ne (Get-Variable -Name ServiceName -ErrorAction SilentlyContinue)) { $ServiceName } else { "ClaudeGuardService" }
-        $svcCim = Get-CimInstance Win32_Service -Filter "Name='$targetSvcName'" -ErrorAction Stop
-        if ($null -ne $svcCim -and -not [string]::IsNullOrWhiteSpace($svcCim.PathName)) {
-            $svcExeFull = [System.IO.Path]::GetFullPath($svcExe)
-            if ($svcCim.PathName.IndexOf($svcExeFull, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                return $true
-            }
-        }
-    } catch {}
+    if (Test-WindowsPinnedOfficialAssets -RootDir $RootDir) {
+        return $true
+    }
     return $false
 }
 
@@ -462,6 +724,7 @@ function Assert-ProductDirectoryIdentity {
     if (-not $RequireExistingOwnershipProof) {
         return $full
     }
+    Assert-TrustedTargetFromAncestors -TargetPath $full -Label $Label
 
     $markerPath = Join-Path $full ".claude-guard-product-root"
     $mItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
@@ -509,7 +772,7 @@ function Write-ProductRootMarkerAtomic {
         }
         throw "Refusing to overwrite unexpected or corrupted product marker at '$markerPath'"
     }
-    $tmpMarker = Join-Path $StateDir (".cg-root-marker-" + [Guid]::NewGuid().ToString("N"))
+    $tmpMarker = Join-Path $StateDir (".cg-root-marker." + ([Guid]::NewGuid().ToString("N").Substring(0, 24)))
     try {
         [System.IO.File]::WriteAllText($tmpMarker, "claude-guard-product-root-v1`n", (New-Object System.Text.UTF8Encoding($false)))
         Set-ExactProtectedFileAcl -Path $tmpMarker

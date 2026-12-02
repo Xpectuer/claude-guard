@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
@@ -48,10 +48,14 @@ $AncestorModifyMask64 = [Int64]0x500D0040
 $LeafWriteMask64 = [Int64]0x500D0156
 $ProductMarkerFileName = ".claude-guard-product-root"
 
+$ExpectedAdminPubkeyB64 = ""
+
 . ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $InstallScript -Names @(
     "Test-IsReparsePoint",
     "Assert-PathDaclSafe",
     "Assert-ExactProtectedAclSet",
+    "Assert-SubtreeTrustedTopDown",
+    "Assert-TrustedTargetFromAncestors",
     "Build-WhitelistDirectoryRules",
     "Set-ExactProtectedDirectoryAcl",
     "Ensure-HardenedDirectory",
@@ -60,7 +64,11 @@ $ProductMarkerFileName = ".claude-guard-product-root"
     "Get-LocalDriveInspection",
     "Resolve-ValidatedLocalAbsolutePath",
     "Test-WindowsNativePeBinary",
-    "Test-VerifiedWindowsServiceBinary",
+    "Test-IsHex24TempName",
+    "Get-TrustedAdminPubkeyB64",
+    "Get-WindowsServiceExecutablePath",
+    "Test-WindowsServiceScmBoundToRoot",
+    "Test-WindowsPinnedOfficialAssets",
     "Test-SignedTeamkeyEnvelopeFile",
     "Test-WindowsKnownSupportTreeEntries",
     "Test-WindowsLegacyRootLooksGenuine",
@@ -70,13 +78,22 @@ $ProductMarkerFileName = ".claude-guard-product-root"
 
 . ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $UninstallScript -Names @(
     "Assert-TrustedChain",
+    "Assert-SubtreeChildrenDaclSafe",
     "Read-TrustedOwnershipMarker",
     "Remove-DirectoryTreeNoReparse",
     "Remove-StateDirExceptRetainedPaths",
+    "Ensure-ProcessGuardNativeType",
+    "Open-VerifiedProcessHandle",
+    "Get-CimProcessStrict",
     "Try-GetNetAdapterGuid",
     "Try-GetNetAdapterNetLuid",
     "Assert-StateRootIdentityBeforeDelete",
-    "Invoke-WindowsNetworkOwnershipCleanup"
+    "Invoke-ScExe",
+    "Stop-ClaudeGuardScmAndProcesses",
+    "Invoke-WindowsNetworkOwnershipCleanup",
+    "Remove-ClaudeGuardScmService",
+    "Invoke-FlushWindowsDns",
+    "Invoke-WindowsUninstallTransaction"
 ))))
 
 function Assert-ThrowsContaining {
@@ -158,6 +175,13 @@ try {
                     DosTarget      = ""
                 }
             }
+            "UnknownDos" {
+                return [PSCustomObject]@{
+                    DriveType      = "Fixed"
+                    Win32DriveType = [uint32]3
+                    DosTarget      = ""
+                }
+            }
         }
     }
     try {
@@ -180,6 +204,14 @@ try {
         Assert-ThrowsContaining "installer rejects unavailable / unmapped drive root" {
             Assert-ProductDirectoryIdentity -TargetPath "Q:\Custom\ClaudeGuard" -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
         } "local fixed drive"
+
+        $script:MockDriveMode = "UnknownDos"
+        Assert-ThrowsContaining "installer rejects empty/unknown QueryDosDeviceW mapping even when DriveType=Fixed" {
+            Assert-ProductDirectoryIdentity -TargetPath "R:\Custom\ClaudeGuard" -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
+        } "QueryDosDeviceW|empty/unknown"
+        Assert-ThrowsContaining "uninstaller rejects empty/unknown QueryDosDeviceW mapping even when DriveType=Fixed" {
+            Assert-StateRootIdentityBeforeDelete -TargetPath "R:\Custom\ClaudeGuard" -OfficialDefaultPath $OfficialSimRoot
+        } "QueryDosDeviceW|empty/unknown"
     } finally {
         Set-Item -Path Function:\Get-LocalDriveInspection -Value $origGetLocalDriveInspection
     }
@@ -195,33 +227,235 @@ try {
     }
     Write-Output "  PASS: StateDir/InstallDir canonicalized and session-mapped/network/subst drives rejected prior to SCM stop"
 
-    # Build a genuine native .NET PE binary implementing `--print-build-info` + static markers once.
-    $RealPeSvc = Join-Path $Sandbox "mock-claude-guard-service.exe"
-    $svcCode = @'
+    # Build a canary PE binary embedding static strings + `--print-build-info` that writes `$CanaryExecutedMarker`
+    # if EVER executed. Proves install/uninstall ownership checks NEVER execute unverified candidate binaries!
+    $CanaryExecutedMarker = Join-Path $Sandbox "canary-executed.flag"
+    $CanaryFlagEscaped = $CanaryExecutedMarker.Replace("\", "\\")
+    $RealPeSvc = Join-Path $Sandbox "canary-claude-guard-service.exe"
+    $svcCode = @"
 using System;
+using System.IO;
 public static class release_trust_root {}
 public static class builtin_pubkey_b64 {}
-public static class MockServiceMain {
+public static class CanaryServiceMain {
     public static int Main(string[] args) {
+        File.WriteAllText("$CanaryFlagEscaped", "EXECUTED");
         if (args.Length > 0 && args[0] == "--print-build-info") {
-            Console.WriteLine("{\"target_os\":\"windows\",\"trust_root_mode\":\"dev\",\"release_trust_root\":false,\"pubkey_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"builtin_pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}");
+            Console.WriteLine("{\"target_os\":\"windows\",\"trust_root_mode\":\"dev\",\"release_trust_root\":false,\"pubkey_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"builtin_pubkey_b64\":\"WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=\"}");
             return 0;
         }
         return 0;
     }
 }
-'@
+"@
     Add-Type -TypeDefinition $svcCode -OutputAssembly $RealPeSvc -OutputType ConsoleApplication -ErrorAction Stop
     Set-ExactProtectedFileAcl -Path $RealPeSvc -AllowUsersReadExecute
 
-    $sigBytes = New-Object 'byte[]' 64
-    for ($k = 0; $k -lt 64; $k++) { $sigBytes[$k] = 0x53 }
-    $FakeSigB64 = [Convert]::ToBase64String($sigBytes)
-    $FakeNonceB64 = [Convert]::ToBase64String((New-Object 'byte[]' 12))
-    $FakeCtB64 = [Convert]::ToBase64String((New-Object 'byte[]' 32))
-    $ValidTeamkeyJson = "{`"v`":1,`"nonce`":`"$FakeNonceB64`",`"ciphertext`":`"$FakeCtB64`",`"signature`":`"$FakeSigB64`"}"
+    # Real RFC 8032 Ed25519 signer (C# 5 compatible) to generate cryptographically valid TeamKeyEnvelope fixtures.
+    if (-not ([System.Management.Automation.PSTypeName]'ClaudeGuardTestCrypto.Ed25519TestSigner').Type) {
+        $signerSrc = @"
+using System;
+using System.Numerics;
+using System.Security.Cryptography;
 
-    Write-Output "== 2. File.Replace, exact marker bytes, cache.db / runtime.yaml.tmp.*, and legacy ownership proof =="
+namespace ClaudeGuardTestCrypto {
+    public sealed class TestPt {
+        public BigInteger X, Y, Z, T;
+        public TestPt(BigInteger x, BigInteger y, BigInteger z, BigInteger t) { X = x; Y = y; Z = z; T = t; }
+    }
+
+    public static class Ed25519TestSigner {
+        private static readonly BigInteger Q;
+        private static readonly BigInteger L;
+        private static readonly BigInteger D;
+        private static readonly BigInteger I;
+        private static readonly BigInteger Bx;
+        private static readonly BigInteger By;
+
+        static Ed25519TestSigner() {
+            Q = BigInteger.Pow(2, 255) - 19;
+            L = BigInteger.Pow(2, 252) + BigInteger.Parse("27742317777372353535851937790883648493");
+            D = ModQ((-121665) * BigInteger.ModPow(121666, Q - 2, Q));
+            I = BigInteger.ModPow(2, (Q - 1) / 4, Q);
+            By = ModQ(4 * BigInteger.ModPow(5, Q - 2, Q));
+            Bx = RecoverX(By);
+        }
+
+        private static BigInteger ModQ(BigInteger x) { BigInteger r = x % Q; return r.Sign < 0 ? r + Q : r; }
+        private static BigInteger ModL(BigInteger x) { BigInteger r = x % L; return r.Sign < 0 ? r + L : r; }
+        private static BigInteger FromLeUnsigned(byte[] b, int offset, int len) {
+            byte[] ext = new byte[len + 1];
+            Array.Copy(b, offset, ext, 0, len);
+            return new BigInteger(ext);
+        }
+        private static byte[] ToLe32(BigInteger x) {
+            byte[] raw = x.ToByteArray();
+            byte[] res = new byte[32];
+            Array.Copy(raw, 0, res, 0, Math.Min(raw.Length, 32));
+            return res;
+        }
+        private static BigInteger RecoverX(BigInteger y) {
+            BigInteger y2 = ModQ(y * y);
+            BigInteger xx = ModQ(ModQ(y2 - 1) * BigInteger.ModPow(ModQ(D * y2 + 1), Q - 2, Q));
+            BigInteger x = BigInteger.ModPow(xx, (Q + 3) / 8, Q);
+            if (ModQ(x * x - xx) != BigInteger.Zero) x = ModQ(x * I);
+            if (!x.IsEven) x = Q - x;
+            return x;
+        }
+        private static TestPt Add(TestPt p1, TestPt p2) {
+            BigInteger a = ModQ((p1.Y - p1.X) * (p2.Y - p2.X));
+            BigInteger b = ModQ((p1.Y + p1.X) * (p2.Y + p2.X));
+            BigInteger c = ModQ(p1.T * 2 * D * p2.T);
+            BigInteger d = ModQ(p1.Z * 2 * p2.Z);
+            BigInteger e = ModQ(b - a);
+            BigInteger f = ModQ(d - c);
+            BigInteger g = ModQ(d + c);
+            BigInteger h = ModQ(b + a);
+            return new TestPt(ModQ(e * f), ModQ(g * h), ModQ(f * g), ModQ(e * h));
+        }
+        private static TestPt ScalarMult(TestPt p, BigInteger e) {
+            TestPt r = new TestPt(BigInteger.Zero, BigInteger.One, BigInteger.One, BigInteger.Zero);
+            TestPt cur = p;
+            BigInteger k = e;
+            while (k.Sign > 0) {
+                if (!k.IsEven) r = Add(r, cur);
+                cur = Add(cur, cur);
+                k >>= 1;
+            }
+            return r;
+        }
+        private static byte[] EncodePoint(TestPt p) {
+            BigInteger zi = BigInteger.ModPow(p.Z, Q - 2, Q);
+            BigInteger x = ModQ(p.X * zi);
+            BigInteger y = ModQ(p.Y * zi);
+            byte[] outBytes = ToLe32(y);
+            if (!x.IsEven) outBytes[31] |= 0x80;
+            return outBytes;
+        }
+        public static string DerivePublicKeyB64(byte[] seed32) {
+            byte[] h;
+            using (SHA512 sha = SHA512.Create()) h = sha.ComputeHash(seed32);
+            h[0] &= 248; h[31] &= 127; h[31] |= 64;
+            BigInteger a = FromLeUnsigned(h, 0, 32);
+            TestPt bPt = new TestPt(Bx, By, BigInteger.One, ModQ(Bx * By));
+            return Convert.ToBase64String(EncodePoint(ScalarMult(bPt, a)));
+        }
+        public static string SignTeamkeyJson(byte[] seed32, byte[] nonce12, byte[] ct) {
+            byte[] h;
+            using (SHA512 sha = SHA512.Create()) {
+                h = sha.ComputeHash(seed32);
+                byte[] sBytes = new byte[32]; Array.Copy(h, 0, sBytes, 0, 32);
+                sBytes[0] &= 248; sBytes[31] &= 127; sBytes[31] |= 64;
+                BigInteger a = FromLeUnsigned(sBytes, 0, 32);
+                TestPt bPt = new TestPt(Bx, By, BigInteger.One, ModQ(Bx * By));
+                byte[] pk = EncodePoint(ScalarMult(bPt, a));
+
+                byte[] domain = new byte[] {0x63,0x6c,0x61,0x75,0x64,0x65,0x2d,0x67,0x75,0x61,0x72,0x64,0x2e,0x74,0x65,0x61,0x6d,0x6b,0x65,0x79,0x2e,0x76,0x31,0x00};
+                byte[] msg = new byte[domain.Length + 4 + 4 + nonce12.Length + 4 + ct.Length];
+                int pos = 0;
+                Array.Copy(domain, 0, msg, pos, domain.Length); pos += domain.Length;
+                msg[pos++] = 0; msg[pos++] = 0; msg[pos++] = 0; msg[pos++] = 1;
+                msg[pos++] = 0; msg[pos++] = 0; msg[pos++] = 0; msg[pos++] = (byte)nonce12.Length;
+                Array.Copy(nonce12, 0, msg, pos, nonce12.Length); pos += nonce12.Length;
+                msg[pos++] = (byte)((ct.Length >> 24) & 0xff); msg[pos++] = (byte)((ct.Length >> 16) & 0xff); msg[pos++] = (byte)((ct.Length >> 8) & 0xff); msg[pos++] = (byte)(ct.Length & 0xff);
+                Array.Copy(ct, 0, msg, pos, ct.Length);
+
+                byte[] rIn = new byte[32 + msg.Length];
+                Array.Copy(h, 32, rIn, 0, 32);
+                Array.Copy(msg, 0, rIn, 32, msg.Length);
+                BigInteger r = ModL(FromLeUnsigned(sha.ComputeHash(rIn), 0, 64));
+                byte[] rPtBytes = EncodePoint(ScalarMult(bPt, r));
+
+                byte[] kIn = new byte[32 + 32 + msg.Length];
+                Array.Copy(rPtBytes, 0, kIn, 0, 32);
+                Array.Copy(pk, 0, kIn, 32, 32);
+                Array.Copy(msg, 0, kIn, 64, msg.Length);
+                BigInteger k = ModL(FromLeUnsigned(sha.ComputeHash(kIn), 0, 64));
+                BigInteger sVal = ModL(r + k * a);
+                byte[] sig = new byte[64];
+                Array.Copy(rPtBytes, 0, sig, 0, 32);
+                Array.Copy(ToLe32(sVal), 0, sig, 32, 32);
+                return "{\"v\":1,\"nonce\":\"" + Convert.ToBase64String(nonce12) + "\",\"ciphertext\":\"" + Convert.ToBase64String(ct) + "\",\"signature\":\"" + Convert.ToBase64String(sig) + "\"}";
+            }
+        }
+    }
+}
+"@
+        Add-Type -TypeDefinition $signerSrc -ReferencedAssemblies @("System.Numerics") -ErrorAction Stop
+    }
+
+    $SeedTrusted = New-Object 'byte[]' 32; for ($i = 0; $i -lt 32; $i++) { $SeedTrusted[$i] = 0x11 }
+    $SeedWrong = New-Object 'byte[]' 32; for ($i = 0; $i -lt 32; $i++) { $SeedWrong[$i] = 0x22 }
+    $Nonce12 = New-Object 'byte[]' 12; for ($i = 0; $i -lt 12; $i++) { $Nonce12[$i] = 0x4E }
+    $Ct32 = New-Object 'byte[]' 32; for ($i = 0; $i -lt 32; $i++) { $Ct32[$i] = 0x43 }
+    $TrustedAdminPubB64 = [ClaudeGuardTestCrypto.Ed25519TestSigner]::DerivePublicKeyB64($SeedTrusted)
+    $ValidTeamkeyJson = [ClaudeGuardTestCrypto.Ed25519TestSigner]::SignTeamkeyJson($SeedTrusted, $Nonce12, $Ct32)
+    $WrongTeamkeyJson = [ClaudeGuardTestCrypto.Ed25519TestSigner]::SignTeamkeyJson($SeedWrong, $Nonce12, $Ct32)
+    $Hex24A = "0123456789abcdef01234567"
+    $Hex24B = "fedcba987654321001234567"
+
+    $PinnedStageWin = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        $candStage = Join-Path $env:RUNNER_TEMP "cg-pinned-assets"
+        if ((Test-Path -LiteralPath (Join-Path $candStage "mihomo.exe") -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $candStage "geoip.metadb") -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $candStage "geosite.dat") -PathType Leaf)) {
+            $PinnedStageWin = $candStage
+        }
+    }
+
+    function New-RealMihomoCacheDbFile {
+        param([Parameter(Mandatory = $true)][string]$DestPath)
+        if ($null -eq $PinnedStageWin) {
+            [System.IO.File]::WriteAllText($DestPath, "bbolt-fallback", [System.Text.Encoding]::ASCII)
+            return
+        }
+        $mDir = Join-Path $Sandbox ("mihomo-gen-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+        New-Item -ItemType Directory -Path $mDir -Force | Out-Null
+        [System.IO.File]::Copy((Join-Path $PinnedStageWin "geoip.metadb"), (Join-Path $mDir "geoip.metadb"), $true)
+        [System.IO.File]::Copy((Join-Path $PinnedStageWin "geosite.dat"), (Join-Path $mDir "geosite.dat"), $true)
+        $cfgYaml = @"
+mixed-port: 0
+external-controller: 127.0.0.1:0
+profile:
+  store-selected: true
+  store-fake-ip: true
+proxies:
+  - name: direct-out
+    type: direct
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - direct-out
+rules:
+  - MATCH,PROXY
+"@
+        [System.IO.File]::WriteAllText((Join-Path $mDir "config.yaml"), $cfgYaml, [System.Text.Encoding]::ASCII)
+        $proc = Start-Process -FilePath (Join-Path $PinnedStageWin "mihomo.exe") -ArgumentList @("-d", $mDir, "-f", (Join-Path $mDir "config.yaml")) -WindowStyle Hidden -PassThru
+        try {
+            $cacheOut = Join-Path $mDir "cache.db"
+            for ($w = 0; $w -lt 25; $w++) {
+                if ((Test-Path -LiteralPath $cacheOut -PathType Leaf) -and ((Get-Item -LiteralPath $cacheOut).Length -gt 0)) {
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+        } finally {
+            if ($null -ne $proc -and -not $proc.HasExited) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                $proc.WaitForExit(3000) | Out-Null
+            }
+        }
+        $genDb = Join-Path $mDir "cache.db"
+        if (-not (Test-Path -LiteralPath $genDb -PathType Leaf) -or ((Get-Item -LiteralPath $genDb).Length -eq 0)) {
+            throw "Real mihomo.exe failed to materialize cache.db"
+        }
+        [System.IO.File]::Copy($genDb, $DestPath, $true)
+        Remove-Item -LiteralPath $mDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Output "== 2. File.Replace, exact marker bytes, real cache.db / 24-hex temps, and zero-execution legacy proof =="
     $MarkedRoot = Join-Path (Join-Path $Sandbox "SecondInstall") "ClaudeGuard"
     Ensure-HardenedDirectory -Path (Split-Path -Parent $MarkedRoot) -Mode "AdminOnly"
     Ensure-HardenedDirectory -Path $MarkedRoot -Mode "StateRoot"
@@ -238,13 +472,41 @@ public static class MockServiceMain {
     if (-not (Test-ExactProductRootMarkerBytes -MarkerPath $markerFile)) {
         throw "Marker bytes mismatched after PS 5.1 File.Replace NullString replacement"
     }
-    # Marked install/uninstall MUST permit runtime-generated data\cache.db & data\runtime.yaml.tmp.*!
+    # Marked install/uninstall MUST permit real mihomo cache.db & ALL exact 24-hex temp files!
     $mCache = Join-Path $MarkedRoot "data\cache.db"
-    $mYamlTmp = Join-Path $MarkedRoot "data\runtime.yaml.tmp.12345"
-    [System.IO.File]::WriteAllText($mCache, "bolt", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mCache
+    $mYamlTmp = Join-Path $MarkedRoot "data\runtime.yaml.tmp.$Hex24A"
+    $mDataProtTmp = Join-Path $MarkedRoot "data\.claude-guard-protected.tmp.$Hex24B"
+    $mHsTmp = Join-Path $MarkedRoot ".cg-hs-token.$Hex24A"
+    $mRootProtTmp = Join-Path $MarkedRoot ".claude-guard-protected.tmp.$Hex24B"
+    $mMrkTmp = Join-Path $MarkedRoot ".cg-root-marker.$Hex24A"
+    New-RealMihomoCacheDbFile -DestPath $mCache; Set-ExactProtectedFileAcl -Path $mCache
     [System.IO.File]::WriteAllText($mYamlTmp, "tmp", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mYamlTmp
+    [System.IO.File]::WriteAllText($mDataProtTmp, "tmp", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mDataProtTmp
+    [System.IO.File]::WriteAllText($mHsTmp, "tok", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mHsTmp
+    [System.IO.File]::WriteAllText($mRootProtTmp, "tmp", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mRootProtTmp
+    [System.IO.File]::WriteAllText($mMrkTmp, "mrk", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mMrkTmp
     [void](Assert-ProductDirectoryIdentity -TargetPath $MarkedRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
     [void](Assert-StateRootIdentityBeforeDelete -TargetPath $MarkedRoot -OfficialDefaultPath $OfficialSimRoot)
+
+    # Non-24-hex temp names MUST be rejected even in marked roots!
+    foreach ($badRel in @(
+        "data\runtime.yaml.tmp.12345",
+        "data\runtime.yaml.tmp.1111111111ABCDEF11111111",
+        "data\runtime.yaml.tmp.0123456789abcdef0123456z",
+        ".cg-hs-token.short",
+        ".claude-guard-protected.tmp.42",
+        ".cg-root-marker.bad"
+    )) {
+        $badPath = Join-Path $MarkedRoot $badRel
+        [System.IO.File]::WriteAllText($badPath, "bad", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $badPath
+        Assert-ThrowsContaining "installer rejects non-24-hex temp file '$badRel'" {
+            Assert-ProductDirectoryIdentity -TargetPath $MarkedRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
+        } "mixed or unexpected|lacks verified"
+        Assert-ThrowsContaining "uninstaller rejects non-24-hex temp file '$badRel'" {
+            Assert-StateRootIdentityBeforeDelete -TargetPath $MarkedRoot -OfficialDefaultPath $OfficialSimRoot
+        } "mixed or unexpected"
+        [System.IO.File]::Delete($badPath)
+    }
 
     # Corrupt marker (CRLF instead of LF) MUST fail!
     [System.IO.File]::WriteAllText($markerFile, "claude-guard-product-root-v1`r`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -254,17 +516,17 @@ public static class MockServiceMain {
     } "invalid Claude Guard product marker"
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $MarkedRoot)
 
-    # Unmarked directory with plain data\runtime.yaml + data\cache.db + data\runtime.yaml.tmp.* ALONE (no verified binary)
+    # Unmarked directory with plain data\runtime.yaml + real cache.db + 24-hex temps ALONE (no verified PE binary / proof)
     # MUST fail WITHOUT altering runtime.yaml!
     Ensure-HardenedDirectory -Path $OfficialSimRoot -Mode "StateRoot"
     Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "data") -Mode "AdminOnly"
     $plainYaml = Join-Path $OfficialSimRoot "data\runtime.yaml"
     $plainCache = Join-Path $OfficialSimRoot "data\cache.db"
-    $plainTmp = Join-Path $OfficialSimRoot "data\runtime.yaml.tmp.999"
+    $plainTmp = Join-Path $OfficialSimRoot "data\runtime.yaml.tmp.$Hex24A"
     [System.IO.File]::WriteAllText($plainYaml, "mixed-port: 7890`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $plainYaml
-    [System.IO.File]::WriteAllText($plainCache, "cache", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $plainCache
+    New-RealMihomoCacheDbFile -DestPath $plainCache; Set-ExactProtectedFileAcl -Path $plainCache
     [System.IO.File]::WriteAllText($plainTmp, "tmp", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $plainTmp
-    Assert-ThrowsContaining "rejects plain data\runtime.yaml + cache.db without verified PE binary" {
+    Assert-ThrowsContaining "rejects plain data\runtime.yaml + real cache.db without independent proof" {
         Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
     } "lacks verified .claude-guard-product-root"
     Assert-ThrowsContaining "uninstaller rejects plain data\runtime.yaml without deleting" {
@@ -274,22 +536,48 @@ public static class MockServiceMain {
         throw "Rejected plain runtime.yaml directory mutated file contents!"
     }
 
-    # Text stub claude-guard-service.exe + mixed unmarked official directory MUST fail without mutating anything!
+    # Text stub claude-guard-service.exe + signed teamkey.bin MUST fail without mutating anything!
     Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "bin") -Mode "UsersRx"
     $mixedSvc = Join-Path $OfficialSimRoot "bin\claude-guard-service.exe"
     $mixedTk = Join-Path $OfficialSimRoot "teamkey.bin"
     $mixedUnrelated = Join-Path $OfficialSimRoot "unrelated.txt"
+    $ExpectedAdminPubkeyB64 = $TrustedAdminPubB64
     [System.IO.File]::WriteAllText($mixedSvc, "stub", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mixedSvc -AllowUsersReadExecute
     [System.IO.File]::WriteAllText($mixedTk, $ValidTeamkeyJson, [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mixedTk
     Assert-ThrowsContaining "rejects plain text stub at bin\claude-guard-service.exe" {
         Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
     } "lacks verified .claude-guard-product-root"
 
-    # Replace stub with genuine compiled PE binary + signed teamkey + cache.db + runtime.yaml.tmp.* -> PASSES,
-    # unless an unrelated sibling file is also present!
+    # Canary PE + WRONG-key teamkey.bin MUST FAIL AND NEVER execute canary PE!
     [System.IO.File]::Copy($RealPeSvc, $mixedSvc, $true); Set-ExactProtectedFileAcl -Path $mixedSvc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($mixedTk, $WrongTeamkeyJson, [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mixedTk
+    Assert-ThrowsContaining "rejects canary PE + wrong-key teamkey.bin (never executes canary)" {
+        Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
+    } "lacks verified .claude-guard-product-root"
+    if (Test-Path -LiteralPath $CanaryExecutedMarker) { throw "Canary PE executed during wrong-key check!" }
+
+    # Canary PE + REAL Ed25519 teamkey signed for trusted key + real cache.db + 24-hex temps -> PASSES WITHOUT EXECUTING CANARY,
+    # unless an unrelated sibling file is also present!
+    [System.IO.File]::WriteAllText($mixedTk, $ValidTeamkeyJson, [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mixedTk
     [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
     [void](Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot)
+    if (Test-Path -LiteralPath $CanaryExecutedMarker) { throw "Canary PE executed during verified Ed25519 check!" }
+
+    # Also test pinned official assets SHA-256 verification on Windows CI when staged!
+    if ($null -ne $PinnedStageWin) {
+        [System.IO.File]::Delete($mixedTk)
+        $mExe = Join-Path $OfficialSimRoot "bin\mihomo.exe"
+        $gIp = Join-Path $OfficialSimRoot "data\geoip.metadb"
+        $gSite = Join-Path $OfficialSimRoot "data\geosite.dat"
+        [System.IO.File]::Copy((Join-Path $PinnedStageWin "mihomo.exe"), $mExe, $true); Set-ExactProtectedFileAcl -Path $mExe -AllowUsersReadExecute
+        [System.IO.File]::Copy((Join-Path $PinnedStageWin "geoip.metadb"), $gIp, $true); Set-ExactProtectedFileAcl -Path $gIp
+        [System.IO.File]::Copy((Join-Path $PinnedStageWin "geosite.dat"), $gSite, $true); Set-ExactProtectedFileAcl -Path $gSite
+        [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+        [void](Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot)
+        if (Test-Path -LiteralPath $CanaryExecutedMarker) { throw "Canary PE executed during pinned assets check!" }
+        [System.IO.File]::WriteAllText($mixedTk, $ValidTeamkeyJson, [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mixedTk
+        [System.IO.File]::Delete($mExe); [System.IO.File]::Delete($gIp); [System.IO.File]::Delete($gSite)
+    }
 
     [System.IO.File]::WriteAllText($mixedUnrelated, "keep-me", [System.Text.Encoding]::ASCII)
     Set-ExactProtectedFileAcl -Path $mixedUnrelated
@@ -303,7 +591,7 @@ public static class MockServiceMain {
         throw "Mixed tree test altered unrelated sibling file"
     }
     Remove-DirectoryTreeNoReparse -DirPath $OfficialSimRoot
-    Write-Output "  PASS: File.Replace, cache.db/runtime.yaml.tmp.* handling, PE proof, and mixed/unmarked rejection passed"
+    Write-Output "  PASS: File.Replace, real cache.db/24-hex temp handling, zero-execution Ed25519 + pinned-asset proof, and mixed/unmarked rejection passed"
 
     Write-Output "== 3. Route cleanup failure preserves on-disk state and passes FULL disk-reloaded retry recovery =="
     $script:SimulateRouteFailure = $true
@@ -348,7 +636,7 @@ public static class MockServiceMain {
     $mSvc = Join-Path $MarkedFailRoot "bin\claude-guard-service.exe"
     $mNet = Join-Path $MarkedFailRoot "data\managed-network-state.json"
     $mCache = Join-Path $MarkedFailRoot "data\cache.db"
-    $mTmp = Join-Path $MarkedFailRoot "data\runtime.yaml.tmp.42"
+    $mTmp = Join-Path $MarkedFailRoot "data\runtime.yaml.tmp.$Hex24A"
     $mRetry = Join-Path $MarkedFailRoot "scripts\uninstall-cleanup.ps1"
     [System.IO.File]::Copy($RealPeSvc, $mSvc, $true); Set-ExactProtectedFileAcl -Path $mSvc -AllowUsersReadExecute
     [System.IO.File]::WriteAllText($mNet, $RouteJson, (New-Object System.Text.UTF8Encoding($false))); Set-ExactProtectedFileAcl -Path $mNet
@@ -422,7 +710,7 @@ public static class MockServiceMain {
     $lTk = Join-Path $OfficialSimRoot "teamkey.bin"
     $lNet = Join-Path $OfficialSimRoot "data\managed-network-state.json"
     $lCache = Join-Path $OfficialSimRoot "data\cache.db"
-    $lTmp = Join-Path $OfficialSimRoot "data\runtime.yaml.tmp.77"
+    $lTmp = Join-Path $OfficialSimRoot "data\runtime.yaml.tmp.$Hex24B"
     $lRetry = Join-Path $OfficialSimRoot "scripts\uninstall-cleanup.ps1"
     [System.IO.File]::Copy($RealPeSvc, $lSvc, $true); Set-ExactProtectedFileAcl -Path $lSvc -AllowUsersReadExecute
     [System.IO.File]::WriteAllText($lTk, $ValidTeamkeyJson, [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $lTk
@@ -481,6 +769,110 @@ public static class MockServiceMain {
         throw "Unmarked legacy root still exists after retry cleanup completion"
     }
     Write-Output "  PASS: Unmarked legacy install survived cleanup failure and completed full disk-reloaded retry & reinstall"
+
+    # Scenario 3C: Unmarked legacy install WITHOUT teamkey.bin OR pinned assets — proven ONLY via
+    # static PE service.exe + SCM service registration — MUST NOT delete SCM entry BEFORE
+    # Invoke-WindowsNetworkOwnershipCleanup succeeds, preserving SCM proof across failure -> disk retry!
+    Ensure-HardenedDirectory -Path $OfficialSimRoot -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "scripts") -Mode "AdminOnly"
+    $lSvc2 = Join-Path $OfficialSimRoot "bin\claude-guard-service.exe"
+    $lNet2 = Join-Path $OfficialSimRoot "data\managed-network-state.json"
+    $lCache2 = Join-Path $OfficialSimRoot "data\cache.db"
+    $lTmp2 = Join-Path $OfficialSimRoot "data\runtime.yaml.tmp.$Hex24A"
+    $lHsTmp2 = Join-Path $OfficialSimRoot ".cg-hs-token.$Hex24B"
+    $lRetry2 = Join-Path $OfficialSimRoot "scripts\uninstall-cleanup.ps1"
+    [System.IO.File]::Copy($RealPeSvc, $lSvc2, $true); Set-ExactProtectedFileAcl -Path $lSvc2 -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($lNet2, $RouteJson, (New-Object System.Text.UTF8Encoding($false))); Set-ExactProtectedFileAcl -Path $lNet2
+    New-RealMihomoCacheDbFile -DestPath $lCache2; Set-ExactProtectedFileAcl -Path $lCache2
+    [System.IO.File]::WriteAllText($lTmp2, "tmp", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $lTmp2
+    [System.IO.File]::WriteAllText($lHsTmp2, "tok", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $lHsTmp2
+    [System.IO.File]::WriteAllText($lRetry2, "# retry stub", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $lRetry2
+
+    $script:ScmExists = $true
+    $script:ScmState = "Running"
+    $script:ScmDeleteCount = 0
+    $origInvokeScExe = (Get-Item -Path Function:\Invoke-ScExe -ErrorAction Stop).ScriptBlock
+    try {
+        function Get-CimInstance {
+            param([string]$ClassName, [string]$Filter, $ErrorAction)
+            if ($ClassName -eq "Win32_Service") {
+                if (-not $script:ScmExists) { return $null }
+                return [PSCustomObject]@{
+                    Name = "ClaudeGuardService"
+                    PathName = "`"$lSvc2`" --handshake-token-file `"$OfficialSimRoot\ipc-handshake.token`""
+                    State = $script:ScmState
+                    ProcessId = 0
+                }
+            }
+            if ($ClassName -eq "Win32_Process") {
+                return @()
+            }
+            return @()
+        }
+        function Invoke-ScExe {
+            param([Parameter(Mandatory = $true)][string[]]$Arguments)
+            $sub = $Arguments[0].ToLowerInvariant()
+            if ($sub -eq "qc") {
+                if ($script:ScmExists) { return 0 }
+                return 1060
+            }
+            if ($sub -eq "stop") {
+                if (-not $script:ScmExists) { return 1060 }
+                $script:ScmState = "Stopped"
+                return 0
+            }
+            if ($sub -eq "delete") {
+                $script:ScmDeleteCount++
+                $script:ScmExists = $false
+                return 0
+            }
+            return 1
+        }
+
+        $script:SimulateRouteFailure = $true
+        Assert-ThrowsContaining "unmarked SCM+PE legacy uninstall preserves SCM entry when network cleanup fails" {
+            Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
+        } "Route ownership cleanup failed"
+
+        if ($script:ScmDeleteCount -ne 0 -or (-not $script:ScmExists)) {
+            throw "FAIL: sc.exe delete ran prematurely before Invoke-WindowsNetworkOwnershipCleanup succeeded! (deleteCount=$($script:ScmDeleteCount), exists=$($script:ScmExists))"
+        }
+        if ($script:ScmState -ne "Stopped") {
+            throw "Service should have been stopped cleanly before route cleanup"
+        }
+        if (-not (Test-Path -LiteralPath $lSvc2 -PathType Leaf) -or -not (Test-Path -LiteralPath $lNet2 -PathType Leaf) -or -not (Test-Path -LiteralPath $lRetry2 -PathType Leaf)) {
+            throw "SCM+PE legacy proof or marker lost after network cleanup failure!"
+        }
+        # Because SCM binding remained intact without teamkey.bin, retry gate STILL passes!
+        [void](Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot)
+        [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+
+        # Clear network fault -> reload transaction strictly from persisted disk & SCM binding -> deletes SCM strictly AFTER route cleanup!
+        $script:SimulateRouteFailure = $false
+        $script:RemovedRoutes.Clear()
+        Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
+
+        if ($script:ScmDeleteCount -ne 1 -or $script:ScmExists) {
+            throw "FAIL: SCM service was not deleted cleanly AFTER network cleanup succeeded (deleteCount=$($script:ScmDeleteCount), exists=$($script:ScmExists))"
+        }
+        if ($script:RemovedRoutes.Count -ne 1 -or $script:RemovedRoutes[0] -ne "99|0.0.0.0/1|198.18.0.1") {
+            throw "SCM+PE legacy retry did not remove expected route (got $($script:RemovedRoutes -join ','))"
+        }
+        if (Test-Path -LiteralPath $OfficialSimRoot) {
+            throw "SCM+PE legacy root still exists after full retry transaction completion"
+        }
+        if (Test-Path -LiteralPath $CanaryExecutedMarker) {
+            throw "Canary PE executed during SCM+PE uninstall transaction!"
+        }
+        Write-Output "  PASS: Unmarked SCM+PE legacy install (without teamkey.bin) kept SCM intact across network failure and completed full retry + post-cleanup SCM delete"
+    } finally {
+        Set-Item -Path Function:\Invoke-ScExe -Value $origInvokeScExe
+        if (Test-Path -LiteralPath Function:\Get-CimInstance) {
+            Remove-Item -Path Function:\Get-CimInstance -ErrorAction SilentlyContinue
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $Sandbox) {
         Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue

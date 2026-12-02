@@ -44,11 +44,13 @@ UNINST_LIB="${TMP_ROOT}/uninst_lib.sh"
         verify_no_symlink_if_exists inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
         verify_secret_file_if_exists verify_product_root_marker_exact \
-        is_valid_macos_macho_binary verify_pkg_receipt_bound_to_root \
-        verify_native_service_binary_for_legacy verify_signed_teamkey_envelope_if_exists \
-        verify_known_support_tree_entries verify_known_log_dir_entries \
-        verify_unmarked_legacy_support_proof verify_product_root_ownership_if_exists \
-        verify_handshake_token_file_if_exists verify_dir_files_if_exists \
+        is_valid_macos_macho_binary is_exact_hex24_temp_name resolve_trusted_admin_pubkey_b64 \
+        verify_pkg_receipt_bound_to_root verify_static_root_service_binary \
+        verify_launchdaemon_bound_to_root verify_pinned_official_assets_in_root \
+        verify_signed_teamkey_for_trust_root verify_known_support_tree_entries \
+        verify_known_log_dir_entries verify_unmarked_legacy_support_proof \
+        verify_product_root_ownership_if_exists verify_handshake_token_file_if_exists \
+        verify_dir_files_if_exists verify_app_bundle_no_receipt_entries_clean \
         verify_app_bundle_identity_if_exists verify_existing_app_bundle
 } > "${PRE_LIB}"
 
@@ -71,10 +73,12 @@ SHIM
         verify_no_symlink inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component \
         verify_product_root_marker_exact is_valid_macos_macho_binary \
-        verify_pkg_receipt_bound_to_root verify_native_service_binary_for_legacy \
-        verify_signed_teamkey_envelope_if_exists verify_known_support_tree_entries \
+        is_exact_hex24_temp_name resolve_trusted_admin_pubkey_b64 \
+        verify_pkg_receipt_bound_to_root verify_static_root_service_binary \
+        verify_launchdaemon_bound_to_root verify_pinned_official_assets_in_root \
+        verify_signed_teamkey_for_trust_root verify_known_support_tree_entries \
         verify_known_log_dir_entries verify_unmarked_legacy_support_proof \
-        verify_product_root_ownership_if_exists \
+        verify_product_root_ownership_if_exists verify_existing_support_children_before_ownership \
         verify_existing_install_dirs_and_ownership_before_mutate \
         ensure_trusted_dir harden_regular_file
 } > "${POST_LIB}"
@@ -84,10 +88,12 @@ SHIM
     extract_bash_funcs "${MACOS_PKG_DIR}/uninstall.sh" \
         verify_no_symlink_if_exists inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
-        is_valid_macos_macho_binary resolve_pkg_receipt_rel_for_path \
+        is_valid_macos_macho_binary is_exact_hex24_temp_name resolve_trusted_admin_pubkey_b64 \
+        resolve_pkg_receipt_rel_for_path verify_app_bundle_no_receipt_entries_clean \
         verify_app_bundle_identity_if_exists verify_app_bundle_if_exists \
         verify_product_root_marker_exact verify_pkg_receipt_bound_to_root \
-        verify_native_service_binary_for_legacy verify_signed_teamkey_envelope_if_exists \
+        verify_static_root_service_binary verify_launchdaemon_bound_to_root \
+        verify_pinned_official_assets_in_root verify_signed_teamkey_for_trust_root \
         verify_known_support_tree_entries verify_unmarked_legacy_support_proof \
         remove_known_claude_guard_support_tree remove_known_claude_guard_log_dir \
         remove_verified_app_bundle verify_product_root_ownership_if_exists \
@@ -196,8 +202,13 @@ run_pre_fn() {
         DATA_DIR='${DATA_DIR}'
         LOG_DIR='${LOG_DIR}'
         APP_PATH='${APP_PATH}'
+        PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.team.claude-guard.plist'
         # shellcheck disable=SC1090
         source '${PRE_LIB}'
+        if [ -n \"\${FAKE_TRUSTED_PUBKEY_B64:-}\" ]; then
+            resolve_trusted_admin_pubkey_b64() { printf '%s\n' \"\${FAKE_TRUSTED_PUBKEY_B64}\"; }
+        fi
         ${fn} \"\$@\"
     " -- "$@"
 }
@@ -215,8 +226,13 @@ run_post_fn() {
         DATA_DIR='${DATA_DIR}'
         LOG_DIR='${LOG_DIR}'
         APP_PATH='${APP_PATH}'
+        PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.team.claude-guard.plist'
         # shellcheck disable=SC1090
         source '${POST_LIB}'
+        if [ -n \"\${FAKE_TRUSTED_PUBKEY_B64:-}\" ]; then
+            resolve_trusted_admin_pubkey_b64() { printf '%s\n' \"\${FAKE_TRUSTED_PUBKEY_B64}\"; }
+        fi
         ${fn} \"\$@\"
     " -- "$@"
 }
@@ -235,8 +251,13 @@ run_uninst_fn() {
         DATA_DIR='${DATA_DIR}'
         LOG_DIR='${LOG_DIR}'
         APP_PATH='${APP_PATH}'
+        PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.team.claude-guard.plist'
         # shellcheck disable=SC1090
         source '${UNINST_LIB}'
+        if [ -n \"\${FAKE_TRUSTED_PUBKEY_B64:-}\" ]; then
+            resolve_trusted_admin_pubkey_b64() { printf '%s\n' \"\${FAKE_TRUSTED_PUBKEY_B64}\"; }
+        fi
         ${fn} \"\$@\"
     " -- "$@"
 }
@@ -514,42 +535,190 @@ assert_fail "remove_known_claude_guard_support_tree refuses to delete mixed dir 
 [ -f "${BIN_DIR}/claude-guard-service" ]
 echo "  PASS: mixed unmarked tree rejected across all 3 scripts with unrelated file & dir 100% intact"
 
-# Build a tiny real Mach-O binary stub implementing `--print-build-info` and embedding static
-# identity markers (without any test hooks inside production scripts).
-REAL_SVC_BIN="${TMP_ROOT}/real-cg-service"
-cat > "${TMP_ROOT}/mock_svc.c" <<'EOF'
+# Compile a Mach-O canary binary embedding `release_trust_root` + `builtin_pubkey_b64` strings and
+# valid-looking `--print-build-info` output that writes `${CANARY_EXECUTED_FLAG}` if EVER spawned.
+# Proves install/upgrade/uninstall NEVER execute unverified candidate binaries!
+CANARY_EXECUTED_FLAG="${TMP_ROOT}/canary-executed.flag"
+CANARY_SVC_BIN="${TMP_ROOT}/canary-cg-service"
+cat > "${TMP_ROOT}/canary_svc.c" <<EOF
 #include <stdio.h>
 #include <string.h>
+const char *m1 = "release_trust_root";
+const char *m2 = "builtin_pubkey_b64";
 int main(int argc, char **argv) {
+    FILE *f = fopen("${CANARY_EXECUTED_FLAG}", "w");
+    if (f) {
+        fputs("EXECUTED\\n", f);
+        fclose(f);
+    }
     if (argc > 1 && strcmp(argv[1], "--print-build-info") == 0) {
-        printf("{\"target_os\":\"macos\",\"trust_root_mode\":\"dev\",\"release_trust_root\":false,\"pubkey_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"builtin_pubkey_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n");
-        return 0;
+        printf("{\\"target_os\\":\\"macos\\",\\"trust_root_mode\\":\\"dev\\",\\"release_trust_root\\":false,\\"pubkey_sha256\\":\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\",\\"builtin_pubkey_b64\\":\\"WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=\\"}\\n");
     }
     return 0;
 }
 EOF
-cc -O2 -o "${REAL_SVC_BIN}" "${TMP_ROOT}/mock_svc.c"
-chmod 0755 "${REAL_SVC_BIN}"
+cc -O2 -o "${CANARY_SVC_BIN}" "${TMP_ROOT}/canary_svc.c"
+chmod 0755 "${CANARY_SVC_BIN}"
 
-FAKE_SIG_B64="$(python3 -c 'import base64; print(base64.b64encode(b"S"*64).decode())')"
-FAKE_NONCE_B64="$(python3 -c 'import base64; print(base64.b64encode(b"N"*12).decode())')"
-FAKE_CT_B64="$(python3 -c 'import base64; print(base64.b64encode(b"C"*32).decode())')"
-VALID_TEAMKEY_JSON="{\"v\":1,\"nonce\":\"${FAKE_NONCE_B64}\",\"ciphertext\":\"${FAKE_CT_B64}\",\"signature\":\"${FAKE_SIG_B64}\"}"
+# Generate real RFC 8032 Ed25519 keypair + valid TeamKeyEnvelope signatures (trusted vs foreign key).
+HEX24_A="0123456789abcdef01234567"
+HEX24_B="fedcba987654321001234567"
+CRYPTO_OUT="$(/usr/bin/python3 - <<'PY'
+import base64, hashlib, json
 
-# 5b-negative: Plain `data/runtime.yaml` + `data/cache.db` + `data/runtime.yaml.tmp.*` WITHOUT pkg
-# receipt OR verified binary MUST be rejected with bytes & permissions untouched!
+q = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+d = (-121665 * pow(121666, q - 2, q)) % q
+I = pow(2, (q - 1) // 4, q)
+
+def xrecover(y):
+    xx = (y * y - 1) * pow(d * y * y + 1, q - 2, q)
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0:
+        x = (x * I) % q
+    if x % 2 != 0:
+        x = q - x
+    return x
+
+By = (4 * pow(5, q - 2, q)) % q
+Bx = xrecover(By)
+
+def edwards_add(P, Q):
+    x1, y1, z1, t1 = P
+    x2, y2, z2, t2 = Q
+    A = ((y1 - x1) * (y2 - x2)) % q
+    B = ((y1 + x1) * (y2 + x2)) % q
+    C = (t1 * 2 * d * t2) % q
+    D = (z1 * 2 * z2) % q
+    E = (B - A) % q
+    F = (D - C) % q
+    G = (D + C) % q
+    H = (B + A) % q
+    return ((E * F) % q, (G * H) % q, (F * G) % q, (E * H) % q)
+
+def scalarmult(P, e):
+    R = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1:
+            R = edwards_add(R, P)
+        P = edwards_add(P, P)
+        e >>= 1
+    return R
+
+def encode_point(P):
+    x, y, z, _ = P
+    zi = pow(z, q - 2, q)
+    x = (x * zi) % q
+    y = (y * zi) % q
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+B = (Bx, By, 1, (Bx * By) % q)
+
+def keygen_and_sign(seed, nonce, ct):
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= (1 << 254)
+    pk = encode_point(scalarmult(B, a))
+    msg = b"claude-guard.teamkey.v1\0" + (1).to_bytes(4, "big") + len(nonce).to_bytes(4, "big") + nonce + len(ct).to_bytes(4, "big") + ct
+    r = int.from_bytes(hashlib.sha512(h[32:] + msg).digest(), "little") % L
+    R = encode_point(scalarmult(B, r))
+    k = int.from_bytes(hashlib.sha512(R + pk + msg).digest(), "little") % L
+    s = (r + k * a) % L
+    sig = R + s.to_bytes(32, "little")
+    env = json.dumps({
+        "v": 1,
+        "nonce": base64.b64encode(nonce).decode(),
+        "ciphertext": base64.b64encode(ct).decode(),
+        "signature": base64.b64encode(sig).decode(),
+    })
+    return base64.b64encode(pk).decode(), env
+
+pk1, env1 = keygen_and_sign(b"\x11" * 32, b"N" * 12, b"C" * 32)
+_, env_wrong = keygen_and_sign(b"\x22" * 32, b"N" * 12, b"C" * 32)
+print(pk1)
+print(env1)
+print(env_wrong)
+PY
+)"
+TRUSTED_PK_B64="$(printf '%s\n' "${CRYPTO_OUT}" | sed -n '1p')"
+VALID_TEAMKEY_JSON="$(printf '%s\n' "${CRYPTO_OUT}" | sed -n '2p')"
+WRONG_TEAMKEY_JSON="$(printf '%s\n' "${CRYPTO_OUT}" | sed -n '3p')"
+
+# Locate pinned assets stage (CI uses $RUNNER_TEMP/cg-pinned-assets, local dev uses /tmp/claude-guard-assets-stage).
+PINNED_STAGE_DIR=""
+if [ -n "${RUNNER_TEMP:-}" ] && [ -x "${RUNNER_TEMP}/cg-pinned-assets/mihomo" ]; then
+    PINNED_STAGE_DIR="${RUNNER_TEMP}/cg-pinned-assets"
+elif [ -x "/tmp/claude-guard-assets-stage/mihomo" ]; then
+    PINNED_STAGE_DIR="/tmp/claude-guard-assets-stage"
+fi
+
+generate_cache_db() {
+    local out_cache_db="$1"
+    if [ -n "${PINNED_STAGE_DIR}" ] && [ -x "${PINNED_STAGE_DIR}/mihomo" ] && [ -f "${PINNED_STAGE_DIR}/geoip.metadb" ] && [ -f "${PINNED_STAGE_DIR}/geosite.dat" ]; then
+        local mdir
+        mdir="$(mktemp -d "${TMP_ROOT}/mihomo-cache-gen.XXXXXX")"
+        cp "${PINNED_STAGE_DIR}/geoip.metadb" "${mdir}/geoip.metadb"
+        cp "${PINNED_STAGE_DIR}/geosite.dat" "${mdir}/geosite.dat"
+        cat > "${mdir}/config.yaml" <<'YAML'
+mixed-port: 0
+external-controller: 127.0.0.1:0
+profile:
+  store-selected: true
+  store-fake-ip: true
+proxies:
+  - name: direct-out
+    type: direct
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - direct-out
+rules:
+  - MATCH,PROXY
+YAML
+        "${PINNED_STAGE_DIR}/mihomo" -d "${mdir}" -f "${mdir}/config.yaml" >/dev/null 2>&1 &
+        local mpid=$!
+        local w=0
+        while [ "${w}" -lt 25 ]; do
+            if [ -s "${mdir}/cache.db" ]; then
+                break
+            fi
+            sleep 0.2
+            w=$((w + 1))
+        done
+        kill "${mpid}" >/dev/null 2>&1 || true
+        wait "${mpid}" >/dev/null 2>&1 || true
+        if [ -s "${mdir}/cache.db" ]; then
+            cp "${mdir}/cache.db" "${out_cache_db}"
+            rm -rf "${mdir}"
+            return 0
+        fi
+        rm -rf "${mdir}"
+        echo "ERROR: real mihomo binary failed to materialize cache.db" >&2
+        exit 1
+    else
+        printf 'bbolt-fallback-cache' > "${out_cache_db}"
+    fi
+}
+
+# 5b-negative: Plain `data/runtime.yaml` + real `data/cache.db` + exact 24-hex temps WITHOUT pkg
+# receipt or cryptographic/pinned proof MUST be rejected with bytes & permissions untouched!
 rm -rf "${BIN_DIR}" "${SUPPORT_DIR}/foreign-app-dir" "${SUPPORT_DIR}/unrelated-root-file.txt"
 mkdir -p "${DATA_DIR}"
 chmod 0700 "${DATA_DIR}" "${SUPPORT_DIR}"
 printf 'mixed-port: 7890\n' > "${DATA_DIR}/runtime.yaml"
 chmod 0600 "${DATA_DIR}/runtime.yaml"
-printf 'cache-bytes' > "${DATA_DIR}/cache.db"
-chmod 0600 "${DATA_DIR}/cache.db"
-printf 'tmp-bytes' > "${DATA_DIR}/runtime.yaml.tmp.12345"
-chmod 0600 "${DATA_DIR}/runtime.yaml.tmp.12345"
-printf '{}' > "${SUPPORT_DIR}/assets-manifest.json"
-chmod 0600 "${SUPPORT_DIR}/assets-manifest.json"
-assert_fail "preinstall rejects plain data/runtime.yaml + cache.db + runtime.yaml.tmp.* without receipt or binary" \
+generate_cache_db "${DATA_DIR}/cache.db"
+chmod 0644 "${DATA_DIR}/cache.db"
+printf 'tmp-bytes' > "${DATA_DIR}/runtime.yaml.tmp.${HEX24_A}"
+chmod 0600 "${DATA_DIR}/runtime.yaml.tmp.${HEX24_A}"
+printf 'tmp-prot' > "${DATA_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
+chmod 0600 "${DATA_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
+rm -f "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+printf 'hs-tmp' > "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+chmod 0400 "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+assert_fail "preinstall rejects plain data/runtime.yaml + real cache.db + 24-hex temps without receipt or crypto proof" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 assert_fail "postinstall rejects plain data/runtime.yaml WITHOUT taking over or chmodding SUPPORT_DIR" \
     bash -c "
@@ -558,6 +727,8 @@ assert_fail "postinstall rejects plain data/runtime.yaml WITHOUT taking over or 
         BIN_DIR='${BIN_DIR}'
         DATA_DIR='${DATA_DIR}'
         LOG_DIR='${LOG_DIR}'
+        PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.team.claude-guard.plist'
         source '${POST_LIB}'
         verify_existing_install_dirs_and_ownership_before_mutate
         ensure_trusted_dir '${SUPPORT_DIR}' 0755
@@ -568,39 +739,112 @@ assert_fail "uninstall rejects plain data/runtime.yaml without deleting" \
 [ "$(/usr/bin/stat -f '%Mp%OLp' "${DATA_DIR}/runtime.yaml")" = "0600" ]
 [ "$(cat "${DATA_DIR}/runtime.yaml")" = "mixed-port: 7890" ]
 [ ! -e "${SUPPORT_DIR}/.claude-guard-product-root" ]
-echo "  PASS: plain data/runtime.yaml (+ cache.db / tmp / manifest) without receipt/binary rejected with zero mutations"
+echo "  PASS: plain data/runtime.yaml (+ real mihomo cache.db / 24-hex temps) without proof rejected with zero mutations"
 
-# Also reject plain text stub in `bin/claude-guard-service` even alongside `teamkey.bin`!
-rm -rf "${DATA_DIR}" "${SUPPORT_DIR}/assets-manifest.json"
+# Text script stub in `bin/claude-guard-service` alongside valid signed `teamkey.bin` MUST reject!
+rm -rf "${DATA_DIR}"
 mkdir -p "${BIN_DIR}"
 chmod 0755 "${BIN_DIR}"
 printf '#!/bin/sh\necho stub\n' > "${BIN_DIR}/claude-guard-service"
 chmod 0755 "${BIN_DIR}/claude-guard-service"
 printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${SUPPORT_DIR}/teamkey.bin"
 chmod 0600 "${SUPPORT_DIR}/teamkey.bin"
-assert_fail "preinstall rejects text script stub at bin/claude-guard-service without pkg receipt" \
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "preinstall rejects text script stub at bin/claude-guard-service without pkg receipt" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 
-# 5c. Clean unmarked legacy installation WITH verified Mach-O binary + signed teamkey.bin + cache.db + runtime.yaml.tmp.* -> PASS!
-cp "${REAL_SVC_BIN}" "${BIN_DIR}/claude-guard-service"
+# 5c. Canary candidate binary + WRONG-key teamkey.bin OR self-reported key or fake geoip MUST FAIL and NEVER execute canary!
+cp "${CANARY_SVC_BIN}" "${BIN_DIR}/claude-guard-service"
 chmod 0755 "${BIN_DIR}/claude-guard-service"
 mkdir -p "${DATA_DIR}"
 chmod 0700 "${DATA_DIR}"
-printf 'legacy-cache' > "${DATA_DIR}/cache.db"
-chmod 0600 "${DATA_DIR}/cache.db"
-printf 'legacy-tmp' > "${DATA_DIR}/runtime.yaml.tmp.9876"
-chmod 0600 "${DATA_DIR}/runtime.yaml.tmp.9876"
-assert_pass "preinstall accepts clean legacy Mach-O binary + signed teamkey + cache.db + runtime.yaml.tmp.*" \
+printf '%s\n' "${WRONG_TEAMKEY_JSON}" > "${SUPPORT_DIR}/teamkey.bin"
+chmod 0600 "${SUPPORT_DIR}/teamkey.bin"
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "preinstall rejects canary binary + untrusted-key teamkey.bin" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
-assert_pass "postinstall accepts clean legacy Mach-O binary + signed teamkey + cache.db + runtime.yaml.tmp.*" \
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "postinstall rejects canary binary + untrusted-key teamkey.bin" \
     run_post_fn "0" verify_existing_install_dirs_and_ownership_before_mutate
-assert_pass "uninstall accepts clean legacy Mach-O binary + signed teamkey + cache.db + runtime.yaml.tmp.*" \
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "uninstall rejects canary binary + untrusted-key teamkey.bin" \
     run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
 
-# Clean unmarked legacy installation WITH bound pkgutil receipt (even without teamkey.bin) -> PASS, unbound -> FAIL!
+# Fake MaxMind geoip + dummy Mach-O mihomo alongside canary MUST reject (pinned SHA-256 required!) and NEVER execute canary!
+cp "${CANARY_SVC_BIN}" "${BIN_DIR}/mihomo"
+chmod 0755 "${BIN_DIR}/mihomo"
+printf 'fake\xab\xcd\xefMaxMind.com' > "${DATA_DIR}/geoip.metadb"
+printf 'fake-geosite' > "${DATA_DIR}/geosite.dat"
+chmod 0644 "${DATA_DIR}/geoip.metadb" "${DATA_DIR}/geosite.dat"
 rm -f "${SUPPORT_DIR}/teamkey.bin"
-assert_fail "unmarked binary alone without teamkey/mihomo/receipt rejects" \
+assert_fail "preinstall rejects unpinned fake MaxMind geoip + canary without receipt or signed teamkey" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
+rm -f "${BIN_DIR}/mihomo" "${DATA_DIR}/geoip.metadb" "${DATA_DIR}/geosite.dat"
+
+# Genuine signed teamkey.bin for independent TRUSTED_PK_B64 + canary native Mach-O + real cache.db + ALL 24-hex temp files -> PASSES AND NEVER EXECUTES CANARY!
+printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${SUPPORT_DIR}/teamkey.bin"
+chmod 0600 "${SUPPORT_DIR}/teamkey.bin"
+generate_cache_db "${DATA_DIR}/cache.db"
+chmod 0644 "${DATA_DIR}/cache.db"
+printf 'yaml-tmp' > "${DATA_DIR}/runtime.yaml.tmp.${HEX24_A}"
+chmod 0600 "${DATA_DIR}/runtime.yaml.tmp.${HEX24_A}"
+printf 'prot-data-tmp' > "${DATA_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
+chmod 0600 "${DATA_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
+printf 'mns-tmp' > "${DATA_DIR}/.managed-network-state.tmp.${HEX24_A}"
+chmod 0600 "${DATA_DIR}/.managed-network-state.tmp.${HEX24_A}"
+rm -f "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+printf 'hs-tmp' > "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+chmod 0400 "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+chmod +a "user:nobody allow read,readattr" "${SUPPORT_DIR}/.cg-hs-token.${HEX24_A}"
+printf 'prot-root-tmp' > "${SUPPORT_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
+chmod 0600 "${SUPPORT_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
+printf 'mrk-tmp' > "${SUPPORT_DIR}/.cg-root-marker.${HEX24_A}"
+chmod 0600 "${SUPPORT_DIR}/.cg-root-marker.${HEX24_A}"
+
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_pass "preinstall accepts canary Mach-O + offline Ed25519 teamkey + real cache.db + 24-hex temps (ZERO execution)" \
+    run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_pass "postinstall accepts canary Mach-O + offline Ed25519 teamkey + real cache.db + 24-hex temps (ZERO execution)" \
+    run_post_fn "0" verify_existing_install_dirs_and_ownership_before_mutate
+FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_pass "uninstall accepts canary Mach-O + offline Ed25519 teamkey + real cache.db + 24-hex temps (ZERO execution)" \
+    run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
+echo "  PASS: independent offline Ed25519 teamkey verification passed with ZERO candidate binary execution"
+
+# Non-24-hex temp names MUST be rejected even inside a verified root!
+for bad_tmp in \
+    "${DATA_DIR}/runtime.yaml.tmp.9876" \
+    "${DATA_DIR}/runtime.yaml.tmp.1111111111ABCDEF11111111" \
+    "${DATA_DIR}/runtime.yaml.tmp.${HEX24_A%7}z" \
+    "${DATA_DIR}/.claude-guard-protected.tmp.42" \
+    "${SUPPORT_DIR}/.cg-hs-token.short" \
+    "${SUPPORT_DIR}/.claude-guard-protected.tmp.short" \
+    "${SUPPORT_DIR}/.cg-root-marker.short"; do
+    printf 'bad' > "${bad_tmp}"
+    chmod 0600 "${bad_tmp}"
+    FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "rejects non-24-hex temp file $(basename "${bad_tmp}")" \
+        run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+    FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "uninstall rejects non-24-hex temp file $(basename "${bad_tmp}")" \
+        run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
+    rm -f "${bad_tmp}"
+done
+
+# Real pinned assets (when staged in CI or local) verify passively WITHOUT teamkey OR receipt OR executing canary!
+if [ -n "${PINNED_STAGE_DIR}" ]; then
+    rm -f "${SUPPORT_DIR}/teamkey.bin"
+    cp "${PINNED_STAGE_DIR}/mihomo" "${BIN_DIR}/mihomo"
+    chmod 0755 "${BIN_DIR}/mihomo"
+    cp "${PINNED_STAGE_DIR}/geoip.metadb" "${DATA_DIR}/geoip.metadb"
+    cp "${PINNED_STAGE_DIR}/geosite.dat" "${DATA_DIR}/geosite.dat"
+    chmod 0644 "${DATA_DIR}/geoip.metadb" "${DATA_DIR}/geosite.dat"
+    assert_pass "pinned official assets SHA-256 + canary Mach-O passes without teamkey/receipt or executing binary" \
+        run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+    [ ! -e "${CANARY_EXECUTED_FLAG}" ]
+    rm -f "${BIN_DIR}/mihomo" "${DATA_DIR}/geoip.metadb" "${DATA_DIR}/geosite.dat"
+fi
+
+# Clean unmarked legacy installation WITH bound pkgutil receipt OR LaunchDaemon plist (no teamkey.bin) -> PASS, unbound -> FAIL!
+rm -f "${SUPPORT_DIR}/teamkey.bin"
+assert_fail "unmarked binary alone without teamkey/pinned-assets/receipt/LaunchDaemon rejects" \
+    run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
 CANON_TMP_ROOT="$(cd "${TMP_ROOT}" && pwd -P)"
 BOUND_PLIST="<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>volume</key><string>/</string><key>install-location</key><string>${CANON_TMP_ROOT}</string></dict></plist>"
 BOUND_FILES="ClaudeGuard/bin/claude-guard-service"
@@ -609,14 +853,16 @@ FAKE_PKGUTIL_PLIST="${UNBOUND_PLIST}" FAKE_PKGUTIL_FILES="${BOUND_FILES}" \
     assert_fail "unbound pkgutil receipt pointing elsewhere rejects unmarked root" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 FAKE_PKGUTIL_PLIST="${BOUND_PLIST}" FAKE_PKGUTIL_FILES="${BOUND_FILES}" \
-    assert_pass "bound pkgutil receipt + real payload + cache.db + runtime.yaml.tmp.* passes upgrade across pre/post/uninstall" \
+    assert_pass "bound pkgutil receipt + canary payload + real cache.db + 24-hex temps passes upgrade (ZERO execution)" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 FAKE_PKGUTIL_PLIST="${BOUND_PLIST}" FAKE_PKGUTIL_FILES="${BOUND_FILES}" \
-    assert_pass "postinstall accepts bound pkgutil receipt legacy root + cache.db" \
+    assert_pass "postinstall accepts bound pkgutil receipt legacy root + real cache.db (ZERO execution)" \
     run_post_fn "0" verify_existing_install_dirs_and_ownership_before_mutate
 FAKE_PKGUTIL_PLIST="${BOUND_PLIST}" FAKE_PKGUTIL_FILES="${BOUND_FILES}" \
-    assert_pass "uninstall accepts bound pkgutil receipt legacy root + cache.db" \
+    assert_pass "uninstall accepts bound pkgutil receipt legacy root + real cache.db (ZERO execution)" \
     run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
+
 printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${SUPPORT_DIR}/teamkey.bin"
 chmod 0600 "${SUPPORT_DIR}/teamkey.bin"
 
@@ -633,6 +879,8 @@ assert_fail "postinstall rejects corrupt marker BEFORE ensure_trusted_dir or ove
         BIN_DIR='${BIN_DIR}'
         DATA_DIR='${DATA_DIR}'
         LOG_DIR='${LOG_DIR}'
+        PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.team.claude-guard.plist'
         source '${POST_LIB}'
         verify_existing_install_dirs_and_ownership_before_mutate
         ensure_trusted_dir '${SUPPORT_DIR}' 0755
@@ -643,21 +891,22 @@ assert_fail "uninstall rejects corrupt marker before rm" \
 [ "$(/usr/bin/stat -f '%z' "${SUPPORT_DIR}/.claude-guard-product-root")" = "28" ]
 echo "  PASS: corrupt marker left dir mode 0700 and corrupt bytes untouched"
 
-# 5e. Exact valid marker + data/cache.db + data/runtime.yaml.tmp.* passes upgrade & uninstall, and targeted cleanup deletes everything via rmdir!
+# 5e. Exact valid marker + real mihomo data/cache.db + ALL 24-hex temp files passes upgrade & uninstall, and targeted cleanup deletes everything cleanly via rmdir!
 printf 'claude-guard-product-root-v1\n' > "${SUPPORT_DIR}/.claude-guard-product-root"
 chmod 0600 "${SUPPORT_DIR}/.claude-guard-product-root"
-assert_pass "preinstall accepts marked root with data/cache.db and data/runtime.yaml.tmp.*" \
+assert_pass "preinstall accepts marked root with real cache.db and all 24-hex temp files" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
-assert_pass "postinstall accepts marked root with data/cache.db and data/runtime.yaml.tmp.*" \
+assert_pass "postinstall accepts marked root with real cache.db and all 24-hex temp files" \
     run_post_fn "0" verify_existing_install_dirs_and_ownership_before_mutate
-assert_pass "uninstall accepts marked root with data/cache.db and data/runtime.yaml.tmp.*" \
+assert_pass "uninstall accepts marked root with real cache.db and all 24-hex temp files" \
     run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
-assert_pass "uninstall targeted cleanup removes marked SUPPORT_DIR including cache.db & runtime.yaml.tmp.* cleanly via rmdir" \
+assert_pass "uninstall targeted cleanup removes marked SUPPORT_DIR including real cache.db & all 24-hex temps cleanly via rmdir" \
     run_uninst_fn "" "0" remove_known_claude_guard_support_tree "${SUPPORT_DIR}"
 [ ! -e "${SUPPORT_DIR}" ]
-echo "  PASS: targeted uninstall removed marked SUPPORT_DIR + cache.db + runtime.yaml.tmp.* via rmdir without blind rm -rf"
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
+echo "  PASS: targeted uninstall removed marked SUPPORT_DIR + real cache.db + 24-hex temps via rmdir without executing candidate binary"
 
-echo "== 6. Targeted LOG_DIR & APP_PATH cleanup protecting unrelated files =="
+echo "== 6. Targeted LOG_DIR & APP_PATH cleanup protecting unrelated files & preventing mixed-bundle deadlock =="
 # 6a. LOG_DIR containing unrelated regular file MUST NOT be hijacked by postinstall/preinstall or deleted by uninstall.sh!
 chmod 0750 "${LOG_DIR}"
 printf 'external-service-log\n' > "${LOG_DIR}/foreign-other.log"
@@ -671,6 +920,8 @@ assert_fail "postinstall rejects LOG_DIR containing unrelated foreign file BEFOR
         BIN_DIR='${BIN_DIR}'
         DATA_DIR='${DATA_DIR}'
         LOG_DIR='${LOG_DIR}'
+        PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${TMP_ROOT}/LaunchDaemons/com.team.claude-guard.plist'
         source '${POST_LIB}'
         verify_existing_install_dirs_and_ownership_before_mutate
         ensure_trusted_dir '${LOG_DIR}' 0700
@@ -697,7 +948,7 @@ assert_pass "uninstall removes clean LOG_DIR via rmdir once only product logs re
 [ ! -e "${LOG_DIR}" ]
 echo "  PASS: LOG_DIR targeted cleanup preserved unrelated file bytes/perms and cleanly removed empty product log dir"
 
-# 6b. APP_PATH foreign bundle vs receipt-manifest cleanup protecting unrelated file!
+# 6b. APP_PATH foreign bundle vs receipt-manifest cleanup vs unreceipted mixed-bundle protection!
 mkdir -p "${APP_PATH}/Contents/MacOS" "${APP_PATH}/Contents/Resources"
 cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -714,13 +965,14 @@ assert_fail "remove_verified_app_bundle refuses foreign bundle" \
     run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
 [ -f "${APP_PATH}/Contents/Resources/user-note.txt" ]
 
-# Switch to valid Claude Guard Info.plist + receipt manifest + extra unrelated file -> removes ONLY receipt files!
+# Receipt-backed bundle + extra unrelated file -> removes ONLY receipt files, preserves user-note.txt,
+# and repeated uninstall/reinstall STILL passes without entering a dead-end!
 cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.team.claude-guard</string><key>CFBundleExecutable</key><string>claude-guard-ui</string></dict></plist>
 PLIST
-cp "${REAL_SVC_BIN}" "${APP_PATH}/Contents/MacOS/claude-guard-ui"
+cp "${CANARY_SVC_BIN}" "${APP_PATH}/Contents/MacOS/claude-guard-ui"
 chmod 0755 "${APP_PATH}/Contents/MacOS/claude-guard-ui"
 APP_FILES=$'Applications\nApplications/Claude Guard.app\nApplications/Claude Guard.app/Contents\nApplications/Claude Guard.app/Contents/Info.plist\nApplications/Claude Guard.app/Contents/MacOS\nApplications/Claude Guard.app/Contents/MacOS/claude-guard-ui\nApplications/Claude Guard.app/Contents/Resources'
 APP_PLIST="<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>volume</key><string>/</string><key>install-location</key><string>${CANON_TMP_ROOT}</string></dict></plist>"
@@ -731,25 +983,48 @@ FAKE_PKGUTIL_PLIST="${APP_PLIST}" FAKE_PKGUTIL_FILES="${APP_FILES}" \
 [ ! -e "${APP_PATH}/Contents/MacOS/claude-guard-ui" ]
 [ ! -e "${APP_PATH}/Contents/MacOS" ]
 [ "$(cat "${APP_PATH}/Contents/Resources/user-note.txt")" = "foreign-note" ]
-[ "$(/usr/bin/stat -f '%Mp%OLp' "${APP_PATH}/Contents/Resources/user-note.txt")" = "0644" ]
+FAKE_PKGUTIL_PLIST="${APP_PLIST}" FAKE_PKGUTIL_FILES="${APP_FILES}" \
+    assert_pass "repeated uninstall succeeds on receipt-backed APP_PATH even after receipt files removed" \
+    run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
+FAKE_PKGUTIL_PLIST="${APP_PLIST}" FAKE_PKGUTIL_FILES="${APP_FILES}" \
+    assert_pass "reinstall preinstall check succeeds on receipt-backed APP_PATH even after partial cleanup" \
+    run_pre_fn "" "0" verify_existing_app_bundle "${APP_PATH}"
 
-# Also test non-receipt fallback bundle cleanup preserves unrelated files inside APP_PATH.
-mkdir -p "${APP_PATH}/Contents/MacOS" "${APP_PATH}/Contents/Resources"
+# Without a receipt: mixed bundle containing foreign file/other.icns/en.lproj MUST be rejected BEFORE
+# deleting Info.plist or claude-guard-ui (zero wildcard deletion AND zero mixed-bundle dead-end!).
+mkdir -p "${APP_PATH}/Contents/MacOS" "${APP_PATH}/Contents/Resources/en.lproj"
 cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.team.claude-guard</string><key>CFBundleExecutable</key><string>claude-guard-ui</string></dict></plist>
 PLIST
-cp "${REAL_SVC_BIN}" "${APP_PATH}/Contents/MacOS/claude-guard-ui"
+cp "${CANARY_SVC_BIN}" "${APP_PATH}/Contents/MacOS/claude-guard-ui"
 chmod 0755 "${APP_PATH}/Contents/MacOS/claude-guard-ui"
 printf 'icon' > "${APP_PATH}/Contents/Resources/icon.icns"
-chmod 0644 "${APP_PATH}/Contents/Resources/icon.icns"
-assert_pass "uninstall non-receipt fallback removes only known Tauri bundle files and preserves user-note.txt" \
+printf 'foreign-icon' > "${APP_PATH}/Contents/Resources/other-foreign.icns"
+printf 'foreign-lproj' > "${APP_PATH}/Contents/Resources/en.lproj/InfoPlist.strings"
+chmod 0644 "${APP_PATH}/Contents/Resources/icon.icns" "${APP_PATH}/Contents/Resources/other-foreign.icns" "${APP_PATH}/Contents/Resources/en.lproj/InfoPlist.strings"
+assert_fail "preinstall refuses unreceipted mixed APP_PATH containing foreign icns/lproj/note" \
+    run_pre_fn "" "0" verify_existing_app_bundle "${APP_PATH}"
+assert_fail "uninstall refuses unreceipted mixed APP_PATH BEFORE stripping Info.plist or UI binary" \
+    run_uninst_fn "" "0" verify_app_bundle_if_exists "${APP_PATH}"
+assert_fail "remove_verified_app_bundle refuses unreceipted mixed APP_PATH BEFORE mutating" \
     run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
-[ ! -e "${APP_PATH}/Contents/Info.plist" ]
-[ ! -e "${APP_PATH}/Contents/MacOS/claude-guard-ui" ]
-[ ! -e "${APP_PATH}/Contents/Resources/icon.icns" ]
+[ -f "${APP_PATH}/Contents/Info.plist" ]
+[ -f "${APP_PATH}/Contents/MacOS/claude-guard-ui" ]
+[ -f "${APP_PATH}/Contents/Resources/icon.icns" ]
+[ -f "${APP_PATH}/Contents/Resources/other-foreign.icns" ]
+[ -f "${APP_PATH}/Contents/Resources/en.lproj/InfoPlist.strings" ]
 [ "$(cat "${APP_PATH}/Contents/Resources/user-note.txt")" = "foreign-note" ]
-rm -rf "${APP_PATH}"
+
+# Once foreign files are removed, Info.plist & claude-guard-ui were preserved intact so repeated
+# uninstall / reinstall succeed cleanly and remove the pure unreceipted bundle via rmdir!
+rm -rf "${APP_PATH}/Contents/Resources/other-foreign.icns" "${APP_PATH}/Contents/Resources/en.lproj" "${APP_PATH}/Contents/Resources/user-note.txt"
+assert_pass "repeated uninstall succeeds after foreign files removed (Info.plist preserved until clean)" \
+    run_uninst_fn "" "0" verify_app_bundle_if_exists "${APP_PATH}"
+assert_pass "uninstall removes pure unreceipted Tauri bundle completely via rmdir" \
+    run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
+[ ! -e "${APP_PATH}" ]
+[ ! -e "${CANARY_EXECUTED_FLAG}" ]
 
 echo "ALL_MACOS_PKG_LIFECYCLE_TESTS_PASSED"

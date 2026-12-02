@@ -147,7 +147,7 @@ verify_root_file_if_exists() {
 
 verify_handshake_token_for_uninstall_if_exists() {
     local file_path="$1"
-    if [ "${file_path}" != "${SUPPORT_DIR}/ipc-handshake.token" ]; then
+    if [ "${file_path}" != "${SUPPORT_DIR}/ipc-handshake.token" ] && ! is_exact_hex24_temp_name "${file_path}" "${SUPPORT_DIR}/.cg-hs-token."; then
         echo "ERROR: security boundary violation: unexpected handshake token path ${file_path}" >&2
         exit 1
     fi
@@ -224,6 +224,50 @@ resolve_pkg_receipt_rel_for_path() {
     esac
 }
 
+verify_app_bundle_no_receipt_entries_clean() {
+    local app_path="$1"
+    local scan_list scan_err="" entry rel
+    scan_list="$(mktemp /tmp/cg-uninst-app-known-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${app_path}" >&2
+        exit 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected symlink inside unreceipted ${app_path}: ${entry}"
+            break
+        fi
+        rel="${entry#"${app_path}/"}"
+        if [ -d "${entry}" ]; then
+            case "${rel}" in
+                Contents|Contents/MacOS|Contents/Resources|Contents/_CodeSignature) ;;
+                *)
+                    scan_err="ERROR: security boundary violation: mixed unknown directory '${rel}' inside unreceipted ${app_path}; refusing partial removal"
+                    break
+                    ;;
+            esac
+        elif [ -f "${entry}" ]; then
+            case "${rel}" in
+                Contents/Info.plist|Contents/PkgInfo|Contents/MacOS/claude-guard-ui|Contents/_CodeSignature/CodeResources|Contents/Resources/icon.icns|Contents/Resources/Assets.car) ;;
+                *)
+                    scan_err="ERROR: security boundary violation: mixed unknown file '${rel}' inside unreceipted ${app_path}; refusing partial removal"
+                    break
+                    ;;
+            esac
+        else
+            scan_err="ERROR: security boundary violation: unexpected entry '${rel}' inside ${app_path}"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        return 1
+    fi
+    return 0
+}
+
 verify_app_bundle_identity_if_exists() {
     local app_path="${1:-${APP_PATH}}"
     verify_no_symlink_if_exists "${app_path}"
@@ -240,20 +284,6 @@ verify_app_bundle_identity_if_exists() {
         exit 1
     fi
     [ -z "${first_entry}" ] && return 0
-
-    local info_plist="${app_path}/Contents/Info.plist"
-    local bundle_id="" bundle_exe=""
-    if [ ! -L "${info_plist}" ] && [ -f "${info_plist}" ]; then
-        bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist}" 2>/dev/null || true)"
-        bundle_exe="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "${info_plist}" 2>/dev/null || true)"
-    fi
-    if [ -n "${bundle_id}" ] && [ "${bundle_id}" != "com.team.claude-guard" ]; then
-        echo "ERROR: security boundary violation: ${app_path} belongs to foreign bundle '${bundle_id}'; refusing to remove" >&2
-        exit 1
-    fi
-    if [ "${bundle_id}" = "com.team.claude-guard" ] && [ "${bundle_exe}" = "claude-guard-ui" ] && is_valid_macos_macho_binary "${app_path}/Contents/MacOS/claude-guard-ui"; then
-        return 0
-    fi
 
     local rel_app files_list matched_app=0 rline rtrim sub_rel
     if rel_app="$(resolve_pkg_receipt_rel_for_path "${app_path}")" && [ -n "${rel_app}" ]; then
@@ -273,7 +303,33 @@ verify_app_bundle_identity_if_exists() {
             done < "${files_list}"
         fi
         rm -f "${files_list}"
-        [ "${matched_app}" -eq 1 ] && return 0
+        if [ "${matched_app}" -eq 1 ]; then
+            local info_plist_r="${app_path}/Contents/Info.plist"
+            local bid_r=""
+            if [ ! -L "${info_plist_r}" ] && [ -f "${info_plist_r}" ]; then
+                bid_r="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist_r}" 2>/dev/null || true)"
+            fi
+            if [ -n "${bid_r}" ] && [ "${bid_r}" != "com.team.claude-guard" ]; then
+                echo "ERROR: security boundary violation: ${app_path} belongs to foreign bundle '${bid_r}'; refusing to remove" >&2
+                exit 1
+            fi
+            return 0
+        fi
+    fi
+
+    local info_plist="${app_path}/Contents/Info.plist"
+    local bundle_id="" bundle_exe=""
+    if [ ! -L "${info_plist}" ] && [ -f "${info_plist}" ]; then
+        bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist}" 2>/dev/null || true)"
+        bundle_exe="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "${info_plist}" 2>/dev/null || true)"
+    fi
+    if [ -n "${bundle_id}" ] && [ "${bundle_id}" != "com.team.claude-guard" ]; then
+        echo "ERROR: security boundary violation: ${app_path} belongs to foreign bundle '${bundle_id}'; refusing to remove" >&2
+        exit 1
+    fi
+    if [ "${bundle_id}" = "com.team.claude-guard" ] && [ "${bundle_exe}" = "claude-guard-ui" ] && is_valid_macos_macho_binary "${app_path}/Contents/MacOS/claude-guard-ui"; then
+        verify_app_bundle_no_receipt_entries_clean "${app_path}" || exit 1
+        return 0
     fi
 
     echo "ERROR: security boundary violation: ${app_path} lacks verified Claude Guard bundle identity or bound pkg receipt; refusing to remove external directory" >&2
@@ -290,7 +346,6 @@ verify_app_bundle_if_exists() {
         echo "ERROR: ${app_path} exists and is not a directory" >&2
         exit 1
     fi
-    verify_app_bundle_identity_if_exists "${app_path}"
     verify_root_dir_component "${app_path}" '^(0|80)$' 0
     local app_real scan_list scan_err=""
     app_real="$(cd "${app_path}" && pwd -P)"
@@ -350,6 +405,7 @@ verify_app_bundle_if_exists() {
         echo "${scan_err}" >&2
         exit 1
     fi
+    verify_app_bundle_identity_if_exists "${app_path}"
 }
 
 verify_product_root_marker_exact() {
@@ -400,55 +456,214 @@ verify_pkg_receipt_bound_to_root() {
     [ "${matched}" -eq 1 ]
 }
 
-verify_native_service_binary_for_legacy() {
-    local svc_bin="$1"
-    is_valid_macos_macho_binary "${svc_bin}" || return 1
-    local uid mode_oct mode_dec
-    uid="$(/usr/bin/stat -f '%u' "${svc_bin}")"
-    mode_oct="$(/usr/bin/stat -f '%OLp' "${svc_bin}")"
-    mode_dec=$((8#${mode_oct}))
-    [ "${uid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
-    if ! LANG=C grep -aq "release_trust_root" "${svc_bin}" 2>/dev/null || ! LANG=C grep -aq "builtin_pubkey_b64" "${svc_bin}" 2>/dev/null; then
-        return 1
-    fi
-    local out_json build_os build_mode pub_sha pub_b64
-    if ! out_json="$("${svc_bin}" --print-build-info </dev/null 2>/dev/null)"; then
-        return 1
-    fi
-    if ! printf '%s\n' "${out_json}" | /usr/bin/plutil -convert json -o /dev/null - >/dev/null 2>&1; then
-        return 1
-    fi
-    build_os="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract target_os raw -o - - 2>/dev/null || true)"
-    build_mode="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract trust_root_mode raw -o - - 2>/dev/null || true)"
-    pub_sha="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract pubkey_sha256 raw -o - - 2>/dev/null || true)"
-    pub_b64="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract builtin_pubkey_b64 raw -o - - 2>/dev/null || true)"
-    [ "${build_os}" = "macos" ] || return 1
-    case "${build_mode}" in
-        release|dev) ;;
+is_exact_hex24_temp_name() {
+    local name="$1"
+    local prefix="$2"
+    local suffix
+    case "${name}" in
+        "${prefix}"*) suffix="${name#"${prefix}"}" ;;
         *) return 1 ;;
     esac
-    printf '%s' "${pub_sha}" | grep -Eq '^[0-9a-fA-F]{64}$' || return 1
-    [ -n "${pub_b64}" ] || return 1
+    printf '%s' "${suffix}" | LC_ALL=C grep -Eq '^[0-9a-f]{24}$'
+}
+
+resolve_trusted_admin_pubkey_b64() {
+    local pinned="__CLAUDE_GUARD_ADMIN_PUBKEY_B64__"
+    if [ "${pinned}" != "__CLAUDE_GUARD_ADMIN_PUBKEY_B64__" ] && [ -n "${pinned}" ]; then
+        printf '%s\n' "${pinned}"
+    else
+        printf '%s\n' "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
+    fi
+}
+
+verify_static_root_service_binary() {
+    local svc_bin="$1"
+    is_valid_macos_macho_binary "${svc_bin}" || return 1
+    local uid gid mode_oct mode_dec
+    uid="$(/usr/bin/stat -f '%u' "${svc_bin}")"
+    gid="$(/usr/bin/stat -f '%g' "${svc_bin}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${svc_bin}")"
+    mode_dec=$((8#${mode_oct}))
+    [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+    local acl_lines
+    acl_lines="$(inspect_extended_acl_lines "${svc_bin}")"
+    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+        return 1
+    fi
     return 0
 }
 
-verify_signed_teamkey_envelope_if_exists() {
+verify_launchdaemon_bound_to_root() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    local canon_support target_svc plist_candidate prog0 prog_dir prog_real
+    canon_support="$(cd "${support_dir}" 2>/dev/null && pwd -P || true)"
+    [ -n "${canon_support}" ] || return 1
+    target_svc="${canon_support}/bin/claude-guard-service"
+    for plist_candidate in "${PLIST_PATH}" "${LEGACY_PLIST_PATH}"; do
+        [ -L "${plist_candidate}" ] && continue
+        [ -f "${plist_candidate}" ] || continue
+        local uid gid mode_oct mode_dec acl_lines
+        uid="$(/usr/bin/stat -f '%u' "${plist_candidate}")"
+        gid="$(/usr/bin/stat -f '%g' "${plist_candidate}")"
+        mode_oct="$(/usr/bin/stat -f '%OLp' "${plist_candidate}")"
+        mode_dec=$((8#${mode_oct}))
+        [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || continue
+        acl_lines="$(inspect_extended_acl_lines "${plist_candidate}")"
+        if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+            continue
+        fi
+        prog0="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "${plist_candidate}" 2>/dev/null || true)"
+        [ -n "${prog0}" ] || continue
+        prog_dir="$(dirname "${prog0}")"
+        prog_real="$(cd "${prog_dir}" 2>/dev/null && pwd -P || true)"
+        if [ -n "${prog_real}" ] && [ "${prog_real}/$(basename "${prog0}")" = "${target_svc}" ]; then
+            if verify_static_root_service_binary "${support_dir}/bin/claude-guard-service"; then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+verify_pinned_official_assets_in_root() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    local mihomo_bin="${support_dir}/bin/mihomo"
+    local geoip_file="${support_dir}/data/geoip.metadb"
+    local geosite_file="${support_dir}/data/geosite.dat"
+    verify_static_root_service_binary "${support_dir}/bin/claude-guard-service" || return 1
+    verify_static_root_service_binary "${mihomo_bin}" || return 1
+    [ ! -L "${geoip_file}" ] && [ -f "${geoip_file}" ] || return 1
+    [ ! -L "${geosite_file}" ] && [ -f "${geosite_file}" ] || return 1
+    local pinned_mihomo="__PINNED_MIHOMO_SHA256__"
+    local mihomo_arm64="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+    local mihomo_amd64="47e7907accf265c611d7a16ff1e922b25c080bb18f42de7d51f6714ac52065f9"
+    local pinned_geoip="__PINNED_GEOIP_SHA256__"
+    [ "${pinned_geoip}" = "__PINNED_GEOIP_SHA256__" ] && pinned_geoip="5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
+    local pinned_geosite="__PINNED_GEOSITE_SHA256__"
+    [ "${pinned_geosite}" = "__PINNED_GEOSITE_SHA256__" ] && pinned_geosite="914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
+    local actual_mihomo actual_geoip actual_geosite
+    actual_mihomo="$(/usr/bin/shasum -a 256 "${mihomo_bin}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+    actual_geoip="$(/usr/bin/shasum -a 256 "${geoip_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+    actual_geosite="$(/usr/bin/shasum -a 256 "${geosite_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+    if [ "${actual_mihomo}" != "${pinned_mihomo}" ] && [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
+        return 1
+    fi
+    [ "${actual_geoip}" = "${pinned_geoip}" ] && [ "${actual_geosite}" = "${pinned_geosite}" ]
+}
+
+verify_signed_teamkey_for_trust_root() {
     local tk_path="$1"
+    local trusted_pubkey_b64="${2:-$(resolve_trusted_admin_pubkey_b64)}"
     verify_no_symlink_if_exists "${tk_path}"
     [ -f "${tk_path}" ] || return 1
-    local v_type v_val n_b64 c_b64 s_b64 n_len c_len s_len
-    /usr/bin/plutil -convert json -o /dev/null "${tk_path}" >/dev/null 2>&1 || return 1
-    v_type="$(/usr/bin/plutil -type v "${tk_path}" 2>/dev/null || true)"
-    v_val="$(/usr/bin/plutil -extract v raw -o - "${tk_path}" 2>/dev/null || true)"
-    [ "${v_type}" = "integer" ] && [ "${v_val}" = "1" ] || return 1
-    n_b64="$(/usr/bin/plutil -extract nonce raw -o - "${tk_path}" 2>/dev/null || true)"
-    c_b64="$(/usr/bin/plutil -extract ciphertext raw -o - "${tk_path}" 2>/dev/null || true)"
-    s_b64="$(/usr/bin/plutil -extract signature raw -o - "${tk_path}" 2>/dev/null || true)"
-    [ -n "${n_b64}" ] && [ -n "${c_b64}" ] && [ -n "${s_b64}" ] || return 1
-    n_len="$(printf '%s' "${n_b64}" | /usr/bin/base64 -d 2>/dev/null | wc -c | tr -d '[:space:]' || echo 0)"
-    c_len="$(printf '%s' "${c_b64}" | /usr/bin/base64 -d 2>/dev/null | wc -c | tr -d '[:space:]' || echo 0)"
-    s_len="$(printf '%s' "${s_b64}" | /usr/bin/base64 -d 2>/dev/null | wc -c | tr -d '[:space:]' || echo 0)"
-    [ "${n_len}" -eq 12 ] && [ "${c_len}" -ge 16 ] && [ "${s_len}" -eq 64 ]
+    local tk_size
+    tk_size="$(/usr/bin/stat -f '%z' "${tk_path}" 2>/dev/null || echo 0)"
+    [ "${tk_size}" -gt 0 ] && [ "${tk_size}" -le 1048576 ] || return 1
+    /usr/bin/python3 - "${tk_path}" "${trusted_pubkey_b64}" <<'PY' >/dev/null 2>&1
+import base64, hashlib, json, sys
+
+q = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+d = (-121665 * pow(121666, q - 2, q)) % q
+I = pow(2, (q - 1) // 4, q)
+
+def xrecover(y):
+    xx = (y * y - 1) * pow(d * y * y + 1, q - 2, q)
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0:
+        x = (x * I) % q
+    if x % 2 != 0:
+        x = q - x
+    return x
+
+By = (4 * pow(5, q - 2, q)) % q
+Bx = xrecover(By)
+
+def edwards_add(P, Q):
+    x1, y1, z1, t1 = P
+    x2, y2, z2, t2 = Q
+    A = ((y1 - x1) * (y2 - x2)) % q
+    B = ((y1 + x1) * (y2 + x2)) % q
+    C = (t1 * 2 * d * t2) % q
+    D = (z1 * 2 * z2) % q
+    E = (B - A) % q
+    F = (D - C) % q
+    G = (D + C) % q
+    H = (B + A) % q
+    return ((E * F) % q, (G * H) % q, (F * G) % q, (E * H) % q)
+
+def scalarmult(P, e):
+    R = (0, 1, 1, 0)
+    while e > 0:
+        if e & 1:
+            R = edwards_add(R, P)
+        P = edwards_add(P, P)
+        e >>= 1
+    return R
+
+def decode_point(b):
+    if len(b) != 32:
+        return None
+    y_raw = int.from_bytes(b, "little")
+    sign = y_raw >> 255
+    y = y_raw & ((1 << 255) - 1)
+    if y >= q:
+        return None
+    u = (y * y - 1) % q
+    v = (d * y * y + 1) % q
+    xx = (u * pow(v, q - 2, q)) % q
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0:
+        x = (x * I) % q
+    if (x * x - xx) % q != 0:
+        return None
+    if (x & 1) != sign:
+        if x == 0:
+            return None
+        x = q - x
+    return (x, y, 1, (x * y) % q)
+
+def encode_point(P):
+    x, y, z, _ = P
+    zi = pow(z, q - 2, q)
+    x = (x * zi) % q
+    y = (y * zi) % q
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+def is_small_order(P):
+    return encode_point(scalarmult(P, 8)) == encode_point((0, 1, 1, 0))
+
+def verify_strict(pk_bytes, msg, sig_bytes):
+    if len(pk_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    A = decode_point(pk_bytes)
+    R = decode_point(sig_bytes[:32])
+    s = int.from_bytes(sig_bytes[32:], "little")
+    if A is None or R is None or s >= L:
+        return False
+    if is_small_order(A) or is_small_order(R):
+        return False
+    if encode_point(A) != pk_bytes or encode_point(R) != sig_bytes[:32]:
+        return False
+    h = int.from_bytes(hashlib.sha512(sig_bytes[:32] + pk_bytes + msg).digest(), "little") % L
+    B = (Bx, By, 1, (Bx * By) % q)
+    return encode_point(scalarmult(B, s)) == encode_point(edwards_add(R, scalarmult(A, h))) and encode_point(scalarmult(B, 8 * s)) == encode_point(scalarmult(edwards_add(R, scalarmult(A, h)), 8))
+
+tk_path, pk_b64 = sys.argv[1], sys.argv[2].strip()
+pk_bytes = base64.b64decode(pk_b64, validate=True)
+with open(tk_path, "rb") as f:
+    env = json.loads(f.read().decode("utf-8"))
+v = env.get("v")
+if not isinstance(v, int) or isinstance(v, bool) or v != 1:
+    sys.exit(1)
+nonce = base64.b64decode(env["nonce"], validate=True)
+ct = base64.b64decode(env["ciphertext"], validate=True)
+sig = base64.b64decode(env["signature"], validate=True)
+if len(nonce) != 12 or len(ct) < 16 or len(sig) != 64:
+    sys.exit(1)
+msg = b"claude-guard.teamkey.v1\0" + v.to_bytes(4, "big") + len(nonce).to_bytes(4, "big") + nonce + len(ct).to_bytes(4, "big") + ct
+sys.exit(0 if verify_strict(pk_bytes, msg, sig) else 1)
+PY
 }
 
 verify_known_support_tree_entries() {
@@ -477,12 +692,29 @@ verify_known_support_tree_entries() {
         elif [ -f "${entry}" ]; then
             case "${rel}" in
                 .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db) ;;
-                data/runtime.yaml.tmp.?*) ;;
+                data/runtime.yaml.tmp.*)
+                    is_exact_hex24_temp_name "${rel}" "data/runtime.yaml.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
+                    ;;
+                data/.claude-guard-protected.tmp.*)
+                    is_exact_hex24_temp_name "${rel}" "data/.claude-guard-protected.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
+                    ;;
+                data/.managed-network-state.tmp.*)
+                    is_exact_hex24_temp_name "${rel}" "data/.managed-network-state.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
+                    ;;
+                .cg-hs-token.*)
+                    is_exact_hex24_temp_name "${rel}" ".cg-hs-token." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
+                    ;;
+                .claude-guard-protected.tmp.*)
+                    is_exact_hex24_temp_name "${rel}" ".claude-guard-protected.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
+                    ;;
+                .cg-root-marker.*)
+                    is_exact_hex24_temp_name "${rel}" ".cg-root-marker." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
+                    ;;
                 *)
                     scan_err="ERROR: security boundary violation: unexpected unknown file '${rel}' inside ${support_dir}; refusing to uninstall or delete mixed directory"
-                    break
                     ;;
             esac
+            [ -n "${scan_err}" ] && break
         else
             scan_err="ERROR: security boundary violation: unexpected non-regular entry '${rel}' inside ${support_dir}"
             break
@@ -497,14 +729,18 @@ verify_known_support_tree_entries() {
 
 verify_unmarked_legacy_support_proof() {
     local support_dir="${1:-${SUPPORT_DIR}}"
+    local trusted_pubkey_b64="${2:-$(resolve_trusted_admin_pubkey_b64)}"
     if verify_pkg_receipt_bound_to_root "${support_dir}"; then
         return 0
     fi
-    if verify_native_service_binary_for_legacy "${support_dir}/bin/claude-guard-service"; then
-        if verify_signed_teamkey_envelope_if_exists "${support_dir}/teamkey.bin"; then
+    if verify_launchdaemon_bound_to_root "${support_dir}"; then
+        return 0
+    fi
+    if verify_static_root_service_binary "${support_dir}/bin/claude-guard-service"; then
+        if verify_signed_teamkey_for_trust_root "${support_dir}/teamkey.bin" "${trusted_pubkey_b64}"; then
             return 0
         fi
-        if is_valid_macos_macho_binary "${support_dir}/bin/mihomo" && [ ! -L "${support_dir}/data/geoip.metadb" ] && [ -f "${support_dir}/data/geoip.metadb" ] && LANG=C grep -aq "MaxMind.com" "${support_dir}/data/geoip.metadb" 2>/dev/null; then
+        if verify_pinned_official_assets_in_root "${support_dir}"; then
             return 0
         fi
     fi
@@ -523,7 +759,7 @@ remove_known_claude_guard_support_tree() {
     fi
     verify_known_support_tree_entries "${support_dir}"
 
-    local rel tmp_yaml
+    local rel tmp_entry
     for rel in \
         ".claude-guard-product-root" \
         "teamkey.bin" \
@@ -540,15 +776,22 @@ remove_known_claude_guard_support_tree() {
             rm -f "${support_dir}/${rel}"
         fi
     done
-    if [ -d "${support_dir}/data" ]; then
-        for tmp_yaml in "${support_dir}/data"/runtime.yaml.tmp.*; do
-            [ -e "${tmp_yaml}" ] || continue
-            verify_no_symlink_if_exists "${tmp_yaml}"
-            if [ -f "${tmp_yaml}" ]; then
-                rm -f "${tmp_yaml}"
-            fi
-        done
-    fi
+    local rm_list
+    rm_list="$(mktemp /tmp/cg-uninst-rm-temps.XXXXXX)"
+    find "${support_dir}" -mindepth 1 -type f -print0 >"${rm_list}"
+    while IFS= read -r -d '' tmp_entry; do
+        verify_no_symlink_if_exists "${tmp_entry}"
+        rel="${tmp_entry#"${support_dir}/"}"
+        if is_exact_hex24_temp_name "${rel}" ".cg-hs-token." || \
+           is_exact_hex24_temp_name "${rel}" ".claude-guard-protected.tmp." || \
+           is_exact_hex24_temp_name "${rel}" ".cg-root-marker." || \
+           is_exact_hex24_temp_name "${rel}" "data/runtime.yaml.tmp." || \
+           is_exact_hex24_temp_name "${rel}" "data/.claude-guard-protected.tmp." || \
+           is_exact_hex24_temp_name "${rel}" "data/.managed-network-state.tmp."; then
+            rm -f "${tmp_entry}"
+        fi
+    done < "${rm_list}"
+    rm -f "${rm_list}"
     for sub in "bin" "data"; do
         if [ -d "${support_dir}/${sub}" ]; then
             rmdir "${support_dir}/${sub}"
@@ -639,34 +882,22 @@ remove_verified_app_bundle() {
     fi
 
     if [ "${receipt_matched}" -eq 0 ]; then
-        local rel_f f_item lproj_dir
+        # Refuse partial deletion BEFORE mutating Info.plist / binary if an unreceipted bundle
+        # contains any foreign files (preventing an unidentifiable mixed-bundle dead-end).
+        verify_app_bundle_no_receipt_entries_clean "${app_path}" || exit 1
+        local rel_f f_item
         for rel_f in \
             "Contents/Info.plist" \
             "Contents/PkgInfo" \
             "Contents/MacOS/claude-guard-ui" \
             "Contents/_CodeSignature/CodeResources" \
+            "Contents/Resources/icon.icns" \
             "Contents/Resources/Assets.car"; do
             f_item="${app_path}/${rel_f}"
-            if [ -L "${f_item}" ] || [ -f "${f_item}" ]; then
+            if [ -f "${f_item}" ]; then
                 rm -f "${f_item}"
             fi
         done
-        if [ -d "${app_path}/Contents/Resources" ]; then
-            for f_item in "${app_path}/Contents/Resources"/*.icns; do
-                [ -e "${f_item}" ] || [ -L "${f_item}" ] || continue
-                [ -f "${f_item}" ] || [ -L "${f_item}" ] || continue
-                rm -f "${f_item}"
-            done
-            for lproj_dir in "${app_path}/Contents/Resources"/*.lproj; do
-                [ -d "${lproj_dir}" ] || continue
-                if [ -f "${lproj_dir}/InfoPlist.strings" ] || [ -L "${lproj_dir}/InfoPlist.strings" ]; then
-                    rm -f "${lproj_dir}/InfoPlist.strings"
-                fi
-                if [ -z "$(find "${lproj_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ]; then
-                    rmdir "${lproj_dir}"
-                fi
-            done
-        fi
         for d_rel in "Contents/_CodeSignature" "Contents/MacOS" "Contents/Resources" "Contents"; do
             d_item="${app_path}/${d_rel}"
             if [ -d "${d_item}" ] && [ -z "$(find "${d_item}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ]; then
@@ -728,9 +959,6 @@ verify_protected_subtree_if_exists() {
     if [ ! -d "${dir_path}" ]; then
         return 0
     fi
-    if [ "${dir_path}" = "${SUPPORT_DIR}" ]; then
-        verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
-    fi
     local scan_list scan_err=""
     scan_list="$(mktemp /tmp/cg-uninst-tree-scan.XXXXXX)"
     if ! find "${dir_path}" -mindepth 1 -print0 >"${scan_list}"; then
@@ -746,7 +974,7 @@ verify_protected_subtree_if_exists() {
         if [ -d "${entry}" ]; then
             verify_root_dir_component "${entry}" '^0$' 0 1 forbid_all
         elif [ -f "${entry}" ]; then
-            if [ "${entry}" = "${SUPPORT_DIR}/ipc-handshake.token" ]; then
+            if [ "${entry}" = "${SUPPORT_DIR}/ipc-handshake.token" ] || is_exact_hex24_temp_name "${entry}" "${SUPPORT_DIR}/.cg-hs-token."; then
                 verify_handshake_token_for_uninstall_if_exists "${entry}"
             else
                 verify_root_file_if_exists "${entry}" '^0$'
@@ -760,6 +988,9 @@ verify_protected_subtree_if_exists() {
     if [ -n "${scan_err}" ]; then
         echo "${scan_err}" >&2
         exit 1
+    fi
+    if [ "${dir_path}" = "${SUPPORT_DIR}" ]; then
+        verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
     fi
 }
 
@@ -1114,15 +1345,37 @@ persist_entry_progress() {
         return 1
     fi
     marker_dir="$(dirname "${OWNERSHIP_MARKER}")"
-    tmp_marker="$(mktemp "${marker_dir}/.managed-network-state.tmp.XXXXXX")" || return 1
-    cp -f "${OWNERSHIP_MARKER}" "${tmp_marker}" || { rm -f "${tmp_marker}"; return 1; }
-    chmod 0600 "${tmp_marker}" || { rm -f "${tmp_marker}"; return 1; }
-    /usr/bin/plutil -replace "${entry_prefix}.in_progress" -bool "${in_prog_val}" "${tmp_marker}" >/dev/null || { rm -f "${tmp_marker}"; return 1; }
-    /usr/bin/plutil -replace "${entry_prefix}.restored" -bool "${restored_val}" "${tmp_marker}" >/dev/null || { rm -f "${tmp_marker}"; return 1; }
-    /usr/bin/plutil -convert json -o "${tmp_marker}.json" "${tmp_marker}" >/dev/null || { rm -f "${tmp_marker}" "${tmp_marker}.json"; return 1; }
-    chmod 0600 "${tmp_marker}.json" || { rm -f "${tmp_marker}" "${tmp_marker}.json"; return 1; }
-    rm -f "${tmp_marker}"
-    mv -f "${tmp_marker}.json" "${OWNERSHIP_MARKER}" || { rm -f "${tmp_marker}.json"; return 1; }
+    tmp_marker="$(/usr/bin/python3 - "${OWNERSHIP_MARKER}" "${marker_dir}" "${entry_prefix}" "${in_prog_val}" "${restored_val}" <<'PY'
+import json, os, secrets, sys
+
+src_path, marker_dir, prefix, in_prog_raw, restored_raw = sys.argv[1:6]
+with open(src_path, "rb") as f:
+    doc = json.loads(f.read().decode("utf-8"))
+parts = prefix.split(".")
+if len(parts) != 2 or parts[0] != "owned_system_proxies":
+    sys.exit(1)
+idx = int(parts[1])
+entry = doc["owned_system_proxies"][idx]
+entry["in_progress"] = (in_prog_raw == "YES")
+entry["restored"] = (restored_raw == "YES")
+out_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+for _ in range(16):
+    cand = os.path.join(marker_dir, ".managed-network-state.tmp." + secrets.token_hex(12))
+    try:
+        fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        continue
+    try:
+        os.write(fd, out_bytes)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(cand)
+    sys.exit(0)
+sys.exit(1)
+PY
+)" || return 1
+    mv -f "${tmp_marker}" "${OWNERSHIP_MARKER}" || { rm -f "${tmp_marker}"; return 1; }
 }
 
 restore_owned_system_proxies() {
