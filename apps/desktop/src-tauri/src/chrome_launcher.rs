@@ -35,6 +35,9 @@ pub enum ChromeLaunchError {
 
     #[error("failed launching or managing isolated Chrome: {0}")]
     Process(String),
+
+    #[error("{0}")]
+    Scan(String),
 }
 
 fn ensure_safe_dir(dir: &Path) -> Result<(), ChromeLaunchError> {
@@ -762,62 +765,15 @@ pub fn win_cmdline_matches_isolated_chrome(
     browser_argv_matches_isolated_chrome(exe_path, args_slice, profile_dir, true)
 }
 
-/// Strictly parse a raw macOS `KERN_PROCARGS2` buffer, failing explicitly on truncation,
-/// out-of-range `argc`, unterminated arguments, or invalid UTF-8 (R2 P1-A).
-pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
-    if abuf.len() < 8 {
-        return Err("KERN_PROCARGS2 buffer shorter than 8 bytes".into());
-    }
-    let argc = i32::from_ne_bytes(
-        abuf[..4]
-            .try_into()
-            .map_err(|_| "KERN_PROCARGS2 header read failed".to_string())?,
-    );
-    if !(1..=65_536).contains(&argc) {
-        return Err(format!("KERN_PROCARGS2 invalid argc ({argc})"));
-    }
-
-    let mut pos = 4usize;
-    let Some(exec_rel_end) = abuf[pos..].iter().position(|&b| b == 0) else {
-        return Err("KERN_PROCARGS2 exec_path truncated without NUL terminator".into());
-    };
-    pos += exec_rel_end + 1;
-    while pos < abuf.len() && abuf[pos] == 0 {
-        pos += 1;
-    }
-
-    let mut argv = Vec::with_capacity(argc as usize);
-    for idx in 0..(argc as usize) {
-        if pos >= abuf.len() {
-            return Err(format!(
-                "KERN_PROCARGS2 buffer truncated before argv[{idx}] of {argc}"
-            ));
-        }
-        let Some(rel_end) = abuf[pos..].iter().position(|&b| b == 0) else {
-            return Err(format!(
-                "KERN_PROCARGS2 argv[{idx}] missing NUL terminator (truncated)"
-            ));
-        };
-        let arg = std::str::from_utf8(&abuf[pos..pos + rel_end]).map_err(|_| {
-            format!("KERN_PROCARGS2 argv[{idx}] contains invalid UTF-8 bytes")
-        })?;
-        argv.push(arg.to_string());
-        pos += rel_end + 1;
-    }
-    Ok(argv)
-}
+pub use crate::os_proc::parse_kern_procargs2_buffer;
 
 #[cfg(target_os = "macos")]
 fn query_macos_chrome_path_and_argv(
     pid: u32,
     expected_uid: u32,
     prior_stamp: &str,
-) -> Result<os_proc::ProcInspectStatus<(String, Vec<String>)>, ChromeLaunchError> {
-    const KERN_PROCARGS2: libc::c_int = 49;
-
-    let exe_path = match os_proc::query_macos_proc_path_checked(pid)
-        .map_err(ChromeLaunchError::Process)?
-    {
+) -> Result<os_proc::ProcInspectStatus<(String, Vec<String>)>, String> {
+    let exe_path = match os_proc::query_macos_proc_path_checked(pid)? {
         os_proc::ProcInspectStatus::Gone => return Ok(os_proc::ProcInspectStatus::Gone),
         os_proc::ProcInspectStatus::ForeignOrNonTarget => {
             return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
@@ -829,89 +785,15 @@ fn query_macos_chrome_path_and_argv(
         return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
     }
 
-    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid as libc::c_int];
-    let mut hint_size: libc::size_t = 0;
-    if unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            std::ptr::null_mut(),
-            &mut hint_size,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if errno == Some(libc::ESRCH) {
-            return Ok(os_proc::ProcInspectStatus::Gone);
+    match os_proc::query_macos_kern_procargs2_argv_checked(pid, expected_uid, prior_stamp)? {
+        os_proc::ProcInspectStatus::Gone => Ok(os_proc::ProcInspectStatus::Gone),
+        os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+            Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
         }
-        if errno == Some(libc::EINVAL) {
-            return os_proc::recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp)
-                .map_err(ChromeLaunchError::Process);
+        os_proc::ProcInspectStatus::Alive(argv) => {
+            Ok(os_proc::ProcInspectStatus::Alive((exe_path, argv)))
         }
-        return Err(ChromeLaunchError::Process(format!(
-            "KERN_PROCARGS2 size query failed for pid {pid} (errno={errno:?})"
-        )));
     }
-    if !(8..=4 * 1024 * 1024).contains(&hint_size) {
-        return Err(ChromeLaunchError::Process(format!(
-            "KERN_PROCARGS2 invalid size {hint_size} for pid {pid}"
-        )));
-    }
-
-    let mut cap = hint_size.saturating_add(256).min(4 * 1024 * 1024);
-    for _ in 0..3 {
-        let mut abuf = vec![0u8; cap];
-        let mut actual_size: libc::size_t = cap;
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                abuf.as_mut_ptr().cast::<libc::c_void>(),
-                &mut actual_size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            if errno == Some(libc::ESRCH) {
-                return Ok(os_proc::ProcInspectStatus::Gone);
-            }
-            if errno == Some(libc::EINVAL) {
-                return os_proc::recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp)
-                    .map_err(ChromeLaunchError::Process);
-            }
-            if errno == Some(libc::ENOMEM) && cap < 4 * 1024 * 1024 {
-                cap = (cap * 2).min(4 * 1024 * 1024);
-                continue;
-            }
-            return Err(ChromeLaunchError::Process(format!(
-                "KERN_PROCARGS2 read failed for pid {pid} (errno={errno:?})"
-            )));
-        }
-        if actual_size > cap {
-            if cap < 4 * 1024 * 1024 {
-                cap = actual_size.min(4 * 1024 * 1024);
-                continue;
-            }
-            return Err(ChromeLaunchError::Process(format!(
-                "KERN_PROCARGS2 truncated output for pid {pid} (needed {actual_size}, cap {cap})"
-            )));
-        }
-        if actual_size == cap && cap < 4 * 1024 * 1024 {
-            cap = (cap * 2).min(4 * 1024 * 1024);
-            continue;
-        }
-        let argv = parse_kern_procargs2_buffer(&abuf[..actual_size])
-            .map_err(ChromeLaunchError::Process)?;
-        return Ok(os_proc::ProcInspectStatus::Alive((exe_path, argv)));
-    }
-
-    Err(ChromeLaunchError::Process(format!(
-        "KERN_PROCARGS2 buffer exceeded limit or truncated for pid {pid}"
-    )))
 }
 
 #[cfg(windows)]
@@ -940,7 +822,7 @@ fn scan_windows_isolated_chrome_candidates(
     profile_dir: &Path,
 ) -> Result<Vec<WinChromeCandidate>, ChromeLaunchError> {
     let (my_sid, my_session) =
-        os_proc::current_windows_sid_and_session().map_err(ChromeLaunchError::Process)?;
+        os_proc::current_windows_sid_and_session().map_err(ChromeLaunchError::Scan)?;
     let ps = "$ErrorActionPreference = 'Stop'; \
               [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
               $rows = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='chromium.exe' OR Name='msedge.exe'\" | \
@@ -950,9 +832,9 @@ fn scan_windows_isolated_chrome_candidates(
         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| ChromeLaunchError::Process(format!("failed running Windows Chrome scan: {e}")))?;
+        .map_err(|e| ChromeLaunchError::Scan(format!("failed running Windows Chrome scan: {e}")))?;
     if !out.status.success() {
-        return Err(ChromeLaunchError::Process(format!(
+        return Err(ChromeLaunchError::Scan(format!(
             "Windows Chrome process scan failed with status {}",
             out.status
         )));
@@ -964,11 +846,11 @@ fn scan_windows_isolated_chrome_candidates(
     }
     let rows: Vec<WinBrowserProcRow> = if trimmed.starts_with('[') {
         serde_json::from_str(trimmed).map_err(|e| {
-            ChromeLaunchError::Process(format!("malformed Windows Chrome scan JSON: {e}"))
+            ChromeLaunchError::Scan(format!("malformed Windows Chrome scan JSON: {e}"))
         })?
     } else {
         let one: WinBrowserProcRow = serde_json::from_str(trimmed).map_err(|e| {
-            ChromeLaunchError::Process(format!("malformed Windows Chrome scan JSON row: {e}"))
+            ChromeLaunchError::Scan(format!("malformed Windows Chrome scan JSON row: {e}"))
         })?;
         vec![one]
     };
@@ -986,7 +868,7 @@ fn scan_windows_isolated_chrome_candidates(
             row.session_id,
             row.creation_file_time,
         )
-        .map_err(ChromeLaunchError::Process)?
+        .map_err(ChromeLaunchError::Scan)?
         {
             os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                 continue;
@@ -996,12 +878,12 @@ fn scan_windows_isolated_chrome_candidates(
 
         // Fail closed if an active same-user/same-session Chrome row lacks CommandLine or CreationFileTime.
         let Some(ref cmdline) = row.command_line else {
-            return Err(ChromeLaunchError::Process(format!(
+            return Err(ChromeLaunchError::Scan(format!(
                 "active Windows browser candidate pid {pid} is missing CommandLine metadata (fail-closed)"
             )));
         };
         if row.creation_file_time.is_none() {
-            return Err(ChromeLaunchError::Process(format!(
+            return Err(ChromeLaunchError::Scan(format!(
                 "active Windows browser candidate pid {pid} is missing CreationFileTime metadata (fail-closed)"
             )));
         }
@@ -1031,7 +913,7 @@ pub fn detect_isolated_chrome_instances_for_profile(
     {
         let my_uid = unsafe { libc::geteuid() };
         let self_pid = std::process::id();
-        let uid_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ChromeLaunchError::Process)?;
+        let uid_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ChromeLaunchError::Scan)?;
         let mut matched = Vec::new();
         for pid in uid_pids {
             if pid == 0 || pid == self_pid {
@@ -1041,11 +923,9 @@ pub fn detect_isolated_chrome_instances_for_profile(
                 pid,
                 my_uid,
                 None,
-                |p, stamp| {
-                    query_macos_chrome_path_and_argv(p, my_uid, stamp).map_err(|e| e.to_string())
-                },
+                |p, stamp| query_macos_chrome_path_and_argv(p, my_uid, stamp),
             )
-            .map_err(ChromeLaunchError::Process)?
+            .map_err(ChromeLaunchError::Scan)?
             {
                 os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                     continue;
@@ -1092,7 +972,7 @@ pub fn detect_isolated_chrome_instances_for_profile(
                 continue;
             }
             let start_stamp = match os_proc::query_linux_proc_starttime(pid)
-                .map_err(ChromeLaunchError::Process)?
+                .map_err(ChromeLaunchError::Scan)?
             {
                 os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                     continue;
@@ -1101,7 +981,12 @@ pub fn detect_isolated_chrome_instances_for_profile(
             };
             let exe = match fs::read_link(proc_dir.join("exe")) {
                 Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
                 Err(source) => {
                     return Err(ChromeLaunchError::Io {
                         path: proc_dir.join("exe"),
@@ -1115,7 +1000,12 @@ pub fn detect_isolated_chrome_instances_for_profile(
             }
             let raw_cmd = match fs::read(proc_dir.join("cmdline")) {
                 Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
                 Err(source) => {
                     return Err(ChromeLaunchError::Io {
                         path: proc_dir.join("cmdline"),
@@ -1126,7 +1016,7 @@ pub fn detect_isolated_chrome_instances_for_profile(
             let mut argv = Vec::new();
             for chunk in raw_cmd.split(|&b| b == 0).filter(|s| !s.is_empty()) {
                 let s = std::str::from_utf8(chunk).map_err(|_| {
-                    ChromeLaunchError::Process(format!(
+                    ChromeLaunchError::Scan(format!(
                         "/proc/{pid}/cmdline contains non-UTF-8 argument"
                     ))
                 })?;
@@ -1188,9 +1078,7 @@ fn terminate_specific_isolated_chrome_instances(
                 #[cfg(target_os = "macos")]
                 {
                     let my_uid = unsafe { libc::geteuid() };
-                    match query_macos_chrome_path_and_argv(p, my_uid, &expected_stamp)
-                        .map_err(|e| e.to_string())?
-                    {
+                    match query_macos_chrome_path_and_argv(p, my_uid, &expected_stamp)? {
                         os_proc::ProcInspectStatus::Gone => Ok(os_proc::VerifyTargetResult::AlreadyExited),
                         os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                             Ok(os_proc::VerifyTargetResult::Mismatch)
@@ -1642,5 +1530,35 @@ mod tests {
             })
             .unwrap_err();
         assert!(exit_err.to_string().contains("managed profile instance"));
+
+        // Scan error variant formats without misleading/duplicated launch prefix.
+        let scan_err = ChromeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
+        assert_eq!(scan_err.to_string(), "proc_pidpath failed for pid 42 (errno=Some(1))");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_chrome_scan_skips_unlinked_binary_enoent_and_exited_children() {
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("ClaudeGuard").join("chrome-profile");
+        let ephemeral = dir.path().join("ephemeral-helper");
+        fs::copy("/bin/sleep", &ephemeral).unwrap();
+        let mut child = Command::new(&ephemeral)
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::remove_file(&ephemeral).unwrap();
+
+        let scan_res = detect_isolated_chrome_instances_for_profile(&profile);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(
+            scan_res.is_ok(),
+            "isolated Chrome scan must skip ENOENT/ESRCH ephemeral children, got: {scan_res:?}"
+        );
     }
 }
