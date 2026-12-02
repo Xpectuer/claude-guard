@@ -1,0 +1,2217 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use rand::rngs::OsRng;
+use rand::RngCore;
+
+use crate::error::CompileError;
+
+/// Access-control policy for protected files created or opened by `claude-guard` (N-02, N-03, N-05).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProtectedFileAclPolicy {
+    /// Service-only secrets (`runtime.yaml`, persisted `.teamkey`):
+    /// - Unix: mode `0600`, owned by `euid` or `root`, ZERO macOS extended ACL entries.
+    /// - Windows: protected DACL (`D:P`) granting access ONLY to `SYSTEM`, `Administrators`
+    ///   (and current non-SYSTEM dev/test user SID).
+    #[default]
+    ServiceOnly,
+    /// Cross-privilege read-only delivery (e.g., IPC handshake token file for desktop UI, N-03):
+    /// - Unix (root): if `unix_uid` is set -> owner `unix_uid:0`, mode `0400`; else if `unix_gid`
+    ///   is set -> owner `0:unix_gid`, mode `0640`; non-root dev/test -> `0600` owned by `euid`.
+    ///   ZERO world bits, ZERO group write bits, ZERO macOS extended ACL entries.
+    /// - Windows: `SYSTEM`/`Administrators` Full Control (`FA`) + optional interactive console
+    ///   user SID **read-only** (`0x00120089` = `FILE_GENERIC_READ`), NEVER write, NEVER `AU`.
+    ReadableByPrincipal {
+        unix_uid: Option<u32>,
+        unix_gid: Option<u32>,
+        windows_readonly_sid: Option<String>,
+    },
+}
+
+/// Fail-closed classification of Windows DACL ACE types (N-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsAceDecision {
+    /// Standard `ACCESS_ALLOWED_ACE_TYPE` (0): inspect access mask & trustee SID.
+    InspectAllowMask,
+    /// Standard `ACCESS_DENIED_ACE_TYPE` (1): only restricts access, safe to permit.
+    PermitDenyEntry,
+    /// Any other ACE type (callback allow, object allow, compound, audit, or unknown):
+    /// reject fail-closed rather than silently ignoring potential grant semantics!
+    RejectUnsupported(u8),
+}
+
+/// Classify a Windows `ACE_HEADER.AceType` fail-closed (N-05).
+pub fn classify_windows_ace_type(ace_type: u8) -> WindowsAceDecision {
+    match ace_type {
+        0 => WindowsAceDecision::InspectAllowMask, // ACCESS_ALLOWED_ACE_TYPE
+        1 => WindowsAceDecision::PermitDenyEntry,  // ACCESS_DENIED_ACE_TYPE
+        other => WindowsAceDecision::RejectUnsupported(other),
+    }
+}
+
+/// Windows read-only file access mask (`FILE_GENERIC_READ` = `0x00120089`):
+/// `READ_CONTROL | FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_READ_EA | SYNCHRONIZE`.
+/// Explicitly excludes ALL write, append, delete, `WRITE_DAC`, and `WRITE_OWNER` bits.
+pub const WINDOWS_FILE_READONLY_ACCESS_MASK_HEX: &str = "0x00120089";
+
+/// Build a protected Windows SDDL string (`D:P` — inheritance disabled) for protected directories
+/// or files, with optional read-only interactive user SID grant for cross-privilege handshake token
+/// delivery (N-02, N-03).
+pub fn build_windows_protected_file_sddl(
+    is_dir: bool,
+    current_sid: Option<&str>,
+    readonly_sid: Option<&str>,
+) -> String {
+    let flags = if is_dir { "OICI" } else { "" };
+    let mut sddl = format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
+
+    // In non-SYSTEM dev/test runs, include current user SID so tests can manage TempDir files.
+    if let Some(cur) = current_sid {
+        let trimmed = cur.trim();
+        if is_valid_windows_sid_literal(trimmed)
+            && !trimmed.eq_ignore_ascii_case("S-1-5-18")
+            && !trimmed.eq_ignore_ascii_case("S-1-5-32-544")
+        {
+            sddl.push_str(&format!("(A;{flags};FA;;;{trimmed})"));
+        }
+    }
+
+    // Optional read-only grant to the active interactive console user SID (NEVER on directories,
+    // NEVER write, NEVER `AU`).
+    if !is_dir {
+        if let Some(ro) = readonly_sid {
+            let trimmed = ro.trim();
+            let already_full = current_sid
+                .map(|c| c.trim().eq_ignore_ascii_case(trimmed))
+                .unwrap_or(false);
+            if is_valid_windows_sid_literal(trimmed)
+                && !already_full
+                && !trimmed.eq_ignore_ascii_case("S-1-5-18")
+                && !trimmed.eq_ignore_ascii_case("S-1-5-32-544")
+            {
+                sddl.push_str(&format!(
+                    "(A;;{WINDOWS_FILE_READONLY_ACCESS_MASK_HEX};;;{trimmed})"
+                ));
+            }
+        }
+    }
+
+    sddl
+}
+
+fn is_valid_windows_sid_literal(sid: &str) -> bool {
+    sid.starts_with("S-1-")
+        && sid.len() >= 6
+        && sid.len() <= 128
+        && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+}
+
+/// Verify the ENTIRE existing ancestor directory chain from filesystem root down to `dir`
+/// (R-03, R-08, N-05):
+/// - Rejects relative paths, `..` traversal components, and any untrusted symlink/reparse point.
+/// - Unix: walks `/` component by component; permits ONLY explicit macOS root-owned OS top-level
+///   symlinks (`/var`, `/tmp`, `/etc`, `/var/run`); requires every existing ancestor and target
+///   directory to be owned by `root` (0) or `euid` and have no group/world write bits (narrow
+///   non-root test exception for sticky `/tmp`); on macOS rejects ANY extended ACL entry on the
+///   leaf protected directory and any `ACL_EXTENDED_ALLOW` entry on ancestors.
+/// - Windows: walks every existing ancestor rejecting reparse points, verifying owner SID and
+///   DACL ACEs fail-closed (rejecting any non-standard/callback/object ACE type).
+pub fn verify_protected_dir_chain(dir: &Path, label: &str) -> Result<(), CompileError> {
+    if !dir.is_absolute() {
+        return Err(CompileError::SecurityBoundary {
+            path: dir.to_path_buf(),
+            reason: format!("{label} path must be absolute"),
+        });
+    }
+
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CompileError::SecurityBoundary {
+                path: dir.to_path_buf(),
+                reason: format!("{label} path must not contain `..` parent traversal"),
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        verify_unix_dir_chain(dir, label)
+    }
+
+    #[cfg(windows)]
+    {
+        windows_trust::verify_windows_dir_chain(dir, label)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = label;
+        Ok(())
+    }
+}
+
+/// Apply service-only protected permissions/DACL to a newly created protected directory.
+pub fn apply_protected_dir_acl(dir: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            CompileError::Io {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
+    }
+    Ok(())
+}
+
+/// Apply traversable-by-client service directory permissions/DACL for directories holding the
+/// cross-privilege IPC handshake token file (R3-03):
+/// - Unix root (`euid == 0`): `0o711` (`rwx--x--x`) so the interactive desktop user can traverse
+///   to `ipc-handshake.token` without listing directory entries or touching `0600` secrets.
+/// - Unix non-root (dev/test): `0o700` (owned by current `euid`).
+/// - Windows: protected service DACL (`SY`/`BA` Full Control; standard users retain Windows
+///   `SeChangeNotifyPrivilege` bypass-traverse to reach files explicitly granting them read).
+pub fn apply_traversable_service_dir_acl(dir: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if unix_geteuid() == 0 { 0o711 } else { 0o700 };
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(|source| {
+            CompileError::Io {
+                path: dir.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
+    }
+    Ok(())
+}
+
+/// Guarded temporary file created with explicit handle permissions (`WRITE_DAC | DELETE` on Windows,
+/// `O_NOFOLLOW` + `0600` on Unix) so handle-anchored ACL hardening succeeds BEFORE writing any
+/// secret bytes (N-02). Automatically unlinks on `Drop` if not persisted.
+pub struct ProtectedTempFile {
+    file: Option<File>,
+    path: PathBuf,
+    policy: ProtectedFileAclPolicy,
+    persisted: bool,
+}
+
+impl ProtectedTempFile {
+    /// Create a brand-new protected temporary file in `parent`, tighten its ACL/mode on the open
+    /// handle immediately, and return the handle ready for secret writes.
+    pub fn create_in(
+        parent: &Path,
+        prefix: &str,
+        policy: ProtectedFileAclPolicy,
+    ) -> Result<Self, CompileError> {
+        verify_protected_dir_chain(parent, "protected temporary file parent directory")?;
+
+        for _ in 0..16 {
+            let mut rnd = [0u8; 12];
+            OsRng.fill_bytes(&mut rnd);
+            let candidate = parent.join(format!("{prefix}{}", hex::encode(rnd)));
+
+            let open_res = open_new_protected_temp(&candidate);
+            match open_res {
+                Ok(file) => {
+                    let mut tmp = Self {
+                        file: Some(file),
+                        path: candidate,
+                        policy,
+                        persisted: false,
+                    };
+                    tmp.apply_handle_acl()?;
+                    return Ok(tmp);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(CompileError::Io {
+                        path: candidate,
+                        source,
+                    });
+                }
+            }
+        }
+
+        Err(CompileError::Io {
+            path: parent.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed allocating unique protected temporary filename",
+            ),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn as_file(&self) -> &File {
+        self.file
+            .as_ref()
+            .expect("ProtectedTempFile handle present until persist")
+    }
+
+    pub fn as_file_mut(&mut self) -> &mut File {
+        self.file
+            .as_mut()
+            .expect("ProtectedTempFile handle present until persist")
+    }
+
+    pub fn write_all_and_sync(&mut self, bytes: &[u8]) -> Result<(), CompileError> {
+        let path = self.path.clone();
+        let file = self.as_file_mut();
+        file.write_all(bytes).map_err(|source| CompileError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        file.sync_all()
+            .map_err(|source| CompileError::Io { path, source })?;
+        Ok(())
+    }
+
+    /// Flush and close the open write handle BEFORE spawning an external validator (`mihomo -t`)
+    /// so Windows processes opening the file via Go `os.ReadFile` never hit a sharing violation
+    /// (R3-02). `Drop` still deletes the temporary file unless `persist_to` succeeds.
+    pub fn close_handle(&mut self) -> Result<(), CompileError> {
+        if let Some(f) = self.file.take() {
+            f.sync_all().map_err(|source| CompileError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+            drop(f);
+        }
+        Ok(())
+    }
+
+    /// Atomically replace `target` with this temporary file and verify the persisted file's
+    /// handle-level security attributes (NEVER skipping post-persist verification, N-02, N-05, N-06).
+    pub fn persist_to(mut self, target: &Path) -> Result<(), CompileError> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| CompileError::SecurityBoundary {
+                path: target.to_path_buf(),
+                reason: "protected target path has no parent directory".into(),
+            })?;
+        verify_protected_dir_chain(parent, "protected target parent directory")?;
+        reject_target_symlink_or_reparse(target)?;
+
+        if let Some(f) = self.file.take() {
+            f.sync_all().map_err(|source| CompileError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+            // Explicit close before Windows MoveFileExW replace.
+            drop(f);
+        }
+
+        atomic_replace_file(&self.path, target)?;
+        self.persisted = true;
+
+        // Verify persisted file via handle-anchored open (checks non-symlink/reparse, owner,
+        // mode/DACL, and macOS extended ACL).
+        let _verified = open_and_verify_protected_file(
+            target,
+            "persisted protected file",
+            &self.policy,
+        )?;
+        Ok(())
+    }
+
+    fn apply_handle_acl(&mut self) -> Result<(), CompileError> {
+        let path = self.path.clone();
+        let policy = self.policy.clone();
+        let file = self.as_file();
+
+        #[cfg(unix)]
+        {
+            apply_unix_fd_acl(file, &path, &policy)?;
+        }
+
+        #[cfg(windows)]
+        {
+            let readonly_sid = match &policy {
+                ProtectedFileAclPolicy::ServiceOnly => None,
+                ProtectedFileAclPolicy::ReadableByPrincipal {
+                    windows_readonly_sid,
+                    ..
+                } => windows_readonly_sid.as_deref(),
+            };
+            windows_trust::apply_protected_dacl_to_handle(file, &path, readonly_sid)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for ProtectedTempFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.persisted {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn open_new_protected_temp(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // N-02 + R3-02: Request GENERIC_READ | GENERIC_WRITE | WRITE_DAC (so handle-anchored
+        // `SetSecurityInfo` succeeds without ACCESS_DENIED) and explicitly OMIT unused `DELETE`
+        // while allowing `FILE_SHARE_READ` so Windows Go `mihomo -t` never hits a sharing violation!
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+fn reject_target_symlink_or_reparse(target: &Path) -> Result<(), CompileError> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(CompileError::SecurityBoundary {
+                path: target.to_path_buf(),
+                reason: "target protected file must not be a symlink".into(),
+            });
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(CompileError::SecurityBoundary {
+                    path: target.to_path_buf(),
+                    reason: "target protected file must not be a Windows reparse point".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    {
+        fs::rename(src, dst).map_err(|source| CompileError::Io {
+            path: dst.to_path_buf(),
+            source,
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        windows_trust::move_file_replace_existing(src, dst)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(src, dst).map_err(|source| CompileError::Io {
+            path: dst.to_path_buf(),
+            source,
+        })
+    }
+}
+
+/// Open an existing protected file handle-anchored and verify its parent ancestor chain, file type
+/// (non-symlink / non-reparse), owner, permissions/DACL, and macOS extended ACL BEFORE returning
+/// the readable file handle (N-05).
+pub fn open_and_verify_protected_file(
+    path: &Path,
+    label: &str,
+    policy: &ProtectedFileAclPolicy,
+) -> Result<File, CompileError> {
+    if !path.is_absolute() {
+        return Err(CompileError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: format!("{label} path must be absolute"),
+        });
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| CompileError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: format!("{label} has no parent directory"),
+        })?;
+    verify_protected_dir_chain(parent, label)?;
+
+    #[cfg(unix)]
+    {
+        open_and_verify_unix_protected_file(path, label, policy)
+    }
+
+    #[cfg(windows)]
+    {
+        windows_trust::open_and_verify_windows_protected_file(path, label, policy)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = policy;
+        File::open(path).map_err(|source| CompileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+/// Pure, testable Unix ancestor-component trust validator (R-03, R-08).
+#[cfg(unix)]
+pub fn verify_unix_ancestor_meta(
+    ancestor: &Path,
+    label: &str,
+    euid: u32,
+    owner_uid: u32,
+    raw_mode: u32,
+    is_leaf_dir: bool,
+) -> Result<(), CompileError> {
+    let mode = raw_mode & 0o7777;
+
+    let is_allowed_nonroot_sticky_tmp = !is_leaf_dir
+        && euid != 0
+        && owner_uid == 0
+        && (mode & 0o1000) != 0
+        && (ancestor == Path::new("/tmp") || ancestor == Path::new("/private/tmp"));
+
+    if !is_allowed_nonroot_sticky_tmp && (mode & 0o022) != 0 {
+        return Err(CompileError::SecurityBoundary {
+            path: ancestor.to_path_buf(),
+            reason: format!(
+                "{label} ancestor must not be group- or world-writable (got mode {mode:04o})"
+            ),
+        });
+    }
+
+    if owner_uid != euid && owner_uid != 0 {
+        return Err(CompileError::SecurityBoundary {
+            path: ancestor.to_path_buf(),
+            reason: format!(
+                "{label} ancestor must be owned by current user (uid {euid}) or root, got uid {owner_uid}"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_trusted_macos_system_symlink(path: &Path, owner_uid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        owner_uid == 0
+            && matches!(
+                path.to_str(),
+                Some("/var" | "/tmp" | "/etc" | "/var/run" | "/private/var/run")
+            )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, owner_uid);
+        false
+    }
+}
+
+#[cfg(unix)]
+fn unix_geteuid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn apply_unix_fd_acl(
+    file: &File,
+    path: &Path,
+    policy: &ProtectedFileAclPolicy,
+) -> Result<(), CompileError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let euid = unix_geteuid();
+    let fd = file.as_raw_fd();
+
+    match policy {
+        ProtectedFileAclPolicy::ServiceOnly => {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| CompileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            #[cfg(target_os = "macos")]
+            verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
+        }
+        ProtectedFileAclPolicy::ReadableByPrincipal {
+            unix_uid,
+            unix_gid,
+            ..
+        } => {
+            // Tighten mode to 0600 FIRST before any ownership/ACL change so there is zero window.
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| CompileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+
+            // R3-03: Prioritize explicit `--socket-group` (`unix_gid`) over console UID; keep
+            // file owned by root (0) so interactive users can NEVER chmod or tamper with it!
+            if let Some(gid) = *unix_gid {
+                let uid_arg = if euid == 0 { 0 } else { libc::uid_t::MAX };
+                let rc = unsafe { libc::fchown(fd, uid_arg, gid as libc::gid_t) };
+                if rc != 0 {
+                    return Err(CompileError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::last_os_error(),
+                    });
+                }
+                file.set_permissions(fs::Permissions::from_mode(0o440))
+                    .map_err(|source| CompileError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                #[cfg(target_os = "macos")]
+                verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
+            } else if euid == 0 {
+                if let Some(uid) = *unix_uid {
+                    // R3-03: Keep ownership on root:0 with POSIX mode 0400 so the interactive
+                    // user cannot `chmod` or replace permissions; grant read-only access via
+                    // single-UID macOS POSIX.1e ACL (or root-only if non-macOS without group).
+                    let rc = unsafe { libc::fchown(fd, 0, 0) };
+                    if rc != 0 {
+                        return Err(CompileError::Io {
+                            path: path.to_path_buf(),
+                            source: std::io::Error::last_os_error(),
+                        });
+                    }
+                    file.set_permissions(fs::Permissions::from_mode(0o400))
+                        .map_err(|source| CompileError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+                    #[cfg(target_os = "macos")]
+                    {
+                        apply_macos_fd_single_uid_readonly_acl(fd, path, uid)?;
+                        verify_macos_fd_extended_acl(
+                            fd,
+                            path,
+                            "protected file",
+                            MacosAclPolicy::ExactSingleUidReadOnly(uid),
+                        )?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = uid;
+                    }
+                } else {
+                    #[cfg(target_os = "macos")]
+                    verify_macos_fd_extended_acl(
+                        fd,
+                        path,
+                        "protected file",
+                        MacosAclPolicy::ForbidAll,
+                    )?;
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_and_verify_unix_protected_file(
+    path: &Path,
+    label: &str,
+    policy: &ProtectedFileAclPolicy,
+) -> Result<File, CompileError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    // R3-06: Open with O_NOFOLLOW | O_NONBLOCK so a FIFO left at a protected path NEVER blocks
+    // before `fstat` `is_file()` rejects it fail-closed!
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|source| CompileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    let fd_meta = file.metadata().map_err(|source| CompileError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !fd_meta.is_file() {
+        return Err(CompileError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: format!("{label} opened descriptor is not a regular file"),
+        });
+    }
+
+    let mode = fd_meta.permissions().mode() & 0o7777;
+    let owner = fd_meta.uid();
+    let euid = unix_geteuid();
+
+    match policy {
+        ProtectedFileAclPolicy::ServiceOnly => {
+            if (mode & 0o077) != 0 {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} must not grant group or other permissions (got mode {mode:04o}, expected 0600)"
+                    ),
+                });
+            }
+            if owner != euid && owner != 0 {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} owned by untrusted uid {owner} (expected {euid} or root)"
+                    ),
+                });
+            }
+            #[cfg(target_os = "macos")]
+            verify_macos_fd_extended_acl(file.as_raw_fd(), path, label, MacosAclPolicy::ForbidAll)?;
+        }
+        ProtectedFileAclPolicy::ReadableByPrincipal {
+            unix_uid,
+            unix_gid,
+            ..
+        } => {
+            // World permissions or group write are NEVER allowed.
+            if (mode & 0o027) != 0 {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} has overly permissive mode {mode:04o} (group-write and world bits are forbidden)"
+                    ),
+                });
+            }
+            // R3-03: Owner must ALWAYS be the privileged daemon (root/euid), NEVER an interactive
+            // user who could chmod the token file!
+            if owner != euid && owner != 0 {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!("{label} owned by untrusted uid {owner} (expected {euid} or root)"),
+                });
+            }
+
+            if let Some(expected_gid) = *unix_gid {
+                // Group-readable policy MUST grant group-read to the EXACT expected gid.
+                if (mode & 0o040) == 0 || fd_meta.gid() != expected_gid {
+                    return Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label} does not match authorized group gid {expected_gid} with group-read mode (got gid {}, mode {mode:04o})",
+                            fd_meta.gid()
+                        ),
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                verify_macos_fd_extended_acl(
+                    file.as_raw_fd(),
+                    path,
+                    label,
+                    MacosAclPolicy::ForbidAll,
+                )?;
+            } else {
+                // No socket group: group bits must be zero.
+                if (mode & 0o070) != 0 {
+                    return Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label} grants group permissions (mode {mode:04o}) without an authorized socket group"
+                        ),
+                    });
+                }
+                if euid == 0 {
+                    if let Some(target_uid) = *unix_uid {
+                        if owner != 0 {
+                            return Err(CompileError::SecurityBoundary {
+                                path: path.to_path_buf(),
+                                reason: format!("{label} must be owned by root (got uid {owner})"),
+                            });
+                        }
+                        #[cfg(target_os = "macos")]
+                        verify_macos_fd_extended_acl(
+                            file.as_raw_fd(),
+                            path,
+                            label,
+                            MacosAclPolicy::ExactSingleUidReadOnly(target_uid),
+                        )?;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = target_uid;
+                        }
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        verify_macos_fd_extended_acl(
+                            file.as_raw_fd(),
+                            path,
+                            label,
+                            MacosAclPolicy::ForbidAll,
+                        )?;
+                    }
+                } else {
+                    if (mode & 0o400) == 0 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} is not readable by owner (mode {mode:04o})"),
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    verify_macos_fd_extended_acl(
+                        file.as_raw_fd(),
+                        path,
+                        label,
+                        MacosAclPolicy::ForbidAll,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn verify_unix_dir_chain(dir: &Path, label: &str) -> Result<(), CompileError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let euid = unix_geteuid();
+    let components: Vec<_> = dir.components().collect();
+    let mut current = PathBuf::new();
+
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            Component::RootDir => {
+                current.push(Path::new("/"));
+            }
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                current.push(part);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(CompileError::SecurityBoundary {
+                    path: dir.to_path_buf(),
+                    reason: format!("{label} contains disallowed path component"),
+                });
+            }
+        }
+
+        let is_leaf = idx + 1 == components.len();
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(source) => {
+                return Err(CompileError::Io {
+                    path: current,
+                    source,
+                });
+            }
+        };
+
+        let effective_meta = if meta.file_type().is_symlink() {
+            if is_trusted_macos_system_symlink(&current, meta.uid()) {
+                let resolved = fs::canonicalize(&current).map_err(|source| CompileError::Io {
+                    path: current.clone(),
+                    source,
+                })?;
+                current = resolved;
+                fs::symlink_metadata(&current).map_err(|source| CompileError::Io {
+                    path: current.clone(),
+                    source,
+                })?
+            } else {
+                return Err(CompileError::SecurityBoundary {
+                    path: current,
+                    reason: format!("{label} ancestor must not be a symlink"),
+                });
+            }
+        } else {
+            meta
+        };
+
+        if !effective_meta.is_dir() {
+            return Err(CompileError::SecurityBoundary {
+                path: current,
+                reason: format!("{label} ancestor must be a directory"),
+            });
+        }
+
+        verify_unix_ancestor_meta(
+            &current,
+            label,
+            euid,
+            effective_meta.uid(),
+            effective_meta.permissions().mode(),
+            is_leaf,
+        )?;
+
+        #[cfg(target_os = "macos")]
+        {
+            // N-05 + R3-06: Reject ANY extended ACL entry on the leaf protected directory, and
+            // reject any `ACL_EXTENDED_ALLOW` grant on intermediate ancestors (preserving OS-default
+            // `group:everyone deny delete` on `/Users/<user>`).
+            let acl_policy = if is_leaf {
+                MacosAclPolicy::ForbidAll
+            } else {
+                MacosAclPolicy::AllowDenyOnly
+            };
+            verify_macos_path_extended_acl(&current, label, acl_policy)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Inspect & manage macOS extended ACLs (`ACL_TYPE_EXTENDED`) via `acl_get_fd_np` / `acl_get_link_np`
+/// (N-05, R3-03, R3-06).
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::{c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use crate::error::CompileError;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 256;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_ALLOW: u32 = 1;
+    const ACL_READ_DATA: u32 = 2;
+    const ACL_WRITE_DATA: u32 = 4;
+    const ACL_EXECUTE: u32 = 8;
+    const ACL_DELETE: u32 = 16;
+    const ACL_APPEND_DATA: u32 = 32;
+    const ACL_DELETE_CHILD: u32 = 64;
+    const ACL_READ_ATTRIBUTES: u32 = 128;
+    const ACL_WRITE_ATTRIBUTES: u32 = 256;
+    const ACL_WRITE_EXTATTRIBUTES: u32 = 1024;
+    const ACL_WRITE_SECURITY: u32 = 4096;
+    const ACL_CHANGE_OWNER: u32 = 8192;
+    const ID_TYPE_UID: libc::c_int = 0;
+
+    const FORBIDDEN_READONLY_ACL_PERMS: &[u32] = &[
+        ACL_WRITE_DATA,
+        ACL_EXECUTE,
+        ACL_DELETE,
+        ACL_APPEND_DATA,
+        ACL_DELETE_CHILD,
+        ACL_WRITE_ATTRIBUTES,
+        ACL_WRITE_EXTATTRIBUTES,
+        ACL_WRITE_SECURITY,
+        ACL_CHANGE_OWNER,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum MacosAclPolicy {
+        /// Forbid ANY extended ACL entry (`.teamkey`, `runtime.yaml`, leaf dirs, group tokens).
+        ForbidAll,
+        /// Permit ONLY `ACL_EXTENDED_DENY` entries (macOS intermediate ancestors like `/Users/<u/>`).
+        AllowDenyOnly,
+        /// Require EXACTLY ONE `ACL_EXTENDED_ALLOW` read-only entry for the target UID (`ipc.token`
+        /// owned by `root:wheel` `0400`, R3-03).
+        ExactSingleUidReadOnly(u32),
+    }
+
+    extern "C" {
+        fn acl_init(count: libc::c_int) -> *mut c_void;
+        fn acl_create_entry(acl_p: *mut *mut c_void, entry_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut c_void;
+        fn acl_set_fd_np(
+            fd: libc::c_int,
+            acl: *mut c_void,
+            acl_type: libc::c_int,
+        ) -> libc::c_int;
+        fn acl_get_link_np(path_p: *const libc::c_char, acl_type: libc::c_int) -> *mut c_void;
+        fn acl_get_entry(
+            acl: *mut c_void,
+            entry_id: libc::c_int,
+            entry_p: *mut *mut c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry_d: *mut c_void, tag_type_p: *mut u32) -> libc::c_int;
+        fn acl_set_tag_type(entry_d: *mut c_void, tag_type: u32) -> libc::c_int;
+        fn acl_get_qualifier(entry_d: *mut c_void) -> *mut c_void;
+        fn acl_set_qualifier(entry_d: *mut c_void, tag_qualifier_p: *const c_void) -> libc::c_int;
+        fn acl_get_permset(entry_d: *mut c_void, permset_p: *mut *mut c_void) -> libc::c_int;
+        fn acl_clear_perms(permset_d: *mut c_void) -> libc::c_int;
+        fn acl_add_perm(permset_d: *mut c_void, perm: u32) -> libc::c_int;
+        fn acl_get_perm_np(permset_d: *mut c_void, perm: u32) -> libc::c_int;
+        fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+        fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> libc::c_int;
+        fn mbr_uuid_to_id(uu: *const c_void, id: *mut libc::uid_t, id_type: *mut libc::c_int)
+            -> libc::c_int;
+    }
+
+    struct AclGuard(*mut c_void);
+    impl Drop for AclGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    acl_free(self.0);
+                }
+            }
+        }
+    }
+
+    /// Attach a single `ACL_EXTENDED_ALLOW` read-only (`ACL_READ_DATA | ACL_READ_ATTRIBUTES`)
+    /// entry for `target_uid` on a root-owned `0400` handshake token fd (R3-03).
+    pub(super) fn apply_macos_fd_single_uid_readonly_acl(
+        fd: libc::c_int,
+        path: &Path,
+        target_uid: u32,
+    ) -> Result<(), CompileError> {
+        let mut uuid = [0u8; 16];
+        if unsafe { mbr_uid_to_uuid(target_uid as libc::uid_t, uuid.as_mut_ptr()) } != 0 {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("failed resolving macOS UUID for console uid {target_uid}"),
+            });
+        }
+
+        let mut acl = unsafe { acl_init(1) };
+        if acl.is_null() {
+            return Err(CompileError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let mut entry: *mut c_void = ptr::null_mut();
+        if unsafe { acl_create_entry(&mut acl, &mut entry) } != 0 || entry.is_null() {
+            let err = std::io::Error::last_os_error();
+            let _g = AclGuard(acl);
+            return Err(CompileError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            });
+        }
+        let _acl_guard = AclGuard(acl);
+
+        let mut permset: *mut c_void = ptr::null_mut();
+        let setup_ok = unsafe {
+            acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) == 0
+                && acl_set_qualifier(entry, uuid.as_ptr().cast::<c_void>()) == 0
+                && acl_get_permset(entry, &mut permset) == 0
+                && !permset.is_null()
+                && acl_clear_perms(permset) == 0
+                && acl_add_perm(permset, ACL_READ_DATA) == 0
+                && acl_add_perm(permset, ACL_READ_ATTRIBUTES) == 0
+                && acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) == 0
+        };
+        if !setup_ok {
+            return Err(CompileError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
+    fn inspect_acl_ptr(
+        acl: *mut c_void,
+        null_errno: Option<i32>,
+        path: &Path,
+        label: &str,
+        policy: MacosAclPolicy,
+    ) -> Result<(), CompileError> {
+        // R3-06: Distinguish `ENOENT` (Apple Libc: object has no extended ACL) from real errors
+        // (`EACCES`, `ENOMEM`, `EINVAL`, etc.) which MUST fail closed!
+        if acl.is_null() {
+            if null_errno != Some(libc::ENOENT) {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} macOS extended ACL query failed (errno={null_errno:?}, fail-closed)"
+                    ),
+                });
+            }
+            return match policy {
+                MacosAclPolicy::ForbidAll | MacosAclPolicy::AllowDenyOnly => Ok(()),
+                MacosAclPolicy::ExactSingleUidReadOnly(uid) => Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} is missing required read-only macOS ACL for uid {uid}"
+                    ),
+                }),
+            };
+        }
+        let _guard = AclGuard(acl);
+
+        let mut entry: *mut c_void = ptr::null_mut();
+        let mut entry_id = ACL_FIRST_ENTRY;
+        let mut seen_count = 0usize;
+        loop {
+            let rc = unsafe { acl_get_entry(acl, entry_id, &mut entry) };
+            if rc != 0 || entry.is_null() {
+                break;
+            }
+            entry_id = ACL_NEXT_ENTRY;
+            seen_count += 1;
+
+            match policy {
+                MacosAclPolicy::ForbidAll => {
+                    return Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label} has macOS extended ACL entries which could bypass POSIX mode restrictions"
+                        ),
+                    });
+                }
+                MacosAclPolicy::AllowDenyOnly => {
+                    let mut tag: u32 = 0;
+                    if unsafe { acl_get_tag_type(entry, &mut tag) } != 0
+                        || tag == ACL_EXTENDED_ALLOW
+                    {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} ancestor has macOS ACL_EXTENDED_ALLOW entry which could bypass POSIX mode restrictions"
+                            ),
+                        });
+                    }
+                }
+                MacosAclPolicy::ExactSingleUidReadOnly(expected_uid) => {
+                    if seen_count > 1 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} has unexpected extra macOS extended ACL entries"
+                            ),
+                        });
+                    }
+                    let mut tag: u32 = 0;
+                    if unsafe { acl_get_tag_type(entry, &mut tag) } != 0
+                        || tag != ACL_EXTENDED_ALLOW
+                    {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} extended ACL entry has invalid tag {tag}"),
+                        });
+                    }
+                    let qual = unsafe { acl_get_qualifier(entry) };
+                    if qual.is_null() {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} extended ACL entry missing qualifier"),
+                        });
+                    }
+                    let _qual_guard = AclGuard(qual);
+                    let mut out_uid: libc::uid_t = 0;
+                    let mut id_type: libc::c_int = -1;
+                    if unsafe { mbr_uuid_to_id(qual, &mut out_uid, &mut id_type) } != 0
+                        || id_type != ID_TYPE_UID
+                        || out_uid != expected_uid as libc::uid_t
+                    {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} extended ACL entry principal does not match uid {expected_uid}"
+                            ),
+                        });
+                    }
+                    let mut permset: *mut c_void = ptr::null_mut();
+                    if unsafe { acl_get_permset(entry, &mut permset) } != 0 || permset.is_null() {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label} failed inspecting extended ACL permset"),
+                        });
+                    }
+                    if unsafe { acl_get_perm_np(permset, ACL_READ_DATA) } != 1 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label} extended ACL entry missing ACL_READ_DATA for uid {expected_uid}"
+                            ),
+                        });
+                    }
+                    for &forbidden in FORBIDDEN_READONLY_ACL_PERMS {
+                        if unsafe { acl_get_perm_np(permset, forbidden) } != 0 {
+                            return Err(CompileError::SecurityBoundary {
+                                path: path.to_path_buf(),
+                                reason: format!(
+                                    "{label} extended ACL grants forbidden write/modify perm {forbidden}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let MacosAclPolicy::ExactSingleUidReadOnly(uid) = policy {
+            if seen_count != 1 {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label} is missing required single-UID read-only macOS ACL for uid {uid}"
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn verify_macos_fd_extended_acl(
+        fd: libc::c_int,
+        path: &Path,
+        label: &str,
+        policy: MacosAclPolicy,
+    ) -> Result<(), CompileError> {
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        let err = if acl.is_null() {
+            std::io::Error::last_os_error().raw_os_error()
+        } else {
+            None
+        };
+        inspect_acl_ptr(acl, err, path, label, policy)
+    }
+
+    pub(super) fn verify_macos_path_extended_acl(
+        path: &Path,
+        label: &str,
+        policy: MacosAclPolicy,
+    ) -> Result<(), CompileError> {
+        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label} contains interior NUL byte"),
+            }
+        })?;
+        let acl = unsafe { acl_get_link_np(cpath.as_ptr(), ACL_TYPE_EXTENDED) };
+        let err = if acl.is_null() {
+            std::io::Error::last_os_error().raw_os_error()
+        } else {
+            None
+        };
+        inspect_acl_ptr(acl, err, path, label, policy)
+    }
+}
+
+#[cfg(target_os = "macos")]
+use macos_acl::{
+    apply_macos_fd_single_uid_readonly_acl, verify_macos_fd_extended_acl,
+    verify_macos_path_extended_acl, MacosAclPolicy,
+};
+
+#[cfg(windows)]
+mod windows_trust {
+    use std::ffi::c_void;
+    use std::fs::{self, File, OpenOptions};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Component, Path, PathBuf};
+    use std::ptr;
+
+    use crate::error::CompileError;
+    use crate::fs_trust::{
+        build_windows_protected_file_sddl, classify_windows_ace_type, ProtectedFileAclPolicy,
+        WindowsAceDecision,
+    };
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const ERROR_SUCCESS: u32 = 0;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    const DANGEROUS_ANCESTOR_MODIFY_MASK: u32 =
+        0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x4000_0000; // GENERIC_WRITE
+
+    const DANGEROUS_LEAF_WRITE_MASK: u32 = DANGEROUS_ANCESTOR_MODIFY_MASK
+        | 0x0000_0002 // FILE_ADD_FILE / FILE_WRITE_DATA
+        | 0x0000_0004 // FILE_ADD_SUBDIRECTORY / FILE_APPEND_DATA
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+
+    // For ServiceOnly protected files, untrusted principals must not hold ANY read OR write bits.
+    const DANGEROUS_SERVICE_ONLY_FILE_MASK: u32 = DANGEROUS_LEAF_WRITE_MASK
+        | 0x0000_0001 // FILE_READ_DATA
+        | 0x0000_0008 // FILE_READ_EA
+        | 0x0000_0080 // FILE_READ_ATTRIBUTES
+        | 0x8000_0000; // GENERIC_READ
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            lpb_dacl_present: *mut i32,
+            p_dacl: *mut *mut c_void,
+            lpb_dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn GetNamedSecurityInfoW(
+            p_object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+        fn SetNamedSecurityInfoW(
+            p_object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+        fn GetAclInformation(
+            p_acl: *mut c_void,
+            p_acl_information: *mut c_void,
+            n_acl_information_length: u32,
+            dw_acl_information_class: u32,
+        ) -> i32;
+        fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+    }
+
+    struct LocalMemGuard(*mut c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn sid_to_string(sid: *mut c_void) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let mut wide: *mut u16 = ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(sid, &mut wide) };
+        if ok == 0 || wide.is_null() {
+            return None;
+        }
+        let _guard = LocalMemGuard(wide.cast::<c_void>());
+        let mut len = 0usize;
+        unsafe {
+            while *wide.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                wide, len,
+            )))
+        }
+    }
+
+    fn current_process_sid() -> Option<String> {
+        let mut token: *mut c_void = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return None;
+        }
+        let _tok_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        }
+        if (needed as usize) < std::mem::size_of::<TokenUser>() {
+            return None;
+        }
+
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                (buf.len() * std::mem::size_of::<usize>()) as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenUser>() {
+            return None;
+        }
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        sid_to_string(token_user.user.sid)
+    }
+
+    fn is_trusted_windows_principal(sid: &str, current_sid: Option<&str>) -> bool {
+        if sid.eq_ignore_ascii_case("S-1-5-18") // NT AUTHORITY\SYSTEM
+            || sid.eq_ignore_ascii_case("S-1-5-32-544") // BUILTIN\Administrators
+            || sid.eq_ignore_ascii_case("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+        // NT SERVICE\TrustedInstaller
+        {
+            return true;
+        }
+        if let Some(cur) = current_sid {
+            if !cur.eq_ignore_ascii_case("S-1-5-18") && sid.eq_ignore_ascii_case(cur) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn verify_owner_and_dacl_ptrs(
+        path: &Path,
+        label: &str,
+        owner_sid: *mut c_void,
+        dacl: *mut c_void,
+        current_sid: Option<&str>,
+        forbidden_mask: u32,
+        allowed_readonly_sid: Option<&str>,
+    ) -> Result<(), CompileError> {
+        let owner_str = sid_to_string(owner_sid).ok_or_else(|| CompileError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: format!("{label}: failed resolving Windows owner SID"),
+        })?;
+        if !is_trusted_windows_principal(&owner_str, current_sid) {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: Windows object owned by untrusted SID `{owner_str}`"),
+            });
+        }
+
+        if dacl.is_null() {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: Windows object has unrestricted NULL DACL"),
+            });
+        }
+
+        let mut acl_info = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut acl_info as *mut AclSizeInformation).cast::<c_void>(),
+                std::mem::size_of::<AclSizeInformation>() as u32,
+                ACL_SIZE_INFORMATION_CLASS,
+            )
+        };
+        if ok == 0 {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: failed inspecting Windows DACL"),
+            });
+        }
+
+        const FILE_READ_DATA_OR_GENERIC_READ: u32 = 0x0000_0001 | 0x8000_0000 | 0x1000_0000;
+        let mut target_read_allowed = false;
+        let mut target_read_denied = false;
+
+        for idx in 0..acl_info.ace_count {
+            let mut ace_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!("{label}: failed reading DACL ACE {idx}"),
+                });
+            }
+            let header = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
+            if (header.ace_flags & INHERIT_ONLY_ACE) != 0 {
+                continue;
+            }
+            // N-05 + R4-01: Fail-closed on ANY ACE type other than standard ACCESS_ALLOWED / ACCESS_DENIED,
+            // AND verify effective read delivery to `allowed_readonly_sid` (no covering Deny ACE, and
+            // an actual Allow ACE granting FILE_READ_DATA).
+            match classify_windows_ace_type(header.ace_type) {
+                WindowsAceDecision::PermitDenyEntry => {
+                    if let Some(ro_sid) = allowed_readonly_sid {
+                        let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                        let sid_ptr = ptr::addr_of!(ace.sid_start).cast::<c_void>() as *mut c_void;
+                        if let Some(ace_sid) = sid_to_string(sid_ptr) {
+                            let applies_to_target = ace_sid.eq_ignore_ascii_case(ro_sid)
+                                || ace_sid.eq_ignore_ascii_case("S-1-1-0")
+                                || ace_sid.eq_ignore_ascii_case("S-1-5-11")
+                                || ace_sid.eq_ignore_ascii_case("S-1-5-4");
+                            if applies_to_target && (ace.mask & FILE_READ_DATA_OR_GENERIC_READ) != 0
+                            {
+                                target_read_denied = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                WindowsAceDecision::RejectUnsupported(t) => {
+                    return Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label}: Windows DACL contains unsupported/unverifiable ACE type {t}"
+                        ),
+                    });
+                }
+                WindowsAceDecision::InspectAllowMask => {
+                    let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
+                    let sid_ptr = ptr::addr_of!(ace.sid_start).cast::<c_void>() as *mut c_void;
+                    let ace_sid =
+                        sid_to_string(sid_ptr).ok_or_else(|| CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!("{label}: failed decoding DACL ACE SID"),
+                        })?;
+                    if allowed_readonly_sid.is_some_and(|ro| ace_sid.eq_ignore_ascii_case(ro))
+                        && (ace.mask & FILE_READ_DATA_OR_GENERIC_READ) != 0
+                    {
+                        target_read_allowed = true;
+                    }
+                    if is_trusted_windows_principal(&ace_sid, current_sid) {
+                        continue;
+                    }
+                    // Allow explicitly designated read-only interactive SID to hold read bits ONLY,
+                    // NEVER any write/delete/ACL bits.
+                    if allowed_readonly_sid.is_some_and(|ro| ace_sid.eq_ignore_ascii_case(ro)) {
+                        if (ace.mask & DANGEROUS_LEAF_WRITE_MASK) != 0 {
+                            return Err(CompileError::SecurityBoundary {
+                                path: path.to_path_buf(),
+                                reason: format!(
+                                    "{label}: Windows DACL grants forbidden write permission to interactive SID `{ace_sid}`"
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    if (ace.mask & forbidden_mask) != 0 {
+                        return Err(CompileError::SecurityBoundary {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "{label}: Windows DACL grants unauthorized permission mask 0x{:08x} to untrusted SID `{ace_sid}`",
+                                ace.mask
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // R4-01: When a cross-privilege target read SID is required, verify effective read access
+        // is actually granted and not blocked by a Deny ACE!
+        if let Some(ro_sid) = allowed_readonly_sid {
+            if target_read_denied || !target_read_allowed {
+                return Err(CompileError::SecurityBoundary {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "{label}: Windows DACL does not grant effective read access to target interactive SID `{ro_sid}`"
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn verify_windows_dir_chain(dir: &Path, label: &str) -> Result<(), CompileError> {
+        let current_sid = current_process_sid();
+        let components: Vec<Component<'_>> = dir.components().collect();
+        let mut current = PathBuf::new();
+
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                Component::Prefix(p) => {
+                    current.push(p.as_os_str());
+                    continue;
+                }
+                Component::RootDir => {
+                    current.push(comp.as_os_str());
+                }
+                Component::CurDir => continue,
+                Component::Normal(part) => current.push(part),
+                Component::ParentDir => {
+                    return Err(CompileError::SecurityBoundary {
+                        path: dir.to_path_buf(),
+                        reason: format!("{label} contains disallowed `..` traversal"),
+                    });
+                }
+            }
+
+            let is_leaf = idx + 1 == components.len();
+            let meta = match fs::symlink_metadata(&current) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(source) => {
+                    return Err(CompileError::Io {
+                        path: current,
+                        source,
+                    });
+                }
+            };
+
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(CompileError::SecurityBoundary {
+                    path: current,
+                    reason: format!("{label} ancestor must not be a Windows reparse point/junction"),
+                });
+            }
+            if !meta.is_dir() {
+                return Err(CompileError::SecurityBoundary {
+                    path: current,
+                    reason: format!("{label} ancestor must be a directory"),
+                });
+            }
+
+            let wide: Vec<u16> = current
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut owner_sid: *mut c_void = ptr::null_mut();
+            let mut dacl: *mut c_void = ptr::null_mut();
+            let mut sd: *mut c_void = ptr::null_mut();
+            let rc = unsafe {
+                GetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner_sid,
+                    ptr::null_mut(),
+                    &mut dacl,
+                    ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            if rc != ERROR_SUCCESS || sd.is_null() {
+                return Err(CompileError::SecurityBoundary {
+                    path: current,
+                    reason: format!("{label}: failed querying Windows directory ACL (error {rc})"),
+                });
+            }
+            let _sd_guard = LocalMemGuard(sd);
+            let forbidden = if is_leaf {
+                DANGEROUS_LEAF_WRITE_MASK
+            } else {
+                DANGEROUS_ANCESTOR_MODIFY_MASK
+            };
+            verify_owner_and_dacl_ptrs(
+                &current,
+                label,
+                owner_sid,
+                dacl,
+                current_sid.as_deref(),
+                forbidden,
+                None,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Open an existing Windows protected file with `FILE_FLAG_OPEN_REPARSE_POINT`, verify it is a
+    /// regular non-reparse file AND verify its owner SID + DACL via `GetSecurityInfo` on THAT SAME
+    /// handle BEFORE returning it for reading (N-05).
+    pub(super) fn open_and_verify_windows_protected_file(
+        path: &Path,
+        label: &str,
+        policy: &ProtectedFileAclPolicy,
+    ) -> Result<File, CompileError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|source| CompileError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        let handle = file.as_raw_handle();
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: GetFileInformationByHandle failed"),
+            });
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: must not be a Windows reparse point/symlink"),
+            });
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: must be a regular file, not a directory"),
+            });
+        }
+
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let mut sd: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != ERROR_SUCCESS || sd.is_null() {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("{label}: GetSecurityInfo on open handle failed (error {rc})"),
+            });
+        }
+        let _sd_guard = LocalMemGuard(sd);
+
+        let current_sid = current_process_sid();
+        let (forbidden, allowed_ro) = match policy {
+            ProtectedFileAclPolicy::ServiceOnly => (DANGEROUS_SERVICE_ONLY_FILE_MASK, None),
+            ProtectedFileAclPolicy::ReadableByPrincipal {
+                windows_readonly_sid,
+                ..
+            } => (
+                DANGEROUS_SERVICE_ONLY_FILE_MASK,
+                windows_readonly_sid.as_deref(),
+            ),
+        };
+        verify_owner_and_dacl_ptrs(
+            path,
+            label,
+            owner_sid,
+            dacl,
+            current_sid.as_deref(),
+            forbidden,
+            allowed_ro,
+        )?;
+
+        Ok(file)
+    }
+
+    fn with_protected_dacl<F>(
+        path: &Path,
+        is_dir: bool,
+        readonly_sid: Option<&str>,
+        apply: F,
+    ) -> Result<(), CompileError>
+    where
+        F: FnOnce(*mut c_void) -> u32,
+    {
+        let current_sid = current_process_sid();
+        let sddl = build_windows_protected_file_sddl(is_dir, current_sid.as_deref(), readonly_sid);
+        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: "failed constructing Windows protected security descriptor".into(),
+            });
+        }
+        let _sd_guard = LocalMemGuard(sd);
+
+        let mut dacl_present = 0i32;
+        let mut dacl_defaulted = 0i32;
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let got = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if got == 0 || dacl_present == 0 || dacl.is_null() {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: "failed extracting Windows protected DACL".into(),
+            });
+        }
+
+        let rc = apply(dacl);
+        if rc != ERROR_SUCCESS {
+            return Err(CompileError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason: format!("failed applying Windows protected DACL (win32 error {rc})"),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_protected_dacl_to_handle(
+        file: &File,
+        path: &Path,
+        readonly_sid: Option<&str>,
+    ) -> Result<(), CompileError> {
+        let handle = file.as_raw_handle();
+        with_protected_dacl(path, false, readonly_sid, |dacl| unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        })
+    }
+
+    pub(super) fn apply_protected_dacl_to_path(
+        path: &Path,
+        is_dir: bool,
+        readonly_sid: Option<&str>,
+    ) -> Result<(), CompileError> {
+        let mut wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        with_protected_dacl(path, is_dir, readonly_sid, |dacl| unsafe {
+            SetNamedSecurityInfoW(
+                wide_path.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        })
+    }
+
+    pub(super) fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), CompileError> {
+        let wide_src: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_dst: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                wide_src.as_ptr(),
+                wide_dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(CompileError::Io {
+                path: dst.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn n05_windows_ace_type_classifier_rejects_callback_object_and_unknown_aces() {
+        assert_eq!(
+            classify_windows_ace_type(0),
+            WindowsAceDecision::InspectAllowMask
+        );
+        assert_eq!(
+            classify_windows_ace_type(1),
+            WindowsAceDecision::PermitDenyEntry
+        );
+        // ACCESS_ALLOWED_OBJECT_ACE_TYPE (5), ACCESS_ALLOWED_CALLBACK_ACE_TYPE (9),
+        // ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE (11), unknown (99) MUST all be rejected!
+        for unsupported in [2u8, 3, 5, 6, 9, 10, 11, 12, 99] {
+            assert_eq!(
+                classify_windows_ace_type(unsupported),
+                WindowsAceDecision::RejectUnsupported(unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn n03_windows_protected_file_sddl_supports_readonly_interactive_sid_without_write_or_au() {
+        let alice = "S-1-5-21-1000-2000-3000-1001";
+        let sddl = build_windows_protected_file_sddl(false, Some("S-1-5-18"), Some(alice));
+        assert!(sddl.starts_with("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
+        assert!(
+            sddl.contains(&format!("(A;;{WINDOWS_FILE_READONLY_ACCESS_MASK_HEX};;;{alice})")),
+            "expected interactive user read-only ACE, got: {sddl}"
+        );
+        assert!(!sddl.contains(";;;AU"));
+        assert!(!sddl.contains("GRGW"));
+        assert!(!sddl.contains(&format!("FA;;;{alice}")));
+
+        // Service-only files grant ZERO interactive user access.
+        let service_only = build_windows_protected_file_sddl(false, Some("S-1-5-18"), None);
+        assert_eq!(service_only, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r03_rejects_group_or_world_writable_intermediate_ancestor_and_symlink_ancestor() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+
+        let writable_mid = dir.path().join("mid_777");
+        let tight_leaf = writable_mid.join("leaf_700");
+        fs::create_dir_all(&tight_leaf).unwrap();
+        fs::set_permissions(&tight_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&writable_mid, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let err = verify_protected_dir_chain(&tight_leaf, "state dir").unwrap_err();
+        assert!(
+            matches!(err, CompileError::SecurityBoundary { .. }),
+            "writable intermediate ancestor must be rejected, got {err:?}"
+        );
+        fs::set_permissions(&writable_mid, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let real_base = dir.path().join("real_base");
+        fs::create_dir_all(&real_base).unwrap();
+        fs::set_permissions(&real_base, fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_mid = dir.path().join("sym_mid");
+        symlink(&real_base, &sym_mid).unwrap();
+        let err_sym = verify_protected_dir_chain(&sym_mid.join("nested"), "state dir").unwrap_err();
+        assert!(
+            matches!(err_sym, CompileError::SecurityBoundary { .. }),
+            "symlink intermediate ancestor must be rejected, got {err_sym:?}"
+        );
+
+        let real_leaf = real_base.join("leaf");
+        fs::create_dir_all(&real_leaf).unwrap();
+        fs::set_permissions(&real_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_protected_dir_chain(&real_leaf, "state dir").is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn n05_macos_extended_acl_rejected_on_protected_file_and_leaf_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let leaf = dir.path().join("acl_leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let secret_file = leaf.join("secret.bin");
+        let mut tmp = ProtectedTempFile::create_in(
+            &leaf,
+            ".test-acl.",
+            ProtectedFileAclPolicy::ServiceOnly,
+        )
+        .unwrap();
+        tmp.write_all_and_sync(b"synthetic-secret").unwrap();
+        tmp.persist_to(&secret_file).unwrap();
+
+        // Clean file passes handle-anchored verification.
+        assert!(open_and_verify_protected_file(
+            &secret_file,
+            "secret file",
+            &ProtectedFileAclPolicy::ServiceOnly
+        )
+        .is_ok());
+
+        // Attach a macOS extended ACL entry (`everyone allow read`) while keeping POSIX mode 0600.
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&secret_file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod +a must succeed on macOS APFS/HFS+");
+
+        let file_err = open_and_verify_protected_file(
+            &secret_file,
+            "secret file",
+            &ProtectedFileAclPolicy::ServiceOnly,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(file_err, CompileError::SecurityBoundary { ref reason, .. } if reason.contains("extended ACL")),
+            "macOS extended ACL on protected file must be rejected, got {file_err:?}"
+        );
+
+        // Attach a macOS extended ACL entry on the leaf protected directory -> MUST also reject!
+        let dir_status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list"])
+            .arg(&leaf)
+            .status()
+            .unwrap();
+        assert!(dir_status.success());
+
+        let dir_err = verify_protected_dir_chain(&leaf, "acl leaf dir").unwrap_err();
+        assert!(
+            matches!(dir_err, CompileError::SecurityBoundary { ref reason, .. } if reason.contains("extended ACL")),
+            "macOS extended ACL on protected leaf dir must be rejected, got {dir_err:?}"
+        );
+
+        // Clean ACLs before TempDir drop.
+        let _ = Command::new("/bin/chmod").arg("-N").arg(&secret_file).status();
+        let _ = Command::new("/bin/chmod").arg("-N").arg(&leaf).status();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_06_protected_file_open_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let leaf = dir.path().join("fifo_leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fifo = leaf.join("teamkey.bin");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let err = open_and_verify_protected_file(
+            &fifo,
+            "persisted teamkey",
+            &ProtectedFileAclPolicy::ServiceOnly,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CompileError::SecurityBoundary { ref reason, .. } if reason.contains("not a regular file")),
+            "FIFO at protected path must be rejected immediately without blocking, got {err:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r3_03_macos_single_uid_readonly_acl_applied_and_verified() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let leaf = dir.path().join("tok_leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tok = leaf.join("ipc.token");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tok)
+            .unwrap();
+        let my_uid = unix_geteuid();
+
+        // Missing required ACL -> ExactSingleUidReadOnly rejects!
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ExactSingleUidReadOnly(my_uid),
+        )
+        .is_err());
+
+        // Apply single-UID read-only ACL -> matching UID passes, wrong UID fails, ForbidAll fails!
+        apply_macos_fd_single_uid_readonly_acl(file.as_raw_fd(), &tok, my_uid).unwrap();
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ExactSingleUidReadOnly(my_uid),
+        )
+        .is_ok());
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ExactSingleUidReadOnly(my_uid.wrapping_add(1)),
+        )
+        .is_err());
+        assert!(verify_macos_fd_extended_acl(
+            file.as_raw_fd(),
+            &tok,
+            "token",
+            MacosAclPolicy::ForbidAll,
+        )
+        .is_err());
+
+        let _ = Command::new("/bin/chmod").arg("-N").arg(&tok).status();
+    }
+}

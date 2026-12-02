@@ -1,13 +1,29 @@
 pub mod compiler;
 pub mod error;
+pub mod fs_trust;
 pub mod validate;
+pub mod yaml_guard;
 
-pub use compiler::{compile_runtime_config, CompileOptions, CompileReport};
-pub use error::CompileError;
-pub use validate::{
-    find_mihomo_binary, validate_and_atomic_write, validate_yaml_with_mihomo,
-    validate_yaml_with_mihomo_timeout, MihomoValidationResult,
+pub use compiler::{
+    compile_killswitch_config, compile_runtime_config, CompileOptions, CompileReport,
+    MAX_RUNTIME_YAML_BYTES,
 };
+pub use error::CompileError;
+pub use fs_trust::{
+    apply_protected_dir_acl, apply_traversable_service_dir_acl, build_windows_protected_file_sddl,
+    classify_windows_ace_type, open_and_verify_protected_file, verify_protected_dir_chain,
+    ProtectedFileAclPolicy, ProtectedTempFile, WindowsAceDecision,
+    WINDOWS_FILE_READONLY_ACCESS_MASK_HEX,
+};
+#[cfg(unix)]
+pub use fs_trust::verify_unix_ancestor_meta;
+pub use validate::{
+    copy_test_geo_assets_from_dir, find_mihomo_binary, find_test_geo_dir,
+    require_real_mihomo_enabled, resolve_test_mihomo_binary, sanitize_subprocess_text,
+    stage_test_geo_assets, truncate_utf8_safe, validate_and_atomic_write,
+    validate_yaml_with_mihomo, validate_yaml_with_mihomo_timeout, MihomoValidationResult,
+};
+pub use yaml_guard::{parse_safe_yaml, precheck_yaml_safety, YamlGuardError, YamlSafetyLimits};
 
 #[cfg(test)]
 mod tests {
@@ -181,7 +197,9 @@ rules:
 
         // RULE-SET rules (top-level & embedded in AND) stripped; static personal rules preserved.
         let rules = rules_as_strings(&doc);
-        assert_eq!(rules[0], "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve");
+        assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+        assert_eq!(rules[2], "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve");
         assert!(!rules.iter().any(|r| r.contains("RULE-SET")));
         assert!(rules.contains(&"DOMAIN-SUFFIX,bilibili.com,DIRECT".to_string()));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,Proxy"));
@@ -380,7 +398,7 @@ rules:
         let doc = parse_yaml(&report.runtime_yaml);
 
         assert_eq!(doc["mode"].as_str(), Some("rule"));
-        assert_eq!(doc["ipv6"].as_bool(), Some(false));
+        assert_eq!(doc["ipv6"].as_bool(), Some(true));
         assert_eq!(doc["allow-lan"].as_bool(), Some(false));
         assert_eq!(doc["dns"]["enable"].as_bool(), Some(true));
         assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
@@ -673,10 +691,12 @@ rules:
 
         // 7d. Live `mihomo -t` validation (empty subscription + complex hardened personal subscription
         //     including stripped HTTP providers, rejected private proxies, dropped `relay` group,
-        //     `default` collision rename, and `PROCESS-*-WILDCARD` rules).
-        if let Some(mihomo_bin) = find_mihomo_binary() {
+        //     `default` collision rename, `PROCESS-*-WILDCARD` rules, offline Geo DBs, and Kill-Switch).
+        let require_real = require_real_mihomo_enabled();
+        let mihomo_opt = resolve_test_mihomo_binary()
+            .expect("resolving test mihomo binary failed (check MIHOMO_BIN / CLAUDE_GUARD_REQUIRE_REAL_MIHOMO)");
+        if let Some(mihomo_bin) = mihomo_opt {
             let dir = TempDir::new().unwrap();
-            let target = dir.path().join("runtime.yaml");
             let data_dir = dir.path().join("data");
             fs::create_dir_all(&data_dir).unwrap();
             #[cfg(unix)]
@@ -685,15 +705,44 @@ rules:
                 fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
             }
 
-            let res =
-                validate_and_atomic_write(&mihomo_bin, &data_dir, &target, &report.runtime_yaml);
-            assert!(
-                res.is_ok(),
-                "real mihomo -t validation failed on empty subscription: {:?}",
-                res.err()
-            );
+            let geo_staged = stage_test_geo_assets(&data_dir, Some(&mihomo_bin))
+                .expect("staging offline Geo DB assets must succeed when configured");
+            if require_real {
+                assert!(
+                    geo_staged,
+                    "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 requires offline geoip.metadb + geosite.dat via CLAUDE_GUARD_TEST_GEO_DIR or mihomo sibling dir"
+                );
+            }
 
-            let complex_personal = r#"
+            let assert_no_online_download = |label: &str, out: &MihomoValidationResult| {
+                if geo_staged || require_real {
+                    let merged_log = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+                    assert!(
+                        !merged_log.contains("start download"),
+                        "mihomo -t attempted online Geo DB download during {label} despite staged offline assets: {merged_log}"
+                    );
+                }
+            };
+
+            // Keep runtime.yaml inside `data_dir` matching production `IsSafePath` layout.
+            let target = data_dir.join("runtime.yaml");
+            let res =
+                validate_and_atomic_write(&mihomo_bin, &data_dir, &target, &report.runtime_yaml)
+                    .expect("real mihomo -t validation failed on empty subscription");
+            assert_no_online_download("empty subscription", &res);
+
+            let mut tk_cn = sample_teamkey(DnsProfile::Cn);
+            tk_cn.constraints.probe_urls = vec![
+                "https://icanhazip.com".into(),
+                "https://api.ipify.org".into(),
+            ];
+            let geo_rules = if geo_staged {
+                "  - 'GEOSITE,cn,DIRECT'\n  - 'GEOIP,CN,Daily,no-resolve'\n"
+            } else {
+                ""
+            };
+            let complex_personal = format!(
+                r#"
 proxies:
   - name: "Node-Safe"
     type: ss
@@ -757,28 +806,41 @@ rules:
   - 'PROCESS-PATH-WILDCARD,/opt/tools/*,Daily'
   - 'DOMAIN-SUFFIX,legacy.example.com,DeprecatedRelay'
   - 'DOMAIN-SUFFIX,local.example.com,Bad-Local-Node'
-  - 'DOMAIN-REGEX,^foo{1,3}\.example\.com$,Daily'
-  - 'DOMAIN-REGEX,^evil{1,3}\.example\.com$,TEAM-CLAUDE-EXIT'
-  - 'PROCESS-NAME-REGEX,app{1,2},Daily'
-  - 'AND,((DOMAIN-REGEX,^bar{1,2}\.example\.org$),(DST-PORT,443)),Daily'
+  - 'DOMAIN-REGEX,^foo{{1,3}}\.example\.com$,Daily'
+  - 'DOMAIN-REGEX,^evil{{1,3}}\.example\.com$,TEAM-CLAUDE-EXIT'
+  - 'PROCESS-NAME-REGEX,app{{1,2}},Daily'
+  - 'AND,((DOMAIN-REGEX,^bar{{1,2}}\.example\.org$),(DST-PORT,443)),Daily'
   - 'IP-CIDR,198.51.100.0/24,Daily,no-resolve'
-  - 'MATCH,Daily'
-"#;
+{geo_rules}  - 'MATCH,Daily'
+"#
+            );
             let complex_report =
-                compile_runtime_config(&tk, Some(complex_personal), &sample_options()).unwrap();
-            let target2 = dir.path().join("runtime-complex.yaml");
+                compile_runtime_config(&tk_cn, Some(&complex_personal), &sample_options()).unwrap();
+            let target2 = data_dir.join("runtime-complex.yaml");
             let res2 = validate_and_atomic_write(
                 &mihomo_bin,
                 &data_dir,
                 &target2,
                 &complex_report.runtime_yaml,
-            );
-            assert!(
-                res2.is_ok(),
-                "real mihomo -t validation failed on complex sanitized subscription: {:?}",
-                res2.err()
-            );
+            )
+            .expect("real mihomo -t validation failed on complex sanitized subscription");
+            assert_no_online_download("complex subscription + Geo", &res2);
+
+            let ks_report = compile_killswitch_config(&tk_cn, &sample_options()).unwrap();
+            let target_ks = data_dir.join("runtime-killswitch.yaml");
+            let res_ks = validate_and_atomic_write(
+                &mihomo_bin,
+                &data_dir,
+                &target_ks,
+                &ks_report.runtime_yaml,
+            )
+            .expect("real mihomo -t validation failed on Kill-Switch runtime.yaml");
+            assert_no_online_download("Kill-Switch", &res_ks);
         } else {
+            assert!(
+                !require_real,
+                "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 forbids skipping real mihomo -t check"
+            );
             eprintln!("INFO: mihomo binary not installed on host; skipped live `mihomo -t` check");
         }
     }
@@ -1232,5 +1294,260 @@ rules:
         assert!(rules_a.contains(&"DOMAIN-SUFFIX,a.example.com,Alpha".to_string()));
         assert!(rules_a.contains(&"DOMAIN-SUFFIX,b.example.com,alpha-2".to_string()));
         assert!(rules_a.contains(&"DOMAIN-SUFFIX,c.example.com,USER-default".to_string()));
+    }
+
+    /// P0-1 + P0-2 + P0-3: Kill-Switch config emits TUN (with IPv6 takeover), DNS (`ipv6: false`),
+    /// full `sniffer` block, empty `proxies`, `IP-CIDR6,::/0,REJECT,no-resolve`, ALL `claude_domains`
+    /// forced to `REJECT`, and `MATCH,DIRECT` for daily non-Claude sites.
+    #[test]
+    fn p0_1_killswitch_config_blocks_all_claude_and_ipv6_while_preserving_daily_direct() {
+        let tk = sample_teamkey(DnsProfile::Cn);
+        let report = compile_killswitch_config(&tk, &sample_options()).unwrap();
+        let doc = parse_yaml(&report.runtime_yaml);
+
+        assert_eq!(doc["ipv6"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(
+            doc["tun"]["inet6-address"].as_sequence().unwrap(),
+            &vec![Value::String("fdfe:dcba:9876::1/126".into())]
+        );
+        assert_eq!(
+            doc["tun"]["inet6-route-address"].as_sequence().unwrap(),
+            &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
+        );
+        assert_eq!(doc["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["force-dns-mapping"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["override-destination"].as_bool(), Some(true));
+        assert!(doc["proxies"].as_sequence().unwrap().is_empty());
+
+        let rules = rules_as_strings(&doc);
+        assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+        for domain in DEFAULT_CLAUDE_DOMAINS {
+            assert!(
+                rules.contains(&format!("DOMAIN-SUFFIX,{domain},REJECT")),
+                "killswitch must REJECT {domain}"
+            );
+            assert!(
+                rules.contains(&format!(
+                    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT"
+                )),
+                "killswitch must REJECT QUIC for {domain}"
+            );
+        }
+        assert!(!rules.iter().any(|r| r.contains(TEAM_EXIT_PROXY_NAME)));
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+    }
+
+    /// P0-2 + P0-3: Normal runtime config emits full `sniffer` block, `ipv6: true`, `dns.ipv6: false`,
+    /// TUN IPv6 takeover fields, leading `IP-CIDR6,::/0,REJECT,no-resolve`, and rejects IPv6-only
+    /// personal proxy nodes.
+    #[test]
+    fn p0_2_and_p0_3_sniffer_and_ipv6_tun_takeover_and_reject_ipv6_only_proxies() {
+        let tk = sample_teamkey(DnsProfile::Global);
+        let personal = r#"
+proxies:
+  - { name: "V6-Literal-Node", type: ss, server: "2606:4700:4700::1111", port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: "V6-Bracket-Node", type: ss, server: "[2606:4700:4700::1001]", port: 8388, cipher: aes-256-gcm, password: p }
+  - { name: "Good-V4-Node", type: ss, server: 198.51.100.77, port: 8388, cipher: aes-256-gcm, password: p }
+rules:
+  - MATCH,Good-V4-Node
+"#;
+        let report = compile_runtime_config(&tk, Some(personal), &sample_options()).unwrap();
+        let doc = parse_yaml(&report.runtime_yaml);
+
+        // P0-2 sniffer verification
+        assert_eq!(doc["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["force-dns-mapping"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
+        assert_eq!(doc["sniffer"]["override-destination"].as_bool(), Some(true));
+        assert_eq!(
+            doc["sniffer"]["sniff"]["TLS"]["ports"].as_sequence().unwrap(),
+            &vec![Value::Number(443u16.into())]
+        );
+        assert_eq!(
+            doc["sniffer"]["sniff"]["QUIC"]["ports"].as_sequence().unwrap(),
+            &vec![Value::Number(443u16.into())]
+        );
+        assert_eq!(
+            doc["sniffer"]["sniff"]["HTTP"]["ports"].as_sequence().unwrap(),
+            &vec![Value::Number(80u16.into())]
+        );
+        let force_domains: Vec<&str> = doc["sniffer"]["force-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for d in DEFAULT_CLAUDE_DOMAINS {
+            assert!(force_domains.contains(d), "sniffer force-domain missing {d}");
+            let wildcard = format!("+.{d}");
+            assert!(
+                force_domains.contains(&wildcard.as_str()),
+                "sniffer force-domain missing {wildcard}"
+            );
+        }
+
+        // P0-3 IPv6 TUN takeover & IPv6-only proxy rejection
+        assert_eq!(doc["ipv6"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(
+            doc["tun"]["inet6-address"].as_sequence().unwrap(),
+            &vec![Value::String("fdfe:dcba:9876::1/126".into())]
+        );
+        assert_eq!(
+            doc["tun"]["inet6-route-address"].as_sequence().unwrap(),
+            &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
+        );
+        let rules = rules_as_strings(&doc);
+        assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+
+        // Both IPv6-only personal nodes rejected; IPv4 node preserved.
+        assert_eq!(report.rejected_proxies_count, 2);
+        let proxy_names: Vec<&str> = doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(proxy_names.contains(&"Good-V4-Node"));
+        assert!(!proxy_names.contains(&"V6-Literal-Node"));
+        assert!(!proxy_names.contains(&"V6-Bracket-Node"));
+    }
+
+    /// Review P1-#4/#9 + P1-4: Reject ASN rules (`IP-ASN`, `SRC-IP-ASN`, `GEOIP,ASN`, embedded in `AND`)
+    /// and verify broad third-party sites (`stripe.com`, `sentry.io`, `intercom.io`, `cloudflareinsights.com`)
+    /// are NOT routed to `TEAM-CLAUDE-EXIT` by default (they fall through to `MATCH,DIRECT`).
+    #[test]
+    fn review_asn_rules_rejected_and_shared_third_party_domains_stay_direct() {
+        let tk = sample_teamkey(DnsProfile::Global);
+        let personal = r#"
+proxies:
+  - { name: "节点-香港-01", type: ss, server: 198.51.100.88, port: 8388, cipher: aes-256-gcm, password: p }
+rules:
+  - IP-ASN,13335,节点-香港-01
+  - SRC-IP-ASN,15169,节点-香港-01
+  - GEOIP,ASN,节点-香港-01
+  - AND,((IP-ASN,13335),(DST-PORT,443)),节点-香港-01
+  - AND,((PROCESS-NAME,中文客户端进程名称测试),(DST-PORT,443)),节点-香港-01
+  - DOMAIN-SUFFIX,example.org,节点-香港-01
+  - MATCH,DIRECT
+"#;
+        let report = compile_runtime_config(&tk, Some(personal), &sample_options()).unwrap();
+        let doc = parse_yaml(&report.runtime_yaml);
+        let rules = rules_as_strings(&doc);
+
+        assert!(!rules.iter().any(|r| r.contains("IP-ASN") || r.contains("GEOIP,ASN")));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,example.org,节点-香港-01".to_string()));
+        assert!(rules.contains(
+            &"AND,((PROCESS-NAME,中文客户端进程名称测试),(DST-PORT,443)),节点-香港-01".to_string()
+        ));
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,DIRECT"));
+
+        // P1-4: Shared third-party apex domains MUST NOT have TEAM-CLAUDE-EXIT rules by default.
+        for shared in [
+            "stripe.com",
+            "sentry.io",
+            "intercom.io",
+            "intercomcdn.com",
+            "cloudflareinsights.com",
+        ] {
+            assert!(
+                !rules.iter().any(|r| r.contains(shared)),
+                "default rules must not hijack shared third-party domain `{shared}`"
+            );
+        }
+
+        // UTF-8 multi-byte redaction & truncation safety (must never panic on Chinese text!).
+        let chinese_log = "节点错误https://sub.example.test/api?token=secret 中文password=\"密码\\中测试\" 11111111-2222-4333-8444-555555555555 尾部";
+        let sanitized = sanitize_subprocess_text(chinese_log);
+        assert!(!sanitized.contains("secret"));
+        assert!(!sanitized.contains("11111111-2222-4333-8444-555555555555"));
+        assert_eq!(truncate_utf8_safe("中文节点测试", 5), "中");
+        assert_eq!(truncate_utf8_safe("中文节点测试", 6), "中文");
+    }
+
+    /// P0-A + P0-E: Standalone `probe_urls` hosts (independent of `claude_domains`) MUST be
+    /// explicitly REJECTed before `MATCH,DIRECT` AND included in `sniffer.force-domain` in
+    /// Kill-Switch config, and `SRC-IP-CIDR,::/0,REJECT` MUST precede `IP-CIDR6,::/0,REJECT,no-resolve`
+    /// and all domain/personal rules in both normal and Kill-Switch configs.
+    #[test]
+    fn p0_a_and_p0_e_killswitch_rejects_standalone_probe_hosts_and_src_ip_cidr6_leads_all_rules() {
+        let mut tk = sample_teamkey(DnsProfile::Cn);
+        tk.constraints.probe_urls = vec![
+            "https://icanhazip.com/".into(),
+            "https://api.ipify.org/?format=text".into(),
+        ];
+
+        // 1. Kill-Switch config
+        let ks_report = compile_killswitch_config(&tk, &sample_options()).unwrap();
+        let ks_doc = parse_yaml(&ks_report.runtime_yaml);
+        let ks_rules = rules_as_strings(&ks_doc);
+        let match_idx = ks_rules
+            .iter()
+            .position(|r| r == "MATCH,DIRECT")
+            .expect("killswitch must end with MATCH,DIRECT");
+
+        assert_eq!(ks_rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(ks_rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+
+        let ks_force_domains: Vec<&str> = ks_doc["sniffer"]["force-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+        for probe_host in ["icanhazip.com", "api.ipify.org"] {
+            let reject_rule = format!("DOMAIN,{probe_host},REJECT");
+            let pos = ks_rules
+                .iter()
+                .position(|r| r == &reject_rule)
+                .unwrap_or_else(|| panic!("killswitch missing `{reject_rule}`"));
+            assert!(
+                pos < match_idx,
+                "`{reject_rule}` (idx={pos}) must precede `MATCH,DIRECT` (idx={match_idx})"
+            );
+            let quic_rule =
+                format!("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,{probe_host})),REJECT");
+            let quic_pos = ks_rules
+                .iter()
+                .position(|r| r == &quic_rule)
+                .unwrap_or_else(|| panic!("killswitch missing QUIC reject `{quic_rule}`"));
+            assert!(quic_pos < match_idx);
+            assert!(
+                ks_force_domains.contains(&probe_host),
+                "killswitch sniffer.force-domain missing probe host `{probe_host}`"
+            );
+        }
+
+        // 2. Normal runtime config also starts with SRC-IP-CIDR,::/0,REJECT -> IP-CIDR6,::/0,REJECT,no-resolve
+        //    before claude_domains and personal rules, and sniffs probe hosts.
+        let personal = "rules:\n  - DOMAIN-SUFFIX,example.org,DIRECT\n  - MATCH,DIRECT\n";
+        let rt_report = compile_runtime_config(&tk, Some(personal), &sample_options()).unwrap();
+        let rt_doc = parse_yaml(&rt_report.runtime_yaml);
+        let rt_rules = rules_as_strings(&rt_doc);
+        assert_eq!(rt_rules[0], "SRC-IP-CIDR,::/0,REJECT");
+        assert_eq!(rt_rules[1], "IP-CIDR6,::/0,REJECT,no-resolve");
+        let first_claude_idx = rt_rules
+            .iter()
+            .position(|r| r.contains("claude.ai"))
+            .unwrap();
+        let personal_idx = rt_rules
+            .iter()
+            .position(|r| r == "DOMAIN-SUFFIX,example.org,DIRECT")
+            .unwrap();
+        assert!(1 < first_claude_idx && first_claude_idx < personal_idx);
+
+        let rt_force_domains: Vec<&str> = rt_doc["sniffer"]["force-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(rt_force_domains.contains(&"icanhazip.com"));
+        assert!(rt_force_domains.contains(&"api.ipify.org"));
     }
 }

@@ -9,13 +9,27 @@ publish.workspace = true
 name = "claude-guard-service"
 path = "src/main.rs"
 
+[features]
+default = []
+release-trust-root = []
+
+[build-dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 config-compiler = { path = "../config-compiler" }
 ed25519-dalek.workspace = true
 hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -8,8 +8,14 @@ use shared_types::{
     REQUIRED_CORE_CLAUDE_DOMAINS, TEAM_EXIT_PROXY_NAME,
 };
 use url::{Host, Url};
+use zeroize::Zeroize;
 
 use crate::error::CompileError;
+use crate::yaml_guard::{parse_safe_yaml, YamlSafetyLimits};
+
+/// Unified maximum serialized `runtime.yaml` size shared across compilation, validation, and
+/// rollback snapshot reading (R3-07: eliminates silent truncation between producer and snapshot).
+pub const MAX_RUNTIME_YAML_BYTES: usize = 10 * 1024 * 1024;
 
 const BUILTIN_GLOBAL_GROUP: &str = "GLOBAL";
 const BUILTIN_DEFAULT_RESERVED: &str = "DEFAULT";
@@ -169,8 +175,6 @@ const STANDARD_RULE_TYPES: &[&str] = &[
     "SRC-IP-CIDR",
     "IP-SUFFIX",
     "SRC-IP-SUFFIX",
-    "IP-ASN",
-    "SRC-IP-ASN",
     "SRC-PORT",
     "DST-PORT",
     "IN-PORT",
@@ -249,6 +253,12 @@ impl fmt::Debug for CompileOptions {
     }
 }
 
+impl Drop for CompileOptions {
+    fn drop(&mut self) {
+        self.controller_secret.zeroize();
+    }
+}
+
 /// Output of `compile_runtime_config`.
 ///
 /// `runtime_yaml` is redacted in `Debug` because it contains relay credentials, session controller secret,
@@ -302,6 +312,12 @@ impl fmt::Debug for CompileReport {
             .field("rejected_proxies_count", &self.rejected_proxies_count)
             .field("warnings", &self.warnings)
             .finish()
+    }
+}
+
+impl Drop for CompileReport {
+    fn drop(&mut self) {
+        self.runtime_yaml.zeroize();
     }
 }
 
@@ -382,9 +398,12 @@ pub fn compile_runtime_config(
     let probe_hosts = teamkey.probe_hosts()?;
 
     let sanitized = match personal_yaml {
-        Some(raw) if !raw.trim().is_empty() => {
-            sanitize_personal_subscription(raw, &probe_hosts, options.allow_documentation_ips)?
-        }
+        Some(raw) if !raw.trim().is_empty() => sanitize_personal_subscription(
+            raw,
+            &claude_domains,
+            &probe_hosts,
+            options.allow_documentation_ips,
+        )?,
         _ => SanitizedPersonal::default(),
     };
 
@@ -392,7 +411,10 @@ pub fn compile_runtime_config(
 
     let mut root = Mapping::new();
 
-    // 1. Hardened top-level security template (SPEC Section 5.2).
+    // 1. Hardened top-level security template (SPEC Section 5.2, P0-3).
+    // Top-level `ipv6: true` ensures mihomo assigns an IPv6 address & routes to TUN so IPv6
+    // traffic enters TUN and hits our leading `IP-CIDR6,::/0,REJECT,no-resolve` rule instead of
+    // escaping via physical NIC; `dns.ipv6` remains `false` so mihomo never synthesizes AAAA.
     // Explicitly omits `port`, `socks-port`, `mixed-port`, `redir-port`, `tproxy-port`,
     // `proxy-providers`, and `rule-providers`.
     insert_str(&mut root, "mode", "rule");
@@ -401,7 +423,7 @@ pub fn compile_runtime_config(
         "log-level",
         options.log_level.as_deref().unwrap_or("info"),
     );
-    insert_bool(&mut root, "ipv6", false);
+    insert_bool(&mut root, "ipv6", true);
     insert_bool(&mut root, "allow-lan", false);
     insert_str(
         &mut root,
@@ -412,7 +434,7 @@ pub fn compile_runtime_config(
     insert_bool(&mut root, "geodata-mode", false);
     insert_bool(&mut root, "geo-auto-update", false);
 
-    // 2. TUN block (SPEC Section 5.2).
+    // 2. TUN block with IPv6 takeover (SPEC Section 5.2, P0-3).
     root.insert(str_val("tun"), Value::Mapping(build_tun_block()));
 
     // 3. DNS block with dynamic dns_profile & nameserver-policy (SPEC Section 5.2).
@@ -423,6 +445,12 @@ pub fn compile_runtime_config(
             &claude_domains,
             &probe_hosts,
         )),
+    );
+
+    // 3b. Sniffer block covering TLS/QUIC (443) + HTTP (80) & force-domain for all claude_domains + probe_hosts (P0-2, P0-A).
+    root.insert(
+        str_val("sniffer"),
+        Value::Mapping(build_sniffer_block(&claude_domains, &probe_hosts)),
     );
 
     // 4. Proxies: fixed TEAM-CLAUDE-EXIT node at index 0, followed by sanitized personal proxies.
@@ -439,7 +467,7 @@ pub fn compile_runtime_config(
         );
     }
 
-    // 6. Rules: strict prepend order (SPEC Section 5.3) + sanitized personal rules or MATCH,DIRECT.
+    // 6. Rules: strict prepend order (SPEC Section 5.3, P0-3) + sanitized personal rules or MATCH,DIRECT.
     let mut rules = build_prepend_rules(teamkey, &claude_domains, &probe_hosts);
     if has_personal && !sanitized.rules.is_empty() {
         let has_match = sanitized.rules.iter().any(|r| r.starts_with("MATCH,"));
@@ -454,6 +482,11 @@ pub fn compile_runtime_config(
 
     let runtime_yaml =
         serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| CompileError::YamlSerialization)?;
+    if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
+        return Err(CompileError::InvalidPersonalYaml(format!(
+            "compiled runtime.yaml exceeds maximum allowed size ({MAX_RUNTIME_YAML_BYTES} bytes)"
+        )));
+    }
 
     Ok(CompileReport {
         runtime_yaml,
@@ -464,6 +497,103 @@ pub fn compile_runtime_config(
         stripped_rule_providers_count: sanitized.stripped_rule_providers_count,
         rejected_proxies_count: sanitized.rejected_proxies_count,
         warnings: sanitized.warnings,
+    })
+}
+
+/// Compile a minimal fail-closed Kill-Switch `runtime.yaml` (P0-1, P0-2, P0-3, P0-A, P0-E):
+/// retains TUN (with IPv6 takeover), DNS (`ipv6: false`), `sniffer`, and local `external-controller`,
+/// emits NO personal proxies/rules, unconditionally `REJECT`s IPv6 (via `SRC-IP-CIDR,::/0,REJECT` +
+/// `IP-CIDR6,::/0,REJECT,no-resolve`), ALL `claude_domains` AND ALL `probe_urls` hosts (TCP + QUIC
+/// UDP/443), and allows unrelated daily traffic via `MATCH,DIRECT`.
+pub fn compile_killswitch_config(
+    teamkey: &TeamKey,
+    options: &CompileOptions,
+) -> Result<CompileReport, CompileError> {
+    let validation_policy = if options.allow_documentation_ips {
+        ValidationPolicy::allow_documentation()
+    } else {
+        ValidationPolicy::strict()
+    };
+    teamkey.validate_with_policy(validation_policy)?;
+    validate_options(options)?;
+
+    let claude_domains = deduplicate_lowercase(&teamkey.constraints.claude_domains);
+    let probe_hosts = teamkey.probe_hosts()?;
+
+    let mut root = Mapping::new();
+    insert_str(&mut root, "mode", "rule");
+    insert_str(
+        &mut root,
+        "log-level",
+        options.log_level.as_deref().unwrap_or("info"),
+    );
+    insert_bool(&mut root, "ipv6", true);
+    insert_bool(&mut root, "allow-lan", false);
+    insert_str(
+        &mut root,
+        "external-controller",
+        &format!("127.0.0.1:{}", options.controller_port),
+    );
+    insert_str(&mut root, "secret", &options.controller_secret);
+    insert_bool(&mut root, "geodata-mode", false);
+    insert_bool(&mut root, "geo-auto-update", false);
+
+    root.insert(str_val("tun"), Value::Mapping(build_tun_block()));
+    root.insert(
+        str_val("dns"),
+        Value::Mapping(build_killswitch_dns_block(teamkey.dns_profile)),
+    );
+    root.insert(
+        str_val("sniffer"),
+        Value::Mapping(build_sniffer_block(&claude_domains, &probe_hosts)),
+    );
+    root.insert(str_val("proxies"), Value::Sequence(Vec::new()));
+
+    let mut rules = Vec::with_capacity(3 + claude_domains.len() * 2 + probe_hosts.len() * 2);
+    // P0-E: Match `metadata.SrcIP` FIRST (immune to `sniffer.override-destination: true` clearing
+    // `DstIP`), followed by `IP-CIDR6,::/0,REJECT,no-resolve` as defense-in-depth for unsniffed IPv6.
+    rules.push(str_val("SRC-IP-CIDR,::/0,REJECT"));
+    rules.push(str_val("IP-CIDR6,::/0,REJECT,no-resolve"));
+    for domain in &claude_domains {
+        rules.push(str_val(&format!(
+            "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT"
+        )));
+    }
+    for host in &probe_hosts {
+        rules.push(str_val(&format!(
+            "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN,{host})),REJECT"
+        )));
+    }
+    for domain in &claude_domains {
+        rules.push(str_val(&format!("DOMAIN-SUFFIX,{domain},REJECT")));
+    }
+    // P0-A: Explicitly REJECT all `probe_urls` hosts BEFORE `MATCH,DIRECT` so standalone probe
+    // endpoints never silently fall back to direct ISP traffic under Kill-Switch.
+    for host in &probe_hosts {
+        rules.push(str_val(&format!("DOMAIN,{host},REJECT")));
+    }
+    rules.push(str_val("MATCH,DIRECT"));
+    root.insert(str_val("rules"), Value::Sequence(rules));
+
+    let runtime_yaml =
+        serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| CompileError::YamlSerialization)?;
+    if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
+        return Err(CompileError::InvalidPersonalYaml(format!(
+            "compiled killswitch runtime.yaml exceeds maximum allowed size ({MAX_RUNTIME_YAML_BYTES} bytes)"
+        )));
+    }
+
+    Ok(CompileReport {
+        runtime_yaml,
+        stripped_claude_rules_count: 0,
+        renamed_collision_count: 0,
+        dropped_top_level_keys_count: 0,
+        stripped_proxy_providers_count: 0,
+        stripped_rule_providers_count: 0,
+        rejected_proxies_count: 0,
+        warnings: vec![
+            "已激活 Service 侧 Fail-Closed Kill-Switch：全量 Claude 域名与 IPv6 流量已强制 REJECT，普通日常站点保持 DIRECT".into(),
+        ],
     })
 }
 
@@ -503,11 +633,105 @@ fn build_tun_block() -> Mapping {
     insert_bool(&mut tun, "auto-route", true);
     insert_bool(&mut tun, "auto-detect-interface", true);
     insert_bool(&mut tun, "strict-route", true);
+    // P0-3: Explicitly assign TUN IPv6 address & takeover routes so IPv6 packets enter TUN and
+    // hit our leading `IP-CIDR6,::/0,REJECT,no-resolve` rule instead of escaping via physical NIC.
+    tun.insert(
+        str_val("inet6-address"),
+        Value::Sequence(vec![str_val("fdfe:dcba:9876::1/126")]),
+    );
+    tun.insert(
+        str_val("inet6-route-address"),
+        Value::Sequence(vec![str_val("::/1"), str_val("8000::/1")]),
+    );
     tun.insert(
         str_val("dns-hijack"),
         Value::Sequence(vec![str_val("any:53"), str_val("tcp://any:53")]),
     );
     tun
+}
+
+/// Build `mihomo v1.19.34` sniffer block (P0-2, P0-A) covering TLS/QUIC (443) and HTTP (80) with
+/// `force-domain` synced to all `claude_domains` (exact + `+.` wildcard) AND all `probe_hosts` so
+/// DoH, cached DNS, or IP-literal connections to Claude or probe hosts cannot bypass domain rules.
+fn build_sniffer_block(claude_domains: &[String], probe_hosts: &[String]) -> Mapping {
+    let mut sniffer = Mapping::new();
+    insert_bool(&mut sniffer, "enable", true);
+    insert_bool(&mut sniffer, "force-dns-mapping", true);
+    insert_bool(&mut sniffer, "parse-pure-ip", true);
+    insert_bool(&mut sniffer, "override-destination", true);
+
+    let mut tls_cfg = Mapping::new();
+    tls_cfg.insert(str_val("ports"), Value::Sequence(vec![Value::Number(443u16.into())]));
+    let mut quic_cfg = Mapping::new();
+    quic_cfg.insert(str_val("ports"), Value::Sequence(vec![Value::Number(443u16.into())]));
+    let mut http_cfg = Mapping::new();
+    http_cfg.insert(str_val("ports"), Value::Sequence(vec![Value::Number(80u16.into())]));
+
+    let mut sniff = Mapping::new();
+    sniff.insert(str_val("TLS"), Value::Mapping(tls_cfg));
+    sniff.insert(str_val("QUIC"), Value::Mapping(quic_cfg));
+    sniff.insert(str_val("HTTP"), Value::Mapping(http_cfg));
+    sniffer.insert(str_val("sniff"), Value::Mapping(sniff));
+
+    let mut seen = HashSet::new();
+    let mut force_domains = Vec::with_capacity(claude_domains.len() * 2 + probe_hosts.len());
+    for domain in claude_domains {
+        if seen.insert(domain.clone()) {
+            force_domains.push(str_val(domain));
+        }
+        let wildcard = format!("+.{domain}");
+        if seen.insert(wildcard.clone()) {
+            force_domains.push(str_val(&wildcard));
+        }
+    }
+    for host in probe_hosts {
+        let lower = host.trim().to_ascii_lowercase();
+        if !lower.is_empty() && seen.insert(lower.clone()) {
+            force_domains.push(str_val(&lower));
+        }
+    }
+    sniffer.insert(str_val("force-domain"), Value::Sequence(force_domains));
+
+    sniffer
+}
+
+fn build_killswitch_dns_block(profile: DnsProfile) -> Mapping {
+    let mut dns = Mapping::new();
+    insert_bool(&mut dns, "enable", true);
+    insert_bool(&mut dns, "ipv6", false);
+    insert_str(&mut dns, "enhanced-mode", "fake-ip");
+    insert_str(&mut dns, "fake-ip-range", "198.18.0.1/16");
+    dns.insert(
+        str_val("fake-ip-filter"),
+        Value::Sequence(FAKE_IP_FILTER.iter().map(|s| str_val(s)).collect()),
+    );
+
+    let (bootstrap, doh) = match profile {
+        DnsProfile::Cn => (
+            vec!["223.5.5.5", "119.29.29.29"],
+            vec![
+                "https://doh.pub/dns-query",
+                "https://dns.alidns.com/dns-query",
+            ],
+        ),
+        DnsProfile::Global => (
+            vec!["1.1.1.1", "8.8.8.8"],
+            vec![
+                "https://cloudflare-dns.com/dns-query",
+                "https://dns.google/dns-query",
+            ],
+        ),
+    };
+
+    dns.insert(
+        str_val("default-nameserver"),
+        Value::Sequence(bootstrap.iter().map(|s| str_val(s)).collect()),
+    );
+    dns.insert(
+        str_val("nameserver"),
+        Value::Sequence(doh.iter().map(|s| str_val(s)).collect()),
+    );
+    dns
 }
 
 fn build_dns_block(
@@ -594,7 +818,17 @@ fn build_prepend_rules(
     claude_domains: &[String],
     probe_hosts: &[String],
 ) -> Vec<Value> {
-    let mut rules = Vec::with_capacity(1 + claude_domains.len() * 2 + probe_hosts.len());
+    let mut rules = Vec::with_capacity(3 + claude_domains.len() * 2 + probe_hosts.len());
+
+    // 0a. P0-E: Deterministically reject ALL IPv6 traffic entering TUN via `SRC-IP-CIDR,::/0,REJECT`.
+    // In mihomo v1.19.34, `sniffer.override-destination: true` clears `metadata.DstIP` when TLS/QUIC/HTTP
+    // sniffing succeeds, which can cause destination-only `IP-CIDR6` rules to miss; `sniffer` NEVER
+    // mutates `metadata.SrcIP`, so every IPv6 connection sourced from TUN's `inet6-address`
+    // (`fdfe:dcba:9876::1/126`) hits `SRC-IP-CIDR,::/0,REJECT` 100% of the time without matching IPv4.
+    rules.push(str_val("SRC-IP-CIDR,::/0,REJECT"));
+
+    // 0b. P0-3 / P0-E defense-in-depth: also reject unsniffed IPv6 destinations directly.
+    rules.push(str_val("IP-CIDR6,::/0,REJECT,no-resolve"));
 
     // 1. Prevent relay public IP loopback or accidental routing via personal airport.
     rules.push(str_val(&format!(
@@ -624,20 +858,12 @@ fn build_prepend_rules(
 
 fn sanitize_personal_subscription(
     raw_yaml: &str,
+    claude_domains: &[String],
     probe_hosts: &[String],
     allow_documentation_ips: bool,
 ) -> Result<SanitizedPersonal, CompileError> {
-    let parsed: Value = serde_yaml::from_str(raw_yaml).map_err(|e| {
-        if let Some(loc) = e.location() {
-            CompileError::InvalidPersonalYaml(format!(
-                "YAML parse error at line {}, column {}",
-                loc.line(),
-                loc.column()
-            ))
-        } else {
-            CompileError::InvalidPersonalYaml("YAML parse error".into())
-        }
-    })?;
+    let parsed: Value = parse_safe_yaml(raw_yaml, YamlSafetyLimits::default())
+        .map_err(|e| CompileError::InvalidPersonalYaml(e.to_string()))?;
 
     let top_map = match parsed {
         Value::Null => return Ok(SanitizedPersonal::default()),
@@ -868,6 +1094,7 @@ fn sanitize_personal_subscription(
                     match sanitize_personal_rule(
                         rule_idx,
                         trimmed,
+                        claude_domains,
                         probe_hosts,
                         &name_plan,
                         &surviving_personal_outbounds,
@@ -1413,23 +1640,24 @@ pub(crate) fn validate_public_host_str(
         return Err("invalid server host characters");
     }
 
-    // Handle bracketed IPv6 literal such as `[::1]`.
+    // P0-3: Reject bracketed or bare IPv6-only personal proxy servers because all IPv6 traffic
+    // is deterministically blocked (`IP-CIDR6,::/0,REJECT,no-resolve`) inside TUN mode.
     if trimmed.starts_with('[') || trimmed.ends_with(']') {
         if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
             return Err("malformed bracketed IPv6 literal");
         }
         let inner = &trimmed[1..trimmed.len() - 1];
-        let ip6 = inner
+        let _ip6 = inner
             .parse::<Ipv6Addr>()
             .map_err(|_| "invalid bracketed IPv6 server address")?;
-        return validate_public_ipv6_addr(ip6, allow_documentation_ips);
+        return Err("IPv6-only personal proxy nodes are rejected while TUN IPv6 blocking is active");
     }
 
     if let Ok(ip4) = trimmed.parse::<Ipv4Addr>() {
         return validate_public_ipv4_addr(ip4, allow_documentation_ips);
     }
-    if let Ok(ip6) = trimmed.parse::<Ipv6Addr>() {
-        return validate_public_ipv6_addr(ip6, allow_documentation_ips);
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
+        return Err("IPv6-only personal proxy nodes are rejected while TUN IPv6 blocking is active");
     }
 
     validate_public_domain_str(trimmed, allow_documentation_ips)
@@ -1557,6 +1785,7 @@ enum RuleSanitizeOutcome {
 fn sanitize_personal_rule(
     rule_idx: usize,
     raw_rule: &str,
+    claude_domains: &[String],
     probe_hosts: &[String],
     name_plan: &NamePlan,
     surviving_personal_outbounds: &HashMap<String, String>,
@@ -1613,6 +1842,20 @@ fn sanitize_personal_rule(
         return RuleSanitizeOutcome::Dropped;
     }
 
+    // 3b. Review P1-#4/#9: Reject ASN rules (`IP-ASN`, `SRC-IP-ASN`, `GEOIP,ASN`) because no
+    // offline ASN database is bundled (prevents mihomo on-demand internet downloads).
+    if matches!(rule_type.as_str(), "IP-ASN" | "SRC-IP-ASN")
+        || (rule_type == "GEOIP"
+            && parts
+                .get(1)
+                .is_some_and(|p| p.eq_ignore_ascii_case("ASN") || p.to_ascii_uppercase().starts_with("ASN")))
+    {
+        warnings.push(format!(
+            "rejected unsupported ASN rule ({rule_type}) at index {rule_idx}: no offline ASN database is bundled"
+        ));
+        return RuleSanitizeOutcome::Dropped;
+    }
+
     // 4. Last-column-target rules (`DOMAIN-REGEX`, `PROCESS-*-REGEX`, `AND`, `OR`, `NOT`).
     if LAST_COLUMN_TARGET_RULE_TYPES.contains(&rule_type.as_str()) {
         if parts.len() < 3 {
@@ -1630,7 +1873,7 @@ fn sanitize_personal_rule(
             return RuleSanitizeOutcome::Dropped;
         }
 
-        // For compound logic rules (AND/OR/NOT), validate balanced parentheses and reject embedded RULE-SET.
+        // For compound logic rules (AND/OR/NOT), validate balanced parentheses and reject embedded RULE-SET / ASN.
         if matches!(rule_type.as_str(), "AND" | "OR" | "NOT") {
             if !has_valid_logic_parentheses(&payload) {
                 warnings.push(format!(
@@ -1644,9 +1887,15 @@ fn sanitize_personal_rule(
                 ));
                 return RuleSanitizeOutcome::Dropped;
             }
+            if logic_payload_contains_asn_rule(&payload) {
+                warnings.push(format!(
+                    "rejected {rule_type} rule at index {rule_idx}: embedded ASN rule is unsupported without bundled ASN database"
+                ));
+                return RuleSanitizeOutcome::Dropped;
+            }
         }
 
-        if matches_protected_target(&payload, probe_hosts) {
+        if matches_protected_target(&payload, claude_domains, probe_hosts) {
             return RuleSanitizeOutcome::StrippedProtected;
         }
 
@@ -1700,7 +1949,7 @@ fn sanitize_personal_rule(
             }
         }
 
-        if matches_protected_target(payload, probe_hosts) {
+        if matches_protected_target(payload, claude_domains, probe_hosts) {
             return RuleSanitizeOutcome::StrippedProtected;
         }
 
@@ -1792,13 +2041,38 @@ fn has_valid_logic_parentheses(payload: &str) -> bool {
     depth == 0
 }
 
-/// Detect any `(RULE-SET,...)` atom inside a compound logic rule payload (case-insensitive).
+/// Detect any `(RULE-SET,...)` atom inside a compound logic rule payload (case-insensitive, UTF-8 safe).
 fn logic_payload_contains_rule_set(payload: &str) -> bool {
     let mut rest = payload;
     while let Some(open_pos) = rest.find('(') {
         rest = &rest[open_pos + 1..];
         let trimmed_start = rest.trim_start();
-        if trimmed_start.len() >= 9 && trimmed_start[..9].eq_ignore_ascii_case("RULE-SET,") {
+        if trimmed_start
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("RULE-SET,"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect any `(IP-ASN,...)`, `(SRC-IP-ASN,...)`, or `(GEOIP,ASN...)` atom inside a compound logic rule payload.
+fn logic_payload_contains_asn_rule(payload: &str) -> bool {
+    let mut rest = payload;
+    while let Some(open_pos) = rest.find('(') {
+        rest = &rest[open_pos + 1..];
+        let trimmed_start = rest.trim_start();
+        if trimmed_start
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("IP-ASN,"))
+            || trimmed_start
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case("SRC-IP-ASN,"))
+            || trimmed_start
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("GEOIP,ASN"))
+        {
             return true;
         }
     }
@@ -1878,7 +2152,11 @@ fn sanitize_scalar_or_simple_value(val: &Value) -> Option<Value> {
     }
 }
 
-fn matches_protected_target(matcher_clause: &str, probe_hosts: &[String]) -> bool {
+fn matches_protected_target(
+    matcher_clause: &str,
+    claude_domains: &[String],
+    probe_hosts: &[String],
+) -> bool {
     let lower = matcher_clause.to_ascii_lowercase();
     if lower.contains("claude") || lower.contains("anthropic") {
         return true;
@@ -1886,6 +2164,12 @@ fn matches_protected_target(matcher_clause: &str, probe_hosts: &[String]) -> boo
     if REQUIRED_CORE_CLAUDE_DOMAINS
         .iter()
         .any(|d| lower.contains(*d))
+    {
+        return true;
+    }
+    if claude_domains
+        .iter()
+        .any(|d| lower.contains(&d.to_ascii_lowercase()))
     {
         return true;
     }

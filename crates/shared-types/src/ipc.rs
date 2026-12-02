@@ -532,7 +532,18 @@ pub enum ServiceState {
     Alert,
 }
 
-/// Response for `service.status` (SPEC Section 3.2).
+/// Tri-state host environment detection result (Review P1-#2):
+/// distinguishes verified `Disabled`, active `Enabled`, and unverified/error `Unknown` (fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DetectionState {
+    Enabled,
+    Disabled,
+    #[default]
+    Unknown,
+}
+
+/// Response for `service.status` (SPEC Section 3.2, Review P1-#2).
 ///
 /// Intentionally omits `controller_addr` and `controller_secret` to enforce the
 /// least-privilege boundary between UI and `guard-service`.
@@ -546,6 +557,21 @@ pub struct ServiceStatusResult {
     pub dns_profile: Option<DnsProfile>,
     pub probe_urls: Vec<String>,
     pub last_error: Option<String>,
+    /// Whether the managed `mihomo` child process is currently alive (separate from TUN confirmation).
+    #[serde(default)]
+    pub process_alive: bool,
+    /// Whether an active OS TUN/utun/Wintun interface was affirmatively observed alongside controller readiness.
+    #[serde(default)]
+    pub tun_interface_confirmed: bool,
+    /// Monotonic session generation tied to the most recent exit-IP probe round.
+    #[serde(default)]
+    pub exit_probe_generation: u64,
+    /// Whether the service-side fail-closed kill-switch is currently engaged (P0-1).
+    #[serde(default)]
+    pub killswitch_active: bool,
+    /// Whether a previous stop attempt failed to confirm child process exit (Review P1-#2).
+    #[serde(default)]
+    pub stop_unconfirmed: bool,
 }
 
 impl fmt::Debug for ServiceStatusResult {
@@ -558,6 +584,11 @@ impl fmt::Debug for ServiceStatusResult {
         f.debug_struct("ServiceStatusResult")
             .field("state", &self.state)
             .field("tun_up", &self.tun_up)
+            .field("process_alive", &self.process_alive)
+            .field("tun_interface_confirmed", &self.tun_interface_confirmed)
+            .field("exit_probe_generation", &self.exit_probe_generation)
+            .field("killswitch_active", &self.killswitch_active)
+            .field("stop_unconfirmed", &self.stop_unconfirmed)
             .field("mihomo_pid", &self.mihomo_pid)
             .field("active_member", &self.active_member)
             .field("expected_exit_ip", &self.expected_exit_ip)
@@ -709,13 +740,19 @@ pub struct LegacyRolloutFinding {
     pub description: String,
 }
 
-/// Response for `env.inspect`.
+/// Response for `env.inspect` (Review P1-#2: includes tri-state detection semantics).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvInspectResult {
     pub system_proxy_enabled: bool,
     pub conflict_processes: Vec<ConflictProcess>,
     pub tun_interfaces: Vec<String>,
     pub legacy_rollout_findings: Vec<LegacyRolloutFinding>,
+    /// Tri-state OS system proxy detection (`Enabled` / `Disabled` / `Unknown`).
+    #[serde(default)]
+    pub system_proxy_state: DetectionState,
+    /// Tri-state conflict process detection (`Enabled` = conflict present, `Disabled` = verified clean, `Unknown` = scan failed).
+    #[serde(default)]
+    pub conflict_detection_state: DetectionState,
 }
 
 /// Response for `env.stop_legacy_singbox`.

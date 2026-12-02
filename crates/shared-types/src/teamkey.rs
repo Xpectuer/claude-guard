@@ -21,30 +21,47 @@ pub const TEAMKEY_CONTAINER_VERSION: u32 = 1;
 /// Reserved mihomo proxy name for the fixed Singapore exit relay.
 pub const TEAM_EXIT_PROXY_NAME: &str = "TEAM-CLAUDE-EXIT";
 
-/// Minimum mandatory core Claude & anti-bot domains that MUST ALWAYS be present in any valid `.teamkey`.
+/// Minimum mandatory core Claude domains that MUST ALWAYS be present in any valid `.teamkey` (P1-4).
 /// Missing any of these fails closed in `TeamKey::validate*`.
 pub const REQUIRED_CORE_CLAUDE_DOMAINS: &[&str] = &[
     "claude.ai",
+    "api.anthropic.com",
+    "console.anthropic.com",
+    "auth.anthropic.com",
     "anthropic.com",
     "claude.com",
     "claudeusercontent.com",
+    "statsig.anthropic.com",
+    "servd-anthropic-website.b-cdn.net",
+];
+
+/// Default Claude & anti-bot domains from SPEC Section 4.1 (P1-4):
+/// strictly narrowed to Claude's own domains plus exact Turnstile anti-bot hosts, excluding
+/// broad shared third-party suffixes (`stripe.com`, `sentry.io`, `intercom.io`,
+/// `intercomcdn.com`, `cloudflareinsights.com`) so normal websites never route through the team relay.
+pub const DEFAULT_CLAUDE_DOMAINS: &[&str] = &[
+    "claude.ai",
+    "api.anthropic.com",
+    "console.anthropic.com",
+    "auth.anthropic.com",
+    "anthropic.com",
+    "claude.com",
+    "claudeusercontent.com",
+    "statsig.anthropic.com",
+    "servd-anthropic-website.b-cdn.net",
     "challenges.cloudflare.com",
     "turnstile.com",
 ];
 
-/// Default Claude & supporting domains from SPEC Section 4.1 (superset of `REQUIRED_CORE_CLAUDE_DOMAINS`).
-pub const DEFAULT_CLAUDE_DOMAINS: &[&str] = &[
-    "claude.ai",
-    "anthropic.com",
-    "claude.com",
-    "claudeusercontent.com",
-    "challenges.cloudflare.com",
-    "cloudflareinsights.com",
-    "turnstile.com",
-    "sentry.io",
-    "intercom.io",
-    "intercomcdn.com",
-    "stripe.com",
+/// Optional exact third-party hosts an administrator may explicitly opt into via `.teamkey`
+/// when needed for Claude billing/support widgets — NEVER broad apex suffixes like `stripe.com`,
+/// `sentry.io`, `intercom.io`, `intercomcdn.com`, or `cloudflareinsights.com` (P1-4).
+pub const OPTIONAL_THIRD_PARTY_CLAUDE_HOSTS: &[&str] = &[
+    "js.stripe.com",
+    "api.stripe.com",
+    "m.stripe.network",
+    "widget.intercom.io",
+    "api-iam.intercom.io",
 ];
 
 /// Approved VLESS Reality `flow` values aligned with locked `mihomo` kernel.
