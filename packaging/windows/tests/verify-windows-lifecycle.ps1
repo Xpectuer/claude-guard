@@ -173,7 +173,7 @@ try {
     } "lacks verified .claude-guard-product-root"
     Assert-ThrowsContaining "uninstaller rejects mixed unmarked official directory without deleting" {
         Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot
-    } "lacks verified .claude-guard-product-root"
+    } "lacking valid \.claude-guard-product-root"
     if ([System.IO.File]::ReadAllText($mixedUnrelated) -ne "keep-me") {
         throw "Mixed tree test altered unrelated sibling file"
     }
