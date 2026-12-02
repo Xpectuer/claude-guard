@@ -81,6 +81,7 @@ $ExpectedAdminPubkeyB64 = ""
     "ConvertTo-ValidJournalScmSnapshot",
     "Initialize-FileIdentityGuardType",
     "Get-DirectoryVolumeSerial",
+    "Get-DirectoryIdentity",
     "Get-FileIdentityAndSha256",
     "Get-FileSha256Hex",
     "ConvertTo-OptionalUInt32",
@@ -106,6 +107,8 @@ $ExpectedAdminPubkeyB64 = ""
     "Clear-PublishBackups",
     "Invoke-InstallFailureRollback",
     "Assert-ScmServiceNotMarkedForDeletion",
+    "Get-ScmRegistryConfiguration",
+    "Get-ScmBinaryPathNameFromQc",
     "Snapshot-ExistingScmServiceState",
     "Restore-PreviousScmServiceState",
     "Invoke-UnifiedScmRecovery",
@@ -1498,6 +1501,7 @@ function Initialize-InstallChildHelpers {
         "ConvertTo-ValidJournalScmSnapshot",
         "Initialize-FileIdentityGuardType",
         "Get-DirectoryVolumeSerial",
+        "Get-DirectoryIdentity",
         "Get-FileIdentityAndSha256",
         "Get-FileSha256Hex",
         "ConvertTo-OptionalUInt32",
@@ -1523,6 +1527,8 @@ function Initialize-InstallChildHelpers {
         "Clear-PublishBackups",
         "Invoke-InstallFailureRollback",
         "Assert-ScmServiceNotMarkedForDeletion",
+        "Get-ScmRegistryConfiguration",
+        "Get-ScmBinaryPathNameFromQc",
         "Snapshot-ExistingScmServiceState",
         "Restore-PreviousScmServiceState",
         "Invoke-UnifiedScmRecovery",
@@ -4176,6 +4182,19 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
     }
     Write-Output "  PASS (R14 static): every stop is Recover-gated or after the new snapshot, recovery never stops/recovers SCM for cleanup-only journals, cross-root guard precedes all mutations, and all journal readers use explicit UTF-8"
 
+    # R15 static: no registry provider property reads (including implicit reads of all values) in the installer.
+    $r15ProviderReads = @(Get-R14CommandAsts -Root $r13Ast -Names @("Get-ItemProperty", "Get-ItemPropertyValue", "gp", "gpv", "Microsoft.PowerShell.Management\Get-ItemProperty", "Microsoft.PowerShell.Management\Get-ItemPropertyValue"))
+    $r15ImageReads = @($r13Ast.FindAll({
+        param($n)
+        $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Value -eq "GetValue" -and
+            @($n.Arguments).Count -gt 0 -and $n.Arguments[0].Extent.Text -eq '"ImagePath"'
+    }, $true))
+    if ($r15ProviderReads.Count -ne 0 -or $r15ImageReads.Count -ne 1 -or @($r15ImageReads[0].Arguments).Count -ne 3 -or
+        $r15ImageReads[0].Arguments[2].Extent.Text -cne '[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames') {
+        throw "FAIL (R15 static): the sole RegistryKey.GetValue ImagePath read must explicitly use DoNotExpandEnvironmentNames without registry provider property reads"
+    }
+    Write-Output "  PASS (R15 static): installer ImagePath RegistryKey.GetValue uses DoNotExpandEnvironmentNames and no registry provider property reads"
+
     # --- R14 shared child: drives the REAL install entry statements (from `$StateDir = Assert-ProductDirectoryIdentity ...` through
     #     `exit 0`, extracted verbatim from install-service.ps1's AST) with mocked SCM/process boundaries and real file/journal I/O. ---
     $R14EntryScript = Join-Path $ChildScriptsDir "r14-real-install-entry.ps1"
@@ -4187,7 +4206,10 @@ param(
     [Parameter(Mandatory = $true)][string]$InstallDir,
     [Parameter(Mandatory = $true)][string]$ScmFile,
     [Parameter(Mandatory = $true)][string]$StageDir,
-    [Parameter(Mandatory = $true)][ValidateSet("none", "fail-second-publish", "crash-after-last-publish")][string]$FaultMode
+    [Parameter(Mandatory = $true)][ValidateSet("none", "fail-second-publish", "crash-after-last-publish")][string]$FaultMode,
+    [string]$RegistrySubKey = "",
+    [string]$EnvironmentRoot = "",
+    [ValidateSet("native", "different", "missing")][string]$IdentityMode = "native"
 )
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
@@ -4200,6 +4222,50 @@ function Read-MockScm { return (Get-Content -LiteralPath $script:MockScmPath -Ra
 function Write-MockScm {
     param($Obj)
     [System.IO.File]::WriteAllText($script:MockScmPath, (($Obj | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+$script:R15NativeDirectoryIdentity = ${function:Get-DirectoryIdentity}
+$script:R15RequestedRoot = [System.IO.Path]::GetFullPath($StateDir).TrimEnd('\', '/')
+function Get-DirectoryIdentity {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+    if ($DirPath -ceq $script:R15RequestedRoot -and $IdentityMode -eq "missing") {
+        throw "R15_INJECTED_REQUESTED_DIRECTORY_NOT_FOUND"
+    }
+    $identity = & $script:R15NativeDirectoryIdentity -DirPath $DirPath
+    if ($DirPath -ceq $script:R15RequestedRoot -and $IdentityMode -eq "different") {
+        $identity.FileIndexLow = $identity.FileIndexLow -bxor [uint32]1
+    }
+    [Console]::Out.WriteLine("R15_DIRECTORY_IDENTITY=$($identity.VolumeSerialNumber):$($identity.FileIndexHigh):$($identity.FileIndexLow)")
+    return $identity
+}
+
+if ($RegistrySubKey) {
+    $script:R15ProductionSnapshot = ${function:Snapshot-ExistingScmServiceState}
+    $script:R15ProductionRegistryRead = ${function:Get-ScmRegistryConfiguration}
+    function Get-ScmRegistryConfiguration {
+        param([string]$Name)
+        return (& $script:R15ProductionRegistryRead -Name $Name -RegistryRoot ([Microsoft.Win32.Registry]::CurrentUser) -SubKeyPath $RegistrySubKey)
+    }
+    if ($EnvironmentRoot) {
+        $env:CG_TEST_ROOT = $EnvironmentRoot
+        $providerPath = (Get-ItemProperty -LiteralPath "HKCU:\$RegistrySubKey" -Name "ImagePath").ImagePath
+        $expectedExpanded = (Read-MockScm).ImagePath.Replace('%CG_TEST_ROOT%', $EnvironmentRoot)
+        if ($providerPath -cne $expectedExpanded -or $providerPath -ceq (Read-MockScm).ImagePath) {
+            throw "FAIL (R15 child): provider did not expand the fixture ImagePath to the requested root"
+        }
+        [Console]::Out.WriteLine("R15_PROVIDER_EXPANDED_TO_REQUESTED_ROOT")
+    }
+    $rawProps = Get-ScmRegistryConfiguration -Name $ServiceName
+    if ($null -ne $rawProps.ImagePath) {
+        if ($rawProps.ImagePath -cne (Read-MockScm).ImagePath -or $rawProps.ImagePathValueKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            throw "FAIL (R15 child): registry path or kind did not match the raw REG_EXPAND_SZ fixture"
+        }
+        [Console]::Out.WriteLine("R15_REGISTRY_RAW_EXPANDSTRING_MATCHED")
+    }
+    function Assert-ScmServiceNotMarkedForDeletion {
+        param([string]$Name)
+        if ($Name -cne $ServiceName) { throw "R14_UNEXPECTED_REAL_SCM_CALL: SCM query for '$Name'" }
+        return $true
+    }
 }
 function Get-R14DiskTag {
     $jTag = "absent"
@@ -4273,6 +4339,7 @@ function Snapshot-ExistingScmServiceState {
     $s = Read-MockScm
     $s.SnapshotCalls = [int]$s.SnapshotCalls + 1
     Write-MockScm -Obj $s
+    if ($RegistrySubKey) { return (& $script:R15ProductionSnapshot -Name $Name) }
     if (-not [bool]$s.Exists) {
         return @{ Exists = $false; ServiceName = $Name; WasRunning = $false; ImagePath = $null; BinaryPathName = $null; StartValue = $null; StartType = $null; ObjectName = $null; DisplayName = $null; HasDescription = $false; Description = $null; FailureActions = $null; FailureActionsB64 = $null; FailureFlag = $null; Sddl = $null }
     }
@@ -4314,6 +4381,11 @@ function Set-ItemProperty {
 }
 function sc.exe {
     param([string]$Operation, [string]$Name)
+    if ($RegistrySubKey -and $Operation -eq "qc" -and $Name -ceq $ServiceName) {
+        [Console]::Out.WriteLine("R15_SCM_QC_FALLBACK_USED")
+        $global:LASTEXITCODE = 0
+        return "        BINARY_PATH_NAME   : $((Read-MockScm).ImagePath)"
+    }
     if ($FaultMode -ne "none" -or $Name -ne $ServiceName) {
         throw "R14_UNEXPECTED_REAL_SCM_CALL: sc.exe $Operation"
     }
@@ -4337,7 +4409,7 @@ function sc.exe {
 }
 function Get-CimInstance {
     param([string]$ClassName, [string]$Filter, [string]$ErrorAction)
-    if ($FaultMode -ne "none" -or $ClassName -ne "Win32_Service" -or $Filter -ne "Name='$ServiceName'") {
+    if (($FaultMode -ne "none" -and -not $RegistrySubKey) -or $ClassName -ne "Win32_Service" -or $Filter -ne "Name='$ServiceName'") {
         throw "R14_UNEXPECTED_REAL_SCM_CALL: Get-CimInstance"
     }
     return (Read-MockScm)
@@ -4424,16 +4496,24 @@ try {
     Set-ExactProtectedFileAcl -Path $R14EntryScript
 
     function Invoke-R14Entry {
-        param([Parameter(Mandatory = $true)]$Sb, [Parameter(Mandatory = $true)][string]$StateDirArg, [Parameter(Mandatory = $true)][string]$InstallDirArg, [Parameter(Mandatory = $true)][string]$Mode)
-        $res = Invoke-IsolatedChildScript -ScriptPath $R14EntryScript -Arguments @(
+        param(
+            [Parameter(Mandatory = $true)]$Sb, [Parameter(Mandatory = $true)][string]$StateDirArg,
+            [Parameter(Mandatory = $true)][string]$InstallDirArg, [Parameter(Mandatory = $true)][string]$Mode,
+            [string]$RegistrySubKey = "", [string]$EnvironmentRoot = "", [string]$IdentityMode = "native"
+        )
+        $entryArgs = @(
             "-BootstrapPath", $ChildBootstrapPath,
             "-InstallScript", $InstallScript,
             "-StateDir", $StateDirArg,
             "-InstallDir", $InstallDirArg,
             "-ScmFile", $Sb.Scm,
             "-StageDir", $Sb.Stage,
-            "-FaultMode", $Mode
+            "-FaultMode", $Mode,
+            "-IdentityMode", $IdentityMode
         )
+        if ($RegistrySubKey) { $entryArgs += @("-RegistrySubKey", $RegistrySubKey) }
+        if ($EnvironmentRoot) { $entryArgs += @("-EnvironmentRoot", $EnvironmentRoot) }
+        $res = Invoke-IsolatedChildScript -ScriptPath $R14EntryScript -Arguments $entryArgs
         $res | Add-Member -NotePropertyName Norm -NotePropertyValue ($res.Output -replace "\s+", " ")
         return $res
     }
@@ -4590,9 +4670,9 @@ try {
             $p1Scm.ProcessStopEvents[0] -ne "journal=in_progress;was_running=True;baks=0") {
             throw "FAIL (R14 P1 $p1Variant): the first target process stop must also follow cleanup and the new snapshot"
         }
-        if (([string]$p1Scm.State -ne "Running") -or ([int]$p1Scm.RestartCalls -lt 1) -or ([int]$p1Scm.StopCalls -ne 1) -or ([int]$p1Scm.RestoreCalls -ne 0) -or
+        if (([string]$p1Scm.State -ne "Running") -or -not ([int]$p1Scm.RestartCalls -eq 1) -or ([int]$p1Scm.StopCalls -ne 1) -or ([int]$p1Scm.RestoreCalls -ne 0) -or
             ([string]$p1Scm.ImagePath -ne $sbP1.V1ImagePath) -or ([string]$p1Scm.DisplayName -cne $sbP1.R14DisplayName) -or ([string]$p1Scm.ConfigVersion -ne "v1")) {
-            throw "FAIL (R14 P1 $p1Variant): rollback must bring the original v1 service back to Running (RestartCalls>=1) without re-applying the stale leftover SCM snapshot: $($p1Scm | ConvertTo-Json -Compress -Depth 6)"
+            throw "FAIL (R14 P1 $p1Variant): rollback must bring the original v1 service back to Running (RestartCalls=1) without re-applying the stale leftover SCM snapshot: $($p1Scm | ConvertTo-Json -Compress -Depth 6)"
         }
         foreach ($lp in $p1Leftovers) {
             if (Test-Path -LiteralPath $lp) { throw "FAIL (R14 P1 $p1Variant): leftover artifact '$lp' from the committed/settled journal was not pruned" }
@@ -4624,8 +4704,7 @@ try {
     foreach ($gPos in @(
         @{ Name = "absent service"; Snap = @{ Exists = $false; ServiceName = $ServiceName }; Req = "C:\R14Guard\StateB\ClaudeGuard\bin\claude-guard-service.exe" },
         @{ Name = "exact quoted ImagePath"; Snap = @{ Exists = $true; ImagePath = $gImgA; BinaryPathName = $gImgA }; Req = $gSvcA },
-        @{ Name = "case-only difference"; Snap = @{ Exists = $true; ImagePath = $gImgA; BinaryPathName = $gImgA }; Req = $gSvcA.ToLowerInvariant() },
-        @{ Name = "trailing-backslash StateDir"; Snap = @{ Exists = $true; ImagePath = $gImgA; BinaryPathName = $gImgA }; Req = (Join-Path "c:\r14guard\statea\claudeguard\" "bin\claude-guard-service.exe") },
+        @{ Name = "trailing-backslash StateDir"; Snap = @{ Exists = $true; ImagePath = $gImgA; BinaryPathName = $gImgA }; Req = (Join-Path "$gRootA\" "bin\claude-guard-service.exe") },
         @{ Name = "quoted requested path"; Snap = @{ Exists = $true; ImagePath = $gImgA; BinaryPathName = $gImgA }; Req = "`"$gSvcA`"" },
         @{ Name = "unquoted ImagePath"; Snap = [PSCustomObject]@{ Exists = $true; BinaryPathName = "$gSvcA --service" }; Req = $gSvcA }
     )) {
@@ -4667,6 +4746,7 @@ try {
         $map = @{}
         foreach ($r in $Roots) {
             if (-not (Test-Path -LiteralPath $r)) { continue }
+            $map[$r.ToLowerInvariant() + "\"] = "<dir>"
             foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -Force -File)) { $map[$f.FullName.ToLowerInvariant()] = Get-FileSha256Hex -Path $f.FullName }
             foreach ($dd in @(Get-ChildItem -LiteralPath $r -Recurse -Force -Directory)) { $map[$dd.FullName.ToLowerInvariant() + "\"] = "<dir>" }
         }
@@ -4710,7 +4790,9 @@ try {
     $pc = Invoke-R14Entry -Sb $sbCase -StateDirArg $caseStateArg -InstallDirArg $sbCase.App -Mode "none"
     $pcScm = Read-R14Scm -Sb $sbCase
     $pcEvents = @(Get-R14StopEvents -Scm $pcScm)
+    $pcIds = @([regex]::Matches($pc.Output, 'R15_DIRECTORY_IDENTITY=(\d+:\d+:\d+)'))
     if ($pc.ExitCode -ne 0 -or $pc.Norm -notmatch "R14_REAL_ENTRY_STATEMENTS=" -or
+        $pcIds.Count -ne 2 -or $pcIds[0].Groups[1].Value -cne $pcIds[1].Groups[1].Value -or
         $pcScm.State -ne "Running" -or $pcScm.ConfigVersion -ne "v2" -or $pcScm.ConfigCalls -ne 1 -or $pcScm.StartCalls -ne 1 -or
         $pcEvents.Count -ne 1 -or $pcEvents[0] -ne "svc=Running;journal=in_progress;was_running=True;baks=0" -or
         (Get-WindowsServiceExecutablePath -PathName $pcScm.ImagePath) -ine $sbCase.Svc) {
@@ -4730,7 +4812,156 @@ try {
         throw "FAIL (R14 P2 same-root): successful upgrade left a journal or backup"
     }
     Remove-R12Sandbox -Sb $sbCase
-    Write-Output "  PASS (R14 P2 same-root): case and trailing-backslash equivalent StateDir committed all seven v2 files and started v2"
+    Write-Output "  PASS (R14 P2 same-root): matching native volume and directory FileIndex ($($pcIds[0].Groups[1].Value)) verified the case-only root, trailing-backslash StateDir committed all seven v2 files and started v2"
+
+    function Set-R15MockImagePath {
+        param($Sb, [string]$ImagePath)
+        $scm = Read-R14Scm -Sb $Sb
+        $scm.ImagePath = $ImagePath
+        [System.IO.File]::WriteAllText($Sb.Scm, (($scm | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    function Assert-R15RejectedWithoutMutation {
+        param(
+            $Sb, [string]$RequestedState, [string]$RequestedApp, [string]$Label, [string]$ExpectedError,
+            [string[]]$Evidence = @(), [string]$RegistrySubKey = "", [string]$EnvironmentRoot = "", [string]$IdentityMode = "native"
+        )
+        $oldRoots = @($Sb.State, $Sb.App)
+        $requestedRoots = @($RequestedState, $RequestedApp)
+        $oldTree = Get-R14TreeHashes -Roots $oldRoots
+        $requestedTree = Get-R14TreeHashes -Roots $requestedRoots
+        $scmBefore = Read-R14Scm -Sb $Sb
+        $result = Invoke-R14Entry -Sb $Sb -StateDirArg $RequestedState -InstallDirArg $RequestedApp -Mode "fail-second-publish" `
+            -RegistrySubKey $RegistrySubKey -EnvironmentRoot $EnvironmentRoot -IdentityMode $IdentityMode
+        if ($result.ExitCode -ne 1 -or $result.Norm -notmatch "R14_REAL_ENTRY_STATEMENTS=" -or
+            $result.Norm -notmatch "R14_INSTALL_FAILED: $ExpectedError" -or
+            $result.Norm -match "INJECTED_R14_SECOND_PUBLISH_FAULT|R14_UNEXPECTED_REAL_SCM_CALL") {
+            throw "FAIL ($Label): install did not reject at the cross-root guard (rc=$($result.ExitCode)): $($result.Output)"
+        }
+        foreach ($marker in $Evidence) {
+            if ($result.Norm -notmatch $marker) { throw "FAIL ($Label): missing '$marker': $($result.Output)" }
+        }
+        $scmAfter = Read-R14Scm -Sb $Sb
+        if ($scmAfter.SnapshotCalls -ne ($scmBefore.SnapshotCalls + 1) -or $scmAfter.State -cne "Running" -or
+            $scmAfter.StopCalls -ne 0 -or $scmAfter.ConfigCalls -ne 0 -or $scmAfter.DeleteCalls -ne 0 -or
+            @(Get-R14StopEvents -Scm $scmAfter).Count -ne 0 -or @($scmAfter.ProcessStopEvents).Count -ne 0) {
+            throw "FAIL ($Label): expected one read-only SCM snapshot and no stops/config/deletes: $($scmAfter | ConvertTo-Json -Compress -Depth 6)"
+        }
+        $scmAfter.SnapshotCalls = $scmBefore.SnapshotCalls
+        if (($scmAfter | ConvertTo-Json -Compress -Depth 6) -cne ($scmBefore | ConvertTo-Json -Compress -Depth 6)) {
+            throw "FAIL ($Label): the mock SCM configuration or additional call counters changed"
+        }
+        Assert-R14SameTree -Before $oldTree -After (Get-R14TreeHashes -Roots $oldRoots) -Label "$Label original trees"
+        Assert-R14SameTree -Before $requestedTree -After (Get-R14TreeHashes -Roots $requestedRoots) -Label "$Label requested trees"
+        Write-Output "  PASS ($Label): install rejected at the guard, Stop/Config/Delete=0, SCM configuration, directory entries and file bytes unchanged"
+    }
+
+    $sbRegistryA = New-R14Sandbox -Tag "R15RegistryA"
+    $sbRegistryB = New-R14Sandbox -Tag "R15RegistryB"
+    foreach ($sbRegistry in @($sbRegistryA, $sbRegistryB)) {
+        $logDir = Join-Path $sbRegistry.State "logs"
+        Ensure-HardenedDirectory -Path $logDir -Mode "AdminOnly"
+        $logFile = Join-Path $logDir "r15.log"
+        [System.IO.File]::WriteAllText($logFile, $sbRegistry.State, [System.Text.Encoding]::UTF8)
+        Set-ExactProtectedFileAcl -Path $logFile
+    }
+    [void](New-R14LeftoverJournal -Sb $sbRegistryB -EntryState "committed")
+    $registrySubKey = "Software\ClaudeGuardR15Test-" + [Guid]::NewGuid().ToString("N")
+    $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+    $fixtureKey = $null
+    try {
+        $fixtureKey = $hkcu.CreateSubKey($registrySubKey)
+        $fixtureKey.SetValue("ObjectName", "LocalSystem", [Microsoft.Win32.RegistryValueKind]::String)
+        $expandKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        $expandImage = '"%CG_TEST_ROOT%\bin\claude-guard-service.exe" --config "%CG_TEST_ROOT%\data\runtime.yaml"'
+        $fixtureKey.SetValue("ImagePath", $expandImage, $expandKind)
+        Set-R15MockImagePath -Sb $sbRegistryA -ImagePath $expandImage
+        Assert-R15RejectedWithoutMutation -Sb $sbRegistryA -RequestedState $sbRegistryB.State -RequestedApp $sbRegistryB.App `
+            -RegistrySubKey $registrySubKey -EnvironmentRoot $sbRegistryB.State -Label "R15 REG_EXPAND_SZ environment mismatch" `
+            -ExpectedError '.*ImagePath contains an expandable environment reference' `
+            -Evidence @('R15_PROVIDER_EXPANDED_TO_REQUESTED_ROOT', 'R15_REGISTRY_RAW_EXPANDSTRING_MATCHED')
+        Write-Output "  PASS (R15 registry discrimination): HKCU provider expanded to requested root B, the production RegistryKey reader preserved the exact raw value and kind, and the A/B logs and B journal were included in the tree comparison"
+
+        $fixtureKey.DeleteValue("ImagePath")
+        Set-R15MockImagePath -Sb $sbRegistryA -ImagePath ('"{0}" --config "%CG_TEST_ROOT%\data\runtime.yaml"' -f $sbRegistryA.Svc)
+        Assert-R15RejectedWithoutMutation -Sb $sbRegistryA -RequestedState $sbRegistryA.State -RequestedApp $sbRegistryA.App `
+            -RegistrySubKey $registrySubKey -Label "R15 sc.exe qc expansion in arguments" `
+            -ExpectedError '.*ImagePath contains an expandable environment reference' -Evidence @('R15_SCM_QC_FALLBACK_USED')
+
+        $literalImage = '"{0}"' -f $sbRegistryA.Svc
+        $fixtureKey.SetValue("ImagePath", $literalImage, $expandKind)
+        Set-R15MockImagePath -Sb $sbRegistryA -ImagePath $literalImage
+        $literalResult = Invoke-R14Entry -Sb $sbRegistryA -StateDirArg $sbRegistryA.State -InstallDirArg $sbRegistryA.App -Mode "none" -RegistrySubKey $registrySubKey
+        $literalScm = Read-R14Scm -Sb $sbRegistryA
+        if ($literalResult.ExitCode -ne 0 -or $literalResult.Norm -notmatch 'R15_REGISTRY_RAW_EXPANDSTRING_MATCHED' -or
+            $literalResult.Norm -notmatch 'R14_REAL_ENTRY_STATEMENTS=' -or $literalResult.Norm -match 'R15_SCM_QC_FALLBACK_USED' -or
+            $literalScm.ConfigVersion -cne "v2" -or $literalScm.State -cne "Running" -or $literalScm.ConfigCalls -ne 1 -or $literalScm.StartCalls -ne 1) {
+            throw "FAIL (R15 literal REG_EXPAND_SZ): same-root install did not configure and start v2: $($literalResult.Output)"
+        }
+        Write-Output "  PASS (R15 literal REG_EXPAND_SZ): same-root upgrade read the literal HKCU value and kind, configured v2 once and started it once"
+    } finally {
+        if ($null -ne $fixtureKey) { $fixtureKey.Dispose() }
+        $hkcu.DeleteSubKeyTree($registrySubKey, $false)
+    }
+    Remove-R12Sandbox -Sb $sbRegistryA
+    Remove-R12Sandbox -Sb $sbRegistryB
+
+    $sbR15Paths = New-R14Sandbox -Tag "R15Paths"
+    $r15LowerRoot = Join-Path (Split-Path -Parent $sbR15Paths.State) "claudeguard"
+    Assert-R15RejectedWithoutMutation -Sb $sbR15Paths -RequestedState $r15LowerRoot -RequestedApp $sbR15Paths.App `
+        -Label "R15 injected different directory FileIndex" -ExpectedError '.*Case-only StateDir paths have different directory identities' `
+        -IdentityMode "different"
+    Assert-R15RejectedWithoutMutation -Sb $sbR15Paths -RequestedState $r15LowerRoot -RequestedApp $sbR15Paths.App `
+        -Label "R15 injected missing requested directory" -ExpectedError '.*Could not verify case-only StateDir directory identity: R15_INJECTED_REQUESTED_DIRECTORY_NOT_FOUND' `
+        -IdentityMode "missing"
+    foreach ($separator in @('\', '/')) {
+        foreach ($quoted in @($true, $false)) {
+            $exeWithSeparator = "$($sbR15Paths.Svc)$separator"
+            $badImage = if ($quoted) { '"{0}" --service' -f $exeWithSeparator } else { "$exeWithSeparator --service" }
+            Set-R15MockImagePath -Sb $sbR15Paths -ImagePath $badImage
+            Assert-R15RejectedWithoutMutation -Sb $sbR15Paths -RequestedState $sbR15Paths.State -RequestedApp $sbR15Paths.App `
+                -Label "R15 executable trailing separator '$separator' quoted=$quoted" -ExpectedError '.*ImagePath .* does not name a canonical local service executable'
+        }
+    }
+    Remove-R12Sandbox -Sb $sbR15Paths
+
+    $caseParent = Join-Path $Sandbox "R12R15NativeIdState"
+    Ensure-HardenedDirectory -Path $caseParent -Mode "AdminOnly"
+    try {
+        $fsutilEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $fsutilOutput = (& fsutil.exe file setCaseSensitiveInfo $caseParent enable 2>&1 | Out-String).Trim()
+            $fsutilExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $fsutilEap
+            $global:LASTEXITCODE = 0
+        }
+        if ($fsutilExit -ne 0) {
+            Write-Output "  SKIP (R15 native case-sensitive directory pair): fsutil exit=$fsutilExit, $fsutilOutput"
+        } else {
+            $sbNative = New-R14Sandbox -Tag "R15NativeId"
+            $nativeRequested = Join-Path $caseParent "claudeguard"
+            if ([System.IO.Directory]::Exists($nativeRequested)) { throw "FAIL (R15 native): lowercase directory must start absent" }
+            Assert-R15RejectedWithoutMutation -Sb $sbNative -RequestedState $nativeRequested -RequestedApp $sbNative.App `
+                -Label "R15 native case-sensitive requested directory absent" -ExpectedError '.*Could not verify case-only StateDir directory identity: .*CreateFileW failed'
+            if ([System.IO.Directory]::Exists($nativeRequested)) { throw "FAIL (R15 native): rejection created the requested directory" }
+
+            Ensure-HardenedDirectory -Path $nativeRequested -Mode "StateRoot"
+            Write-ProductRootMarkerAtomic -StateDir $nativeRequested
+            $oldId = Get-DirectoryIdentity -DirPath $sbNative.State
+            $newId = Get-DirectoryIdentity -DirPath $nativeRequested
+            if ($oldId.VolumeSerialNumber -ne $newId.VolumeSerialNumber -or
+                ($oldId.FileIndexHigh -eq $newId.FileIndexHigh -and $oldId.FileIndexLow -eq $newId.FileIndexLow)) {
+                throw "FAIL (R15 native): fsutil fixture must have two different FileIndex values on the same volume"
+            }
+            Assert-R15RejectedWithoutMutation -Sb $sbNative -RequestedState $nativeRequested -RequestedApp $sbNative.App `
+                -Label "R15 native case-sensitive different directory FileIndex" -ExpectedError '.*Case-only StateDir paths have different directory identities'
+            Write-Output "  PASS (R15 fsutil native evidence): same volume $($oldId.VolumeSerialNumber), distinct FileIndex $($oldId.FileIndexHigh):$($oldId.FileIndexLow) and $($newId.FileIndexHigh):$($newId.FileIndexLow)"
+            Remove-R12Sandbox -Sb $sbNative
+        }
+    } finally {
+        Remove-DirectoryTreeNoReparse -DirPath $caseParent
+    }
 
     # --- R14 P3: non-ASCII DisplayName/Description survive journal write -> read-back -> install/uninstall validators -> cross-process recovery ---
     $zhDisplay = "Claude Guard 守护服务（中文测试）"

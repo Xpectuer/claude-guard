@@ -246,11 +246,14 @@ function Resolve-ValidatedLocalAbsolutePath {
             throw "Security boundary violation ($Label): '$TargetPath' must not contain '.' or '..' traversal segments"
         }
     }
-    $full = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+    $full = [System.IO.Path]::GetFullPath($TargetPath)
     if ($full -notmatch '^[A-Za-z]:\\') {
         throw "Security boundary violation ($Label): '$full' is not a canonical local drive path"
     }
     $driveRoot = $full.Substring(0, 2) + "\"
+    if ($full.Length -gt $driveRoot.Length) {
+        $full = $full.TrimEnd('\', '/')
+    }
     $drv = Get-LocalDriveInspection -DriveRoot $driveRoot
     if (($drv.Win32DriveType -eq 4) -or ($drv.DriveType -eq "Network")) {
         throw "Security boundary violation ($Label): '$full' resides on a session-mapped or network drive ($driveRoot, DriveType=Network / DRIVE_REMOTE), forbidden for LocalSystem"
@@ -337,45 +340,36 @@ function Test-WindowsServiceScmBoundToRoot {
     try {
         $svcVar = Get-Variable -Name ServiceName -ErrorAction SilentlyContinue
         $targetSvcName = if ($null -ne $svcVar -and -not [string]::IsNullOrWhiteSpace([string]$svcVar.Value)) { [string]$svcVar.Value } else { "ClaudeGuardService" }
-        $svcCim = Get-CimInstance Win32_Service -Filter "Name='$targetSvcName'" -ErrorAction Stop
-        if ($null -eq $svcCim -or [string]::IsNullOrWhiteSpace($svcCim.PathName)) { return $false }
-        $boundRaw = Get-WindowsServiceExecutablePath -PathName $svcCim.PathName
-        if ([string]::IsNullOrWhiteSpace($boundRaw)) { return $false }
-        $boundFull = [System.IO.Path]::GetFullPath($boundRaw).TrimEnd('\')
-        $svcExeFull = [System.IO.Path]::GetFullPath($SvcExePath).TrimEnd('\')
-        return [string]::Equals($boundFull, $svcExeFull, [System.StringComparison]::OrdinalIgnoreCase)
+        $snapshot = Snapshot-ExistingScmServiceState -Name $targetSvcName
+        if (-not $snapshot.Exists) { return $false }
+        Assert-ExistingServiceBoundToRequestedStateDir -ScmSnapshot $snapshot -RequestedServiceExePath $SvcExePath -Label $targetSvcName
+        return $true
     } catch {
         return $false
     }
 }
 
 function ConvertTo-CanonicalServiceExecutablePath {
-    # R14 P2: Canonical, drive-qualified local executable path for case-insensitive comparison. Strips one pair of
-    # surrounding quotes and trailing backslashes; returns "" (caller fails closed) for empty, relative, UNC, device
-    # (\\?\, \??\), embedded-quote, or `.`/`..` segment paths.
+    # A file path with a trailing directory separator is invalid, even when the directory argument permits one.
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
     $p = $Path.Trim()
     if ($p.Length -ge 2 -and $p.StartsWith('"') -and $p.EndsWith('"')) {
         $p = $p.Substring(1, $p.Length - 2).Trim()
     }
-    if ($p.IndexOf('"') -ge 0 -or $p -notmatch '^[A-Za-z]:\\' -or $p -match '(^|[\\/])\.{1,2}([\\/]|$)') {
+    if ($p.IndexOf('"') -ge 0 -or $p -notmatch '^[A-Za-z]:\\' -or $p -match '[\\/]$|(^|[\\/])\.{1,2}([\\/]|$)') {
         return ""
     }
     try {
-        $full = [System.IO.Path]::GetFullPath($p)
+        return [System.IO.Path]::GetFullPath($p)
     } catch {
         return ""
     }
-    return $full.TrimEnd('\')
 }
 
 function Assert-ExistingServiceBoundToRequestedStateDir {
-    # R14 P2: Read-only cross-root guard. MUST run before ANY service stop, SCM mutation, or file/journal write. An
-    # already-registered service has to be bound (ImagePath executable) to THIS install's
-    # <StateDir>\bin\claude-guard-service.exe; a legitimate same-root path that only differs by case, quoting, or a
-    # trailing backslash still matches. Anything else (old service under root A, request for -StateDir B, or an
-    # unparseable ImagePath) fails closed WITHOUT stopping the old service or touching SCM, A, or B.
+    # Run before service stops, SCM mutations, and file/journal writes. Case-only StateDir variants require proof
+    # of directory identity because Windows supports case-sensitive directories.
     param(
         [Parameter(Mandatory = $true)]$ScmSnapshot,
         [Parameter(Mandatory = $true)][string]$RequestedServiceExePath,
@@ -394,12 +388,33 @@ function Assert-ExistingServiceBoundToRequestedStateDir {
     }
     $imgInfo = Get-SnapshotPropOrKey -Obj $ScmSnapshot -Names @("ImagePath", "BinaryPathName", "binary_path_name", "image_path")
     $imgRaw = if ($imgInfo.Found -and $null -ne $imgInfo.Value) { [string]$imgInfo.Value } else { "" }
+    $kindInfo = Get-SnapshotPropOrKey -Obj $ScmSnapshot -Names @("ImagePathValueKind")
+    # sc.exe qc does not supply the registry kind. Treat percent signs in that fallback as potentially expandable.
+    if ($imgRaw -match '%[^%\r\n]+%' -or
+        (($null -eq $kindInfo.Value -or $kindInfo.Value -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) -and $imgRaw.Contains('%'))) {
+        throw "Security boundary violation: existing service '$Label' ImagePath contains an expandable environment reference; refusing to stop or reconfigure it (uninstall the existing installation first)"
+    }
     $boundExe = ConvertTo-CanonicalServiceExecutablePath -Path (Get-WindowsServiceExecutablePath -PathName $imgRaw)
     if ([string]::IsNullOrWhiteSpace($boundExe)) {
         throw "Security boundary violation: existing service '$Label' ImagePath '$imgRaw' does not name a canonical local service executable; refusing to stop or reconfigure it (uninstall the existing installation first)"
     }
+    $refusal = "Security boundary violation: existing service '$Label' is registered to '$boundExe' but this install targets '$requestedExe'. Refusing cross-root -StateDir change before stopping the service or touching SCM, files, or journals; uninstall the existing installation from its original StateDir first."
     if (-not [string]::Equals($boundExe, $requestedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Security boundary violation: existing service '$Label' is registered to '$boundExe' but this install targets '$requestedExe'. Refusing cross-root -StateDir change before stopping the service or touching SCM, files, or journals; uninstall the existing installation from its original StateDir first."
+        throw $refusal
+    }
+    $boundRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($boundExe))
+    $requestedRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($requestedExe))
+    if ([string]::Equals($boundRoot, $requestedRoot, [System.StringComparison]::Ordinal)) { return }
+    try {
+        $boundIdentity = Get-DirectoryIdentity -DirPath $boundRoot
+        $requestedIdentity = Get-DirectoryIdentity -DirPath $requestedRoot
+    } catch {
+        throw "$refusal Could not verify case-only StateDir directory identity: $($_.Exception.Message)"
+    }
+    if ($boundIdentity.VolumeSerialNumber -ne $requestedIdentity.VolumeSerialNumber -or
+        $boundIdentity.FileIndexHigh -ne $requestedIdentity.FileIndexHigh -or
+        $boundIdentity.FileIndexLow -ne $requestedIdentity.FileIndexLow) {
+        throw "$refusal Case-only StateDir paths have different directory identities."
     }
 }
 
@@ -802,7 +817,7 @@ namespace ClaudeGuardNative {
             return info;
         }
 
-        public static uint GetDirectoryVolumeSerial(string dirPath) {
+        public static FileIdentitySnapshot GetDirectoryIdentity(string dirPath) {
             using (SafeFileHandle h = CreateFileW(
                 dirPath,
                 FILE_READ_ATTRIBUTES,
@@ -826,7 +841,12 @@ namespace ClaudeGuardNative {
                 if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
                     throw new InvalidOperationException("Security boundary violation: '" + dirPath + "' is not a directory");
                 }
-                return info.dwVolumeSerialNumber;
+                return new FileIdentitySnapshot {
+                    VolumeSerialNumber = info.dwVolumeSerialNumber,
+                    FileIndexHigh = info.nFileIndexHigh,
+                    FileIndexLow = info.nFileIndexLow,
+                    FileAttributes = info.dwFileAttributes
+                };
             }
         }
 
@@ -959,7 +979,13 @@ namespace ClaudeGuardNative {
 function Get-DirectoryVolumeSerial {
     param([Parameter(Mandatory = $true)][string]$DirPath)
     Initialize-FileIdentityGuardType
-    return [ClaudeGuardNative.FileIdentityGuard]::GetDirectoryVolumeSerial($DirPath)
+    return [ClaudeGuardNative.FileIdentityGuard]::GetDirectoryIdentity($DirPath).VolumeSerialNumber
+}
+
+function Get-DirectoryIdentity {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+    Initialize-FileIdentityGuardType
+    return [ClaudeGuardNative.FileIdentityGuard]::GetDirectoryIdentity($DirPath)
 }
 
 function Get-FileIdentityAndSha256 {
@@ -3198,6 +3224,52 @@ function Assert-ScmServiceNotMarkedForDeletion {
     throw "Failed querying Windows SCM for '$Name' via sc.exe qc (win32 error $rc; fail-closed)"
 }
 
+function Get-ScmRegistryConfiguration {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Microsoft.Win32.RegistryKey]$RegistryRoot = [Microsoft.Win32.Registry]::LocalMachine,
+        [string]$SubKeyPath = "SYSTEM\CurrentControlSet\Services\$Name"
+    )
+    $key = $RegistryRoot.OpenSubKey($SubKeyPath, $false)
+    if ($null -eq $key) {
+        throw "SCM registry configuration missing for '$Name' at '$SubKeyPath'"
+    }
+    try {
+        $imagePath = $key.GetValue("ImagePath", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $imagePathKind = $null
+        if ($null -ne $imagePath) {
+            $imagePathKind = $key.GetValueKind("ImagePath")
+            if ($imagePathKind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString) -or
+                $imagePath -isnot [string]) {
+                throw "SCM registry ImagePath for '$Name' must be a string"
+            }
+        }
+        return @{
+            ImagePath                        = $imagePath
+            ImagePathValueKind               = $imagePathKind
+            Start                            = $key.GetValue("Start")
+            ObjectName                       = $key.GetValue("ObjectName")
+            Description                      = $key.GetValue("Description")
+            FailureActions                   = $key.GetValue("FailureActions")
+            FailureActionsOnNonCrashFailures = $key.GetValue("FailureActionsOnNonCrashFailures")
+        }
+    } finally {
+        $key.Dispose()
+    }
+}
+
+function Get-ScmBinaryPathNameFromQc {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $lines = @(& sc.exe qc $Name)
+    $rc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    $fields = @($lines | Select-String -Pattern '^\s*BINARY_PATH_NAME\s*:\s*(.+)$')
+    if ($rc -ne 0 -or $fields.Count -ne 1) {
+        throw "Unable to read an unambiguous BINARY_PATH_NAME for '$Name' via sc.exe qc (exit $rc; fail-closed)"
+    }
+    return $fields[0].Matches[0].Groups[1].Value
+}
+
 function Snapshot-ExistingScmServiceState {
     param([Parameter(Mandatory = $true)][string]$Name)
     $exists = Assert-ScmServiceNotMarkedForDeletion -Name $Name
@@ -3224,28 +3296,28 @@ function Snapshot-ExistingScmServiceState {
     if ($null -eq $cim) {
         throw "SCM reported '$Name' present but Win32_Service query returned null"
     }
-    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
-    $regProps = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-    $imgPath = if ($regProps.PSObject.Properties['ImagePath'] -and -not [string]::IsNullOrWhiteSpace([string]$regProps.ImagePath)) { [string]$regProps.ImagePath } else { [string]$cim.PathName }
-    $startVal = if ($regProps.PSObject.Properties['Start']) { [int]$regProps.Start } else { 2 }
+    $regProps = Get-ScmRegistryConfiguration -Name $Name
+    $imgPath = if ($null -ne $regProps.ImagePath) { $regProps.ImagePath } else { Get-ScmBinaryPathNameFromQc -Name $Name }
+    $startVal = if ($null -ne $regProps.Start) { [int]$regProps.Start } else { 2 }
     $startType = ConvertTo-ScmStartTypeFromValue -StartValue $startVal
-    $objName = if ($regProps.PSObject.Properties['ObjectName'] -and -not [string]::IsNullOrWhiteSpace([string]$regProps.ObjectName)) { [string]$regProps.ObjectName } elseif (-not [string]::IsNullOrWhiteSpace([string]$cim.StartName)) { [string]$cim.StartName } else { "LocalSystem" }
-    $hasDescProp = ($null -ne $regProps.PSObject.Properties['Description'])
+    $objName = if (-not [string]::IsNullOrWhiteSpace([string]$regProps.ObjectName)) { [string]$regProps.ObjectName } elseif (-not [string]::IsNullOrWhiteSpace([string]$cim.StartName)) { [string]$cim.StartName } else { "LocalSystem" }
+    $hasDescProp = ($null -ne $regProps.Description)
     $descVal = if ($hasDescProp) {
         if ($null -ne $cim.Description) { [string]$cim.Description } elseif ($null -ne $regProps.Description) { [string]$regProps.Description } else { "" }
     } else {
         $null
     }
-    [byte[]]$failureActions = if ($regProps.PSObject.Properties['FailureActions'] -and $null -ne $regProps.FailureActions) { [byte[]]$regProps.FailureActions } else { $null }
+    [byte[]]$failureActions = $regProps.FailureActions
     $failureActionsB64 = if ($null -ne $failureActions -and $failureActions.Length -gt 0) { [Convert]::ToBase64String($failureActions) } else { $null }
     if ($null -eq $failureActionsB64) { $failureActions = $null }
-    $failureFlag = if ($regProps.PSObject.Properties['FailureActionsOnNonCrashFailures']) { [int]$regProps.FailureActionsOnNonCrashFailures } else { $null }
+    $failureFlag = if ($null -ne $regProps.FailureActionsOnNonCrashFailures) { [int]$regProps.FailureActionsOnNonCrashFailures } else { $null }
     $wasRunning = ($cim.State -eq "Running" -or $cim.State -eq "Start Pending")
     return @{
         Exists            = $true
         ServiceName       = $Name
         WasRunning        = $wasRunning
         ImagePath         = $imgPath
+        ImagePathValueKind = $regProps.ImagePathValueKind
         BinaryPathName    = $imgPath
         StartValue        = $startVal
         StartType         = $startType
@@ -3308,19 +3380,19 @@ function Restore-PreviousScmServiceState {
         throw "SCM rollback failed: Win32_Service query returned null for '$Name'"
     }
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
-    $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-    $curImg = if ($curReg.PSObject.Properties['ImagePath'] -and -not [string]::IsNullOrWhiteSpace([string]$curReg.ImagePath)) { [string]$curReg.ImagePath } else { [string]$curCim.PathName }
-    $curStart = if ($curReg.PSObject.Properties['Start']) { [int]$curReg.Start } else { -1 }
-    $curObj = if ($curReg.PSObject.Properties['ObjectName'] -and -not [string]::IsNullOrWhiteSpace([string]$curReg.ObjectName)) { [string]$curReg.ObjectName } else { [string]$curCim.StartName }
+    $curReg = Get-ScmRegistryConfiguration -Name $Name
+    $curImg = if ($null -ne $curReg.ImagePath) { $curReg.ImagePath } else { Get-ScmBinaryPathNameFromQc -Name $Name }
+    $curStart = if ($null -ne $curReg.Start) { [int]$curReg.Start } else { -1 }
+    $curObj = if (-not [string]::IsNullOrWhiteSpace([string]$curReg.ObjectName)) { [string]$curReg.ObjectName } else { [string]$curCim.StartName }
     $curDisp = [string]$curCim.DisplayName
-    $curHasDesc = ($null -ne $curReg.PSObject.Properties['Description'])
+    $curHasDesc = ($null -ne $curReg.Description)
     $curDesc = if ($curHasDesc) {
         if ($null -ne $curCim.Description) { [string]$curCim.Description } elseif ($null -ne $curReg.Description) { [string]$curReg.Description } else { "" }
     } else {
         ""
     }
-    [byte[]]$curFailBytes = if ($curReg.PSObject.Properties['FailureActions'] -and $null -ne $curReg.FailureActions) { [byte[]]$curReg.FailureActions } else { $null }
-    $curFailFlag = if ($curReg.PSObject.Properties['FailureActionsOnNonCrashFailures']) { [int]$curReg.FailureActionsOnNonCrashFailures } else { $null }
+    [byte[]]$curFailBytes = $curReg.FailureActions
+    $curFailFlag = if ($null -ne $curReg.FailureActionsOnNonCrashFailures) { [int]$curReg.FailureActionsOnNonCrashFailures } else { $null }
 
     $targetImg = [string]$normSnap.ImagePath
     $targetStart = if ($null -ne $normSnap.StartValue) { [int]$normSnap.StartValue } else { 2 }
@@ -3377,8 +3449,8 @@ function Restore-PreviousScmServiceState {
                 throw "SCM rollback failed restoring description for '$Name' (exit $descRc)"
             }
         } else {
-            $curRegAfter = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-            if ($null -ne $curRegAfter.PSObject.Properties['Description']) {
+            $curRegAfter = Get-ScmRegistryConfiguration -Name $Name
+            if ($null -ne $curRegAfter.Description) {
                 Remove-ItemProperty -LiteralPath $regPath -Name "Description" -ErrorAction Stop
             }
         }
@@ -3392,8 +3464,8 @@ function Restore-PreviousScmServiceState {
             if ($faRc -ne 0) {
                 throw "SCM rollback failed clearing FailureActions for '$Name' (exit $faRc)"
             }
-            $curRegAfter = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-            if ($null -ne $curRegAfter.PSObject.Properties['FailureActions']) {
+            $curRegAfter = Get-ScmRegistryConfiguration -Name $Name
+            if ($null -ne $curRegAfter.FailureActions) {
                 Remove-ItemProperty -LiteralPath $regPath -Name "FailureActions" -ErrorAction Stop
             }
         }
@@ -3407,31 +3479,30 @@ function Restore-PreviousScmServiceState {
             if ($ffRc -ne 0) {
                 throw "SCM rollback failed clearing FailureActionsOnNonCrashFailures for '$Name' (exit $ffRc)"
             }
-            $curRegAfter = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-            if ($null -ne $curRegAfter.PSObject.Properties['FailureActionsOnNonCrashFailures']) {
+            $curRegAfter = Get-ScmRegistryConfiguration -Name $Name
+            if ($null -ne $curRegAfter.FailureActionsOnNonCrashFailures) {
                 Remove-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -ErrorAction Stop
             }
         }
     }
 
-    $postReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-    $postImg = if ($postReg.PSObject.Properties['ImagePath']) { [string]$postReg.ImagePath } else { "" }
+    $postReg = Get-ScmRegistryConfiguration -Name $Name
+    $postImg = [string]$postReg.ImagePath
     if ($postImg -ne $targetImg) {
         throw "SCM rollback verification failed: restored ImagePath '$postImg' != expected '$targetImg'"
     }
-    $postStart = if ($postReg.PSObject.Properties['Start']) { [int]$postReg.Start } else { -1 }
+    $postStart = if ($null -ne $postReg.Start) { [int]$postReg.Start } else { -1 }
     if ($postStart -ne $targetStart) {
         throw "SCM rollback verification failed: restored Start=$postStart != expected Start=$targetStart"
     }
-    $postExe = Get-WindowsServiceExecutablePath -PathName $postImg
+    $postExe = ConvertTo-CanonicalServiceExecutablePath -Path (Get-WindowsServiceExecutablePath -PathName $postImg)
     if ([string]::IsNullOrWhiteSpace($postExe) -or (Test-IsReparsePoint -Path $postExe) -or (-not (Test-Path -LiteralPath $postExe -PathType Leaf))) {
         throw "SCM rollback verification failed: restored service ImagePath executable '$postExe' is missing or invalid on disk"
     }
     if ((Test-Path Variable:script:RecoveryExpectedServiceExePath) -and (-not [string]::IsNullOrWhiteSpace([string]$script:RecoveryExpectedServiceExePath))) {
-        $normPostExe = [System.IO.Path]::GetFullPath($postExe).TrimEnd('\')
-        $normExpectExe = [System.IO.Path]::GetFullPath([string]$script:RecoveryExpectedServiceExePath).TrimEnd('\')
-        if (-not [string]::Equals($normPostExe, $normExpectExe, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "SCM rollback verification failed: restored ImagePath executable '$normPostExe' != disk service binary '$normExpectExe'"
+        $normExpectExe = ConvertTo-CanonicalServiceExecutablePath -Path $script:RecoveryExpectedServiceExePath
+        if (-not [string]::Equals($postExe, $normExpectExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "SCM rollback verification failed: restored ImagePath executable '$postExe' != disk service binary '$normExpectExe'"
         }
     }
 
