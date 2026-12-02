@@ -3088,7 +3088,7 @@ try {
             -RecoveryIncomplete ([bool]$script:RecoveryIncomplete) `
             -BackupJournalPath $script:InstallBackupJournalPath
     } catch {
-        [Console]::Out.WriteLine("INSTALL_FAILED: $_")
+        [Console]::Out.WriteLine("INSTALL_FAILED: $_`nTX_ERR: $txErr ($($txErr.InvocationInfo.PositionMessage))`nTX_STACK: $($txErr.ScriptStackTrace)`nRB_POS: $($_.InvocationInfo.PositionMessage)`nRB_STACK: $($_.ScriptStackTrace)")
         [Environment]::Exit(1)
     }
 }
