@@ -84,18 +84,34 @@ param($Phase, $Route)
 $ErrorActionPreference = 'Stop'
 $winPS = 'WindowsPowerShell\v1.0'
 $windows = [Environment]::GetFolderPath('Windows')
-$hosts = "$windows\System32\$winPS", "$windows\SysWOW64\$winPS"
 $bits = [IntPtr]::Size * 8
+$hostViews = @('System32')
+if ($bits -eq 32) { $hostViews += 'SysWOW64' }
+$hosts = foreach ($view in $hostViews) { "$windows\$view\$winPS" }
 if ($hosts -notcontains $PSHOME -or $PSVersionTable.PSEdition -ne 'Desktop' -or
     $PSVersionTable.PSVersion.ToString(2) -ne '5.1' -or ($Route -eq 'native64' -and $bits -ne 64)) {
     throw 'Unexpected Windows PowerShell probe host'
 }
 $utility = 'Microsoft.PowerShell.Utility'
+$homeView = [IO.Directory]::GetParent($PSHOME).Parent.Name
 $roots = $env:PSModulePath -split ';'
 $hasHome = $roots -contains "$PSHOME\Modules"
 $hasCore = [bool]($roots -match '\\PowerShell\\7[^\\]*\\Modules\\?$')
 $cmd = Get-Command Get-FileHash -ErrorAction SilentlyContinue
-$inbox = $null -ne $cmd -and $cmd.ModuleName -eq $utility -and $cmd.Module.ModuleBase -eq "$PSHOME\Modules\$utility"
+# A WOW64 process can see its inbox modules via either spelling of the system
+# directory. Only accept an exact inbox module directory for this process.
+$moduleView = 'none'
+foreach ($view in $hostViews) {
+    if ($cmd.Module.ModuleBase -eq "$windows\$view\$winPS\Modules\$utility") { $moduleView = $view }
+}
+$inbox = $null -ne $cmd -and $cmd.ModuleName -eq $utility -and $moduleView -ne 'none'
+if ($cmd -and !$inbox) {
+    $base = [string]$cmd.Module.ModuleBase
+    if ($base -notmatch ('^' + [regex]::Escape($windows) + '\\(?:System32|SysWOW64)\\WindowsPowerShell\\v1\.0(?:\\[A-Za-z0-9._-]+)*$')) {
+        $base = 'outside-windows-powershell'
+    }
+    [Console]::WriteLine("module_probe unexpected_source kind=$($cmd.CommandType) utility_name=$($cmd.ModuleName -eq $utility) base=$base")
+}
 $verified = $false
 if ($inbox) {
     try {
@@ -103,7 +119,7 @@ if ($inbox) {
         $verified = $hash -eq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
     } catch { $verified = $false }
 }
-$result = "module_probe phase=$Phase route=$Route desktop=5.1 bits=$bits home_root=$hasHome core_root=$hasCore found=$($null -ne $cmd) inbox_utility=$inbox sample_ok=$verified"
+$result = "module_probe phase=$Phase route=$Route desktop=5.1 bits=$bits host_view=$homeView home_root=$hasHome core_root=$hasCore found=$($null -ne $cmd) module_view=$moduleView inbox_utility=$inbox sample_ok=$verified"
 [IO.File]::AppendAllText("$PSScriptRoot\$Phase.log", $result + [Environment]::NewLine)
 if ($Phase -eq 'default' -and (!$verified -or $hasCore)) { exit 1 }
 exit 0
