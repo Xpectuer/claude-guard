@@ -3,10 +3,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use config_compiler::ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES;
+use config_compiler::{apply_traversable_service_dir_acl, ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES};
 use config_compiler::{
-    apply_traversable_service_dir_acl, create_traversable_service_dir_all,
-    open_and_verify_protected_file, validate_dedicated_product_dir_identity,
+    create_traversable_service_dir_all, open_and_verify_protected_file,
+    validate_dedicated_product_dir_identity, validate_handshake_token_file_path,
     verify_protected_dir_chain, write_product_root_marker, ProductDirRole, ProtectedFileAclPolicy,
     ProtectedTempFile,
 };
@@ -902,12 +902,7 @@ fn ensure_verified_handshake_parent_dir(
     path: &Path,
     create_missing: bool,
 ) -> Result<PathBuf, ServiceError> {
-    if !path.is_absolute() {
-        return Err(ServiceError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: "IPC handshake token path must be absolute".into(),
-        });
-    }
+    validate_handshake_token_file_path(path).map_err(ServiceError::from_dir_trust_error)?;
     let parent = path
         .parent()
         .ok_or_else(|| ServiceError::SecurityBoundary {
@@ -934,7 +929,10 @@ fn ensure_verified_handshake_parent_dir(
     match fs::symlink_metadata(parent) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if create_missing {
+                #[cfg(unix)]
                 let euid = platform_user::current_euid();
+                #[cfg(not(unix))]
+                let euid = 0;
                 create_traversable_service_dir_all(
                     parent,
                     euid,
@@ -960,7 +958,8 @@ fn ensure_verified_handshake_parent_dir(
                 apply_traversable_service_dir_acl(parent)
                     .map_err(ServiceError::from_dir_trust_error)?;
             }
-            let _ = verify_protected_dir_chain(parent, "IPC handshake token parent directory");
+            verify_protected_dir_chain(parent, "IPC handshake token parent directory")
+                .map_err(ServiceError::from_dir_trust_error)?;
         }
     }
 
@@ -1928,5 +1927,77 @@ mod tests {
             0o555
         );
         fs::set_permissions(&ro_state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_token_paths_and_corrupt_marker_rejected_before_touching_disk() {
+        use config_compiler::{
+            init_verified_product_root, PRODUCT_ROOT_MARKER_CONTENT, PRODUCT_ROOT_MARKER_FILENAME,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+
+        // 1. Reserved filenames rejected BEFORE creating non-existent parent dirs.
+        let uncreated_root = dir.path().join("never_created").join("ClaudeGuard");
+        for reserved in [PRODUCT_ROOT_MARKER_FILENAME, "teamkey.bin", "runtime.yaml"] {
+            let target = uncreated_root.join(reserved);
+            assert!(matches!(
+                write_handshake_token_file(
+                    &target,
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    &ProtectedFileAclPolicy::ServiceOnly,
+                ),
+                Err(ServiceError::SecurityBoundary { .. })
+            ));
+            assert!(matches!(
+                rotate_handshake_token_file(&target, &ProtectedFileAclPolicy::ServiceOnly),
+                Err(ServiceError::SecurityBoundary { .. })
+            ));
+            assert!(
+                !uncreated_root.parent().unwrap().exists(),
+                "reserved filename `{reserved}` must reject BEFORE creating parent dir"
+            );
+        }
+
+        // 2. Existing verified root keeps intact `.claude-guard-product-root` and `teamkey.bin`.
+        let verified_root = dir.path().join("verified").join("ClaudeGuard");
+        init_verified_product_root(&verified_root).unwrap();
+        let marker = verified_root.join(PRODUCT_ROOT_MARKER_FILENAME);
+        let teamkey = verified_root.join("teamkey.bin");
+        crate::mihomo::atomic_write_protected_file(&teamkey, b"teamkey-bytes").unwrap();
+
+        for target in [&marker, &teamkey] {
+            assert!(matches!(
+                load_or_create_handshake_token_file(target, &ProtectedFileAclPolicy::ServiceOnly),
+                Err(ServiceError::SecurityBoundary { .. })
+            ));
+            assert!(matches!(
+                rotate_handshake_token_file(target, &ProtectedFileAclPolicy::ServiceOnly),
+                Err(ServiceError::SecurityBoundary { .. })
+            ));
+        }
+        assert_eq!(fs::read(&marker).unwrap(), PRODUCT_ROOT_MARKER_CONTENT);
+        assert_eq!(fs::read(&teamkey).unwrap(), b"teamkey-bytes");
+
+        // 3. Corrupt `.claude-guard-product-root` inside existing root fails BEFORE fchmod or token write.
+        fs::set_permissions(&verified_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&marker, b"corrupt-marker\n").unwrap();
+        let tok_path = verified_root.join("ipc-handshake.token");
+        assert!(matches!(
+            rotate_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly),
+            Err(ServiceError::SecurityBoundary { .. })
+        ));
+        assert!(!tok_path.exists());
+        assert_eq!(
+            fs::symlink_metadata(&verified_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }

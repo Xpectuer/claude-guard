@@ -153,13 +153,70 @@ verify_secret_file_if_exists() {
     if [ ! -e "${file_path}" ]; then
         return 0
     fi
-    local mode_oct mode_dec
-    mode_oct="$(/usr/bin/stat -f '%OLp' "${file_path}")"
-    mode_dec=$((8#${mode_oct}))
-    if [ $((mode_dec & 0077)) -ne 0 ]; then
-        echo "ERROR: overly permissive mode on protected secret file ${file_path} (mode=${mode_oct}, expected 0600/0400)" >&2
+    local mode_oct
+    mode_oct="$(/usr/bin/stat -f '%Mp%OLp' "${file_path}")"
+    case "${mode_oct}" in
+        0600|0400) ;;
+        *)
+            echo "ERROR: overly permissive or unexpected mode on protected secret file ${file_path} (mode=${mode_oct}, expected 0600/0400)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+verify_product_root_marker_exact() {
+    local marker_path="$1"
+    verify_no_symlink_if_exists "${marker_path}"
+    if [ ! -f "${marker_path}" ]; then
+        echo "ERROR: expected regular file for product marker at ${marker_path}" >&2
         exit 1
     fi
+    verify_secret_file_if_exists "${marker_path}"
+    if ! printf 'claude-guard-product-root-v1\n' | cmp -s - "${marker_path}"; then
+        echo "ERROR: invalid or unrecognized Claude Guard product marker content at ${marker_path}" >&2
+        exit 1
+    fi
+}
+
+verify_product_root_ownership_if_exists() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    verify_no_symlink_if_exists "${support_dir}"
+    if [ ! -e "${support_dir}" ]; then
+        return 0
+    fi
+    if [ ! -d "${support_dir}" ]; then
+        echo "ERROR: expected directory at ${support_dir}, found non-directory" >&2
+        exit 1
+    fi
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    if [ -L "${marker_path}" ] || [ -e "${marker_path}" ]; then
+        verify_product_root_marker_exact "${marker_path}"
+        return 0
+    fi
+
+    local rel_top rel_pair cand sub_dir sub_file first_entry
+    for rel_top in assets-manifest.json teamkey.bin ipc-handshake.token; do
+        cand="${support_dir}/${rel_top}"
+        if [ ! -L "${cand}" ] && [ -f "${cand}" ]; then
+            return 0
+        fi
+    done
+    for rel_pair in "bin/claude-guard-service" "data/geoip.metadb" "data/runtime.yaml" "data/mihomo.state.json"; do
+        sub_dir="${support_dir}/${rel_pair%%/*}"
+        sub_file="${support_dir}/${rel_pair}"
+        if [ ! -L "${sub_dir}" ] && [ -d "${sub_dir}" ] && [ ! -L "${sub_file}" ] && [ -f "${sub_file}" ]; then
+            return 0
+        fi
+    done
+    if ! first_entry="$(find "${support_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
+        echo "ERROR: security boundary violation: failed checking contents of ${support_dir}" >&2
+        exit 1
+    fi
+    if [ -z "${first_entry}" ]; then
+        return 0
+    fi
+    echo "ERROR: security boundary violation: ${support_dir} lacks verified .claude-guard-product-root ownership proof; refusing to alter external directory" >&2
+    exit 1
 }
 
 verify_handshake_token_file_if_exists() {
@@ -172,27 +229,29 @@ verify_handshake_token_file_if_exists() {
         echo "ERROR: expected regular file at ${file_path}" >&2
         exit 1
     fi
-    local uid gid mode_oct mode_dec
+    local uid gid mode_oct
     uid="$(/usr/bin/stat -f '%u' "${file_path}")"
     gid="$(/usr/bin/stat -f '%g' "${file_path}")"
-    mode_oct="$(/usr/bin/stat -f '%OLp' "${file_path}")"
+    mode_oct="$(/usr/bin/stat -f '%Mp%OLp' "${file_path}")"
     if [ "${uid}" -ne 0 ]; then
         echo "ERROR: untrusted owner uid=${uid} at ${file_path} (expected root)" >&2
-        exit 1
-    fi
-    mode_dec=$((8#${mode_oct}))
-    if [ $((mode_dec & 0027)) -ne 0 ] || [ $((mode_dec & 0400)) -eq 0 ]; then
-        echo "ERROR: overly permissive or unreadable token mode on ${file_path} (gid=${gid}, mode=${mode_oct})" >&2
         exit 1
     fi
     local acl_lines acl_count=0
     acl_lines="$(inspect_extended_acl_lines "${file_path}")"
     if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
         # Single-UID ACL mode: ONLY 0400/0600 root:wheel with exactly one user/UUID read ACL entry.
-        if [ "${gid}" -ne 0 ] || [ $((mode_dec & 0077)) -ne 0 ]; then
-            echo "ERROR: security boundary violation: extended ACL combined with group token or non-wheel gid (${gid}, mode=${mode_oct}) at ${file_path}" >&2
+        if [ "${gid}" -ne 0 ]; then
+            echo "ERROR: security boundary violation: extended ACL combined with non-wheel gid (${gid}, mode=${mode_oct}) at ${file_path}" >&2
             exit 1
         fi
+        case "${mode_oct}" in
+            0400|0600) ;;
+            *)
+                echo "ERROR: security boundary violation: extended ACL token must use exact mode 0400 or 0600 (got gid=${gid}, mode=${mode_oct}) at ${file_path}" >&2
+                exit 1
+                ;;
+        esac
         while IFS= read -r acl_line; do
             [ -z "${acl_line}" ] && continue
             acl_count=$((acl_count + 1))
@@ -206,14 +265,23 @@ verify_handshake_token_file_if_exists() {
             fi
         done <<< "${acl_lines}"
     else
-        # No extended ACL: either strict root:wheel 0400/0600 or explicit --socket-group 0440/0640
-        # (including root:wheel 0440 generated by `--socket-group wheel`).
-        if [ $((mode_dec & 0070)) -eq 0 ]; then
-            if [ "${gid}" -ne 0 ]; then
-                echo "ERROR: untrusted non-wheel group gid=${gid} on non-group token ${file_path} (mode=${mode_oct})" >&2
+        # No extended ACL: strictly enumerate permissible POSIX modes and owner group:
+        # - 0400 / 0600 ONLY with root:wheel (`gid=0`)
+        # - 0440 for explicit `--socket-group` (`gid=0` wheel or designated client group)
+        case "${mode_oct}" in
+            0400|0600)
+                if [ "${gid}" -ne 0 ]; then
+                    echo "ERROR: untrusted non-wheel group gid=${gid} on non-group token ${file_path} (mode=${mode_oct})" >&2
+                    exit 1
+                fi
+                ;;
+            0440)
+                ;;
+            *)
+                echo "ERROR: unexpected token mode on ${file_path} without ACL (gid=${gid}, mode=${mode_oct}; expected 0400/0600 root:wheel or 0440)" >&2
                 exit 1
-            fi
-        fi
+                ;;
+        esac
     fi
 }
 
@@ -221,6 +289,9 @@ verify_dir_files_if_exists() {
     local dir_path="$1"
     if [ ! -d "${dir_path}" ]; then
         return 0
+    fi
+    if [ "${dir_path}" = "${SUPPORT_DIR}" ]; then
+        verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
     fi
     local scan_list scan_err=""
     scan_list="$(mktemp /tmp/cg-pre-scan.XXXXXX)"

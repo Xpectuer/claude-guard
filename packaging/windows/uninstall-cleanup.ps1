@@ -273,6 +273,95 @@ function Try-GetNetAdapterNetLuid {
     return $null
 }
 
+function Assert-StateRootIdentityBeforeDelete {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or -not [System.IO.Path]::IsPathRooted($TargetPath)) {
+        throw "Security boundary violation (StateDir): '$TargetPath' must be an absolute local drive path"
+    }
+    $full = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\')
+    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    if ($full.Length -le ($root.Length + 1)) {
+        throw "Security boundary violation (StateDir): '$full' is too shallow"
+    }
+    $rel = $full.Substring($root.Length).TrimStart('\')
+    $parts = @($rel.Split('\', [System.StringSplitOptions]::RemoveEmptyEntries))
+    if ($parts.Count -lt 2) {
+        throw "Security boundary violation (StateDir): '$full' must target a dedicated ClaudeGuard product subdirectory"
+    }
+    $firstLower = $parts[0].ToLowerInvariant()
+    $secondLower = if ($parts.Count -ge 2) { $parts[1].ToLowerInvariant() } else { "" }
+    if (($firstLower -in @("windows", "program files", "program files (x86)", "system32", "syswow64", "users")) -or
+        ($firstLower -eq "programdata" -and $secondLower -eq "microsoft")) {
+        throw "Security boundary violation (StateDir): '$full' points inside a forbidden Windows OS directory"
+    }
+    foreach ($pfEnv in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not [string]::IsNullOrWhiteSpace($pfEnv)) {
+            $pfFull = [System.IO.Path]::GetFullPath($pfEnv).TrimEnd('\')
+            if ([string]::Equals($full, $pfFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $full.StartsWith("$pfFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Security boundary violation (StateDir): '$full' points inside Program Files"
+            }
+        }
+    }
+    $leaf = $parts[$parts.Count - 1]
+    if ($leaf.ToLowerInvariant() -notin @("claudeguard", "claude-guard")) {
+        throw "Security boundary violation (StateDir): leaf directory '$leaf' is not ClaudeGuard/claude-guard"
+    }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if (-not $item.PSIsContainer -or (Test-IsReparsePoint -Path $full)) {
+        throw "Security boundary violation (StateDir): '$full' must be a non-reparse directory"
+    }
+
+    $markerPath = Join-Path $full ".claude-guard-product-root"
+    $mItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $mItem) {
+        if (Test-IsReparsePoint -Path $markerPath) {
+            throw "Security boundary violation (StateDir): product marker '$markerPath' must not be a reparse point"
+        }
+        if ($mItem.PSIsContainer) {
+            throw "Security boundary violation (StateDir): product marker '$markerPath' must be a regular file"
+        }
+        Assert-PathDaclSafe -Path $markerPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "StateDir product marker"
+        $expectedBytes = [System.Text.Encoding]::UTF8.GetBytes("claude-guard-product-root-v1`n")
+        $actualBytes = [System.IO.File]::ReadAllBytes($markerPath)
+        if ($actualBytes.Length -ne $expectedBytes.Length) {
+            throw "Security boundary violation (StateDir): invalid Claude Guard product marker content at '$markerPath'"
+        }
+        for ($i = 0; $i -lt $expectedBytes.Length; $i++) {
+            if ($actualBytes[$i] -ne $expectedBytes[$i]) {
+                throw "Security boundary violation (StateDir): invalid Claude Guard product marker content at '$markerPath'"
+            }
+        }
+        return
+    }
+
+    $officialFull = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramData "ClaudeGuard")).TrimEnd('\')
+    if ([string]::Equals($full, $officialFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $legacyArtifacts = @(
+            "bin\claude-guard-service.exe",
+            "assets-manifest.json",
+            "teamkey.bin",
+            "ipc-handshake.token",
+            "data\geoip.metadb",
+            "data\runtime.yaml"
+        )
+        foreach ($relArtifact in $legacyArtifacts) {
+            $cand = Join-Path $full $relArtifact
+            $candItem = Get-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
+            if (($null -ne $candItem) -and (-not $candItem.PSIsContainer) -and (-not (Test-IsReparsePoint -Path $cand))) {
+                return
+            }
+        }
+        if (@(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop).Count -eq 0) {
+            return
+        }
+    }
+
+    throw "Security boundary violation (StateDir): refusing to stop service or delete unverified directory '$full' lacking valid .claude-guard-product-root"
+}
+
+Assert-StateRootIdentityBeforeDelete -TargetPath $StateDir
 Assert-TrustedChain -TargetPath $StateDir -Label "StateDir"
 if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
     Assert-TrustedChain -TargetPath $InstallDir -Label "InstallDir"

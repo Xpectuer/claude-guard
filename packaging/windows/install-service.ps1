@@ -174,12 +174,28 @@ function Assert-SubtreeTrustedTopDown {
     }
 }
 
+function Test-ExactProductRootMarkerBytes {
+    param([Parameter(Mandatory = $true)][string]$MarkerPath)
+    $expectedBytes = [System.Text.Encoding]::UTF8.GetBytes("claude-guard-product-root-v1`n")
+    $actualBytes = [System.IO.File]::ReadAllBytes($MarkerPath)
+    if ($actualBytes.Length -ne $expectedBytes.Length) {
+        return $false
+    }
+    for ($i = 0; $i -lt $expectedBytes.Length; $i++) {
+        if ($actualBytes[$i] -ne $expectedBytes[$i]) {
+            return $false
+        }
+    }
+    return $true
+}
+
 function Assert-ProductDirectoryIdentity {
     param(
         [Parameter(Mandatory = $true)][string]$TargetPath,
         [Parameter(Mandatory = $true)][string]$OfficialDefaultPath,
         [Parameter(Mandatory = $true)][string]$Label,
-        [switch]$RequireExistingOwnershipProof
+        [switch]$RequireExistingOwnershipProof,
+        [switch]$AllowProgramFiles
     )
     if ([string]::IsNullOrWhiteSpace($TargetPath) -or $TargetPath.StartsWith('\\') -or -not [System.IO.Path]::IsPathRooted($TargetPath)) {
         throw "Security boundary violation ($Label): '$TargetPath' must be an absolute local drive path"
@@ -196,17 +212,30 @@ function Assert-ProductDirectoryIdentity {
     }
     $firstLower = $parts[0].ToLowerInvariant()
     $secondLower = if ($parts.Count -ge 2) { $parts[1].ToLowerInvariant() } else { "" }
-    if ($firstLower -in @("windows", "system32", "syswow64", "users") -or ($firstLower -eq "programdata" -and $secondLower -eq "microsoft")) {
+    $forbiddenFirst = @("windows", "system32", "syswow64", "users")
+    if (-not $AllowProgramFiles) {
+        $forbiddenFirst += @("program files", "program files (x86)")
+        foreach ($pfEnv in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (-not [string]::IsNullOrWhiteSpace($pfEnv)) {
+                $pfFull = [System.IO.Path]::GetFullPath($pfEnv).TrimEnd('\')
+                if ([string]::Equals($full, $pfFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $full.StartsWith("$pfFull\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Security boundary violation ($Label): '$full' points inside Program Files; refusing runtime state directory target"
+                }
+            }
+        }
+    }
+    if (($firstLower -in $forbiddenFirst) -or ($firstLower -eq "programdata" -and $secondLower -eq "microsoft")) {
         throw "Security boundary violation ($Label): '$full' points inside a forbidden Windows OS or per-user directory"
     }
     $leaf = $parts[$parts.Count - 1]
     if ($leaf.ToLowerInvariant() -notin @("claudeguard", "claude-guard")) {
         throw "Security boundary violation ($Label): leaf directory '$leaf' is not a dedicated Claude Guard product root (expected ClaudeGuard or claude-guard)"
     }
-    if (-not (Test-Path -LiteralPath $full)) {
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
         return
     }
-    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
     if (-not $item.PSIsContainer -or (Test-IsReparsePoint -Path $full)) {
         throw "Security boundary violation ($Label): '$full' must be a non-reparse directory"
     }
@@ -215,17 +244,16 @@ function Assert-ProductDirectoryIdentity {
     }
 
     $markerPath = Join-Path $full ".claude-guard-product-root"
-    if (Test-Path -LiteralPath $markerPath) {
+    $mItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $mItem) {
         if (Test-IsReparsePoint -Path $markerPath) {
             throw "Security boundary violation ($Label): product marker '$markerPath' must not be a reparse point"
         }
-        $mItem = Get-Item -LiteralPath $markerPath -Force -ErrorAction Stop
         if ($mItem.PSIsContainer) {
             throw "Security boundary violation ($Label): product marker '$markerPath' must be a regular file"
         }
         Assert-PathDaclSafe -Path $markerPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "$Label product marker"
-        $markerText = ([System.IO.File]::ReadAllText($markerPath, [System.Text.Encoding]::ASCII)).Trim()
-        if ($markerText -cne "claude-guard-product-root-v1") {
+        if (-not (Test-ExactProductRootMarkerBytes -MarkerPath $markerPath)) {
             throw "Security boundary violation ($Label): invalid Claude Guard product marker content at '$markerPath'"
         }
         return
@@ -245,7 +273,8 @@ function Assert-ProductDirectoryIdentity {
         $hasArtifact = $false
         foreach ($relArtifact in $legacyArtifacts) {
             $cand = Join-Path $full $relArtifact
-            if ((Test-Path -LiteralPath $cand -PathType Leaf) -and -not (Test-IsReparsePoint -Path $cand)) {
+            $candItem = Get-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue
+            if (($null -ne $candItem) -and (-not $candItem.PSIsContainer) -and (-not (Test-IsReparsePoint -Path $cand))) {
                 $hasArtifact = $true
                 break
             }
@@ -262,15 +291,28 @@ function Assert-ProductDirectoryIdentity {
 function Write-ProductRootMarkerAtomic {
     param([Parameter(Mandatory = $true)][string]$StateDir)
     $markerPath = Join-Path $StateDir ".claude-guard-product-root"
-    if ((Test-Path -LiteralPath $markerPath) -and (Test-IsReparsePoint -Path $markerPath)) {
-        throw "Refusing to overwrite reparse point product marker '$markerPath'"
+    $existingMarker = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $existingMarker) {
+        if (Test-IsReparsePoint -Path $markerPath) {
+            throw "Refusing to overwrite reparse point product marker '$markerPath'"
+        }
+        if ($existingMarker.PSIsContainer) {
+            throw "Refusing to overwrite directory at product marker '$markerPath'"
+        }
+        Assert-PathDaclSafe -Path $markerPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "existing product marker"
+        if (Test-ExactProductRootMarkerBytes -MarkerPath $markerPath) {
+            Set-ExactProtectedFileAcl -Path $markerPath
+            return
+        }
+        throw "Refusing to overwrite unexpected or corrupted product marker at '$markerPath'"
     }
     $tmpMarker = Join-Path $StateDir (".cg-root-marker-" + [Guid]::NewGuid().ToString("N"))
     try {
         [System.IO.File]::WriteAllText($tmpMarker, "claude-guard-product-root-v1`n", (New-Object System.Text.UTF8Encoding($false)))
         Set-ExactProtectedFileAcl -Path $tmpMarker
-        if (Test-Path -LiteralPath $markerPath) {
-            [System.IO.File]::Replace($tmpMarker, $markerPath, $null, $true)
+        $postCheck = Get-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $postCheck) {
+            [System.IO.File]::Replace($tmpMarker, $markerPath, [System.Management.Automation.Language.NullString]::Value, $true)
         } else {
             [System.IO.File]::Move($tmpMarker, $markerPath)
         }
@@ -477,7 +519,7 @@ function Invoke-PublishRollback {
                 [System.IO.File]::Copy($item.Backup, $restoreTmp, $true)
                 Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:($item.Rx)
                 if (Test-Path -LiteralPath $item.Dest) {
-                    [System.IO.File]::Replace($restoreTmp, $item.Dest, $null, $true)
+                    [System.IO.File]::Replace($restoreTmp, $item.Dest, [System.Management.Automation.Language.NullString]::Value, $true)
                 } else {
                     [System.IO.File]::Move($restoreTmp, $item.Dest)
                 }
@@ -1015,7 +1057,7 @@ $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 $ProductMarkerPath = Join-Path $StateDir ".claude-guard-product-root"
 
 Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof
-Assert-ProductDirectoryIdentity -TargetPath $InstallDir -OfficialDefaultPath (Join-Path $env:ProgramFiles "ClaudeGuard") -Label "InstallDir"
+Assert-ProductDirectoryIdentity -TargetPath $InstallDir -OfficialDefaultPath (Join-Path $env:ProgramFiles "ClaudeGuard") -Label "InstallDir" -AllowProgramFiles
 Assert-TrustedTargetFromAncestors -TargetPath $StateDir -Label "StateDir ($StateDir)"
 Assert-TrustedTargetFromAncestors -TargetPath $InstallDir -Label "InstallDir ($InstallDir)"
 if ([string]::Equals(([System.IO.Path]::GetFullPath($StateDir).TrimEnd('\')), ([System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')), [System.StringComparison]::OrdinalIgnoreCase)) {

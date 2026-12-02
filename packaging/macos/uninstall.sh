@@ -244,10 +244,78 @@ verify_app_bundle_if_exists() {
     fi
 }
 
+verify_product_root_marker_exact() {
+    local marker_path="$1"
+    verify_no_symlink_if_exists "${marker_path}"
+    if [ ! -f "${marker_path}" ]; then
+        echo "ERROR: expected regular file for product marker at ${marker_path}" >&2
+        exit 1
+    fi
+    verify_root_file_if_exists "${marker_path}" '^0$'
+    local mode_oct
+    mode_oct="$(/usr/bin/stat -f '%Mp%OLp' "${marker_path}")"
+    case "${mode_oct}" in
+        0600|0400) ;;
+        *)
+            echo "ERROR: overly permissive or unexpected mode on product marker ${marker_path} (mode=${mode_oct}, expected 0600/0400)" >&2
+            exit 1
+            ;;
+    esac
+    if ! printf 'claude-guard-product-root-v1\n' | cmp -s - "${marker_path}"; then
+        echo "ERROR: invalid or unrecognized Claude Guard product marker content at ${marker_path}" >&2
+        exit 1
+    fi
+}
+
+verify_product_root_ownership_if_exists() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    verify_no_symlink_if_exists "${support_dir}"
+    if [ ! -e "${support_dir}" ]; then
+        return 0
+    fi
+    if [ ! -d "${support_dir}" ]; then
+        echo "ERROR: expected directory at ${support_dir}, found non-directory" >&2
+        exit 1
+    fi
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    if [ -L "${marker_path}" ] || [ -e "${marker_path}" ]; then
+        verify_product_root_marker_exact "${marker_path}"
+        return 0
+    fi
+
+    local rel_top rel_pair cand sub_dir sub_file first_entry
+    for rel_top in assets-manifest.json teamkey.bin ipc-handshake.token; do
+        cand="${support_dir}/${rel_top}"
+        if [ ! -L "${cand}" ] && [ -f "${cand}" ]; then
+            return 0
+        fi
+    done
+    for rel_pair in "bin/claude-guard-service" "data/geoip.metadb" "data/runtime.yaml" "data/mihomo.state.json"; do
+        sub_dir="${support_dir}/${rel_pair%%/*}"
+        sub_file="${support_dir}/${rel_pair}"
+        if [ ! -L "${sub_dir}" ] && [ -d "${sub_dir}" ] && [ ! -L "${sub_file}" ] && [ -f "${sub_file}" ]; then
+            return 0
+        fi
+    done
+    if ! first_entry="$(find "${support_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
+        echo "ERROR: security boundary violation: failed checking contents of ${support_dir}" >&2
+        exit 1
+    fi
+    if [ -z "${first_entry}" ]; then
+        return 0
+    fi
+    echo "ERROR: security boundary violation: ${support_dir} lacks verified .claude-guard-product-root ownership proof; refusing to uninstall or remove external directory" >&2
+    exit 1
+}
+
 verify_protected_subtree_if_exists() {
     local dir_path="$1"
+    verify_no_symlink_if_exists "${dir_path}"
     if [ ! -d "${dir_path}" ]; then
         return 0
+    fi
+    if [ "${dir_path}" = "${SUPPORT_DIR}" ]; then
+        verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
     fi
     local scan_list scan_err=""
     scan_list="$(mktemp /tmp/cg-uninst-tree-scan.XXXXXX)"

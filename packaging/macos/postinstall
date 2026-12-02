@@ -114,6 +114,84 @@ verify_root_dir_component() {
     fi
 }
 
+verify_product_root_marker_exact() {
+    local marker_path="$1"
+    verify_no_symlink "${marker_path}"
+    if [ ! -f "${marker_path}" ]; then
+        echo "ERROR: expected regular file for product marker at ${marker_path}" >&2
+        exit 1
+    fi
+    local uid gid mode_oct
+    uid="$(/usr/bin/stat -f '%u' "${marker_path}")"
+    gid="$(/usr/bin/stat -f '%g' "${marker_path}")"
+    mode_oct="$(/usr/bin/stat -f '%Mp%OLp' "${marker_path}")"
+    if [ "${uid}" -ne 0 ] || [ "${gid}" -ne 0 ]; then
+        echo "ERROR: untrusted product marker owner/group (${uid}:${gid}) at ${marker_path}" >&2
+        exit 1
+    fi
+    case "${mode_oct}" in
+        0600|0400) ;;
+        *)
+            echo "ERROR: overly permissive or unexpected product marker mode at ${marker_path} (mode=${mode_oct}, expected 0600/0400)" >&2
+            exit 1
+            ;;
+    esac
+    check_no_extended_acl "${marker_path}"
+    if ! printf 'claude-guard-product-root-v1\n' | cmp -s - "${marker_path}"; then
+        echo "ERROR: invalid or unrecognized Claude Guard product marker content at ${marker_path}" >&2
+        exit 1
+    fi
+}
+
+verify_product_root_ownership_if_exists() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    verify_no_symlink "${support_dir}"
+    if [ ! -e "${support_dir}" ]; then
+        return 0
+    fi
+    if [ ! -d "${support_dir}" ]; then
+        echo "ERROR: expected directory at ${support_dir}, found non-directory" >&2
+        exit 1
+    fi
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    if [ -L "${marker_path}" ] || [ -e "${marker_path}" ]; then
+        verify_product_root_marker_exact "${marker_path}"
+        return 0
+    fi
+
+    local rel_top rel_pair cand sub_dir sub_file first_entry
+    for rel_top in assets-manifest.json teamkey.bin ipc-handshake.token; do
+        cand="${support_dir}/${rel_top}"
+        if [ ! -L "${cand}" ] && [ -f "${cand}" ]; then
+            return 0
+        fi
+    done
+    for rel_pair in "bin/claude-guard-service" "data/geoip.metadb" "data/runtime.yaml" "data/mihomo.state.json"; do
+        sub_dir="${support_dir}/${rel_pair%%/*}"
+        sub_file="${support_dir}/${rel_pair}"
+        if [ ! -L "${sub_dir}" ] && [ -d "${sub_dir}" ] && [ ! -L "${sub_file}" ] && [ -f "${sub_file}" ]; then
+            return 0
+        fi
+    done
+    if ! first_entry="$(find "${support_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
+        echo "ERROR: security boundary violation: failed checking contents of ${support_dir}" >&2
+        exit 1
+    fi
+    if [ -z "${first_entry}" ]; then
+        return 0
+    fi
+    echo "ERROR: security boundary violation: ${support_dir} lacks verified .claude-guard-product-root ownership proof; refusing to alter external directory" >&2
+    exit 1
+}
+
+verify_existing_install_dirs_and_ownership_before_mutate() {
+    verify_root_dir_component "${SUPPORT_DIR}" '^0$' 0 1 forbid_all
+    verify_root_dir_component "${BIN_DIR}" '^0$' 0 1 forbid_all
+    verify_root_dir_component "${DATA_DIR}" '^0$' 0 1 forbid_all
+    verify_root_dir_component "${LOG_DIR}" '^0$' 0 1 forbid_all
+    verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
+}
+
 ensure_trusted_dir() {
     local dir_path="$1"
     local mode="$2"
@@ -224,6 +302,10 @@ verify_root_dir_component "/private" '^0$' 0 0 allow_deny_only
 verify_root_dir_component "/private/var" '^0$' 0 0 allow_deny_only
 verify_root_dir_component "${RUN_DIR}" '^(0|1)$' 1 0 forbid_all
 
+# Verify existing target directories and product ownership proof BEFORE stopping LaunchDaemons,
+# calling ensure_trusted_dir (chmod/chown), or writing .claude-guard-product-root.
+verify_existing_install_dirs_and_ownership_before_mutate
+
 # Defensive stop confirmation (in case postinstall runs directly without preinstall).
 if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
     launchctl bootout "system/${SERVICE_LABEL}" >/dev/null 2>&1 || true
@@ -260,10 +342,13 @@ ensure_trusted_dir "${DATA_DIR}" 0700
 ensure_trusted_dir "${LOG_DIR}" 0700
 
 verify_no_symlink "${SUPPORT_DIR}/.claude-guard-product-root"
-product_marker_tmp="$(mktemp "${SUPPORT_DIR}/.cg-root-marker.XXXXXX")"
-printf 'claude-guard-product-root-v1\n' > "${product_marker_tmp}"
-mv -f "${product_marker_tmp}" "${SUPPORT_DIR}/.claude-guard-product-root"
+if [ ! -e "${SUPPORT_DIR}/.claude-guard-product-root" ]; then
+    product_marker_tmp="$(mktemp "${SUPPORT_DIR}/.cg-root-marker.XXXXXX")"
+    printf 'claude-guard-product-root-v1\n' > "${product_marker_tmp}"
+    mv -f "${product_marker_tmp}" "${SUPPORT_DIR}/.claude-guard-product-root"
+fi
 harden_regular_file "${SUPPORT_DIR}/.claude-guard-product-root" 0600
+verify_product_root_marker_exact "${SUPPORT_DIR}/.claude-guard-product-root"
 
 harden_regular_file "${BIN_DIR}/claude-guard-service" 0755
 harden_regular_file "${BIN_DIR}/mihomo" 0755

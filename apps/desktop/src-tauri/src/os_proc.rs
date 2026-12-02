@@ -755,6 +755,7 @@ pub fn query_linux_proc_starttime(pid: u32) -> Result<ProcInspectStatus<String>,
 /// Evaluate whether a single post-signal poll (`kill(pid, 0)` + OS live identity recheck) proves
 /// the original process instance has exited/zombified (`Gone`, `ForeignOrNonTarget`, `ESRCH`,
 /// or changed creation stamp). Cross-platform and unit-testable.
+#[cfg(any(unix, test))]
 pub(crate) fn evaluate_post_signal_exit_status<T>(
     kill_zero_errno: Option<i32>,
     inspect_res: Result<ProcInspectStatus<T>, String>,
@@ -773,6 +774,7 @@ pub(crate) fn evaluate_post_signal_exit_status<T>(
 
 /// Poll with bounded sleep up to `attempts` returning `true` immediately once `check_gone` proves
 /// the original process instance has exited (handles both `SIGTERM` and `SIGKILL` waits uniformly).
+#[cfg(any(unix, test))]
 pub(crate) fn poll_until_proc_gone_with(
     attempts: usize,
     interval: std::time::Duration,
@@ -1812,36 +1814,84 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_sigkill_escalation_accepts_unreaped_szomb_zombie_without_timeout() {
+        use std::os::unix::process::ExitStatusExt;
         use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn bounded_try_wait(
+            child: &mut std::process::Child,
+            timeout: Duration,
+        ) -> std::process::ExitStatus {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => {
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                        panic!("child failed to terminate within bounded wait ({timeout:?})");
+                    }
+                    Err(e) => panic!("try_wait failed: {e}"),
+                }
+            }
+        }
 
         let _lock = MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
         let my_uid = unsafe { libc::geteuid() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ready_file = tmp.path().join("sigterm-trap-armed");
 
-        // Child ignores SIGTERM so `terminate_verified_unix_pid` MUST escalate to SIGKILL.
-        // We intentionally do NOT call `child.wait()` beforehand so on XNU the killed process
-        // remains an unreaped `SZOMB` zombie (`kill(pid, 0) == 0`, `PROC_PIDTBSDINFO == Gone`).
+        // Child arms `trap '' TERM` first, then creates `ready_file` to signal readiness so
+        // `terminate_verified_unix_pid` is guaranteed to hit the trap and escalate to SIGKILL.
+        // We intentionally do NOT reap `child` beforehand so on XNU the killed process remains an
+        // unreaped `SZOMB` zombie (`kill(pid, 0) == 0`, `PROC_PIDTBSDINFO == Gone`).
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; while :; do /bin/sleep 1; done"])
+            .args(["-c", "trap '' TERM; : > \"$1\"; while :; do /bin/sleep 1; done", "sh"])
+            .arg(&ready_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let pid = child.id();
-        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !ready_file.exists() {
+            if let Ok(Some(early)) = child.try_wait() {
+                panic!("SIGTERM-trapping test child exited prematurely with {early:?}");
+            }
+            if Instant::now() >= ready_deadline {
+                let _ = child.kill();
+                let _ = bounded_try_wait(&mut child, Duration::from_secs(1));
+                panic!("child failed to signal SIGTERM trap readiness within 2s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         let stamp = match query_macos_proc_bsd_checked(pid, my_uid).unwrap() {
             ProcInspectStatus::Alive(b) => b.start_stamp_string(),
-            other => panic!("expected Alive SIGTERM-trapping child, got {other:?}"),
+            other => {
+                let _ = child.kill();
+                let _ = bounded_try_wait(&mut child, Duration::from_secs(1));
+                panic!("expected Alive SIGTERM-trapping child, got {other:?}");
+            }
         };
 
         let term_res = terminate_verified_unix_pid(pid, Some(&stamp), |_| {
             Ok(VerifyTargetResult::Confirmed)
         });
-        let wait_res = child.wait();
+        let status = bounded_try_wait(&mut child, Duration::from_secs(3));
         assert!(
             term_res.is_ok(),
             "SIGKILL escalation on unreaped zombie must succeed without timeout: {term_res:?}"
         );
-        assert!(wait_res.is_ok());
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "expected SIGTERM-ignoring child to terminate via SIGKILL (9), got {status:?}"
+        );
     }
 }
