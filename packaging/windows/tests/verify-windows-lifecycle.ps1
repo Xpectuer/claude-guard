@@ -2381,7 +2381,7 @@ try {
         if ($m1.ExitCode -ne $expectedRc -or $m1.Output -notmatch "RACE_INJECTED_FOREIGN_DEST" -or $m1.Output -match "UNEXPECTED_PUBLISH_SUCCESS" -or $m1.Output -notmatch "Atomic Move onto new destination") {
             throw "FAIL (R11 #2 $raceMode): expected Move failure on raced destination (rc=$($m1.ExitCode), want $expectedRc): $($m1.Output)"
         }
-        if ($raceMode -eq "rollback" -and $m1.Output -notmatch "refusing to delete foreign destination") {
+        if ($raceMode -eq "rollback" -and (($m1.Output -replace "\s+", " ") -notmatch "refusing to delete foreign destination")) {
             throw "FAIL (R11 #2 rollback): in-process rollback must refuse deleting the foreign destination: $($m1.Output)"
         }
         if (-not (Test-Path -LiteralPath $sbR.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbR.Geo) -ne $r11ForeignB64) {
@@ -2400,8 +2400,9 @@ try {
             }
         }
         foreach ($attempt in 1..2) {
+            # Windows PowerShell 5.1 console-wraps a child's uncaught error text on stderr, so match on whitespace-normalized output.
             $m2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbR.State, "-InstallDir", $sbR.App)
-            if ($m2.ExitCode -eq 0 -or $m2.Output -notmatch "refusing to delete foreign destination") {
+            if ($m2.ExitCode -eq 0 -or (($m2.Output -replace "\s+", " ") -notmatch "refusing to delete foreign destination")) {
                 throw "FAIL (R11 #2 $raceMode recovery #$attempt): fresh-process recovery must stop with explicit error instead of deleting foreign destination (rc=$($m2.ExitCode)): $($m2.Output)"
             }
             if (-not (Test-Path -LiteralPath $sbR.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbR.Geo) -ne $r11ForeignB64) {
