@@ -11,7 +11,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
 $InstallScript = Join-Path $RepoRoot "packaging\windows\install-service.ps1"
 $UninstallScript = Join-Path $RepoRoot "packaging\windows\uninstall-cleanup.ps1"
 
-function Import-ScriptFunctions {
+function Get-ExtractedScriptFunctionsCode {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
         [Parameter(Mandatory = $true)][string[]]$Names
@@ -26,12 +26,14 @@ function Import-ScriptFunctions {
     foreach ($d in $defs) {
         $byName[$d.Name] = $d.Extent.Text
     }
+    $out = New-Object System.Collections.Generic.List[string]
     foreach ($n in $Names) {
         if (-not $byName.ContainsKey($n)) {
             throw "Missing function '$n' in '$ScriptPath'"
         }
-        Invoke-Expression $byName[$n]
+        $out.Add($byName[$n])
     }
+    return ($out -join "`r`n")
 }
 
 # Constants expected by install-service.ps1 / uninstall-cleanup.ps1 helper functions.
@@ -45,7 +47,7 @@ $AncestorModifyMask64 = [Int64]0x500D0040
 $LeafWriteMask64 = [Int64]0x500D0156
 $ProductMarkerFileName = ".claude-guard-product-root"
 
-Import-ScriptFunctions -ScriptPath $InstallScript -Names @(
+. ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $InstallScript -Names @(
     "Test-IsReparsePoint",
     "Assert-PathDaclSafe",
     "Assert-ExactProtectedAclSet",
@@ -58,16 +60,16 @@ Import-ScriptFunctions -ScriptPath $InstallScript -Names @(
     "Test-WindowsLegacyRootLooksGenuine",
     "Assert-ProductDirectoryIdentity",
     "Write-ProductRootMarkerAtomic"
-)
+))))
 
-Import-ScriptFunctions -ScriptPath $UninstallScript -Names @(
+. ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $UninstallScript -Names @(
     "Remove-DirectoryTreeNoReparse",
     "Remove-StateDirExceptRetainedPaths",
     "Try-GetNetAdapterGuid",
     "Try-GetNetAdapterNetLuid",
     "Assert-StateRootIdentityBeforeDelete",
     "Invoke-WindowsNetworkOwnershipCleanup"
-)
+))))
 
 function Assert-ThrowsContaining {
     param(
