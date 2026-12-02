@@ -24,15 +24,42 @@ class GitHubRedirects(HTTPRedirectHandler):
             "objects.githubusercontent.com",
         }:
             raise ValueError("unexpected asset redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and url.hostname != "api.github.com":
+            for key in list(redirected.headers):
+                if key.lower() == "authorization":
+                    redirected.headers.pop(key)
+            for key in list(redirected.unredirected_hdrs):
+                if key.lower() == "authorization":
+                    redirected.unredirected_hdrs.pop(key)
+        return redirected
 
 
 def open_api(path, accept):
-    req = Request("https://api.github.com/repos/" + path, headers={
-        "Accept": accept, "User-Agent": "claude-guard-ci",
-        "X-GitHub-Api-Version": "2022-11-28",
-    })
-    return build_opener(GitHubRedirects()).open(req, timeout=90)
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    opener = build_opener(GitHubRedirects())
+
+    def send(auth_token):
+        req = Request("https://api.github.com/repos/" + path, headers={
+            "Accept": accept, "User-Agent": "claude-guard-ci",
+            "X-GitHub-Api-Version": "2022-11-28",
+        })
+        if auth_token:
+            # Keep Authorization scoped to the initial api.github.com request only.
+            req.add_unredirected_header("Authorization", f"Bearer {auth_token}")
+        return opener.open(req, timeout=90)
+
+    try:
+        return send(token)
+    except HTTPError as exc:
+        if token and exc.code in (401, 403):
+            exc.close()
+            print(
+                f"GitHub API token request returned HTTP {exc.code}; retrying without token",
+                flush=True,
+            )
+            return send("")
+        raise
 
 
 def members(repo, release_id, tag):

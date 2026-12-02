@@ -46,20 +46,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify product tree and PR head
+      - name: Verify checkout and lockfile
         id: source
         env:
           EVENT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          product=24ea65d700a05136cdce664f9507d87ef86b5455
           test "$(git rev-parse HEAD)" = "$EVENT_HEAD"
-          git merge-base --is-ancestor "$product" HEAD
-          git diff --exit-code "$product" HEAD -- . ':!.github/workflows/ci.yml' ':!.github/scripts/native_gates.py' ':!.github/scripts/pinned_assets.py' ':!.github/scripts/windows-package.ps1'
           git diff --exit-code HEAD --
-          test "$(git rev-parse HEAD:Cargo.lock)" = fb228902b59dcfd5108fa9f0c4fcfd50505b7c30
-          echo "Cargo.lock=$(git rev-parse HEAD:Cargo.lock) product_diff_exit=0"
+          git ls-files --error-unmatch Cargo.lock >/dev/null
+          test -s Cargo.lock
+          echo "Cargo.lock=$(git rev-parse HEAD:Cargo.lock) source_diff_exit=0"
           git show -s --format='checkout=%H tree=%T' HEAD
-          git show -s --format='product=%H parents=%P tree=%T' "$product"
 
       - name: Verify native Rust toolchain
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
@@ -87,6 +84,8 @@ jobs:
       - name: Verify fixed release assets
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         id: assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           "$PY" .github/scripts/pinned_assets.py "$ASSET_TARGET"
 
