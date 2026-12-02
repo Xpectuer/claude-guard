@@ -1,0 +1,167 @@
+Claude Guard local baseline evidence
+Tested product SHA: 70e42b63c2a40cdd8821e490c7b5d78ee127f587
+Date: 2026-12-01 UTC
+Environment: macOS 26.5.1 (25F80), arm64; rustc/cargo 1.94.0; Python 3.13.1; ordinary user
+CARGO_TARGET_DIR=<QA_WORKTREE>/target; CARGO_TERM_COLOR=never; MIHOMO_BIN unset; no mihomo on PATH
+Build dependency progress lines are omitted; harness output and all test-result lines retained.
+Workspace absolute paths replaced with <QA_WORKTREE>. No production inputs were used.
+
+EX-01
+{"name": "check", "command": "cargo check --workspace --all-targets --locked", "start_utc": "2026-12-01T14:07:32.284383+00:00", "exit_code": 0, "duration_seconds": 13.55, "baseline": "70e42b63c2a40cdd8821e490c7b5d78ee127f587"}
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.50s
+
+EX-02
+{"name": "clippy", "command": "cargo clippy --workspace --all-targets --locked -- -D warnings", "start_utc": "2026-12-01T14:07:45.848113+00:00", "exit_code": 0, "duration_seconds": 2.23, "baseline": "70e42b63c2a40cdd8821e490c7b5d78ee127f587"}
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.15s
+
+EX-03
+{"name": "test", "command": "cargo test --workspace --locked", "start_utc": "2026-12-01T14:07:48.085216+00:00", "exit_code": 0, "duration_seconds": 16.6, "baseline": "70e42b63c2a40cdd8821e490c7b5d78ee127f587"}
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.27s
+     Running unittests src/lib.rs (target/debug/deps/config_compiler-9436da6f6a9ecc8a)
+
+running 12 tests
+test tests::case6_exact_vless_reality_mapping_and_dynamic_nameserver_policy ... ok
+test tests::case5_team_claude_exit_name_collision_renamed_and_references_updated ... ok
+test tests::case3_malicious_claude_and_probe_rules_stripped_and_full_quic_reject ... ok
+test tests::case2_japan_empty_subscription_match_direct_and_global_dns ... ok
+test tests::case1_mainland_subscription_cn_dns_and_p0_remote_providers_blocked ... ok
+test tests::p0_1_blocks_all_implicit_and_indirect_paths_to_team_exit ... ok
+test tests::p1_4_compile_options_and_report_debug_redact_secrets_and_untrusted_names ... ok
+test tests::case4_dangerous_top_level_and_provider_overwrite_defense ... ok
+test tests::p0_2_and_p2_1_mihomo_rule_parsing_wildcards_and_relay_rejection ... ok
+test tests::p1_1_static_proxy_server_and_group_health_check_url_boundaries ... ok
+test tests::p2_2_reserves_default_and_order_independent_case_duplicate_renaming ... ok
+test tests::case7_validation_atomic_write_permissions_redaction_drain_and_real_mihomo_t ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running unittests src/lib.rs (target/debug/deps/guard_service-5bfce20ed1dfcd0f)
+
+running 4 tests
+test fetcher::tests::strict_production_fetcher_blocks_loopback_private_link_local_multicast_and_bad_schemes ... ok
+test fetcher::tests::oversized_response_body_is_rejected_with_and_without_content_length ... ok
+test fetcher::tests::redirect_to_private_ip_and_excessive_redirects_are_blocked ... ok
+test fetcher::tests::remote_providers_expand_into_static_config_and_pass_through_config_compiler_sanitization ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/claude_guard_service-fc0af37e2127a90c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/integration.rs (target/debug/deps/integration-53ce483deb113ff2)
+
+running 8 tests
+test env_inspect_parsers_and_legacy_rollout_detectors ... ok
+test integrity_manifest_verifies_valid_files_and_rejects_tampering_and_symlinks ... ok
+test strict_production_fetcher_rejects_ssrf_providers_in_subscription ... ok
+test controller_hard_filters_and_never_forwards_forbidden_select_requests ... ok
+test exit_ip_probe_failover_consecutive_alert_and_ip_mismatch ... ok
+test unix_socket_trust_boundaries_conflict_precheck_and_teamkey_reload ... ok
+test service_probe_patrol_two_round_hysteresis_and_recovery ... ok
+test e2e_unix_socket_ipc_peer_auth_lifecycle_reload_rollback_crash_and_redaction ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+
+     Running unittests src/lib.rs (target/debug/deps/shared_types-d05c1ce53340f7bd)
+
+running 14 tests
+test tests::signing_payload_length_prefix_prevents_concatenation_ambiguity ... ok
+test tests::missing_fields_and_invalid_dns_profile_fail_deserialization ... ok
+test tests::ipc_envelope_enforces_jsonrpc_2_0_strict_constraints ... ok
+test tests::service_status_ipc_omits_controller_addr_and_secret ... ok
+test tests::strict_production_validation_accepts_public_ip_and_rejects_private_loopback_and_doc_ips ... ok
+test tests::reality_parameters_strictly_validated_for_mihomo ... ok
+test tests::missing_any_mandatory_core_claude_domain_fails_closed ... ok
+test tests::teamkey_debug_and_redacted_summary_never_leak_secrets_or_probe_query_tokens ... ok
+test tests::validation_rejects_empty_or_non_https_probe_urls_without_echoing_tokens ... ok
+test tests::tamper_nonce_fails_signature_verification ... ok
+test tests::tamper_ciphertext_fails_signature_verification ... ok
+test tests::tamper_version_fails_signature_verification ... ok
+test tests::wrong_verifying_key_fails_signature_verification ... ok
+test tests::seal_and_open_roundtrip_cn_and_global_with_multi_probe_urls ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/teamkey_gen-d22557144813a1b0)
+
+running 6 tests
+test tests::cli_issue_rejects_empty_probe_urls ... ok
+test tests::p1_2_and_p1_3_unix_dir_trust_boundary_and_keygen_rollback ... ok
+test tests::keygen_rejects_same_private_and_public_path_and_tightens_permissions_on_force ... ok
+test tests::p1_3_path_aliasing_missing_subdirs_case_and_issue_input_output_conflicts ... ok
+test tests::cli_keygen_issue_verify_roundtrip_and_redaction ... ok
+test tests::cli_issue_from_template_with_override_and_tamper_detection ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src/main.rs (target/debug/deps/teamkey_gen-581003d20ff74b3b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli_e2e.rs (target/debug/deps/cli_e2e-4bff81d7e7bc9b60)
+
+running 1 test
+test binary_cli_keygen_issue_and_redacted_verify_end_to_end ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests config_compiler
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests guard_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests shared_types
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests teamkey_gen
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+EX-04
+{"name": "live-branch-observation", "command": "cargo test -p config-compiler --locked case7_validation_atomic_write_permissions_redaction_drain_and_real_mihomo_t -- --nocapture", "start_utc": "2026-12-01T14:08:04.700948+00:00", "exit_code": 0, "duration_seconds": 6.71, "baseline": "70e42b63c2a40cdd8821e490c7b5d78ee127f587"}
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.60s
+     Running unittests src/lib.rs (target/debug/deps/config_compiler-5cc11b15beffc115)
+
+running 1 test
+INFO: mihomo binary not installed on host; skipped live `mihomo -t` check
+test tests::case7_validation_atomic_write_permissions_redaction_drain_and_real_mihomo_t ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.06s
+
+
+EX-05 (superseded document draft)
+Initial Python structure check: exit 1; relative workflow link was one parent directory too high. Fixed in plan; this is not a product test failure.
+Initial check time was not separately captured (2026-12-01 UTC).
+
+EX-06
+Static validation UTC: 2026-12-01T14:17:02.943214+00:00
+actionlint 1.7.12 .github/workflows/ci.yml: exit 0 (no output)
+PyYAML structure checks: exit 0; both native targets, MSVC host assertion, pinned Rust, all three locked gates, read-only permissions, no secrets/elevation/deploy, checkout SHA and credential persistence checked
+bash -n on every run block: exit 0
+Plan structure: exit 0; 42 unique acceptance rows (10 real-machine + Step counts 4/7/11/7/3), original SPEC sections and status vocabulary checked
+GitHub Actions runners: NOT EXECUTED
+QA skill numeric AC/spec-status validator: NOT APPLICABLE (original SPEC lacks both fields)
+
+Final delivery checks UTC: 2026-12-01T14:17:43.820789+00:00
+git diff --cached --check: exit 0 (no output); git diff --check: exit 0 (no output)
+Scope check: exactly ci.yml, TEST-PLAN.md, EVIDENCE.txt; product/SPEC/Cargo.lock/Cargo.toml unchanged; local main still baseline SHA
+Sensitive-value pattern scan: 0 UUID/IP/private-key/URL-userinfo values; only official documentation links present
+Plan reference check: exit 0; 42 original-section mappings, 24 defined TC IDs, 6 EX records; acceptance states 41 not-run / 1 blocked / 0 passed.

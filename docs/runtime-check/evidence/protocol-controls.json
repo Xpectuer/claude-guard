@@ -1,0 +1,83 @@
+{
+  "protocol_controls_passed": 7,
+  "controls": [
+    {
+      "control": "comparison 1 vs 1",
+      "observed_status": "PASS",
+      "exit_code": 0
+    },
+    {
+      "control": "comparison 1 vs 0",
+      "observed_status": "FAIL",
+      "exit_code": 1
+    },
+    {
+      "control": "invalid payload/empty PASS/code mismatch",
+      "rejected": true
+    },
+    {
+      "control": "invalid payload/empty PASS/code mismatch",
+      "rejected": true
+    },
+    {
+      "control": "invalid payload/empty PASS/code mismatch",
+      "rejected": true
+    },
+    {
+      "control": "actual missing-authorization guard",
+      "result": {
+        "schema_version": 1,
+        "command": "run",
+        "status": "UNVERIFIED",
+        "checker": "C-0001",
+        "features": [
+          "F-0001",
+          "F-0002",
+          "F-0003",
+          "F-0007"
+        ],
+        "command_args": [
+          "python3",
+          "scripts/runtime-check/check_cli.py"
+        ],
+        "cwd": "/Users/zhengjiaye/orca/workspaces/claude-guard/claude-guard-qa-ci",
+        "executed": false,
+        "exit_code": null,
+        "timed_out": false,
+        "duration_seconds": 0.0,
+        "reason": "execution is not authorized; pass --authorized",
+        "checks": [],
+        "stderr": "",
+        "stdout_truncated": false
+      }
+    },
+    {
+      "control": "simulated Windows helper guard; no Windows machine used",
+      "result": {
+        "schema_version": 1,
+        "command": "run",
+        "status": "UNVERIFIED",
+        "checker": "C-0001",
+        "features": [
+          "F-0001",
+          "F-0002",
+          "F-0003",
+          "F-0007"
+        ],
+        "command_args": [
+          "python3",
+          "scripts/runtime-check/check_cli.py"
+        ],
+        "cwd": "/Users/zhengjiaye/orca/workspaces/claude-guard/claude-guard-qa-ci",
+        "executed": false,
+        "exit_code": null,
+        "timed_out": false,
+        "duration_seconds": 0.0,
+        "reason": "safe process-group termination is not supported on Windows",
+        "checks": [],
+        "stderr": "",
+        "stdout_truncated": false
+      }
+    }
+  ]
+}

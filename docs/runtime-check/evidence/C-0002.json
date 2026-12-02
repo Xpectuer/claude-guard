@@ -1,0 +1,286 @@
+{
+  "start_utc": "2026-12-01T14:32:39.858403+00:00",
+  "end_utc": "2026-12-01T14:32:44.392177+00:00",
+  "command": [
+    "python3",
+    ".agents/skills/runtime-check/scripts/runtime_check.py",
+    "run",
+    "--root",
+    ".",
+    "--checker",
+    "C-0002",
+    "--authorized"
+  ],
+  "cwd": "/Users/zhengjiaye/orca/workspaces/claude-guard/claude-guard-qa-ci",
+  "host": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+  "versions": {
+    "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
+    "python": "Python 3.13.1"
+  },
+  "checker_source_hashes": {
+    "scripts/runtime-check/check_cli.py": "a9aae9d19de299ea192391da82018220893a0f2bea13892dcd73a582998ad988",
+    "scripts/runtime-check/common.py": "e40ea1e7ce1837c9d095d3ff943f1cc9c00707adae134975830e6ce0afddd08b",
+    "scripts/runtime-check/check_rust.py": "8e8039cbf0deff17b00fec0caa6d17ab939241bdcbebabf507e04cf90944e756",
+    "scripts/runtime-check/selftest_protocol.py": "d8cb1b3a134f5240c9a885878f70e49b44e514c716df2bc7ef211aa558ae41cc",
+    "scripts/runtime-check/fixture/Cargo.toml": "ea72cd3d846dde982a3659db080a91d3eb25c8f42aa1c0986582f7269f4fbace",
+    "scripts/runtime-check/fixture/Cargo.lock": "60af33f473fc3a04edf9c93d786a0bf096ffed9de83c1d6b9646a78d4f36a90f",
+    "scripts/runtime-check/fixture/src/main.rs": "321b5e50db9d038ced15ea2f5b3dac1c8e6b181e9b77090c392fd4f306a3766c",
+    ".agents/skills/runtime-check/SKILL.md": "904e53a50b17c20d21e348c8b61abe465171babc2217d0a67bdb5fbfd0f9f3b5",
+    ".agents/skills/runtime-check/scripts/runtime_check.py": "f2c672d347ede55f29808b7e9aae7b4879cd40e75bc7f61525aff9bc5d5b73a0"
+  },
+  "head": "6a5a20322dc653c7f08966a21f704bdc8fdd37f6",
+  "product_source_baseline": "70e42b63c2a40cdd8821e490c7b5d78ee127f587",
+  "helper_exit_code": 0,
+  "result": {
+    "schema_version": 1,
+    "command": "run",
+    "status": "PASS",
+    "checker": "C-0002",
+    "features": [
+      "F-0004",
+      "F-0005",
+      "F-0006",
+      "F-0017"
+    ],
+    "command_args": [
+      "python3",
+      "scripts/runtime-check/check_rust.py",
+      "compiler"
+    ],
+    "cwd": "/Users/zhengjiaye/orca/workspaces/claude-guard/claude-guard-qa-ci",
+    "executed": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "duration_seconds": 4.482,
+    "reason": "PASS",
+    "checks": [
+      {
+        "feature": "F-0004",
+        "name": "合法团队夹具编译成功",
+        "passed": true,
+        "expected": true,
+        "actual": true
+      },
+      {
+        "feature": "F-0004",
+        "name": "地区 DNS 与无订阅 DIRECT 回退",
+        "passed": true,
+        "expected": [
+          [
+            "223.5.5.5",
+            "119.29.29.29"
+          ],
+          "MATCH,DIRECT"
+        ],
+        "actual": [
+          [
+            "223.5.5.5",
+            "119.29.29.29"
+          ],
+          "MATCH,DIRECT"
+        ]
+      },
+      {
+        "feature": "F-0004",
+        "name": "顶层模板和 VLESS 字段按独立夹具映射",
+        "passed": true,
+        "expected": [
+          "rule",
+          false,
+          false,
+          true,
+          false,
+          false,
+          "TEAM-CLAUDE-EXIT",
+          "vless",
+          "203.0.113.24",
+          443,
+          "xtls-rprx-vision"
+        ],
+        "actual": [
+          "rule",
+          false,
+          false,
+          true,
+          false,
+          false,
+          "TEAM-CLAUDE-EXIT",
+          "vless",
+          "203.0.113.24",
+          443,
+          "xtls-rprx-vision"
+        ]
+      },
+      {
+        "feature": "F-0004",
+        "name": "全部保护域 QUIC 在固定出口规则前且探针 DNS 受管",
+        "passed": true,
+        "expected": [
+          true,
+          "https://1.1.1.1/dns-query#TEAM-CLAUDE-EXIT",
+          "IP-CIDR,203.0.113.24/32,DIRECT,no-resolve"
+        ],
+        "actual": [
+          true,
+          "https://1.1.1.1/dns-query#TEAM-CLAUDE-EXIT",
+          "IP-CIDR,203.0.113.24/32,DIRECT,no-resolve"
+        ]
+      },
+      {
+        "feature": "F-0004",
+        "name": "合法团队夹具编译成功",
+        "passed": true,
+        "expected": true,
+        "actual": true
+      },
+      {
+        "feature": "F-0004",
+        "name": "地区 DNS 与无订阅 DIRECT 回退",
+        "passed": true,
+        "expected": [
+          [
+            "1.1.1.1",
+            "8.8.8.8"
+          ],
+          "MATCH,DIRECT"
+        ],
+        "actual": [
+          [
+            "1.1.1.1",
+            "8.8.8.8"
+          ],
+          "MATCH,DIRECT"
+        ]
+      },
+      {
+        "feature": "F-0004",
+        "name": "顶层模板和 VLESS 字段按独立夹具映射",
+        "passed": true,
+        "expected": [
+          "rule",
+          false,
+          false,
+          true,
+          false,
+          false,
+          "TEAM-CLAUDE-EXIT",
+          "vless",
+          "203.0.113.24",
+          443,
+          "xtls-rprx-vision"
+        ],
+        "actual": [
+          "rule",
+          false,
+          false,
+          true,
+          false,
+          false,
+          "TEAM-CLAUDE-EXIT",
+          "vless",
+          "203.0.113.24",
+          443,
+          "xtls-rprx-vision"
+        ]
+      },
+      {
+        "feature": "F-0004",
+        "name": "全部保护域 QUIC 在固定出口规则前且探针 DNS 受管",
+        "passed": true,
+        "expected": [
+          true,
+          "https://1.1.1.1/dns-query#TEAM-CLAUDE-EXIT",
+          "IP-CIDR,203.0.113.24/32,DIRECT,no-resolve"
+        ],
+        "actual": [
+          true,
+          "https://1.1.1.1/dns-query#TEAM-CLAUDE-EXIT",
+          "IP-CIDR,203.0.113.24/32,DIRECT,no-resolve"
+        ]
+      },
+      {
+        "feature": "F-0005",
+        "name": "合法静态订阅夹具编译成功",
+        "passed": true,
+        "expected": true,
+        "actual": true
+      },
+      {
+        "feature": "F-0005",
+        "name": "保留个人组和规则并剥离端口与 provider",
+        "passed": true,
+        "expected": [
+          3,
+          "Daily",
+          "MATCH,Daily",
+          false,
+          true,
+          true,
+          1
+        ],
+        "actual": [
+          3,
+          "Daily",
+          "MATCH,Daily",
+          false,
+          true,
+          true,
+          1
+        ]
+      },
+      {
+        "feature": "F-0005",
+        "name": "普通语法错误拒绝且 Debug 不回显敏感字段",
+        "passed": true,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          true
+        ]
+      },
+      {
+        "feature": "F-0006",
+        "name": "合法配置通过替身校验并原子写入",
+        "passed": true,
+        "expected": true,
+        "actual": true
+      },
+      {
+        "feature": "F-0006",
+        "name": "替身校验后精确写入，错误 YAML 保留旧字节及 0600",
+        "passed": true,
+        "expected": [
+          true,
+          true,
+          true,
+          384
+        ],
+        "actual": [
+          true,
+          true,
+          true,
+          384
+        ]
+      },
+      {
+        "feature": "F-0017",
+        "name": "独立文件清单接受匹配摘要并拒绝不匹配 Geo",
+        "passed": true,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          true
+        ]
+      }
+    ],
+    "stderr": "",
+    "stdout_truncated": false
+  }
+}

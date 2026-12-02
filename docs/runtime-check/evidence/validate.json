@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "command": "validate",
+  "index": "docs/runtime-check/index.json",
+  "skill": ".agents/skills/runtime-check/SKILL.md",
+  "valid": true,
+  "violations": [],
+  "checked": {
+    "maps": 4,
+    "features": 26,
+    "checkers": 4,
+    "skill_frontmatter": true
+  }
+}

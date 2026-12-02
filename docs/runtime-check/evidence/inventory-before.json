@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "command": "inventory",
+  "scope": {
+    "exclude": [
+      "docs/qa"
+    ],
+    "defaults": [
+      ".bzr",
+      ".cache",
+      ".git",
+      ".gradle",
+      ".hg",
+      ".mypy_cache",
+      ".next",
+      ".nox",
+      ".nuxt",
+      ".parcel-cache",
+      ".pytest_cache",
+      ".ruff_cache",
+      ".svelte-kit",
+      ".svn",
+      ".terraform",
+      ".tox",
+      ".turbo",
+      ".venv",
+      ".yarn",
+      "__pycache__",
+      "bower_components",
+      "build",
+      "coverage",
+      "dist",
+      "htmlcov",
+      "node_modules",
+      "obj",
+      "out",
+      "pods",
+      "site-packages",
+      "target",
+      "vendor",
+      "venv"
+    ],
+    "own": [
+      "docs/runtime-check",
+      "scripts/runtime-check",
+      ".agents/skills/runtime-check"
+    ]
+  },
+  "inputs": {
+    ".github/workflows/ci.yml": "430a47d39d86ccae72ccea394d9ba7f5e960a33328532bbcb757dcd4fa1565b1",
+    ".gitignore": "6ce466fd3128807bd880d3202df8abdedca66548d8bf5047872aebb485a290c0",
+    "Cargo.lock": "11cafcf306cb17f86c5054834a48ebf50ef08ba43d21ed33627b3e800a248371",
+    "Cargo.toml": "4ef2ba0438bedddae91e66f06f75272b4b28ea90e7da152125b54d04b76cab89",
+    "SPEC.md": "fb4896991282cee049048b8658e8883270b7ed6e9ffba30871cb50fbb13d8564",
+    "crates/config-compiler/Cargo.toml": "f56b874095f5de5d53562c2fa3a7d1dde4090b7f45915fc9e8d3c7da72b890f0",
+    "crates/config-compiler/src/compiler.rs": "4c544f23b5094e3f8d84fbfdb946aa6590b88726e4e35425713b1f75a85f19f8",
+    "crates/config-compiler/src/error.rs": "45ef323195125eda6feeb5328d45f509cf27687ad2b7a275e2b7b0b155623290",
+    "crates/config-compiler/src/lib.rs": "91605a2a6634f49e123a3db815aadfa912d864949393c9329be47988200dbf8a",
+    "crates/config-compiler/src/validate.rs": "815d17226fa3480f7b5ab410181b795a56ad3866ee7b8a6d5afcffdcbe8eda6e",
+    "crates/guard-service/Cargo.toml": "23971c5364846c996a848dd427736544372c20d489803b9e568c98ab83d189b0",
+    "crates/guard-service/README.md": "acd5ae9591206e8798a0600bc79871103497d886162c09f9838b6eb13ec6bd17",
+    "crates/guard-service/src/config.rs": "ea721221c304b78e8815a7d94ffc6b5d9ac749783ae5522c70e98be0aecd64da",
+    "crates/guard-service/src/controller.rs": "5af84ac4fd95ac09dec11de35b416acc3541fba87e2601ebbf0fd21ce865d585",
+    "crates/guard-service/src/env_inspect.rs": "a25e9e4278e1984d59f82fffdd3754e176b86beb755671d96226841856a4ecf6",
+    "crates/guard-service/src/error.rs": "cd67f6ecbfb96650694bd98a9220fd80ce7a962567fa4e80278fda4dad0c262a",
+    "crates/guard-service/src/fetcher.rs": "a7bdfee1b6cf92aab394cb1ecbec18bf9787c7cef98d0127197210caa0944b0e",
+    "crates/guard-service/src/integrity.rs": "856ec9a948b2a6fcf8e34e64d96174679b4e72c5608bd2cf9a1c0442814a65a0",
+    "crates/guard-service/src/ipc.rs": "e68ac84b0b4a995c0608897f4467049f4d04e30d640cd7f5fab199d4f1eaa1c3",
+    "crates/guard-service/src/lib.rs": "7f5c5c8f9e61782090dbef5f73c44234c2a95f656c5eb083fe5482438f078a4c",
+    "crates/guard-service/src/main.rs": "208ff986adead6ffe7de2645bc79033aa5a5494ec10f6db04fb2a1b38a956876",
+    "crates/guard-service/src/mihomo.rs": "04eca6320011d3dca5a5d28a272094a7def7bb5ff6386f13d3680b4b42f53770",
+    "crates/guard-service/src/peer_auth.rs": "b9b745cce898cac1763623971c501b3d98a8fd1cbf28e03578a884b182ea2c82",
+    "crates/guard-service/src/probe.rs": "06d9cd7767d6c937c14e5f958b9ddc50eff7c9e7e3198e3b3733ac855d119170",
+    "crates/guard-service/src/service.rs": "ef2c9a5dde914b17bedb4d48a2d460f96eb7027e442bd22f75d68b549783b5a7",
+    "crates/guard-service/tests/integration.rs": "b1e62f093420ea8881351d2a76c88281eefc5193a6a8cd21a9dde229d1292acb",
+    "crates/shared-types/Cargo.toml": "ffe28d8fa31cc0a9489bbb271ca4e7e0adfd412a3f88763d1c81e584a5c80850",
+    "crates/shared-types/src/crypto.rs": "811a2ebfa8052125c95aef84aaa4a4b1355af79c20cc5ac124ca733b49f9f836",
+    "crates/shared-types/src/error.rs": "8985784ea4e59ab077b2476d14ac1d5d38d5fa44b0f3685f8253f0c1cb284d1c",
+    "crates/shared-types/src/ipc.rs": "c43a801ed2be90952ed278a488d521c029240be5284ca47e7520f7915666b828",
+    "crates/shared-types/src/lib.rs": "fbf3dfb229c22128481052daa8b123c0b1b4560087673e5e321e74c998ca69f1",
+    "crates/shared-types/src/teamkey.rs": "6243b29c74cc06231512a24dd52a906871365bb6d4656bad450c9a828e9d9737",
+    "crates/teamkey-gen/Cargo.toml": "8dc0fb2b801fab60bb4338b1714275c5c371c4f6a70d8120a9cb031187064490",
+    "crates/teamkey-gen/src/lib.rs": "d825c2b24b5a536272e500873a42ad0fdcf5b19e2a58d02ce8e0e3517d7d2685",
+    "crates/teamkey-gen/src/main.rs": "5f9bc1e6f2fe69193d10f41ce28a32074649c925133e9517fa4c672af78c8757",
+    "crates/teamkey-gen/tests/cli_e2e.rs": "3a3ef0a0fa0654d23c0eadf2742c225ba923cef60f5c1114c839a0f8c8edd6ce"
+  },
+  "baseline": {
+    "status": "missing",
+    "index": "docs/runtime-check/index.json",
+    "input_count": 0
+  },
+  "changes": {
+    "added": [
+      ".github/workflows/ci.yml",
+      ".gitignore",
+      "Cargo.lock",
+      "Cargo.toml",
+      "SPEC.md",
+      "crates/config-compiler/Cargo.toml",
+      "crates/config-compiler/src/compiler.rs",
+      "crates/config-compiler/src/error.rs",
+      "crates/config-compiler/src/lib.rs",
+      "crates/config-compiler/src/validate.rs",
+      "crates/guard-service/Cargo.toml",
+      "crates/guard-service/README.md",
+      "crates/guard-service/src/config.rs",
+      "crates/guard-service/src/controller.rs",
+      "crates/guard-service/src/env_inspect.rs",
+      "crates/guard-service/src/error.rs",
+      "crates/guard-service/src/fetcher.rs",
+      "crates/guard-service/src/integrity.rs",
+      "crates/guard-service/src/ipc.rs",
+      "crates/guard-service/src/lib.rs",
+      "crates/guard-service/src/main.rs",
+      "crates/guard-service/src/mihomo.rs",
+      "crates/guard-service/src/peer_auth.rs",
+      "crates/guard-service/src/probe.rs",
+      "crates/guard-service/src/service.rs",
+      "crates/guard-service/tests/integration.rs",
+      "crates/shared-types/Cargo.toml",
+      "crates/shared-types/src/crypto.rs",
+      "crates/shared-types/src/error.rs",
+      "crates/shared-types/src/ipc.rs",
+      "crates/shared-types/src/lib.rs",
+      "crates/shared-types/src/teamkey.rs",
+      "crates/teamkey-gen/Cargo.toml",
+      "crates/teamkey-gen/src/lib.rs",
+      "crates/teamkey-gen/src/main.rs",
+      "crates/teamkey-gen/tests/cli_e2e.rs"
+    ],
+    "modified": [],
+    "removed": []
+  },
+  "recheck_all": true,
+  "recheck_reasons": [
+    "index not found: docs/runtime-check/index.json",
+    "input exclusion scope changed"
+  ],
+  "excluded": [
+    {
+      "path": ".agents/skills/runtime-check",
+      "reason": "own-artifact"
+    },
+    {
+      "path": ".git",
+      "reason": "dependency-build-cache"
+    },
+    {
+      "path": "docs/qa",
+      "reason": "user-exclude"
+    },
+    {
+      "path": "docs/runtime-check",
+      "reason": "own-artifact"
+    },
+    {
+      "path": "scripts/runtime-check",
+      "reason": "own-artifact"
+    },
+    {
+      "path": "target",
+      "reason": "dependency-build-cache"
+    }
+  ],
+  "unreadable": []
+}

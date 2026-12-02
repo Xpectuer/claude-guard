@@ -1,0 +1,330 @@
+{
+  "start_utc": "2026-12-01T14:32:44.393054+00:00",
+  "end_utc": "2026-12-01T14:32:49.385448+00:00",
+  "command": [
+    "python3",
+    ".agents/skills/runtime-check/scripts/runtime_check.py",
+    "run",
+    "--root",
+    ".",
+    "--checker",
+    "C-0003",
+    "--authorized"
+  ],
+  "cwd": "/Users/zhengjiaye/orca/workspaces/claude-guard/claude-guard-qa-ci",
+  "host": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+  "versions": {
+    "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
+    "python": "Python 3.13.1"
+  },
+  "checker_source_hashes": {
+    "scripts/runtime-check/check_cli.py": "a9aae9d19de299ea192391da82018220893a0f2bea13892dcd73a582998ad988",
+    "scripts/runtime-check/common.py": "e40ea1e7ce1837c9d095d3ff943f1cc9c00707adae134975830e6ce0afddd08b",
+    "scripts/runtime-check/check_rust.py": "8e8039cbf0deff17b00fec0caa6d17ab939241bdcbebabf507e04cf90944e756",
+    "scripts/runtime-check/selftest_protocol.py": "d8cb1b3a134f5240c9a885878f70e49b44e514c716df2bc7ef211aa558ae41cc",
+    "scripts/runtime-check/fixture/Cargo.toml": "ea72cd3d846dde982a3659db080a91d3eb25c8f42aa1c0986582f7269f4fbace",
+    "scripts/runtime-check/fixture/Cargo.lock": "60af33f473fc3a04edf9c93d786a0bf096ffed9de83c1d6b9646a78d4f36a90f",
+    "scripts/runtime-check/fixture/src/main.rs": "321b5e50db9d038ced15ea2f5b3dac1c8e6b181e9b77090c392fd4f306a3766c",
+    ".agents/skills/runtime-check/SKILL.md": "904e53a50b17c20d21e348c8b61abe465171babc2217d0a67bdb5fbfd0f9f3b5",
+    ".agents/skills/runtime-check/scripts/runtime_check.py": "f2c672d347ede55f29808b7e9aae7b4879cd40e75bc7f61525aff9bc5d5b73a0"
+  },
+  "head": "6a5a20322dc653c7f08966a21f704bdc8fdd37f6",
+  "product_source_baseline": "70e42b63c2a40cdd8821e490c7b5d78ee127f587",
+  "helper_exit_code": 0,
+  "result": {
+    "schema_version": 1,
+    "command": "run",
+    "status": "PASS",
+    "checker": "C-0003",
+    "features": [
+      "F-0008",
+      "F-0009",
+      "F-0010",
+      "F-0011",
+      "F-0012",
+      "F-0013",
+      "F-0014",
+      "F-0015",
+      "F-0016",
+      "F-0020"
+    ],
+    "command_args": [
+      "python3",
+      "scripts/runtime-check/check_rust.py",
+      "ipc"
+    ],
+    "cwd": "/Users/zhengjiaye/orca/workspaces/claude-guard/claude-guard-qa-ci",
+    "executed": true,
+    "exit_code": 0,
+    "timed_out": false,
+    "duration_seconds": 4.931,
+    "reason": "PASS",
+    "checks": [
+      {
+        "feature": "F-0008",
+        "name": "真实 Unix IPC 保留 JSON-RPC id 和版本",
+        "passed": true,
+        "expected": [
+          "2.0",
+          24
+        ],
+        "actual": [
+          "2.0",
+          24
+        ]
+      },
+      {
+        "feature": "F-0009",
+        "name": "初始 STOPPED 无 TUN/进程/控制密钥",
+        "passed": true,
+        "expected": [
+          "STOPPED",
+          false,
+          null,
+          true
+        ],
+        "actual": [
+          "STOPPED",
+          false,
+          null,
+          true
+        ]
+      },
+      {
+        "feature": "F-0008",
+        "name": "未知方法及缺参各返回协议错误",
+        "passed": true,
+        "expected": [
+          -32601,
+          -32602
+        ],
+        "actual": [
+          -32601,
+          -32602
+        ]
+      },
+      {
+        "feature": "F-0011",
+        "name": "未导入团队凭证不能启动",
+        "passed": true,
+        "expected": -32002,
+        "actual": -32002
+      },
+      {
+        "feature": "F-0010",
+        "name": "验签导入持久化并由新服务读取相同成员",
+        "passed": true,
+        "expected": [
+          true,
+          "runtime-fixture",
+          true,
+          "runtime-fixture"
+        ],
+        "actual": [
+          true,
+          "runtime-fixture",
+          true,
+          "runtime-fixture"
+        ]
+      },
+      {
+        "feature": "F-0010",
+        "name": "无效容器拒绝且保留已验签缓存",
+        "passed": true,
+        "expected": [
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          true
+        ]
+      },
+      {
+        "feature": "F-0011",
+        "name": "替身控制器和注入探针成功后 READY",
+        "passed": true,
+        "expected": [
+          true,
+          "READY",
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          "READY",
+          true,
+          true
+        ]
+      },
+      {
+        "feature": "F-0013",
+        "name": "仅公开个人 Selector 和可选成员",
+        "passed": true,
+        "expected": [
+          {
+            "all": [
+              "fixture-a",
+              "fixture-b"
+            ],
+            "name": "Daily",
+            "now": "fixture-a",
+            "type": "Selector"
+          }
+        ],
+        "actual": [
+          {
+            "all": [
+              "fixture-a",
+              "fixture-b"
+            ],
+            "name": "Daily",
+            "now": "fixture-a",
+            "type": "Selector"
+          }
+        ]
+      },
+      {
+        "feature": "F-0013",
+        "name": "切换个人成员可读回，拒绝保留目标且选择不变",
+        "passed": true,
+        "expected": [
+          true,
+          "fixture-b",
+          -32003,
+          "fixture-b"
+        ],
+        "actual": [
+          true,
+          "fixture-b",
+          -32003,
+          "fixture-b"
+        ]
+      },
+      {
+        "feature": "F-0012",
+        "name": "有效订阅更新落盘，替身明确拒绝重载后恢复旧字节",
+        "passed": true,
+        "expected": [
+          true,
+          true,
+          true,
+          true
+        ],
+        "actual": [
+          true,
+          true,
+          true,
+          true
+        ]
+      },
+      {
+        "feature": "F-0014",
+        "name": "env.inspect 返回注入环境快照",
+        "passed": true,
+        "expected": {
+          "conflict_processes": [],
+          "legacy_rollout_findings": [],
+          "system_proxy_enabled": false,
+          "tun_interfaces": [
+            "fixture-tun"
+          ]
+        },
+        "actual": {
+          "conflict_processes": [],
+          "legacy_rollout_findings": [],
+          "system_proxy_enabled": false,
+          "tun_interfaces": [
+            "fixture-tun"
+          ]
+        }
+      },
+      {
+        "feature": "F-0015",
+        "name": "环境操作只调用合成 hook 各一次并返回结果",
+        "passed": true,
+        "expected": [
+          true,
+          [
+            42424
+          ],
+          1,
+          1
+        ],
+        "actual": [
+          true,
+          [
+            42424
+          ],
+          1,
+          1
+        ]
+      },
+      {
+        "feature": "F-0016",
+        "name": "诊断 7 类检查可解析且不含合成凭证/探针 token/控制密钥",
+        "passed": true,
+        "expected": [
+          7,
+          true,
+          true
+        ],
+        "actual": [
+          7,
+          true,
+          true
+        ]
+      },
+      {
+        "feature": "F-0020",
+        "name": "注入巡检两轮失败 ALERT，匹配恢复 READY",
+        "passed": true,
+        "expected": [
+          true,
+          "READY",
+          true,
+          "ALERT",
+          true,
+          "READY"
+        ],
+        "actual": [
+          true,
+          "READY",
+          true,
+          "ALERT",
+          true,
+          "READY"
+        ]
+      },
+      {
+        "feature": "F-0011",
+        "name": "停止后 STOPPED 且无受管进程，回环控制器关闭",
+        "passed": true,
+        "expected": [
+          true,
+          "STOPPED",
+          false,
+          null,
+          true
+        ],
+        "actual": [
+          true,
+          "STOPPED",
+          false,
+          null,
+          true
+        ]
+      },
+      {
+        "feature": "F-0008",
+        "name": "空允许列表拒绝真实 socket 对端",
+        "passed": true,
+        "expected": -32001,
+        "actual": -32001
+      }
+    ],
+    "stderr": "",
+    "stdout_truncated": false
+  }
+}

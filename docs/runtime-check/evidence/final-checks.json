@@ -1,0 +1,25 @@
+{
+  "verified_at_utc": "2026-12-01T14:39:01.891389+00:00",
+  "head": "6a5a20322dc653c7f08966a21f704bdc8fdd37f6",
+  "branch": "Xpectuer/claude-guard-qa-ci",
+  "product_and_workflow_changes_from_head": [],
+  "registry_packages_outside_product_lock": 0,
+  "inputs": 36,
+  "maps": 4,
+  "features": 26,
+  "checkers": 4,
+  "artifacts": 13,
+  "auto_features": 19,
+  "product_assertions": 48,
+  "input_changes_after_baseline": {
+    "added": [],
+    "modified": [],
+    "removed": []
+  },
+  "checker_hashes_match_execution": true,
+  "remaining_fixture_directories": [],
+  "git_diff_check_exit": 0,
+  "initial_finalizer_error": "链接核对早于本文件写入，首次报告该文件缺失；修正收尾顺序后核对。不是产品执行失败。",
+  "note": "C-0003 已断言停止后端口关闭，helper finally 回收进程组。未触发 CI 或真机步骤。",
+  "missing_local_document_links": []
+}
