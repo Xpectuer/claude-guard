@@ -248,17 +248,33 @@ verify_pkg_receipt_bound_to_root() {
 is_exact_hex24_temp_name() {
     local name="$1"
     local prefix="$2"
-    local suffix
+    local suffix=""
     case "${name}" in
         "${prefix}"*) suffix="${name#"${prefix}"}" ;;
         *) return 1 ;;
     esac
-    printf '%s' "${suffix}" | LC_ALL=C grep -Eq '^[0-9a-f]{24}$'
+    local old_lc_all="${LC_ALL-}"
+    local had_lc_all="${LC_ALL+set}"
+    LC_ALL=C
+    local ok=1
+    if [ "${#suffix}" -eq 24 ]; then
+        case "${suffix}" in
+            *[!0-9a-f]*) ok=1 ;;
+            *) ok=0 ;;
+        esac
+    fi
+    if [ -n "${had_lc_all}" ]; then
+        LC_ALL="${old_lc_all}"
+    else
+        unset LC_ALL
+    fi
+    return "${ok}"
 }
 
 resolve_trusted_admin_pubkey_b64() {
     local pinned="__CLAUDE_GUARD_ADMIN_PUBKEY_B64__"
-    if [ "${pinned}" != "__CLAUDE_GUARD_ADMIN_PUBKEY_B64__" ] && [ -n "${pinned}" ]; then
+    local pfx="__"
+    if [ -n "${pinned}" ] && [ "${pinned}" != "${pfx}CLAUDE_GUARD_ADMIN_PUBKEY_B64__" ]; then
         printf '%s\n' "${pinned}"
     else
         printf '%s\n' "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
@@ -323,18 +339,23 @@ verify_pinned_official_assets_in_root() {
     verify_static_root_service_binary "${mihomo_bin}" || return 1
     [ ! -L "${geoip_file}" ] && [ -f "${geoip_file}" ] || return 1
     [ ! -L "${geosite_file}" ] && [ -f "${geosite_file}" ] || return 1
+    local pfx="__"
     local pinned_mihomo="__PINNED_MIHOMO_SHA256__"
     local mihomo_arm64="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
     local mihomo_amd64="47e7907accf265c611d7a16ff1e922b25c080bb18f42de7d51f6714ac52065f9"
     local pinned_geoip="__PINNED_GEOIP_SHA256__"
-    [ "${pinned_geoip}" = "__PINNED_GEOIP_SHA256__" ] && pinned_geoip="5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
+    [ "${pinned_geoip}" = "${pfx}PINNED_GEOIP_SHA256__" ] && pinned_geoip="5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
     local pinned_geosite="__PINNED_GEOSITE_SHA256__"
-    [ "${pinned_geosite}" = "__PINNED_GEOSITE_SHA256__" ] && pinned_geosite="914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
+    [ "${pinned_geosite}" = "${pfx}PINNED_GEOSITE_SHA256__" ] && pinned_geosite="914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
     local actual_mihomo actual_geoip actual_geosite
     actual_mihomo="$(/usr/bin/shasum -a 256 "${mihomo_bin}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     actual_geoip="$(/usr/bin/shasum -a 256 "${geoip_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     actual_geosite="$(/usr/bin/shasum -a 256 "${geosite_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
-    if [ "${actual_mihomo}" != "${pinned_mihomo}" ] && [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
+    if [ "${pinned_mihomo}" != "${pfx}PINNED_MIHOMO_SHA256__" ] && [ -n "${pinned_mihomo}" ]; then
+        if [ "${actual_mihomo}" != "${pinned_mihomo}" ] && [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
+            return 1
+        fi
+    elif [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
         return 1
     fi
     [ "${actual_geoip}" = "${pinned_geoip}" ] && [ "${actual_geosite}" = "${pinned_geosite}" ]
@@ -348,7 +369,18 @@ verify_signed_teamkey_for_trust_root() {
     local tk_size
     tk_size="$(/usr/bin/stat -f '%z' "${tk_path}" 2>/dev/null || echo 0)"
     [ "${tk_size}" -gt 0 ] && [ "${tk_size}" -le 1048576 ] || return 1
-    /usr/bin/python3 - "${tk_path}" "${trusted_pubkey_b64}" <<'PY' >/dev/null 2>&1
+    local py_cmd=""
+    if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then
+        py_cmd="/usr/bin/python3"
+    elif [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ]; then
+        py_cmd="/Library/Developer/CommandLineTools/usr/bin/python3"
+    elif [ -x /usr/local/bin/python3 ]; then
+        py_cmd="/usr/local/bin/python3"
+    elif [ -x /opt/homebrew/bin/python3 ]; then
+        py_cmd="/opt/homebrew/bin/python3"
+    fi
+    [ -n "${py_cmd}" ] || return 1
+    "${py_cmd}" - "${tk_path}" "${trusted_pubkey_b64}" <<'PY' >/dev/null 2>&1
 import base64, hashlib, json, sys
 
 q = 2**255 - 19
@@ -774,6 +806,62 @@ verify_dir_files_if_exists() {
     fi
 }
 
+verify_app_bundle_receipt_entries_clean() {
+    local app_path="$1"
+    local rel_app="$2"
+    local pkg_files="$3"
+    local -a receipt_subs=()
+    local rline rtrim sub_rel
+    while IFS= read -r rline; do
+        rtrim="${rline#/}"
+        rtrim="${rtrim%/}"
+        case "${rtrim}" in
+            "${rel_app}/"*)
+                sub_rel="${rtrim#"${rel_app}/"}"
+                [ -n "${sub_rel}" ] && receipt_subs+=("${sub_rel}")
+                ;;
+        esac
+    done < "${pkg_files}"
+
+    local scan_list scan_err="" entry rel matched_entry r_item
+    scan_list="$(mktemp /tmp/cg-pre-app-rcpt-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${app_path}" >&2
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected symlink inside receipt-backed ${app_path}: ${entry}"
+            break
+        fi
+        if [ ! -d "${entry}" ] && [ ! -f "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected non-regular entry inside receipt-backed ${app_path}: ${entry}"
+            break
+        fi
+        rel="${entry#"${app_path}/"}"
+        matched_entry=0
+        if [ "${#receipt_subs[@]}" -gt 0 ]; then
+            for r_item in "${receipt_subs[@]}"; do
+                if [ "${rel}" = "${r_item}" ]; then
+                    matched_entry=1
+                    break
+                fi
+            done
+        fi
+        if [ "${matched_entry}" -eq 0 ]; then
+            scan_err="ERROR: security boundary violation: mixed unknown entry '${rel}' inside receipt-backed ${app_path}; refusing to overwrite"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        return 1
+    fi
+    return 0
+}
+
 verify_app_bundle_no_receipt_entries_clean() {
     local app_path="$1"
     local scan_list scan_err="" entry rel
@@ -876,7 +964,6 @@ verify_app_bundle_identity_if_exists() {
                                 ;;
                         esac
                     done < "${pkg_files}"
-                    rm -f "${pkg_files}"
                     if [ "${matched_app}" -eq 1 ]; then
                         local info_plist_r="${app_path}/Contents/Info.plist"
                         local bid_r=""
@@ -884,11 +971,18 @@ verify_app_bundle_identity_if_exists() {
                             bid_r="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist_r}" 2>/dev/null || true)"
                         fi
                         if [ -n "${bid_r}" ] && [ "${bid_r}" != "com.team.claude-guard" ]; then
+                            rm -f "${pkg_files}"
                             echo "ERROR: security boundary violation: ${app_path} belongs to foreign bundle '${bid_r}'; refusing to overwrite or delete" >&2
                             exit 1
                         fi
+                        if ! verify_app_bundle_receipt_entries_clean "${app_path}" "${rel_app}" "${pkg_files}"; then
+                            rm -f "${pkg_files}"
+                            exit 1
+                        fi
+                        rm -f "${pkg_files}"
                         return 0
                     fi
+                    rm -f "${pkg_files}"
                 else
                     rm -f "${pkg_files}"
                 fi

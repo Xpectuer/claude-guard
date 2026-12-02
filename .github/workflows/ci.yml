@@ -96,7 +96,7 @@ jobs:
           "$PY" packaging/scripts/verify-assets-manifest.py --target "$ASSET_TARGET" --stage-dir "$RUNNER_TEMP/cg-pinned-assets"
 
       - name: Lint macOS package scripts
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
         run: |
           plutil -lint packaging/macos/com.claudeguard.service.plist
           files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-acl-and-lifecycle.sh)
@@ -104,7 +104,7 @@ jobs:
           if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
           shellcheck -s bash "${files[@]}"
           echo 'shellcheck exit=0'
-          bash packaging/macos/tests/verify-acl-and-lifecycle.sh
+          bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets"
 
       - name: Validate macOS package payload
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}

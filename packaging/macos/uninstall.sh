@@ -224,6 +224,62 @@ resolve_pkg_receipt_rel_for_path() {
     esac
 }
 
+verify_app_bundle_receipt_entries_clean() {
+    local app_path="$1"
+    local rel_app="$2"
+    local pkg_files="$3"
+    local -a receipt_subs=()
+    local rline rtrim sub_rel
+    while IFS= read -r rline; do
+        rtrim="${rline#/}"
+        rtrim="${rtrim%/}"
+        case "${rtrim}" in
+            "${rel_app}/"*)
+                sub_rel="${rtrim#"${rel_app}/"}"
+                [ -n "${sub_rel}" ] && receipt_subs+=("${sub_rel}")
+                ;;
+        esac
+    done < "${pkg_files}"
+
+    local scan_list scan_err="" entry rel matched_entry r_item
+    scan_list="$(mktemp /tmp/cg-uninst-app-rcpt-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${app_path}" >&2
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected symlink inside receipt-backed ${app_path}: ${entry}"
+            break
+        fi
+        if [ ! -d "${entry}" ] && [ ! -f "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected non-regular entry inside receipt-backed ${app_path}: ${entry}"
+            break
+        fi
+        rel="${entry#"${app_path}/"}"
+        matched_entry=0
+        if [ "${#receipt_subs[@]}" -gt 0 ]; then
+            for r_item in "${receipt_subs[@]}"; do
+                if [ "${rel}" = "${r_item}" ]; then
+                    matched_entry=1
+                    break
+                fi
+            done
+        fi
+        if [ "${matched_entry}" -eq 0 ]; then
+            scan_err="ERROR: security boundary violation: mixed unknown entry '${rel}' inside receipt-backed ${app_path}; refusing partial removal"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        return 1
+    fi
+    return 0
+}
+
 verify_app_bundle_no_receipt_entries_clean() {
     local app_path="$1"
     local scan_list scan_err="" entry rel
@@ -302,7 +358,6 @@ verify_app_bundle_identity_if_exists() {
                 esac
             done < "${files_list}"
         fi
-        rm -f "${files_list}"
         if [ "${matched_app}" -eq 1 ]; then
             local info_plist_r="${app_path}/Contents/Info.plist"
             local bid_r=""
@@ -310,11 +365,18 @@ verify_app_bundle_identity_if_exists() {
                 bid_r="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist_r}" 2>/dev/null || true)"
             fi
             if [ -n "${bid_r}" ] && [ "${bid_r}" != "com.team.claude-guard" ]; then
+                rm -f "${files_list}"
                 echo "ERROR: security boundary violation: ${app_path} belongs to foreign bundle '${bid_r}'; refusing to remove" >&2
                 exit 1
             fi
+            if ! verify_app_bundle_receipt_entries_clean "${app_path}" "${rel_app}" "${files_list}"; then
+                rm -f "${files_list}"
+                exit 1
+            fi
+            rm -f "${files_list}"
             return 0
         fi
+        rm -f "${files_list}"
     fi
 
     local info_plist="${app_path}/Contents/Info.plist"
@@ -459,17 +521,33 @@ verify_pkg_receipt_bound_to_root() {
 is_exact_hex24_temp_name() {
     local name="$1"
     local prefix="$2"
-    local suffix
+    local suffix=""
     case "${name}" in
         "${prefix}"*) suffix="${name#"${prefix}"}" ;;
         *) return 1 ;;
     esac
-    printf '%s' "${suffix}" | LC_ALL=C grep -Eq '^[0-9a-f]{24}$'
+    local old_lc_all="${LC_ALL-}"
+    local had_lc_all="${LC_ALL+set}"
+    LC_ALL=C
+    local ok=1
+    if [ "${#suffix}" -eq 24 ]; then
+        case "${suffix}" in
+            *[!0-9a-f]*) ok=1 ;;
+            *) ok=0 ;;
+        esac
+    fi
+    if [ -n "${had_lc_all}" ]; then
+        LC_ALL="${old_lc_all}"
+    else
+        unset LC_ALL
+    fi
+    return "${ok}"
 }
 
 resolve_trusted_admin_pubkey_b64() {
     local pinned="__CLAUDE_GUARD_ADMIN_PUBKEY_B64__"
-    if [ "${pinned}" != "__CLAUDE_GUARD_ADMIN_PUBKEY_B64__" ] && [ -n "${pinned}" ]; then
+    local pfx="__"
+    if [ -n "${pinned}" ] && [ "${pinned}" != "${pfx}CLAUDE_GUARD_ADMIN_PUBKEY_B64__" ]; then
         printf '%s\n' "${pinned}"
     else
         printf '%s\n' "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
@@ -534,18 +612,23 @@ verify_pinned_official_assets_in_root() {
     verify_static_root_service_binary "${mihomo_bin}" || return 1
     [ ! -L "${geoip_file}" ] && [ -f "${geoip_file}" ] || return 1
     [ ! -L "${geosite_file}" ] && [ -f "${geosite_file}" ] || return 1
+    local pfx="__"
     local pinned_mihomo="__PINNED_MIHOMO_SHA256__"
     local mihomo_arm64="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
     local mihomo_amd64="47e7907accf265c611d7a16ff1e922b25c080bb18f42de7d51f6714ac52065f9"
     local pinned_geoip="__PINNED_GEOIP_SHA256__"
-    [ "${pinned_geoip}" = "__PINNED_GEOIP_SHA256__" ] && pinned_geoip="5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
+    [ "${pinned_geoip}" = "${pfx}PINNED_GEOIP_SHA256__" ] && pinned_geoip="5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
     local pinned_geosite="__PINNED_GEOSITE_SHA256__"
-    [ "${pinned_geosite}" = "__PINNED_GEOSITE_SHA256__" ] && pinned_geosite="914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
+    [ "${pinned_geosite}" = "${pfx}PINNED_GEOSITE_SHA256__" ] && pinned_geosite="914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
     local actual_mihomo actual_geoip actual_geosite
     actual_mihomo="$(/usr/bin/shasum -a 256 "${mihomo_bin}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     actual_geoip="$(/usr/bin/shasum -a 256 "${geoip_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     actual_geosite="$(/usr/bin/shasum -a 256 "${geosite_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
-    if [ "${actual_mihomo}" != "${pinned_mihomo}" ] && [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
+    if [ "${pinned_mihomo}" != "${pfx}PINNED_MIHOMO_SHA256__" ] && [ -n "${pinned_mihomo}" ]; then
+        if [ "${actual_mihomo}" != "${pinned_mihomo}" ] && [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
+            return 1
+        fi
+    elif [ "${actual_mihomo}" != "${mihomo_arm64}" ] && [ "${actual_mihomo}" != "${mihomo_amd64}" ]; then
         return 1
     fi
     [ "${actual_geoip}" = "${pinned_geoip}" ] && [ "${actual_geosite}" = "${pinned_geosite}" ]
@@ -559,7 +642,18 @@ verify_signed_teamkey_for_trust_root() {
     local tk_size
     tk_size="$(/usr/bin/stat -f '%z' "${tk_path}" 2>/dev/null || echo 0)"
     [ "${tk_size}" -gt 0 ] && [ "${tk_size}" -le 1048576 ] || return 1
-    /usr/bin/python3 - "${tk_path}" "${trusted_pubkey_b64}" <<'PY' >/dev/null 2>&1
+    local py_cmd=""
+    if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x /usr/bin/python3 ]; then
+        py_cmd="/usr/bin/python3"
+    elif [ -x /Library/Developer/CommandLineTools/usr/bin/python3 ]; then
+        py_cmd="/Library/Developer/CommandLineTools/usr/bin/python3"
+    elif [ -x /usr/local/bin/python3 ]; then
+        py_cmd="/usr/local/bin/python3"
+    elif [ -x /opt/homebrew/bin/python3 ]; then
+        py_cmd="/opt/homebrew/bin/python3"
+    fi
+    [ -n "${py_cmd}" ] || return 1
+    "${py_cmd}" - "${tk_path}" "${trusted_pubkey_b64}" <<'PY' >/dev/null 2>&1
 import base64, hashlib, json, sys
 
 q = 2**255 - 19
@@ -747,7 +841,7 @@ verify_unmarked_legacy_support_proof() {
     return 1
 }
 
-remove_known_claude_guard_support_tree() {
+prune_support_volatile_artifacts() {
     local support_dir="${1:-${SUPPORT_DIR}}"
     verify_no_symlink_if_exists "${support_dir}"
     if [ ! -e "${support_dir}" ]; then
@@ -760,14 +854,11 @@ remove_known_claude_guard_support_tree() {
     verify_known_support_tree_entries "${support_dir}"
 
     local rel tmp_entry
+    # Remove runtime/generated volatile files and temps first, strictly retaining all
+    # ownership proof files (.claude-guard-product-root, teamkey.bin, binaries, pinned assets)
+    # until every peripheral/log/app/service step completes.
     for rel in \
-        ".claude-guard-product-root" \
-        "teamkey.bin" \
         "ipc-handshake.token" \
-        "bin/claude-guard-service" \
-        "bin/mihomo" \
-        "data/geoip.metadb" \
-        "data/geosite.dat" \
         "data/runtime.yaml" \
         "data/mihomo.state.json" \
         "data/managed-network-state.json" \
@@ -792,6 +883,33 @@ remove_known_claude_guard_support_tree() {
         fi
     done < "${rm_list}"
     rm -f "${rm_list}"
+}
+
+remove_known_claude_guard_support_tree() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    verify_no_symlink_if_exists "${support_dir}"
+    if [ ! -e "${support_dir}" ]; then
+        return 0
+    fi
+    if [ ! -d "${support_dir}" ]; then
+        echo "ERROR: expected directory at ${support_dir}, found non-directory" >&2
+        exit 1
+    fi
+    prune_support_volatile_artifacts "${support_dir}"
+
+    local rel
+    for rel in \
+        "data/geoip.metadb" \
+        "data/geosite.dat" \
+        "bin/mihomo" \
+        "teamkey.bin" \
+        "bin/claude-guard-service" \
+        ".claude-guard-product-root"; do
+        if [ -e "${support_dir}/${rel}" ]; then
+            rm -f "${support_dir}/${rel}"
+        fi
+    done
+    local sub
     for sub in "bin" "data"; do
         if [ -d "${support_dir}/${sub}" ]; then
             rmdir "${support_dir}/${sub}"
@@ -850,19 +968,38 @@ remove_verified_app_bundle() {
             dirs_list="$(mktemp /tmp/cg-uninst-app-rm-dirs.XXXXXX)"
             while IFS= read -r rline; do
                 rtrim="${rline#/}"
+                rtrim="${rtrim%/}"
                 case "${rtrim}" in
                     "${rel_app}/"*)
-                        receipt_matched=1
                         sub_rel="${rtrim#"${rel_app}/"}"
-                        target_entry="${app_path}/${sub_rel}"
-                        if [ -L "${target_entry}" ] || [ -f "${target_entry}" ]; then
-                            rm -f "${target_entry}"
-                        elif [ -d "${target_entry}" ]; then
-                            printf '%s\n' "${target_entry}" >> "${dirs_list}"
+                        if [ -e "${app_path}/${sub_rel}" ]; then
+                            receipt_matched=1
+                            break
                         fi
                         ;;
                 esac
             done < "${files_list}"
+            if [ "${receipt_matched}" -eq 1 ]; then
+                verify_app_bundle_receipt_entries_clean "${app_path}" "${rel_app}" "${files_list}" || {
+                    rm -f "${dirs_list}" "${files_list}"
+                    exit 1
+                }
+                while IFS= read -r rline; do
+                    rtrim="${rline#/}"
+                    rtrim="${rtrim%/}"
+                    case "${rtrim}" in
+                        "${rel_app}/"*)
+                            sub_rel="${rtrim#"${rel_app}/"}"
+                            target_entry="${app_path}/${sub_rel}"
+                            if [ -L "${target_entry}" ] || [ -f "${target_entry}" ]; then
+                                rm -f "${target_entry}"
+                            elif [ -d "${target_entry}" ]; then
+                                printf '%s\n' "${target_entry}" >> "${dirs_list}"
+                            fi
+                            ;;
+                    esac
+                done < "${files_list}"
+            fi
             if [ "${receipt_matched}" -eq 1 ]; then
                 local sorted_dirs d_item rem_item
                 sorted_dirs="$(mktemp /tmp/cg-uninst-app-rm-dirs-sorted.XXXXXX)"
@@ -1339,42 +1476,49 @@ persist_entry_progress() {
     local entry_prefix="$1"
     local in_prog_val="$2" # YES | NO
     local restored_val="$3" # YES | NO
-    local marker_dir tmp_marker
+    local marker_dir attempt=0 rand_hex tmp_marker=""
     if [ -L "${OWNERSHIP_MARKER}" ]; then
         echo "ERROR: refusing to update symlinked ownership marker ${OWNERSHIP_MARKER}" >&2
         return 1
     fi
+    if [ ! -f "${OWNERSHIP_MARKER}" ]; then
+        echo "ERROR: ownership marker ${OWNERSHIP_MARKER} missing during progress update" >&2
+        return 1
+    fi
+    case "${entry_prefix}" in
+        owned_system_proxies.[0-9]*) ;;
+        *)
+            echo "ERROR: invalid ownership entry prefix '${entry_prefix}'" >&2
+            return 1
+            ;;
+    esac
     marker_dir="$(dirname "${OWNERSHIP_MARKER}")"
-    tmp_marker="$(/usr/bin/python3 - "${OWNERSHIP_MARKER}" "${marker_dir}" "${entry_prefix}" "${in_prog_val}" "${restored_val}" <<'PY'
-import json, os, secrets, sys
-
-src_path, marker_dir, prefix, in_prog_raw, restored_raw = sys.argv[1:6]
-with open(src_path, "rb") as f:
-    doc = json.loads(f.read().decode("utf-8"))
-parts = prefix.split(".")
-if len(parts) != 2 or parts[0] != "owned_system_proxies":
-    sys.exit(1)
-idx = int(parts[1])
-entry = doc["owned_system_proxies"][idx]
-entry["in_progress"] = (in_prog_raw == "YES")
-entry["restored"] = (restored_raw == "YES")
-out_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
-for _ in range(16):
-    cand = os.path.join(marker_dir, ".managed-network-state.tmp." + secrets.token_hex(12))
-    try:
-        fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        continue
-    try:
-        os.write(fd, out_bytes)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    print(cand)
-    sys.exit(0)
-sys.exit(1)
-PY
-)" || return 1
+    while [ "${attempt}" -lt 16 ]; do
+        rand_hex="$(LC_ALL=C /usr/bin/od -An -N12 -tx1 /dev/urandom | LC_ALL=C /usr/bin/tr -d ' \t\r\n')"
+        if [ "${#rand_hex}" -ne 24 ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        tmp_marker="${marker_dir}/.managed-network-state.tmp.${rand_hex}"
+        if ( umask 0177; set -C; : > "${tmp_marker}" ) 2>/dev/null; then
+            break
+        fi
+        tmp_marker=""
+        attempt=$((attempt + 1))
+    done
+    if [ -z "${tmp_marker}" ]; then
+        echo "ERROR: failed allocating atomic temp file inside ${marker_dir}" >&2
+        return 1
+    fi
+    if ! cat "${OWNERSHIP_MARKER}" > "${tmp_marker}" || \
+       ! /usr/bin/plutil -replace "${entry_prefix}.in_progress" -bool "${in_prog_val}" -r "${tmp_marker}" >/dev/null 2>&1 || \
+       ! /usr/bin/plutil -replace "${entry_prefix}.restored" -bool "${restored_val}" -r "${tmp_marker}" >/dev/null 2>&1 || \
+       ! /usr/bin/plutil -convert json -o /dev/null "${tmp_marker}" >/dev/null 2>&1; then
+        rm -f "${tmp_marker}"
+        return 1
+    fi
+    chown -h root:wheel "${tmp_marker}" 2>/dev/null || true
+    chmod -h 0600 "${tmp_marker}"
     mv -f "${tmp_marker}" "${OWNERSHIP_MARKER}" || { rm -f "${tmp_marker}"; return 1; }
 }
 
@@ -1606,14 +1750,26 @@ if [ "${proxy_restore_rc}" -ne 0 ]; then
     exit 1
 fi
 
-echo "==> Removing LaunchDaemon plists, socket, protected state, logs, and app bundle..."
-rm -f "${PLIST_PATH}" "${LEGACY_PLIST_PATH}" "${SOCKET_PATH}" "${SOCKET_LOCK_PATH}"
-remove_known_claude_guard_support_tree "${SUPPORT_DIR}"
-remove_known_claude_guard_log_dir "${LOG_DIR}"
-remove_verified_app_bundle "${APP_PATH}"
-if [ ! -e "${SUPPORT_DIR}" ] && [ ! -e "${APP_PATH}" ] && /usr/sbin/pkgutil --pkg-info com.claudeguard.pkg.core >/dev/null 2>&1; then
-    /usr/sbin/pkgutil --forget com.claudeguard.pkg.core >/dev/null 2>&1 || true
-fi
+perform_uninstall_cleanup_transaction() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    local log_dir="${2:-${LOG_DIR}}"
+    local app_path="${3:-${APP_PATH}}"
+
+    # Remove volatile runtime state, logs, app bundle, and sockets BEFORE deleting
+    # LaunchDaemon plists, ownership proof files, or the .claude-guard-product-root marker.
+    prune_support_volatile_artifacts "${support_dir}"
+    remove_known_claude_guard_log_dir "${log_dir}"
+    remove_verified_app_bundle "${app_path}"
+    rm -f "${SOCKET_PATH}" "${SOCKET_LOCK_PATH}"
+    rm -f "${PLIST_PATH}" "${LEGACY_PLIST_PATH}"
+    remove_known_claude_guard_support_tree "${support_dir}"
+    if [ ! -e "${support_dir}" ] && [ ! -e "${app_path}" ] && /usr/sbin/pkgutil --pkg-info com.claudeguard.pkg.core >/dev/null 2>&1; then
+        /usr/sbin/pkgutil --forget com.claudeguard.pkg.core >/dev/null 2>&1 || true
+    fi
+}
+
+echo "==> Removing volatile runtime artifacts, logs, app bundle, plists, and protected ownership root..."
+perform_uninstall_cleanup_transaction "${SUPPORT_DIR}" "${LOG_DIR}" "${APP_PATH}"
 
 echo "==> Flushing macOS DNS cache..."
 dscacheutil -flushcache >/dev/null 2>&1 || true

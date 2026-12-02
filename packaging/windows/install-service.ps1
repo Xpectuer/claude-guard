@@ -591,8 +591,140 @@ namespace ClaudeGuardNative {
     }
 }
 
+function Test-IsBakGuidName {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    return ($Name -cmatch '^\.bak-[0-9a-f]{32}$')
+}
+
+function Get-TrustedRecordedBackupEntries {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [string]$InstallDirPath = "",
+        [switch]$AllowAnyClaudeGuardInstallDir
+    )
+    $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
+    if (Test-IsReparsePoint -Path $journalPath) {
+        return $null
+    }
+    $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $jItem) {
+        return @()
+    }
+    if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
+        return $null
+    }
+    try {
+        Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
+        $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($null -eq $doc) { return $null }
+        $vProp = $doc.PSObject.Properties['v']
+        $bProp = $doc.PSObject.Properties['backups']
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return $null }
+        if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
+            return $null
+        }
+        $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
+        $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
+        $allowedDestRel = @{
+            "bin"     = @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")
+            "data"    = @("geoip.metadb", "geosite.dat")
+            "scripts" = @("uninstall-cleanup.ps1")
+        }
+        $validated = New-Object System.Collections.ArrayList
+        foreach ($entry in @($bProp.Value)) {
+            $destProp = $entry.PSObject.Properties['dest']
+            $bakProp = $entry.PSObject.Properties['backup']
+            $rxProp = $entry.PSObject.Properties['rx']
+            $hadProp = $entry.PSObject.Properties['had_existing']
+            if ($null -eq $destProp -or $null -eq $bakProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value) -or [string]::IsNullOrWhiteSpace([string]$bakProp.Value)) {
+                return $null
+            }
+            $destRaw = [string]$destProp.Value
+            $bakRaw = [string]$bakProp.Value
+            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return $null }
+            $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
+            $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
+            $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
+            $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
+            if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $null
+            }
+            $bakName = Split-Path -Leaf $bakFull
+            if (-not (Test-IsBakGuidName -Name $bakName)) {
+                return $null
+            }
+            $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
+            $parentOk = $false
+            if ([string]::Equals($destParent, $normRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($destName -eq "assets-manifest.json") { $parentOk = $true }
+            } elseif (-not [string]::IsNullOrWhiteSpace($normInstall) -and [string]::Equals($destParent, $normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($destName -eq "claude-guard-ui.exe") { $parentOk = $true }
+            } else {
+                foreach ($subKey in $allowedDestRel.Keys) {
+                    $subFull = [System.IO.Path]::GetFullPath((Join-Path $normRoot $subKey)).TrimEnd('\')
+                    if ([string]::Equals($destParent, $subFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        if ($allowedDestRel[$subKey] -contains $destName) {
+                            $parentOk = $true
+                        }
+                        break
+                    }
+                }
+                # Allow uninstall/install journal validation of InstallDir UI backups when -InstallDir wasn't supplied explicitly,
+                # ONLY if destName is strictly claude-guard-ui.exe and parent leaf is ClaudeGuard/claude-guard.
+                if (-not $parentOk -and $destName -eq "claude-guard-ui.exe") {
+                    if ($AllowAnyClaudeGuardInstallDir) {
+                        $uiLeaf = (Split-Path -Leaf $destParent).ToLowerInvariant()
+                        if ($uiLeaf -in @("claudeguard", "claude-guard")) {
+                            $parentOk = $true
+                        }
+                    } else {
+                        foreach ($pfBase in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+                            if (-not [string]::IsNullOrWhiteSpace($pfBase)) {
+                                $pfTarget = [System.IO.Path]::GetFullPath((Join-Path $pfBase "ClaudeGuard")).TrimEnd('\')
+                                if ([string]::Equals($destParent, $pfTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    $parentOk = $true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (-not $parentOk) {
+                return $null
+            }
+            if (Test-IsReparsePoint -Path $bakFull) { return $null }
+            if (Test-Path -LiteralPath $bakFull) {
+                $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
+                if ($null -eq $bItem -or $bItem.PSIsContainer) { return $null }
+                Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
+            }
+            $rxVal = if ($null -ne $rxProp -and $null -ne $rxProp.Value) { [bool]$rxProp.Value } else { $false }
+            $hadVal = if ($null -ne $hadProp -and $null -ne $hadProp.Value) { [bool]$hadProp.Value } else { $true }
+            [void]$validated.Add([PSCustomObject]@{
+                Dest        = $destFull
+                Backup      = $bakFull
+                BackupLower = $bakFull.ToLowerInvariant()
+                Rx          = $rxVal
+                HadExisting = $hadVal
+            })
+        }
+        return ,$validated.ToArray()
+    } catch {
+        return $null
+    }
+}
+
 function Test-WindowsKnownSupportTreeEntries {
     param([Parameter(Mandatory = $true)][string]$RootDir)
+    $recordedBackups = Get-TrustedRecordedBackupEntries -RootDir $RootDir -AllowAnyClaudeGuardInstallDir
+    if ($null -eq $recordedBackups) {
+        return $false
+    }
+    $recordedBackupMap = @{}
+    foreach ($rb in @($recordedBackups)) {
+        $recordedBackupMap[$rb.BackupLower] = $true
+    }
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
     foreach ($entry in $entries) {
         if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -601,10 +733,12 @@ function Test-WindowsKnownSupportTreeEntries {
         $nameOrig = $entry.Name
         $nameLower = $nameOrig.ToLowerInvariant()
         if (-not $entry.PSIsContainer) {
+            $entryFullLower = [System.IO.Path]::GetFullPath($entry.FullName).TrimEnd('\').ToLowerInvariant()
             $rootOk = ($nameLower -in @(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json")) -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-hs-token.") -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".claude-guard-protected.tmp.") -or
-                (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.")
+                (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.") -or
+                ((Test-IsBakGuidName -Name $nameOrig) -and $recordedBackupMap.ContainsKey($entryFullLower))
             if (-not $rootOk) {
                 return $false
             }
@@ -618,20 +752,23 @@ function Test-WindowsKnownSupportTreeEntries {
                 }
                 $subOrig = $sub.Name
                 $subLower = $subOrig.ToLowerInvariant()
+                $subFullLower = [System.IO.Path]::GetFullPath($sub.FullName).TrimEnd('\').ToLowerInvariant()
+                $isRecordedBak = (Test-IsBakGuidName -Name $subOrig) -and $recordedBackupMap.ContainsKey($subFullLower)
                 switch ($nameLower) {
                     "bin" {
-                        if ($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) { return $false }
+                        if (($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) -and (-not $isRecordedBak)) { return $false }
                     }
                     "data" {
-                        $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db")) -or
+                        $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db", "install-backups.json")) -or
                             (Test-IsHex24TempName -Name $subOrig -Prefix "runtime.yaml.tmp.") -or
-                            (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.")
+                            (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.") -or
+                            $isRecordedBak
                         if (-not $dataOk) {
                             return $false
                         }
                     }
                     "scripts" {
-                        if ($subLower -ne "uninstall-cleanup.ps1") { return $false }
+                        if (($subLower -ne "uninstall-cleanup.ps1") -and (-not $isRecordedBak)) { return $false }
                     }
                     "logs" {
                         if (-not $subLower.EndsWith(".log")) { return $false }
@@ -928,13 +1065,108 @@ function Set-ExactProtectedFileAcl {
 
 # R2-P1-01: Same-volume atomic file replacement via File.Replace() + transaction journal rollback.
 $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+$script:InstallBackupJournalPath = ""
+
+function Save-InstallBackupJournalAtomic {
+    param([Parameter(Mandatory = $true)][string]$JournalPath)
+    if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
+    $jDir = Split-Path -Parent $JournalPath
+    if (-not (Test-Path -LiteralPath $jDir -PathType Container)) { return }
+    if (Test-IsReparsePoint -Path $jDir) { throw "Backup journal directory is a reparse point: '$jDir'" }
+    if ((Test-Path -LiteralPath $JournalPath) -and (Test-IsReparsePoint -Path $JournalPath)) {
+        throw "Refusing to overwrite reparse point backup journal: '$JournalPath'"
+    }
+    $entriesOut = @()
+    if (Test-Path Variable:script:PublishedRollbackLog) {
+        foreach ($item in $script:PublishedRollbackLog) {
+            if ($null -ne $item.Backup) {
+                $entriesOut += [PSCustomObject]@{
+                    dest         = [string]$item.Dest
+                    backup       = [string]$item.Backup
+                    rx           = [bool]$item.Rx
+                    had_existing = [bool]$item.HadExisting
+                }
+            }
+        }
+    }
+    $payloadObj = [PSCustomObject]@{
+        v       = 1
+        backups = @($entriesOut)
+    }
+    $jsonText = ($payloadObj | ConvertTo-Json -Depth 4 -Compress) + "`n"
+    $tmpJournal = Join-Path $jDir (".claude-guard-protected.tmp." + [Guid]::NewGuid().ToString("N").Substring(0, 24))
+    try {
+        [System.IO.File]::WriteAllText($tmpJournal, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
+        Set-ExactProtectedFileAcl -Path $tmpJournal
+        if (Test-Path -LiteralPath $JournalPath) {
+            [System.IO.File]::Replace($tmpJournal, $JournalPath, [System.Management.Automation.Language.NullString]::Value, $true)
+        } else {
+            [System.IO.File]::Move($tmpJournal, $JournalPath)
+        }
+        Set-ExactProtectedFileAcl -Path $JournalPath
+    } finally {
+        if (Test-Path -LiteralPath $tmpJournal) {
+            Remove-Item -LiteralPath $tmpJournal -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Recover-InterruptedInstallBackups {
+    param(
+        [Parameter(Mandatory = $true)][string]$StateDirPath,
+        [string]$InstallDirPath = ""
+    )
+    $journalPath = Join-Path (Join-Path $StateDirPath "data") "install-backups.json"
+    if (-not (Test-Path -LiteralPath $journalPath)) {
+        return
+    }
+    $entries = Get-TrustedRecordedBackupEntries -RootDir $StateDirPath -InstallDirPath $InstallDirPath
+    if ($null -eq $entries) {
+        throw "Security boundary violation: unreadable or untrusted install backup journal at '$journalPath'"
+    }
+    foreach ($entry in @($entries)) {
+        $bak = $entry.Backup
+        $dst = $entry.Dest
+        if (Test-Path -LiteralPath $bak -PathType Leaf) {
+            if (Test-IsReparsePoint -Path $bak) {
+                throw "Security boundary violation: recorded backup became reparse point '$bak'"
+            }
+            if ($entry.HadExisting -and (-not (Test-Path -LiteralPath $dst))) {
+                $restoreTmp = Join-Path (Split-Path -Parent $dst) (".claude-guard-protected.tmp." + [Guid]::NewGuid().ToString("N").Substring(0, 24))
+                try {
+                    [System.IO.File]::Copy($bak, $restoreTmp, $true)
+                    Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:($entry.Rx)
+                    [System.IO.File]::Move($restoreTmp, $dst)
+                    Set-ExactProtectedFileAcl -Path $dst -AllowUsersReadExecute:($entry.Rx)
+                } finally {
+                    if (Test-Path -LiteralPath $restoreTmp) {
+                        Remove-Item -LiteralPath $restoreTmp -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+            Remove-Item -LiteralPath $bak -Force -ErrorAction Stop
+        }
+    }
+    Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+}
 
 function Publish-VerifiedFileAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$SourcePath,
         [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [string]$BackupJournalPath = "",
         [switch]$AllowUsersReadExecute
     )
+    if (-not (Test-Path Variable:script:PublishedRollbackLog) -or $null -eq $script:PublishedRollbackLog) {
+        $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+    }
+    $effectiveJournal = if (-not [string]::IsNullOrWhiteSpace($BackupJournalPath)) {
+        $BackupJournalPath
+    } elseif (Test-Path Variable:script:InstallBackupJournalPath) {
+        [string]$script:InstallBackupJournalPath
+    } else {
+        ""
+    }
     if (Test-IsReparsePoint -Path $SourcePath) { throw "Staging source is a reparse point: '$SourcePath'" }
     if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) { throw "Missing staging source file: '$SourcePath'" }
     $dstDir = Split-Path -Parent $DestinationPath
@@ -950,8 +1182,14 @@ function Publish-VerifiedFileAtomic {
         [System.IO.File]::Copy($SourcePath, $tmpPath, $true)
         Set-ExactProtectedFileAcl -Path $tmpPath -AllowUsersReadExecute:$AllowUsersReadExecute
         if (Test-Path -LiteralPath $DestinationPath) {
+            # Persist trusted transaction record BEFORE File.Replace creates `.bak-<GUID>` so any crash
+            # or lock interrupting cleanup/rollback still identifies the exact backup artifact!
+            $entry = @{ Dest = $DestinationPath; Backup = $bakPath; HadExisting = $true; Rx = [bool]$AllowUsersReadExecute; Restored = $false }
+            [void]$script:PublishedRollbackLog.Add($entry)
+            if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
+            }
             [System.IO.File]::Replace($tmpPath, $DestinationPath, $bakPath, $true)
-            [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $bakPath; HadExisting = $true; Rx = [bool]$AllowUsersReadExecute; Restored = $false })
         } else {
             [System.IO.File]::Move($tmpPath, $DestinationPath)
             [void]$script:PublishedRollbackLog.Add(@{ Dest = $DestinationPath; Backup = $null; HadExisting = $false; Rx = [bool]$AllowUsersReadExecute; Restored = $false })
@@ -965,6 +1203,9 @@ function Publish-VerifiedFileAtomic {
 }
 
 function Invoke-PublishRollback {
+    if (-not (Test-Path Variable:script:PublishedRollbackLog) -or $null -eq $script:PublishedRollbackLog) {
+        return @()
+    }
     $rollbackFailures = [System.Collections.ArrayList]::new()
     for ($i = $script:PublishedRollbackLog.Count - 1; $i -ge 0; $i--) {
         $item = $script:PublishedRollbackLog[$i]
@@ -1015,10 +1256,24 @@ function Invoke-PublishRollback {
 }
 
 function Clear-PublishBackups {
-    foreach ($item in $script:PublishedRollbackLog) {
-        if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
-            Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Stop
+    param([string]$BackupJournalPath = "")
+    $effectiveJournal = if (-not [string]::IsNullOrWhiteSpace($BackupJournalPath)) {
+        $BackupJournalPath
+    } elseif (Test-Path Variable:script:InstallBackupJournalPath) {
+        [string]$script:InstallBackupJournalPath
+    } else {
+        ""
+    }
+    if (Test-Path Variable:script:PublishedRollbackLog) {
+        foreach ($item in $script:PublishedRollbackLog) {
+            if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
+                Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Stop
+            }
         }
+    }
+    # Remove the trusted backup journal STRICTLY AFTER all recorded `.bak-<GUID>` files are deleted!
+    if (-not [string]::IsNullOrWhiteSpace($effectiveJournal) -and (Test-Path -LiteralPath $effectiveJournal)) {
+        Remove-Item -LiteralPath $effectiveJournal -Force -ErrorAction Stop
     }
 }
 
@@ -1529,6 +1784,7 @@ $DestManifest = Join-Path $StateDir "assets-manifest.json"
 $DestUninstallScript = Join-Path $ScriptsDir "uninstall-cleanup.ps1"
 
 $ProductMarkerPath = Join-Path $StateDir ".claude-guard-product-root"
+$script:InstallBackupJournalPath = Join-Path $DataDir "install-backups.json"
 
 # R4-P1-02 & R5-P1-02: Capture complete pre-upgrade SCM snapshot BEFORE entering transaction try/catch!
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
@@ -1539,7 +1795,7 @@ $FilesPublished = $false
 $ScmReconfigured = $false
 
 # 4. Unified transactional installation (covering old service stop, target process stop, directory/file ACL hardening,
-#    atomic file replacement, SCM reconfiguration, and service start) with stage-aware rollback on any error.
+#    interrupted-backup recovery, atomic file replacement, SCM reconfiguration, and service start) with stage-aware rollback.
 try {
     if ($serviceAlreadyExists) {
         $ServiceStopAttempted = $true
@@ -1555,6 +1811,9 @@ try {
     Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
     Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
     Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
+
+    # Reclaim/clean any `.bak-<GUID>` files recorded in a prior interrupted transaction before publishing.
+    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
 
     foreach ($dirPair in @(
         @{ Path = $BinDir; Rx = $true },

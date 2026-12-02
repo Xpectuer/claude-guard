@@ -17,8 +17,7 @@ PACKAGING_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MANIFEST_PATH="${PACKAGING_DIR}/assets-manifest.json"
 VERIFY_SCRIPT="${PACKAGING_DIR}/scripts/verify-assets-manifest.py"
 PLIST_TEMPLATE="${SCRIPT_DIR}/com.claudeguard.service.plist"
-PREINSTALL_SRC="${SCRIPT_DIR}/preinstall"
-POSTINSTALL_SRC="${SCRIPT_DIR}/postinstall"
+TEMPLATE_SCRIPTS_DIR="${SCRIPT_DIR}"
 
 ARCH=""
 STAGE_DIR="/tmp/claude-guard-assets-stage"
@@ -28,6 +27,8 @@ SERVICE_ONLY=0
 ALLOW_DEV_SERVICE=0
 SKIP_ARCHIVES=0
 EXPECTED_PUBKEY_SHA256=""
+ADMIN_PUBKEY_B64_ARG=""
+RENDER_SCRIPTS_DIR=""
 OUTPUT_DIR="${PACKAGING_DIR}/dist/macos"
 VERSION="0.1.0"
 VALIDATE_ONLY=0
@@ -49,11 +50,16 @@ Options:
   --allow-dev-service            Explicitly allow packaging a non-release-trust-root service
                                  binary (outputs *-dev.pkg; NEVER ship to end users)
   --expected-pubkey-sha256 <hex> Optional 64-hex SHA-256 of expected embedded admin pubkey bytes
+  --admin-pubkey-b64 <b64>       Explicit 32-byte Ed25519 admin public key Base64 (must match
+                                 --service-bin when both are given)
+  --template-scripts-dir <dir>   Directory holding preinstall/postinstall/uninstall.sh templates
+  --render-scripts-dir <dir>     Optional output directory receiving rendered preinstall,
+                                 postinstall, and uninstall.sh scripts
   --skip-archives                Skip .gz/.zip archive verification during asset verification
   --output-dir <dir>             Output directory for built .pkg (default: packaging/dist/macos)
   --version <ver>                Package version string (default: 0.1.0)
-  --validate-only                Verify manifest, render plist, lint with plutil, and verify payload
-                                 layout without invoking pkgbuild/productbuild
+  --validate-only                Verify manifest, render plist & scripts, lint with plutil, and
+                                 verify payload layout without invoking pkgbuild/productbuild
   -h, --help                     Show help
 EOF
 }
@@ -88,6 +94,18 @@ while [ "$#" -gt 0 ]; do
             EXPECTED_PUBKEY_SHA256="${2:-}"
             shift 2
             ;;
+        --admin-pubkey-b64)
+            ADMIN_PUBKEY_B64_ARG="${2:-}"
+            shift 2
+            ;;
+        --template-scripts-dir)
+            TEMPLATE_SCRIPTS_DIR="${2:-}"
+            shift 2
+            ;;
+        --render-scripts-dir)
+            RENDER_SCRIPTS_DIR="${2:-}"
+            shift 2
+            ;;
         --skip-archives)
             SKIP_ARCHIVES=1
             shift
@@ -114,6 +132,16 @@ while [ "$#" -gt 0 ]; do
             exit 2
             ;;
     esac
+done
+
+PREINSTALL_SRC="${TEMPLATE_SCRIPTS_DIR}/preinstall"
+POSTINSTALL_SRC="${TEMPLATE_SCRIPTS_DIR}/postinstall"
+UNINSTALL_SRC="${TEMPLATE_SCRIPTS_DIR}/uninstall.sh"
+for tmpl_f in "${PREINSTALL_SRC}" "${POSTINSTALL_SRC}" "${UNINSTALL_SRC}"; do
+    if [ ! -f "${tmpl_f}" ] || [ -L "${tmpl_f}" ]; then
+        echo "ERROR: missing non-symlink packaging script template: ${tmpl_f}" >&2
+        exit 1
+    fi
 done
 
 case "${ARCH}" in
@@ -366,31 +394,164 @@ if svc_src:
 print("  OK  all final payload hashes verified")
 PY
 
+RENDERED_UNINSTALL="${WORK_DIR}/rendered/uninstall.sh"
+mkdir -p "${WORK_DIR}/rendered"
+
+EFFECTIVE_ADMIN_PUBKEY_B64="$(python3 - "${SERVICE_ADMIN_PUBKEY_B64}" "${ADMIN_PUBKEY_B64_ARG}" "${EXPECTED_PUBKEY_SHA256}" "${ALLOW_DEV_SERVICE}" "${VALIDATE_ONLY}" <<'PY'
+import base64
+import hashlib
+import os
+import sys
+
+svc_b64, arg_b64, expected_sha, allow_dev_s, validate_only_s = sys.argv[1:6]
+allow_dev = allow_dev_s == "1"
+validate_only = validate_only_s == "1"
+placeholder_b64 = "WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78="
+
+def check_key(val: str, src: str) -> str:
+    val = val.strip()
+    try:
+        raw = base64.b64decode(val, validate=True)
+    except Exception as exc:
+        raise SystemExit(f"ERROR: invalid Base64 Ed25519 admin pubkey from {src}: {exc}")
+    if len(raw) != 32:
+        raise SystemExit(f"ERROR: Ed25519 admin pubkey from {src} decoded to {len(raw)} bytes (expected 32)")
+    if not allow_dev and val == placeholder_b64:
+        raise SystemExit(f"ERROR: refusing dev placeholder Ed25519 admin pubkey from {src} in non-dev package")
+    if expected_sha and hashlib.sha256(raw).hexdigest().lower() != expected_sha.lower():
+        raise SystemExit(f"ERROR: admin pubkey from {src} does not match --expected-pubkey-sha256={expected_sha}")
+    return val
+
+effective = ""
+if svc_b64:
+    effective = check_key(svc_b64, "--service-bin")
+if arg_b64:
+    arg_checked = check_key(arg_b64, "--admin-pubkey-b64")
+    if effective and arg_checked != effective:
+        raise SystemExit("ERROR: --admin-pubkey-b64 does not match --service-bin embedded pubkey")
+    effective = arg_checked
+if not effective:
+    if not validate_only:
+        raise SystemExit("ERROR: missing 32-byte Ed25519 admin public key for installer script injection")
+    # In --validate-only dry-runs without --service-bin, generate a synthetic non-default
+    # 32-byte key to exercise full single-substitution & runtime extraction checks.
+    effective = base64.b64encode(os.urandom(32)).decode("ascii")
+    while effective == placeholder_b64:
+        effective = base64.b64encode(os.urandom(32)).decode("ascii")
+
+print(effective)
+PY
+)"
+
 cp "${PREINSTALL_SRC}" "${SCRIPTS_DIR}/preinstall"
 cp "${POSTINSTALL_SRC}" "${SCRIPTS_DIR}/postinstall"
-python3 - "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${SERVICE_ADMIN_PUBKEY_B64}" "${MIHOMO_SHA256}" "${GEOIP_SHA256}" "${GEOSITE_SHA256}" <<'PY'
+cp "${UNINSTALL_SRC}" "${RENDERED_UNINSTALL}"
+python3 - "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${RENDERED_UNINSTALL}" "${EFFECTIVE_ADMIN_PUBKEY_B64}" "${MIHOMO_SHA256}" "${GEOIP_SHA256}" "${GEOSITE_SHA256}" <<'PY'
+import re
 import sys
 from pathlib import Path
 
-pre_p, post_p, pub_b64, mihomo_sha, geoip_sha, geosite_sha = sys.argv[1:7]
-for p_str in (pre_p, post_p):
-    text = Path(p_str).read_text(encoding="utf-8")
-    if pub_b64:
-        text = text.replace("__CLAUDE_GUARD_ADMIN_PUBKEY_B64__", pub_b64)
-    text = text.replace("__PINNED_MIHOMO_SHA256__", mihomo_sha.lower())
-    text = text.replace("__PINNED_GEOIP_SHA256__", geoip_sha.lower())
-    text = text.replace("__PINNED_GEOSITE_SHA256__", geosite_sha.lower())
-    Path(p_str).write_text(text, encoding="utf-8")
+pre_p, post_p, uninst_p, pub_b64, mihomo_sha, geoip_sha, geosite_sha = sys.argv[1:8]
+for digest_name, digest_val in (("mihomo", mihomo_sha), ("geoip", geoip_sha), ("geosite", geosite_sha)):
+    if not re.fullmatch(r"[0-9a-f]{64}", digest_val.lower()):
+        raise SystemExit(f"ERROR: invalid 64-hex pinned {digest_name} digest: {digest_val!r}")
+
+placeholders = (
+    ("__CLAUDE_GUARD_ADMIN_PUBKEY_B64__", pub_b64),
+    ("__PINNED_MIHOMO_SHA256__", mihomo_sha.lower()),
+    ("__PINNED_GEOIP_SHA256__", geoip_sha.lower()),
+    ("__PINNED_GEOSITE_SHA256__", geosite_sha.lower()),
+)
+residual_markers = (
+    "__CLAUDE_GUARD_",
+    "__PINNED_",
+    "__MIHOMO_SHA256__",
+)
+
+for p_str in (pre_p, post_p, uninst_p):
+    p = Path(p_str)
+    text = p.read_text(encoding="utf-8")
+    for token, replacement in placeholders:
+        cnt = text.count(token)
+        if cnt != 1:
+            raise SystemExit(
+                f"ERROR: template {p} must contain exact single placeholder {token} (found {cnt})"
+            )
+        text = text.replace(token, replacement, 1)
+    for leftover in residual_markers:
+        if leftover in text:
+            raise SystemExit(f"ERROR: residual unreplaced placeholder marker {leftover!r} in {p}")
+    p.write_text(text, encoding="utf-8")
 PY
-chmod 0755 "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall"
-bash -n "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall"
+chmod 0755 "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${RENDERED_UNINSTALL}"
+bash -n "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${RENDERED_UNINSTALL}"
+
+echo "==> Verifying rendered preinstall, postinstall, and uninstall.sh runtime pubkey & pinned digests..."
+VERIFY_ROOT="${WORK_DIR}/verify-rendered-root"
+BAD_GEO_ROOT="${WORK_DIR}/verify-bad-geo-root"
+mkdir -p "${VERIFY_ROOT}/bin" "${VERIFY_ROOT}/data" "${BAD_GEO_ROOT}/bin" "${BAD_GEO_ROOT}/data"
+ln "${PAYLOAD_MIHOMO}" "${VERIFY_ROOT}/bin/mihomo"
+ln "${PAYLOAD_GEOIP}" "${VERIFY_ROOT}/data/geoip.metadb"
+ln "${PAYLOAD_GEOSITE}" "${VERIFY_ROOT}/data/geosite.dat"
+ln "${PAYLOAD_MIHOMO}" "${BAD_GEO_ROOT}/bin/mihomo"
+printf 'corrupt-geoip\n' > "${BAD_GEO_ROOT}/data/geoip.metadb"
+ln "${PAYLOAD_GEOSITE}" "${BAD_GEO_ROOT}/data/geosite.dat"
+
+for rendered_script in "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${RENDERED_UNINSTALL}"; do
+    bash -s -- "${rendered_script}" "${EFFECTIVE_ADMIN_PUBKEY_B64}" "${VERIFY_ROOT}" "${BAD_GEO_ROOT}" <<'SH'
+set -euo pipefail
+script_path="$1"
+expected_pk="$2"
+good_root="$3"
+bad_root="$4"
+
+eval_lib="$(mktemp)"
+trap 'rm -f "${eval_lib}"' EXIT
+awk '
+    /^(resolve_trusted_admin_pubkey_b64|verify_pinned_official_assets_in_root)\(\) \{/ { in_fn = 1 }
+    in_fn { print }
+    in_fn && /^\}/ { in_fn = 0; print "" }
+' "${script_path}" > "${eval_lib}"
+
+verify_static_root_service_binary() { return 0; }
+# shellcheck source=/dev/null
+source "${eval_lib}"
+
+actual_pk="$(resolve_trusted_admin_pubkey_b64)"
+if [ "${actual_pk}" != "${expected_pk}" ]; then
+    echo "ERROR: ${script_path} resolved pubkey '${actual_pk}' != expected '${expected_pk}'" >&2
+    exit 1
+fi
+decoded_len="$(python3 -c 'import base64,sys; print(len(base64.b64decode(sys.argv[1], validate=True)))' "${actual_pk}")"
+if [ "${decoded_len}" -ne 32 ]; then
+    echo "ERROR: ${script_path} resolved pubkey byte length ${decoded_len} != 32" >&2
+    exit 1
+fi
+if ! verify_pinned_official_assets_in_root "${good_root}"; then
+    echo "ERROR: ${script_path} rejected valid staged pinned mihomo/geoip/geosite hashes" >&2
+    exit 1
+fi
+if verify_pinned_official_assets_in_root "${bad_root}"; then
+    echo "ERROR: ${script_path} accepted mismatched geoip digest!" >&2
+    exit 1
+fi
+SH
+done
+
+if [ -n "${RENDER_SCRIPTS_DIR}" ]; then
+    mkdir -p "${RENDER_SCRIPTS_DIR}"
+    cp "${SCRIPTS_DIR}/preinstall" "${RENDER_SCRIPTS_DIR}/preinstall"
+    cp "${SCRIPTS_DIR}/postinstall" "${RENDER_SCRIPTS_DIR}/postinstall"
+    cp "${RENDERED_UNINSTALL}" "${RENDER_SCRIPTS_DIR}/uninstall.sh"
+    chmod 0755 "${RENDER_SCRIPTS_DIR}/preinstall" "${RENDER_SCRIPTS_DIR}/postinstall" "${RENDER_SCRIPTS_DIR}/uninstall.sh"
+fi
 
 if [ "${VALIDATE_ONLY}" -eq 1 ]; then
     echo "Validation dry-run succeeded for ${ARCH}:"
     echo "  mihomo_sha256  = ${MIHOMO_SHA256}"
     echo "  geoip_sha256   = ${GEOIP_SHA256}"
     echo "  geosite_sha256 = ${GEOSITE_SHA256}"
-    echo "  scripts        = preinstall, postinstall"
+    echo "  scripts        = preinstall, postinstall, uninstall.sh"
     echo "  rendered plist = lint OK"
     exit 0
 fi
@@ -408,6 +569,9 @@ fi
 COMPONENT_PKG="${COMPONENT_DIR}/ClaudeGuardCore-${ARCH}.pkg"
 DIST_XML="${WORK_DIR}/distribution.xml"
 FINAL_PKG="${OUTPUT_DIR}/${PKG_PREFIX}-${VERSION}-macos-${ARCH}${PKG_SUFFIX}.pkg"
+FINAL_UNINSTALL="${OUTPUT_DIR}/${PKG_PREFIX}-${VERSION}-macos-${ARCH}${PKG_SUFFIX}-uninstall.sh"
+cp "${RENDERED_UNINSTALL}" "${FINAL_UNINSTALL}"
+chmod 0755 "${FINAL_UNINSTALL}"
 
 pkgbuild \
     --root "${PAYLOAD_ROOT}" \

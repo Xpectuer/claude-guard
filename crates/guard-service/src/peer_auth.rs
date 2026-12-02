@@ -902,6 +902,27 @@ fn ensure_verified_handshake_parent_dir(
     path: &Path,
     create_missing: bool,
 ) -> Result<PathBuf, ServiceError> {
+    ensure_verified_handshake_parent_dir_with(
+        path,
+        create_missing,
+        validate_dedicated_product_dir_identity,
+    )
+}
+
+fn ensure_verified_handshake_parent_dir_with<V>(
+    path: &Path,
+    create_missing: bool,
+    validator: V,
+) -> Result<PathBuf, ServiceError>
+where
+    V: FnOnce(
+        &Path,
+        ProductDirRole,
+        Option<&[u32]>,
+        Option<&Path>,
+        &str,
+    ) -> Result<(), config_compiler::CompileError>,
+{
     validate_handshake_token_file_path(path).map_err(ServiceError::from_dir_trust_error)?;
     let parent = path
         .parent()
@@ -917,7 +938,7 @@ fn ensure_verified_handshake_parent_dir(
 
     // Validate trust chain, non-host-system path, dedicated product leaf name, existing
     // permissions, AND explicit product-root ownership marker BEFORE creating dirs or calling fchmod.
-    validate_dedicated_product_dir_identity(
+    validator(
         parent,
         ProductDirRole::StateRoot,
         allowed_modes,
@@ -960,6 +981,31 @@ fn ensure_verified_handshake_parent_dir(
             }
             verify_protected_dir_chain(parent, "IPC handshake token parent directory")
                 .map_err(ServiceError::from_dir_trust_error)?;
+            // If an existing verified unmarked legacy/empty product root lacked `.claude-guard-product-root`,
+            // seal the ownership marker BEFORE writing any custom-named handshake token so next restart
+            // accepts the root via its marker rather than failing legacy filename whitelist checks.
+            if create_missing {
+                let marker_path = parent.join(config_compiler::PRODUCT_ROOT_MARKER_FILENAME);
+                match fs::symlink_metadata(&marker_path) {
+                    Ok(_) => {
+                        config_compiler::verify_product_root_marker(
+                            parent,
+                            "IPC handshake token parent directory",
+                        )
+                        .map_err(ServiceError::from_dir_trust_error)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        write_product_root_marker(parent)
+                            .map_err(ServiceError::from_dir_trust_error)?;
+                    }
+                    Err(source) => {
+                        return Err(ServiceError::Io {
+                            path: marker_path,
+                            source,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1981,6 +2027,43 @@ mod tests {
         }
         assert_eq!(fs::read(&marker).unwrap(), PRODUCT_ROOT_MARKER_CONTENT);
         assert_eq!(fs::read(&teamkey).unwrap(), b"teamkey-bytes");
+
+        // 2b. Existing validated unmarked legacy/empty root migrates `.claude-guard-product-root`
+        // BEFORE writing a custom handshake token so subsequent boots validate via the marker!
+        let legacy_unmarked_root = dir.path().join("legacy_unmarked").join("ClaudeGuard");
+        fs::create_dir_all(&legacy_unmarked_root).unwrap();
+        let custom_tok = legacy_unmarked_root.join("custom-ipc-handshake.token");
+        let ensured_parent = ensure_verified_handshake_parent_dir_with(
+            &custom_tok,
+            true,
+            |_dir, _role, _modes, _root, _lbl| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(ensured_parent, legacy_unmarked_root);
+        let mut custom_tmp = config_compiler::ProtectedTempFile::create_in(
+            &ensured_parent,
+            ".cg-hs-token.",
+            ProtectedFileAclPolicy::ServiceOnly,
+        )
+        .unwrap();
+        custom_tmp
+            .write_all_and_sync(
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .unwrap();
+        custom_tmp.persist_to(&custom_tok).unwrap();
+        assert_eq!(
+            fs::read(legacy_unmarked_root.join(PRODUCT_ROOT_MARKER_FILENAME)).unwrap(),
+            PRODUCT_ROOT_MARKER_CONTENT
+        );
+        validate_dedicated_product_dir_identity(
+            &legacy_unmarked_root,
+            ProductDirRole::StateRoot,
+            Some(config_compiler::ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES),
+            None,
+            "restarted legacy root with custom token",
+        )
+        .unwrap();
 
         // 3. Corrupt `.claude-guard-product-root` inside existing root fails BEFORE fchmod or token write.
         fs::set_permissions(&verified_root, fs::Permissions::from_mode(0o700)).unwrap();

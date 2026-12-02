@@ -70,10 +70,17 @@ $ExpectedAdminPubkeyB64 = ""
     "Test-WindowsServiceScmBoundToRoot",
     "Test-WindowsPinnedOfficialAssets",
     "Test-SignedTeamkeyEnvelopeFile",
+    "Test-IsBakGuidName",
+    "Get-TrustedRecordedBackupEntries",
     "Test-WindowsKnownSupportTreeEntries",
     "Test-WindowsLegacyRootLooksGenuine",
     "Assert-ProductDirectoryIdentity",
-    "Write-ProductRootMarkerAtomic"
+    "Write-ProductRootMarkerAtomic",
+    "Save-InstallBackupJournalAtomic",
+    "Recover-InterruptedInstallBackups",
+    "Publish-VerifiedFileAtomic",
+    "Invoke-PublishRollback",
+    "Clear-PublishBackups"
 ))))
 
 . ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $UninstallScript -Names @(
@@ -87,6 +94,8 @@ $ExpectedAdminPubkeyB64 = ""
     "Get-CimProcessStrict",
     "Try-GetNetAdapterGuid",
     "Try-GetNetAdapterNetLuid",
+    "Remove-StateDirVolatileArtifacts",
+    "Remove-StateDirOwnershipProofLast",
     "Assert-StateRootIdentityBeforeDelete",
     "Invoke-ScExe",
     "Stop-ClaudeGuardScmAndProcesses",
@@ -867,12 +876,152 @@ rules:
             throw "Canary PE executed during SCM+PE uninstall transaction!"
         }
         Write-Output "  PASS: Unmarked SCM+PE legacy install (without teamkey.bin) kept SCM intact across network failure and completed full retry + post-cleanup SCM delete"
+
+        # Scenario 3D: Marked install where SCM deletion fails (exit 1072) AFTER network & volatile cleanup:
+        # volatile files pruned, WHILE .claude-guard-product-root, teamkey.bin, service.exe, retry script, & SCM
+        # MUST all remain intact so second retry after 1072 clears succeeds completely!
+        Ensure-HardenedDirectory -Path $OfficialSimRoot -Mode "StateRoot"
+        Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "bin") -Mode "UsersRx"
+        Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "data") -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path (Join-Path $OfficialSimRoot "scripts") -Mode "AdminOnly"
+        Write-ProductRootMarkerAtomic -StateDir $OfficialSimRoot
+        $dSvc = Join-Path $OfficialSimRoot "bin\claude-guard-service.exe"
+        $dTk = Join-Path $OfficialSimRoot "teamkey.bin"
+        $dYaml = Join-Path $OfficialSimRoot "data\runtime.yaml"
+        $dRetry = Join-Path $OfficialSimRoot "scripts\uninstall-cleanup.ps1"
+        [System.IO.File]::Copy($RealPeSvc, $dSvc, $true); Set-ExactProtectedFileAcl -Path $dSvc -AllowUsersReadExecute
+        [System.IO.File]::WriteAllText($dTk, $ValidTeamkeyJson, [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $dTk
+        [System.IO.File]::WriteAllText($dYaml, "mixed-port: 0`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $dYaml
+        [System.IO.File]::WriteAllText($dRetry, "# retry stub", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $dRetry
+        $script:ScmExists = $true
+        $script:ScmState = "Stopped"
+        $script:SimulateScmDelete1072 = $true
+        function Invoke-ScExe {
+            param([Parameter(Mandatory = $true)][string[]]$Arguments)
+            $sub = $Arguments[0].ToLowerInvariant()
+            if ($sub -eq "qc") {
+                if ($script:SimulateScmDelete1072) { return 0 }
+                if ($script:ScmExists) { return 0 }
+                return 1060
+            }
+            if ($sub -eq "stop") { return 0 }
+            if ($sub -eq "delete") {
+                if ($script:SimulateScmDelete1072) { return 1072 }
+                $script:ScmExists = $false
+                return 0
+            }
+            return 1
+        }
+        Assert-ThrowsContaining "uninstall fails cleanly when sc.exe delete hits 1072 without prematurely removing proof" {
+            Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
+        } "1072"
+        if (Test-Path -LiteralPath $dYaml) { throw "Volatile runtime.yaml should have been cleaned before SCM delete" }
+        if (-not (Test-Path -LiteralPath (Join-Path $OfficialSimRoot ".claude-guard-product-root") -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $dSvc -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $dTk -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $dRetry -PathType Leaf)) {
+            throw "FAIL: ownership proof (.claude-guard-product-root / teamkey / service.exe / retry script) was deleted before final step!"
+        }
+        [void](Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot)
+        [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+        $script:SimulateScmDelete1072 = $false
+        Invoke-WindowsUninstallTransaction -StateDirPath $OfficialSimRoot -OfficialDefaultStatePath $OfficialSimRoot -SkipFlushDns
+        if (Test-Path -LiteralPath $OfficialSimRoot) { throw "StateRoot remained after retry cleanup" }
+        Write-Output "  PASS: Windows uninstall kept ownership proof until very last step across post-network 1072 failure & completed on retry"
     } finally {
         Set-Item -Path Function:\Invoke-ScExe -Value $origInvokeScExe
         if (Test-Path -LiteralPath Function:\Get-CimInstance) {
             Remove-Item -Path Function:\Get-CimInstance -ErrorAction SilentlyContinue
         }
     }
+
+    Write-Output "== 4. Trusted .bak-<GUID> install transaction journal recovery & unrecorded .bak-* rejection =="
+    $BakStateRoot = Join-Path (Join-Path $Sandbox "BakRecoveryState") "ClaudeGuard"
+    $BakInstallRoot = Join-Path (Join-Path $Sandbox "BakRecoveryApp") "ClaudeGuard"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $BakStateRoot) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $BakInstallRoot) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $BakStateRoot -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $BakStateRoot "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $BakStateRoot "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $BakStateRoot "scripts") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $BakInstallRoot -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $BakStateRoot
+    $bSvc = Join-Path $BakStateRoot "bin\claude-guard-service.exe"
+    $bUi = Join-Path $BakInstallRoot "claude-guard-ui.exe"
+    $bStagedNew = Join-Path $Sandbox "staged-svc-v2.exe"
+    $bStagedUi = Join-Path $Sandbox "staged-ui-v2.exe"
+    [System.IO.File]::Copy($RealPeSvc, $bSvc, $true); Set-ExactProtectedFileAcl -Path $bSvc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($bUi, "old-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $bUi -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($bStagedNew, "new-svc-bytes", [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText($bStagedUi, "new-ui-bytes", [System.Text.Encoding]::ASCII)
+
+    # Unrecorded `.bak-<32hex>` MUST be rejected & NEVER treated as ownership proof!
+    $fakeUnrecordedBak = Join-Path (Join-Path $BakStateRoot "bin") ".bak-0123456789abcdef0123456789abcdef"
+    [System.IO.File]::WriteAllText($fakeUnrecordedBak, "rogue-bak", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $fakeUnrecordedBak
+    Assert-ThrowsContaining "rejects unrecorded .bak-<GUID> in marked root" {
+        Assert-ProductDirectoryIdentity -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
+    } "mixed or unexpected"
+    Assert-ThrowsContaining "uninstaller rejects unrecorded .bak-<GUID> in marked root" {
+        Assert-StateRootIdentityBeforeDelete -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot
+    } "mixed or unexpected"
+    [System.IO.File]::Delete($fakeUnrecordedBak)
+
+    # Unmarked legacy root with journal + .bak-<32hex> ALONE (no SCM/teamkey/pinned assets) MUST NEVER qualify!
+    $UnmarkedBakRoot = Join-Path $Sandbox "UnmarkedBakRoot\ClaudeGuard"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $UnmarkedBakRoot) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $UnmarkedBakRoot -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $UnmarkedBakRoot "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $UnmarkedBakRoot "data") -Mode "AdminOnly"
+    $uSvc = Join-Path $UnmarkedBakRoot "bin\claude-guard-service.exe"
+    $uBak = Join-Path $UnmarkedBakRoot "bin\.bak-0123456789abcdef0123456789abcdef"
+    $uJrn = Join-Path $UnmarkedBakRoot "data\install-backups.json"
+    [System.IO.File]::Copy($RealPeSvc, $uSvc, $true); Set-ExactProtectedFileAcl -Path $uSvc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($uBak, "bak", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $uBak
+    [System.IO.File]::WriteAllText($uJrn, "{`"v`":1,`"backups`":[{`"dest`":`"$($uSvc.Replace('\','\\'))`",`"backup`":`"$($uBak.Replace('\','\\'))`",`"rx`":true,`"had_existing`":true}]}`n", (New-Object System.Text.UTF8Encoding($false))); Set-ExactProtectedFileAcl -Path $uJrn
+    if (Test-WindowsLegacyRootLooksGenuine -RootDir $UnmarkedBakRoot) {
+        throw "FAIL: install-backups.json + .bak-<GUID> must NEVER grant unmarked ownership proof!"
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $UnmarkedBakRoot)
+
+    # Recorded backups created via Publish-VerifiedFileAtomic + journal MUST pass identity gates AND recover cleanly!
+    $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+    $script:InstallBackupJournalPath = Join-Path (Join-Path $BakStateRoot "data") "install-backups.json"
+    Publish-VerifiedFileAtomic -SourcePath $bStagedNew -DestinationPath $bSvc -BackupJournalPath $script:InstallBackupJournalPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath $bStagedUi -DestinationPath $bUi -BackupJournalPath $script:InstallBackupJournalPath -AllowUsersReadExecute
+    $baksInBin = @(Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force)
+    $baksInApp = @(Get-ChildItem -LiteralPath $BakInstallRoot -Filter ".bak-*" -Force)
+    if ($baksInBin.Count -ne 1 -or $baksInApp.Count -ne 1 -or (-not (Test-Path -LiteralPath $script:InstallBackupJournalPath -PathType Leaf))) {
+        throw "Expected 1 bin .bak, 1 install-dir .bak, and install-backups.json after Publish-VerifiedFileAtomic"
+    }
+    [void](Assert-ProductDirectoryIdentity -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+    [void](Assert-StateRootIdentityBeforeDelete -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot)
+
+    # Simulate partial loss of live target `bSvc` before recovery -> Recover-InterruptedInstallBackups restores from `.bak-<GUID>`!
+    [System.IO.File]::Delete($bSvc)
+    Recover-InterruptedInstallBackups -StateDirPath $BakStateRoot -InstallDirPath $BakInstallRoot
+    if (-not (Test-WindowsNativePeBinary -Path $bSvc)) {
+        throw "Recover-InterruptedInstallBackups failed restoring missing service binary from recorded backup!"
+    }
+    if ((Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+        (Get-ChildItem -LiteralPath $BakInstallRoot -Filter ".bak-*" -Force).Count -ne 0 -or
+        (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
+        throw "Leftover .bak-<GUID> or install-backups.json remained after Recover-InterruptedInstallBackups!"
+    }
+
+    # Verify Remove-StateDirVolatileArtifacts cleans committed journaled backups + install-backups.json cleanly during uninstall!
+    $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+    Publish-VerifiedFileAtomic -SourcePath $bStagedNew -DestinationPath $bSvc -BackupJournalPath $script:InstallBackupJournalPath -AllowUsersReadExecute
+    Remove-StateDirVolatileArtifacts -StateDirPath $BakStateRoot -InstallDirPath $BakInstallRoot
+    if ((Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+        (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
+        throw "Remove-StateDirVolatileArtifacts failed cleaning recorded backup + journal"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $BakStateRoot ".claude-guard-product-root") -PathType Leaf)) {
+        throw "Remove-StateDirVolatileArtifacts must keep .claude-guard-product-root until final step"
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)
+    Write-Output "  PASS: Install backup journal enabled crash/rollback recovery, prevented unrecorded .bak forgery, and kept ownership until final cleanup"
 } finally {
     if (Test-Path -LiteralPath $Sandbox) {
         Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue

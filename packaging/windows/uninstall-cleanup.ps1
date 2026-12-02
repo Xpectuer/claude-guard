@@ -682,8 +682,132 @@ namespace ClaudeGuardNative {
     }
 }
 
+function Test-IsBakGuidName {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    return ($Name -cmatch '^\.bak-[0-9a-f]{32}$')
+}
+
+function Get-TrustedRecordedBackupEntries {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [string]$InstallDirPath = "",
+        [switch]$AllowAnyClaudeGuardInstallDir
+    )
+    $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
+    if (Test-IsReparsePoint -Path $journalPath) {
+        return $null
+    }
+    $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $jItem) {
+        return @()
+    }
+    if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
+        return $null
+    }
+    try {
+        Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
+        $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($null -eq $doc) { return $null }
+        $vProp = $doc.PSObject.Properties['v']
+        $bProp = $doc.PSObject.Properties['backups']
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return $null }
+        if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
+            return $null
+        }
+        $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
+        $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
+        $allowedDestRel = @{
+            "bin"     = @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")
+            "data"    = @("geoip.metadb", "geosite.dat")
+            "scripts" = @("uninstall-cleanup.ps1")
+        }
+        $validated = New-Object System.Collections.ArrayList
+        foreach ($entry in @($bProp.Value)) {
+            $destProp = $entry.PSObject.Properties['dest']
+            $bakProp = $entry.PSObject.Properties['backup']
+            if ($null -eq $destProp -or $null -eq $bakProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value) -or [string]::IsNullOrWhiteSpace([string]$bakProp.Value)) {
+                return $null
+            }
+            $destRaw = [string]$destProp.Value
+            $bakRaw = [string]$bakProp.Value
+            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return $null }
+            $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
+            $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
+            $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
+            $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
+            if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $null
+            }
+            $bakName = Split-Path -Leaf $bakFull
+            if (-not (Test-IsBakGuidName -Name $bakName)) {
+                return $null
+            }
+            $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
+            $parentOk = $false
+            if ([string]::Equals($destParent, $normRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($destName -eq "assets-manifest.json") { $parentOk = $true }
+            } elseif (-not [string]::IsNullOrWhiteSpace($normInstall) -and [string]::Equals($destParent, $normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if ($destName -eq "claude-guard-ui.exe") { $parentOk = $true }
+            } else {
+                foreach ($subKey in $allowedDestRel.Keys) {
+                    $subFull = [System.IO.Path]::GetFullPath((Join-Path $normRoot $subKey)).TrimEnd('\')
+                    if ([string]::Equals($destParent, $subFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        if ($allowedDestRel[$subKey] -contains $destName) {
+                            $parentOk = $true
+                        }
+                        break
+                    }
+                }
+                if (-not $parentOk -and $destName -eq "claude-guard-ui.exe") {
+                    if ($AllowAnyClaudeGuardInstallDir) {
+                        $uiLeaf = (Split-Path -Leaf $destParent).ToLowerInvariant()
+                        if ($uiLeaf -in @("claudeguard", "claude-guard")) {
+                            $parentOk = $true
+                        }
+                    } else {
+                        foreach ($pfBase in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+                            if (-not [string]::IsNullOrWhiteSpace($pfBase)) {
+                                $pfTarget = [System.IO.Path]::GetFullPath((Join-Path $pfBase "ClaudeGuard")).TrimEnd('\')
+                                if ([string]::Equals($destParent, $pfTarget, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                    $parentOk = $true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (-not $parentOk) {
+                return $null
+            }
+            if (Test-IsReparsePoint -Path $bakFull) { return $null }
+            if (Test-Path -LiteralPath $bakFull) {
+                $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
+                if ($null -eq $bItem -or $bItem.PSIsContainer) { return $null }
+                Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
+            }
+            [void]$validated.Add([PSCustomObject]@{
+                Dest        = $destFull
+                Backup      = $bakFull
+                BackupLower = $bakFull.ToLowerInvariant()
+            })
+        }
+        return ,$validated.ToArray()
+    } catch {
+        return $null
+    }
+}
+
 function Test-WindowsKnownSupportTreeEntries {
     param([Parameter(Mandatory = $true)][string]$RootDir)
+    $recordedBackups = Get-TrustedRecordedBackupEntries -RootDir $RootDir -AllowAnyClaudeGuardInstallDir
+    if ($null -eq $recordedBackups) {
+        return $false
+    }
+    $recordedBackupMap = @{}
+    foreach ($rb in @($recordedBackups)) {
+        $recordedBackupMap[$rb.BackupLower] = $true
+    }
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
     foreach ($entry in $entries) {
         if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -692,10 +816,12 @@ function Test-WindowsKnownSupportTreeEntries {
         $nameOrig = $entry.Name
         $nameLower = $nameOrig.ToLowerInvariant()
         if (-not $entry.PSIsContainer) {
+            $entryFullLower = [System.IO.Path]::GetFullPath($entry.FullName).TrimEnd('\').ToLowerInvariant()
             $rootOk = ($nameLower -in @(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json")) -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-hs-token.") -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".claude-guard-protected.tmp.") -or
-                (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.")
+                (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.") -or
+                ((Test-IsBakGuidName -Name $nameOrig) -and $recordedBackupMap.ContainsKey($entryFullLower))
             if (-not $rootOk) {
                 return $false
             }
@@ -709,20 +835,23 @@ function Test-WindowsKnownSupportTreeEntries {
                 }
                 $subOrig = $sub.Name
                 $subLower = $subOrig.ToLowerInvariant()
+                $subFullLower = [System.IO.Path]::GetFullPath($sub.FullName).TrimEnd('\').ToLowerInvariant()
+                $isRecordedBak = (Test-IsBakGuidName -Name $subOrig) -and $recordedBackupMap.ContainsKey($subFullLower)
                 switch ($nameLower) {
                     "bin" {
-                        if ($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) { return $false }
+                        if (($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) -and (-not $isRecordedBak)) { return $false }
                     }
                     "data" {
-                        $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db")) -or
+                        $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db", "install-backups.json")) -or
                             (Test-IsHex24TempName -Name $subOrig -Prefix "runtime.yaml.tmp.") -or
-                            (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.")
+                            (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.") -or
+                            $isRecordedBak
                         if (-not $dataOk) {
                             return $false
                         }
                     }
                     "scripts" {
-                        if ($subLower -ne "uninstall-cleanup.ps1") { return $false }
+                        if (($subLower -ne "uninstall-cleanup.ps1") -and (-not $isRecordedBak)) { return $false }
                     }
                     "logs" {
                         if (-not $subLower.EndsWith(".log")) { return $false }
@@ -1126,7 +1255,7 @@ function Invoke-WindowsNetworkOwnershipCleanup {
         }
     } catch {
         # Preserve product-root ownership marker (or legacy ownership proof files when unmarked) alongside
-        # managed-network-state.json and retry script so retry uninstall OR reinstall keeps passing strict gates!
+        # managed-network-state.json, install backup journal, and retry script so retry OR reinstall passes!
         $keepPaths = @(
             $ProductMarkerFilePath,
             $OwnershipMarkerFilePath,
@@ -1138,13 +1267,123 @@ function Invoke-WindowsNetworkOwnershipCleanup {
             (Join-Path $DataDirPath "geoip.metadb"),
             (Join-Path $DataDirPath "geosite.dat"),
             (Join-Path $DataDirPath "runtime.yaml"),
-            (Join-Path $DataDirPath "mihomo.state.json")
+            (Join-Path $DataDirPath "mihomo.state.json"),
+            (Join-Path $DataDirPath "install-backups.json")
         )
+        $recordedBackups = Get-TrustedRecordedBackupEntries -RootDir $StateDirPath
+        if ($null -ne $recordedBackups) {
+            foreach ($rb in @($recordedBackups)) {
+                $keepPaths += $rb.Backup
+            }
+        }
         if ($null -ne (Get-Item -LiteralPath $OwnershipMarkerFilePath -Force -ErrorAction SilentlyContinue)) {
             Remove-StateDirExceptRetainedPaths -RootDir $StateDirPath -PathsToKeep $keepPaths
         }
         throw "Route ownership cleanup failed; retained $OwnershipMarkerFilePath, ownership proof, and $RetryScriptFilePath for retry: $_"
     }
+}
+
+function Remove-StateDirVolatileArtifacts {
+    param(
+        [Parameter(Mandatory = $true)][string]$StateDirPath,
+        [string]$InstallDirPath = ""
+    )
+    if (-not (Test-Path -LiteralPath $StateDirPath)) { return }
+    $journalPath = Join-Path (Join-Path $StateDirPath "data") "install-backups.json"
+    if (Test-Path -LiteralPath $journalPath) {
+        $recorded = Get-TrustedRecordedBackupEntries -RootDir $StateDirPath -InstallDirPath $InstallDirPath
+        if ($null -ne $recorded) {
+            foreach ($rb in @($recorded)) {
+                if ((Test-Path -LiteralPath $rb.Backup -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $rb.Backup))) {
+                    [System.IO.File]::Delete($rb.Backup)
+                }
+            }
+        }
+        if (-not (Test-IsReparsePoint -Path $journalPath)) {
+            [System.IO.File]::Delete($journalPath)
+        }
+    }
+
+    $volatileRootFiles = @("ipc-handshake.token", "assets-manifest.json")
+    $volatileDataFiles = @("runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db")
+    $keepProofPaths = @(
+        (Join-Path $StateDirPath ".claude-guard-product-root"),
+        (Join-Path $StateDirPath "teamkey.bin"),
+        (Join-Path $StateDirPath "bin\claude-guard-service.exe"),
+        (Join-Path $StateDirPath "bin\mihomo.exe"),
+        (Join-Path $StateDirPath "bin\wintun.dll"),
+        (Join-Path $StateDirPath "data\geoip.metadb"),
+        (Join-Path $StateDirPath "data\geosite.dat"),
+        (Join-Path $StateDirPath "scripts\uninstall-cleanup.ps1")
+    )
+    $keepMap = @{}
+    foreach ($kp in $keepProofPaths) {
+        $keepMap[[System.IO.Path]::GetFullPath($kp).TrimEnd('\').ToLowerInvariant()] = $true
+    }
+
+    foreach ($relRoot in $volatileRootFiles) {
+        $p = Join-Path $StateDirPath $relRoot
+        if ((Test-Path -LiteralPath $p -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $p))) {
+            [System.IO.File]::Delete($p)
+        }
+    }
+    foreach ($relData in $volatileDataFiles) {
+        $p = Join-Path (Join-Path $StateDirPath "data") $relData
+        if ((Test-Path -LiteralPath $p -PathType Leaf) -and (-not (Test-IsReparsePoint -Path $p))) {
+            [System.IO.File]::Delete($p)
+        }
+    }
+    $logsSub = Join-Path $StateDirPath "logs"
+    if ((Test-Path -LiteralPath $logsSub -PathType Container) -and (-not (Test-IsReparsePoint -Path $logsSub))) {
+        Remove-DirectoryTreeNoReparse -DirPath $logsSub
+    }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $StateDirPath -Force -ErrorAction Stop)) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Security boundary violation: reparse point rejected at '$($entry.FullName)'"
+        }
+        $fullLower = [System.IO.Path]::GetFullPath($entry.FullName).TrimEnd('\').ToLowerInvariant()
+        if (-not $entry.PSIsContainer) {
+            if (-not $keepMap.ContainsKey($fullLower)) {
+                [System.IO.File]::Delete($entry.FullName)
+            }
+        } elseif ($entry.Name.ToLowerInvariant() -eq "data") {
+            foreach ($sub in @(Get-ChildItem -LiteralPath $entry.FullName -Force -ErrorAction Stop)) {
+                if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Security boundary violation: reparse point rejected at '$($sub.FullName)'"
+                }
+                $subFullLower = [System.IO.Path]::GetFullPath($sub.FullName).TrimEnd('\').ToLowerInvariant()
+                if (-not $sub.PSIsContainer -and (-not $keepMap.ContainsKey($subFullLower))) {
+                    [System.IO.File]::Delete($sub.FullName)
+                }
+            }
+        }
+    }
+}
+
+function Remove-StateDirOwnershipProofLast {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+    if (-not (Test-Path -LiteralPath $DirPath)) { return }
+    Assert-PathDaclSafe -Path $DirPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "final cleanup dir"
+    $proofOrder = @(
+        "data\geoip.metadb",
+        "data\geosite.dat",
+        "bin\wintun.dll",
+        "bin\mihomo.exe",
+        "scripts\uninstall-cleanup.ps1",
+        "teamkey.bin",
+        "bin\claude-guard-service.exe",
+        ".claude-guard-product-root"
+    )
+    foreach ($rel in $proofOrder) {
+        $p = Join-Path $DirPath $rel
+        if (Test-IsReparsePoint -Path $p) {
+            throw "Security boundary violation: refusing to remove reparse point '$p'"
+        }
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            [System.IO.File]::Delete($p)
+        }
+    }
+    Remove-DirectoryTreeNoReparse -DirPath $DirPath
 }
 
 function Invoke-FlushWindowsDns {
@@ -1178,9 +1417,8 @@ function Invoke-WindowsUninstallTransaction {
     $ownershipStateObj = Read-TrustedOwnershipMarker -MarkerPath $ownershipMarkerFilePath
     Stop-ClaudeGuardScmAndProcesses -SvcName $ServiceName -BinDirPath $binDirPath -InstallDirPath $resolvedInstallDir
 
-    # Run network ownership cleanup BEFORE deleting the SCM service registration so pre-marker
-    # legacy installations relying on service.exe + SCM binding survive network cleanup failures
-    # intact for retry uninstall or reinstall!
+    # Run network ownership cleanup BEFORE removing SCM or product ownership proofs so failures preserve
+    # everything needed for retry uninstall or reinstall!
     Write-Output "==> Checking Claude Guard network ownership record before route cleanup..."
     Invoke-WindowsNetworkOwnershipCleanup `
         -OwnershipState $ownershipStateObj `
@@ -1191,15 +1429,20 @@ function Invoke-WindowsUninstallTransaction {
         -RetryScriptFilePath $retryScriptFilePath `
         -ProductMarkerFilePath $productMarkerFilePath
 
-    Remove-ClaudeGuardScmService -SvcName $ServiceName
+    # Step 1 after network cleanup: remove volatile runtime files, logs, and recorded backups while keeping
+    # `.claude-guard-product-root`, `teamkey.bin`, `bin\claude-guard-service.exe`, `scripts\uninstall-cleanup.ps1`,
+    # and the SCM registration intact until all downstream steps finish.
+    Remove-StateDirVolatileArtifacts -StateDirPath $resolvedStateDir -InstallDirPath $resolvedInstallDir
 
-    Write-Output "==> Removing protected state directory '$resolvedStateDir'..."
-    Remove-DirectoryTreeNoReparse -DirPath $resolvedStateDir
+    Remove-ClaudeGuardScmService -SvcName $ServiceName
 
     if (-not $SkipFlushDns) {
         Write-Output "==> Flushing Windows DNS resolver cache..."
         Invoke-FlushWindowsDns
     }
+
+    Write-Output "==> Removing protected ownership proof and state directory '$resolvedStateDir'..."
+    Remove-StateDirOwnershipProofLast -DirPath $resolvedStateDir
 }
 
 Invoke-WindowsUninstallTransaction -StateDirPath $StateDir -InstallDirPath $InstallDir
