@@ -82,7 +82,9 @@ $ExpectedAdminPubkeyB64 = ""
     "Save-InstallBackupJournalAtomic",
     "Recover-InterruptedInstallBackups",
     "Publish-VerifiedFileAtomic",
+    "Assert-NewDestinationOwnedByPublish",
     "Invoke-PublishRollback",
+    "Save-PublishTerminalState",
     "Clear-PublishBackups",
     "Invoke-InstallFailureRollback"
 ))))
@@ -1311,13 +1313,14 @@ rules:
     [System.IO.File]::WriteAllText($r9Svc, "crashed-new-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Svc -AllowUsersReadExecute
     [System.IO.File]::WriteAllText($tmp0, "tmp0", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp0
     [System.IO.File]::WriteAllText($r9Geoip, "newly-created-geoip", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Geoip
-    [System.IO.File]::WriteAllText($tmp1, "tmp1", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp1
+    # R11 P2: An `applied` new file means its `.tmp-<GUID>` was consumed by the Move; ownership is proven by staged_sha256.
+    $r9GeoipSha = Get-FileSha256Hex -Path $r9Geoip
     [System.IO.File]::WriteAllText($tmp2, "tmp2", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp2
     [System.IO.File]::WriteAllText($rbk2, "rbk2", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $rbk2
 
     $crashEntries = @(
         @{ Dest = $r9Svc; Backup = $bak0; TempPaths = @($tmp0); Rx = $true; HadExisting = $true; State = "applied" },
-        @{ Dest = $r9Geoip; Backup = $null; TempPaths = @($tmp1); Rx = $false; HadExisting = $false; State = "applied" },
+        @{ Dest = $r9Geoip; Backup = $null; TempPaths = @($tmp1); Rx = $false; HadExisting = $false; State = "applied"; StagedSha256 = $r9GeoipSha },
         @{ Dest = $r9Ui; Backup = $bak2Unused; TempPaths = @($tmp2, $rbk2); Rx = $true; HadExisting = $true; State = "prepared" }
     )
     Write-InstallBackupJournalPayloadAtomic -JournalPath $r9Journal -Entries $crashEntries
@@ -1460,7 +1463,9 @@ function Initialize-InstallChildHelpers {
         "Save-InstallBackupJournalAtomic",
         "Recover-InterruptedInstallBackups",
         "Publish-VerifiedFileAtomic",
+        "Assert-NewDestinationOwnedByPublish",
         "Invoke-PublishRollback",
+        "Save-PublishTerminalState",
         "Clear-PublishBackups",
         "Invoke-InstallFailureRollback"
     )
@@ -1992,6 +1997,420 @@ Publish-VerifiedFileAtomic -SourcePath $SrcNew -DestinationPath $DstNew
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W3App)
     Remove-DirectoryTreeNoReparse -DirPath $W3Stage
     Write-Output "  PASS (R10 #6 Window 3): Crash between Move and applied persistence verified staged_sha256 identity and rolled back cleanly across processes"
+
+    Write-Output "== 7. R11 #1/#2: Commit point inside install success boundary and Move-race foreign destination preservation =="
+    # --- R11 #1 static binding: production install transaction MUST end its try body with the durable commit point,
+    #     roll back from its catch, and only run backup cleanup in a separate best-effort try AFTER the transaction. ---
+    $r11ParseErrors = $null
+    $r11Ast = [System.Management.Automation.Language.Parser]::ParseFile($InstallScript, [ref]$null, [ref]$r11ParseErrors)
+    if ($r11ParseErrors -and @($r11ParseErrors).Count -gt 0) { throw "FAIL (R11 #1 static): install-service.ps1 parse error: $($r11ParseErrors[0].Message)" }
+    $r11TopStmts = @($r11Ast.EndBlock.Statements)
+    $r11TxIdx = -1
+    for ($si = 0; $si -lt $r11TopStmts.Count; $si++) {
+        $stmt = $r11TopStmts[$si]
+        if ($stmt -is [System.Management.Automation.Language.TryStatementAst] -and $stmt.Body.Extent.Text -match 'sc\.exe start') { $r11TxIdx = $si; break }
+    }
+    if ($r11TxIdx -lt 0) { throw "FAIL (R11 #1 static): install transaction try block (containing sc.exe start) not found" }
+    $r11Tx = $r11TopStmts[$r11TxIdx]
+    $r11TxBody = @($r11Tx.Body.Statements)
+    $r11LastTxStmt = $r11TxBody[$r11TxBody.Count - 1].Extent.Text.Trim()
+    if ($r11LastTxStmt -ne 'Save-PublishTerminalState -TerminalState "committed"') {
+        throw "FAIL (R11 #1 static): last statement of install transaction try body must be the durable commit point, found: $r11LastTxStmt"
+    }
+    if ($r11Tx.Body.Extent.Text.IndexOf('sc.exe start') -gt $r11Tx.Body.Extent.Text.LastIndexOf('Save-PublishTerminalState')) {
+        throw "FAIL (R11 #1 static): commit point must come AFTER sc.exe start confirmation"
+    }
+    if (@($r11Tx.CatchClauses).Count -ne 1 -or $r11Tx.CatchClauses[0].Body.Extent.Text -notmatch 'Invoke-InstallFailureRollback') {
+        throw "FAIL (R11 #1 static): install transaction catch must roll back via Invoke-InstallFailureRollback"
+    }
+    if ($r11Tx.Body.Extent.Text -match 'Clear-PublishBackups') {
+        throw "FAIL (R11 #1 static): backup deletion must not run inside the install transaction body"
+    }
+    $r11Next = if ($r11TxIdx + 1 -lt $r11TopStmts.Count) { $r11TopStmts[$r11TxIdx + 1] } else { $null }
+    if (-not ($r11Next -is [System.Management.Automation.Language.TryStatementAst]) -or $r11Next.Body.Extent.Text -notmatch 'Clear-PublishBackups' -or $r11Next.Body.Extent.Text -match 'Save-PublishTerminalState') {
+        throw "FAIL (R11 #1 static): post-commit best-effort cleanup try (Clear-PublishBackups only) must directly follow the transaction"
+    }
+    Write-Output "  PASS (R11 #1 static): install-service.ps1 commits inside the success boundary and cleans up only after commit"
+
+    function Read-R11Bytes { param([string]$Path) return [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($Path)) }
+    function Get-R11Leftovers {
+        param([string]$StateRoot, [string]$AppRoot)
+        $found = @()
+        foreach ($d in @((Join-Path $StateRoot "bin"), (Join-Path $StateRoot "data"), $AppRoot)) {
+            $found += @(Get-ChildItem -LiteralPath $d -Force -File | Where-Object { $_.Name -like ".bak-*" -or $_.Name -like ".tmp-*" -or $_.Name -like ".rbk-*" -or $_.Name -eq "install-backups.json" } | ForEach-Object { $_.FullName })
+        }
+        return @($found)
+    }
+    function New-R11Sandbox {
+        param([Parameter(Mandatory = $true)][string]$Tag)
+        $st = Join-Path (Join-Path $Sandbox "R11${Tag}State") "ClaudeGuard"
+        $ap = Join-Path (Join-Path $Sandbox "R11${Tag}App") "ClaudeGuard"
+        $sg = Join-Path $Sandbox "R11${Tag}Stage"
+        Ensure-HardenedDirectory -Path (Split-Path -Parent $st) -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path (Split-Path -Parent $ap) -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $sg -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $st -Mode "StateRoot"
+        Ensure-HardenedDirectory -Path (Join-Path $st "bin") -Mode "UsersRx"
+        Ensure-HardenedDirectory -Path (Join-Path $st "data") -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path (Join-Path $st "scripts") -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $ap -Mode "UsersRx"
+        Write-ProductRootMarkerAtomic -StateDir $st
+        $o = [PSCustomObject]@{
+            State   = $st
+            App     = $ap
+            Stage   = $sg
+            Svc     = Join-Path $st "bin\claude-guard-service.exe"
+            Ui      = Join-Path $ap "claude-guard-ui.exe"
+            Geo     = Join-Path $st "data\geoip.metadb"
+            Journal = Join-Path (Join-Path $st "data") "install-backups.json"
+            Scm     = Join-Path $Sandbox "r11-$Tag-mock-scm.json"
+        }
+        [System.IO.File]::WriteAllText($o.Svc, "r11-$Tag-v1-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Svc -AllowUsersReadExecute
+        [System.IO.File]::WriteAllText($o.Ui, "r11-$Tag-v1-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Ui -AllowUsersReadExecute
+        foreach ($pair in @(@("svc-v2.exe", "r11-$Tag-v2-svc"), @("ui-v2.exe", "r11-$Tag-v2-ui"), @("geoip-v2.metadb", "r11-$Tag-v2-geoip"))) {
+            $p = Join-Path $sg $pair[0]
+            [System.IO.File]::WriteAllText($p, $pair[1], [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $p
+        }
+        $scmJson = ([PSCustomObject]@{ Exists = $true; WasRunning = $true; State = "Running"; ConfigVersion = "v1"; StopCalls = 0; RestartCalls = 0; StartCalls = 0 } | ConvertTo-Json -Compress) + "`n"
+        [System.IO.File]::WriteAllText($o.Scm, $scmJson, (New-Object System.Text.UTF8Encoding($false)))
+        Set-ExactProtectedFileAcl -Path $o.Scm
+        return $o
+    }
+    function Remove-R11Sandbox {
+        param($Sb)
+        Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $Sb.State)
+        Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $Sb.App)
+        Remove-DirectoryTreeNoReparse -DirPath $Sb.Stage
+    }
+
+    $r11MockScmCode = @'
+$script:MockScmPath = $ScmFile
+function Read-MockScm { return (Get-Content -LiteralPath $script:MockScmPath -Raw | ConvertFrom-Json) }
+function Write-MockScm {
+    param($Obj)
+    [System.IO.File]::WriteAllText($script:MockScmPath, (($Obj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+function Stop-ExistingServiceAndConfirmExit {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $s = Read-MockScm; $s.State = "Stopped"; $s.StopCalls = [int]$s.StopCalls + 1; Write-MockScm -Obj $s
+    return $true
+}
+function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
+function Restart-ServiceAndConfirmRunning {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $s = Read-MockScm; $s.State = "Running"; $s.RestartCalls = [int]$s.RestartCalls + 1; Write-MockScm -Obj $s
+}
+function Restore-PreviousScmServiceState {
+    param([Parameter(Mandatory = $true)][string]$Name, $Snapshot, [bool]$AllowRestartPrevious = $false)
+    $s = Read-MockScm; $s.ConfigVersion = [string]$Snapshot.ConfigVersion; Write-MockScm -Obj $s
+    if ($AllowRestartPrevious -and $Snapshot.Exists -and $Snapshot.WasRunning) { Restart-ServiceAndConfirmRunning -Name $Name }
+}
+function Set-MockScmConfiguredAndStarted {
+    param([Parameter(Mandatory = $true)][string]$Version)
+    $s = Read-MockScm; $s.ConfigVersion = $Version; $s.State = "Running"; $s.StartCalls = [int]$s.StartCalls + 1; Write-MockScm -Obj $s
+}
+$script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+$script:InstallBackupJournalPath = Join-Path (Join-Path $StateDir "data") "install-backups.json"
+$script:CurrentRunModifiedBackupJournal = $false
+$script:PublishTerminalStatePersisted = $null
+$script:RecoveryMutatedDestination = $false
+$script:RecoveryIncomplete = $false
+$svcPath = Join-Path (Join-Path $StateDir "bin") "claude-guard-service.exe"
+$uiPath = Join-Path $InstallDir "claude-guard-ui.exe"
+$geoPath = Join-Path (Join-Path $StateDir "data") "geoip.metadb"
+$snapNow = Read-MockScm
+$previousScmSnapshot = [PSCustomObject]@{
+    Exists         = [bool]$snapNow.Exists
+    WasRunning     = [bool]$snapNow.WasRunning
+    ConfigVersion  = [string]$snapNow.ConfigVersion
+    BinaryPathName = "`"$svcPath`""
+    DisplayName    = "Claude Guard"
+    Description    = "desc"
+    StartMode      = "Auto"
+    StartName      = "LocalSystem"
+}
+'@
+
+    # --- R11 #1 dynamic: fault injected while persisting `committed`/settled (before ANY backup deletion) ---
+    $R11CommitScript = Join-Path $ChildScriptsDir "r11-commit-fault.ps1"
+    $r11CommitCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ScmFile,
+    [Parameter(Mandatory = $true)][string]$StageDir,
+    [Parameter(Mandatory = $true)][ValidateSet("none", "throw-before-write", "throw-after-write", "crash-after-failure")][string]$FaultMode
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+'@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
+$script:FaultMode = $FaultMode
+$script:CommitFaultFired = $false
+$script:FaultBinDir = Join-Path $StateDir "bin"
+$script:FaultAppDir = $InstallDir
+$script:OrigWriteJournal = ${function:Write-InstallBackupJournalPayloadAtomic}
+function Write-InstallBackupJournalPayloadAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [AllowEmptyCollection()][array]$Entries = @(),
+        [ValidateSet("none", "in_progress", "incomplete", "settled")][string]$RecoveryState = "none",
+        [switch]$MarkOwnedByCurrentRun
+    )
+    $all = @($Entries)
+    $committedCount = 0
+    foreach ($e in $all) {
+        $st = if ($e -is [System.Collections.IDictionary]) { [string]$e['State'] } else { [string]$e.State }
+        if ($st -eq "committed") { $committedCount++ }
+    }
+    $isCommitWrite = ($RecoveryState -eq "settled") -and ($all.Count -gt 0) -and ($committedCount -eq $all.Count)
+    if ($isCommitWrite -and ($script:FaultMode -ne "none") -and (-not $script:CommitFaultFired)) {
+        $script:CommitFaultFired = $true
+        $baks = @(Get-ChildItem -LiteralPath $script:FaultBinDir -Filter ".bak-*" -Force).Count + @(Get-ChildItem -LiteralPath $script:FaultAppDir -Filter ".bak-*" -Force).Count
+        [Console]::Out.WriteLine("BACKUPS_AT_COMMIT_FAULT=$baks")
+        if ($script:FaultMode -eq "throw-after-write") {
+            & $script:OrigWriteJournal @PSBoundParameters
+        }
+        throw "INJECTED_COMMIT_FAULT($($script:FaultMode))"
+    }
+    & $script:OrigWriteJournal @PSBoundParameters
+}
+
+$ServiceStopAttempted = $false
+$FilesPublished = $false
+$ScmReconfigured = $false
+try {
+    if ($previousScmSnapshot.Exists) {
+        $ServiceStopAttempted = $true
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    }
+    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+    $FilesPublished = $true
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "ui-v2.exe") -DestinationPath $uiPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "svc-v2.exe") -DestinationPath $svcPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "geoip-v2.metadb") -DestinationPath $geoPath
+    $ScmReconfigured = $true
+    Set-MockScmConfiguredAndStarted -Version "v2"
+    Save-PublishTerminalState -TerminalState "committed"
+} catch {
+    $txErr = $_
+    if ($FaultMode -eq "crash-after-failure") {
+        [Console]::Out.WriteLine("CRASHED_BEFORE_ROLLBACK: $txErr")
+        [Environment]::Exit(44)
+    }
+    try {
+        Invoke-InstallFailureRollback `
+            -InstallError $txErr `
+            -SvcName $ServiceName `
+            -TargetExePaths @($svcPath, $uiPath) `
+            -PreviousScmSnapshot $previousScmSnapshot `
+            -ServiceStopAttempted $ServiceStopAttempted `
+            -FilesPublished $FilesPublished `
+            -ScmReconfigured $ScmReconfigured `
+            -RecoveryIncomplete ([bool]$script:RecoveryIncomplete) `
+            -BackupJournalPath $script:InstallBackupJournalPath
+    } catch {
+        [Console]::Out.WriteLine("INSTALL_FAILED: $_")
+        [Environment]::Exit(1)
+    }
+}
+try {
+    Clear-PublishBackups -TerminalState "committed"
+} catch {
+    Write-Warning "Post-install backup cleanup warning: $_"
+}
+[Console]::Out.WriteLine("INSTALL_SUCCEEDED")
+[Environment]::Exit(0)
+'@
+    [System.IO.File]::WriteAllText($R11CommitScript, $r11CommitCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $R11CommitScript
+
+    function Invoke-R11CommitChild {
+        param($Sb, [string]$Mode)
+        return (Invoke-IsolatedChildScript -ScriptPath $R11CommitScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $Sb.State,
+            "-InstallDir", $Sb.App,
+            "-ScmFile", $Sb.Scm,
+            "-StageDir", $Sb.Stage,
+            "-FaultMode", $Mode
+        ))
+    }
+    function Assert-R11ConsistentVersion {
+        param($Sb, [ValidateSet("v1", "v2")][string]$Version, [string]$Label)
+        $scm = Get-Content -LiteralPath $Sb.Scm -Raw | ConvertFrom-Json
+        $svcTxt = [System.IO.File]::ReadAllText($Sb.Svc)
+        $uiTxt = [System.IO.File]::ReadAllText($Sb.Ui)
+        $geoPresent = Test-Path -LiteralPath $Sb.Geo
+        $geoOk = if ($Version -eq "v1") { -not $geoPresent } else { $geoPresent -and ([System.IO.File]::ReadAllText($Sb.Geo) -like "*-v2-geoip") }
+        if (($svcTxt -notlike "*-$Version-svc") -or ($uiTxt -notlike "*-$Version-ui") -or (-not $geoOk) -or ([string]$scm.ConfigVersion -ne $Version) -or ([string]$scm.State -ne "Running")) {
+            throw "FAIL ($Label): expected consistent $Version files + SCM; svc='$svcTxt' ui='$uiTxt' geoPresent=$geoPresent scm=$($scm | ConvertTo-Json -Compress)"
+        }
+        $left = @(Get-R11Leftovers -StateRoot $Sb.State -AppRoot $Sb.App)
+        if ($left.Count -ne 0) { throw "FAIL ($Label): leftover transaction artifacts: $($left -join ', ')" }
+    }
+
+    foreach ($r11Mode in @("throw-before-write", "throw-after-write")) {
+        $sb = New-R11Sandbox -Tag ("C" + $r11Mode.Replace("-", ""))
+        $c1 = Invoke-R11CommitChild -Sb $sb -Mode $r11Mode
+        if ($c1.ExitCode -eq 0 -or $c1.Output -match "INSTALL_SUCCEEDED" -or $c1.Output -notmatch [regex]::Escape("INJECTED_COMMIT_FAULT($r11Mode)") -or $c1.Output -notmatch "INSTALL_FAILED") {
+            throw "FAIL (R11 #1 $r11Mode): installer must NOT report success when committed/settled persistence fails (rc=$($c1.ExitCode)): $($c1.Output)"
+        }
+        if ($c1.Output -notmatch "BACKUPS_AT_COMMIT_FAULT=2") {
+            throw "FAIL (R11 #1 $r11Mode): fault must hit BEFORE any backup deletion (expected 2 intact .bak-*): $($c1.Output)"
+        }
+        Assert-R11ConsistentVersion -Sb $sb -Version "v1" -Label "R11 #1 $r11Mode in-process rollback"
+        $c2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sb.State, "-InstallDir", $sb.App)
+        if ($c2.ExitCode -ne 0) { throw "FAIL (R11 #1 $r11Mode): fresh-process recovery failed (rc=$($c2.ExitCode)): $($c2.Output)" }
+        Assert-R11ConsistentVersion -Sb $sb -Version "v1" -Label "R11 #1 $r11Mode fresh-process recovery"
+        $c3 = Invoke-R11CommitChild -Sb $sb -Mode "none"
+        if ($c3.ExitCode -ne 0 -or $c3.Output -notmatch "INSTALL_SUCCEEDED") { throw "FAIL (R11 #1 $r11Mode): clean retry failed (rc=$($c3.ExitCode)): $($c3.Output)" }
+        Assert-R11ConsistentVersion -Sb $sb -Version "v2" -Label "R11 #1 $r11Mode clean retry"
+        $c4 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sb.State, "-InstallDir", $sb.App)
+        if ($c4.ExitCode -ne 0) { throw "FAIL (R11 #1 $r11Mode): post-commit recovery failed (rc=$($c4.ExitCode)): $($c4.Output)" }
+        Assert-R11ConsistentVersion -Sb $sb -Version "v2" -Label "R11 #1 $r11Mode post-commit recovery never withdraws published files"
+        Remove-R11Sandbox -Sb $sb
+        Write-Output "  PASS (R11 #1 $r11Mode): commit-write failure rolled back to consistent v1 (no false success); fresh recovery + retry stayed consistent"
+    }
+
+    $sbCrash = New-R11Sandbox -Tag "Ccrash"
+    $k1 = Invoke-R11CommitChild -Sb $sbCrash -Mode "crash-after-failure"
+    if ($k1.ExitCode -ne 44 -or $k1.Output -match "INSTALL_SUCCEEDED" -or $k1.Output -notmatch "INJECTED_COMMIT_FAULT" -or $k1.Output -notmatch "BACKUPS_AT_COMMIT_FAULT=2") {
+        throw "FAIL (R11 #1 crash): expected crash exit 44 at commit fault (rc=$($k1.ExitCode)): $($k1.Output)"
+    }
+    $kDoc = Get-Content -LiteralPath $sbCrash.Journal -Raw | ConvertFrom-Json
+    $kStates = @($kDoc.backups | ForEach-Object { [string]$_.state })
+    if ([string]$kDoc.recovery_state -eq "settled" -or ($kStates -contains "committed") -or @($kStates | Where-Object { $_ -ne "applied" }).Count -ne 0) {
+        throw "FAIL (R11 #1 crash): failed commit write must leave journal non-committed (applied) on disk: $($kDoc | ConvertTo-Json -Compress -Depth 4)"
+    }
+    $k2 = Invoke-R11CommitChild -Sb $sbCrash -Mode "none"
+    if ($k2.ExitCode -ne 0 -or $k2.Output -notmatch "INSTALL_SUCCEEDED") { throw "FAIL (R11 #1 crash): fresh-process retry failed (rc=$($k2.ExitCode)): $($k2.Output)" }
+    Assert-R11ConsistentVersion -Sb $sbCrash -Version "v2" -Label "R11 #1 crash fresh-process retry"
+    Remove-R11Sandbox -Sb $sbCrash
+    Write-Output "  PASS (R11 #1 crash-after-failure): uncommitted journal recovered by a fresh process and retry committed consistent v2"
+
+    # --- R11 #2: competing writer creates a different-content destination after the hadExisting probe, before Move ---
+    $R11RaceScript = Join-Path $ChildScriptsDir "r11-move-race.ps1"
+    $r11RaceCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ScmFile,
+    [Parameter(Mandatory = $true)][string]$StageDir,
+    [Parameter(Mandatory = $true)][string]$ForeignB64,
+    [Parameter(Mandatory = $true)][ValidateSet("rollback", "crash")][string]$Mode
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+'@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
+$script:RaceDst = $geoPath
+$script:RaceForeignBytes = [System.Convert]::FromBase64String($ForeignB64)
+$script:RaceFired = $false
+$script:OrigSetFileAcl = ${function:Set-ExactProtectedFileAcl}
+function Set-ExactProtectedFileAcl {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$AllowUsersReadExecute)
+    & $script:OrigSetFileAcl @PSBoundParameters
+    $leaf = Split-Path -Leaf $Path
+    $sameDir = [string]::Equals((Split-Path -Parent $Path), (Split-Path -Parent $script:RaceDst), [System.StringComparison]::OrdinalIgnoreCase)
+    if ((-not $script:RaceFired) -and $sameDir -and ($leaf -cmatch '^\.tmp-[0-9a-f]{32}$') -and (-not (Test-Path -LiteralPath $script:RaceDst))) {
+        $script:RaceFired = $true
+        [System.IO.File]::WriteAllBytes($script:RaceDst, $script:RaceForeignBytes)
+        [Console]::Out.WriteLine("RACE_INJECTED_FOREIGN_DEST")
+    }
+}
+
+$ServiceStopAttempted = $false
+$FilesPublished = $false
+$ScmReconfigured = $false
+try {
+    if ($previousScmSnapshot.Exists) {
+        $ServiceStopAttempted = $true
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    }
+    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+    $FilesPublished = $true
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "svc-v2.exe") -DestinationPath $svcPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "geoip-v2.metadb") -DestinationPath $geoPath
+    [Console]::Out.WriteLine("UNEXPECTED_PUBLISH_SUCCESS")
+    [Environment]::Exit(3)
+} catch {
+    $txErr = $_
+    [Console]::Out.WriteLine("PUBLISH_ERROR: $txErr")
+    if ($Mode -eq "crash") {
+        [Environment]::Exit(45)
+    }
+    try {
+        Invoke-InstallFailureRollback `
+            -InstallError $txErr `
+            -SvcName $ServiceName `
+            -TargetExePaths @($svcPath, $uiPath) `
+            -PreviousScmSnapshot $previousScmSnapshot `
+            -ServiceStopAttempted $ServiceStopAttempted `
+            -FilesPublished $FilesPublished `
+            -ScmReconfigured $ScmReconfigured `
+            -RecoveryIncomplete ([bool]$script:RecoveryIncomplete) `
+            -BackupJournalPath $script:InstallBackupJournalPath
+    } catch {
+        [Console]::Out.WriteLine("INSTALL_FAILED: $_")
+        [Environment]::Exit(1)
+    }
+}
+'@
+    [System.IO.File]::WriteAllText($R11RaceScript, $r11RaceCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $R11RaceScript
+
+    $r11ForeignBytes = [System.Text.Encoding]::ASCII.GetBytes("FOREIGN-competing-writer-geoip`r`n`tbytes-must-survive`n")
+    $r11ForeignB64 = [System.Convert]::ToBase64String($r11ForeignBytes)
+    foreach ($raceMode in @("rollback", "crash")) {
+        $sbR = New-R11Sandbox -Tag ("M" + $raceMode)
+        $m1 = Invoke-IsolatedChildScript -ScriptPath $R11RaceScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $sbR.State,
+            "-InstallDir", $sbR.App,
+            "-ScmFile", $sbR.Scm,
+            "-StageDir", $sbR.Stage,
+            "-ForeignB64", $r11ForeignB64,
+            "-Mode", $raceMode
+        )
+        $expectedRc = if ($raceMode -eq "crash") { 45 } else { 1 }
+        if ($m1.ExitCode -ne $expectedRc -or $m1.Output -notmatch "RACE_INJECTED_FOREIGN_DEST" -or $m1.Output -match "UNEXPECTED_PUBLISH_SUCCESS" -or $m1.Output -notmatch "Atomic Move onto new destination") {
+            throw "FAIL (R11 #2 $raceMode): expected Move failure on raced destination (rc=$($m1.ExitCode), want $expectedRc): $($m1.Output)"
+        }
+        if ($raceMode -eq "rollback" -and $m1.Output -notmatch "refusing to delete foreign destination") {
+            throw "FAIL (R11 #2 rollback): in-process rollback must refuse deleting the foreign destination: $($m1.Output)"
+        }
+        if (-not (Test-Path -LiteralPath $sbR.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbR.Geo) -ne $r11ForeignB64) {
+            throw "FAIL (R11 #2 $raceMode): foreign competing destination was deleted or modified after failed Move!"
+        }
+        $mDoc = Get-Content -LiteralPath $sbR.Journal -Raw | ConvertFrom-Json
+        $mGeo = @($mDoc.backups | Where-Object { [string]$_.dest -eq $sbR.Geo })
+        if ($mGeo.Count -ne 1 -or [string]$mGeo[0].state -ne "prepared" -or [bool]$mGeo[0].had_existing) {
+            throw "FAIL (R11 #2 $raceMode): failed Move must keep the new-file entry 'prepared' (never 'applied'): $($mDoc | ConvertTo-Json -Compress -Depth 4)"
+        }
+        if ($raceMode -eq "rollback") {
+            if ([System.IO.File]::ReadAllText($sbR.Svc) -notlike "*-v1-svc") { throw "FAIL (R11 #2 rollback): applied service binary was not restored to v1" }
+            $mScm = Get-Content -LiteralPath $sbR.Scm -Raw | ConvertFrom-Json
+            if ([string]$mScm.State -ne "Stopped" -or [int]$mScm.RestartCalls -ne 0) {
+                throw "FAIL (R11 #2 rollback): service restarted despite unresolved foreign destination: $($mScm | ConvertTo-Json -Compress)"
+            }
+        }
+        foreach ($attempt in 1..2) {
+            $m2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbR.State, "-InstallDir", $sbR.App)
+            if ($m2.ExitCode -eq 0 -or $m2.Output -notmatch "refusing to delete foreign destination") {
+                throw "FAIL (R11 #2 $raceMode recovery #$attempt): fresh-process recovery must stop with explicit error instead of deleting foreign destination (rc=$($m2.ExitCode)): $($m2.Output)"
+            }
+            if (-not (Test-Path -LiteralPath $sbR.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbR.Geo) -ne $r11ForeignB64) {
+                throw "FAIL (R11 #2 $raceMode recovery #$attempt): fresh-process recovery deleted or modified the foreign destination!"
+            }
+        }
+        Remove-R11Sandbox -Sb $sbR
+        Write-Output "  PASS (R11 #2 $raceMode): failed Move kept 'prepared'; foreign destination bytes 100% preserved through rollback and fresh-process recovery"
+    }
 
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)

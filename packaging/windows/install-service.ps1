@@ -1170,6 +1170,7 @@ function Set-ExactProtectedFileAcl {
 $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
 $script:InstallBackupJournalPath = ""
 $script:CurrentRunModifiedBackupJournal = $false
+$script:PublishTerminalStatePersisted = $null
 $script:RecoveryMutatedDestination = $false
 $script:RecoveryIncomplete = $false
 
@@ -1361,18 +1362,10 @@ function Recover-InterruptedInstallBackups {
                         }
                     }
                 } else {
-                    # Window 3: For new files (HadExisting=false), verify exact staged_sha256 fingerprint before deleting moved target.
+                    # Window 3 + R11 P2: For new files (HadExisting=false), delete ONLY when ownership is proven (staged `.tmp-<GUID>`
+                    # consumed by the Move AND exact staged_sha256 match); a foreign/competing destination keeps its bytes and recovery stops.
                     if (Test-Path -LiteralPath $dst) {
-                        if (Test-IsReparsePoint -Path $dst) {
-                            throw "Security boundary violation: newly created file became reparse point '$dst'"
-                        }
-                        if ([string]::IsNullOrWhiteSpace($stagedSha)) {
-                            throw "Prepared new file '$dst' exists without staged_sha256 fingerprint; refusing unverified deletion"
-                        }
-                        $actualSha = Get-FileSha256Hex -Path $dst
-                        if ($actualSha -ne $stagedSha) {
-                            throw "Prepared new file '$dst' SHA-256 ($actualSha) does not match recorded staged_sha256 ($stagedSha); refusing unverified deletion"
-                        }
+                        Assert-NewDestinationOwnedByPublish -DestinationPath $dst -StagedSha256 $stagedSha -TempPaths @($je['TempPaths'])
                         $script:RecoveryMutatedDestination = $true
                         [System.IO.File]::Delete($dst)
                     }
@@ -1421,9 +1414,7 @@ function Recover-InterruptedInstallBackups {
                     }
                 } else {
                     if (Test-Path -LiteralPath $dst) {
-                        if (Test-IsReparsePoint -Path $dst) {
-                            throw "Security boundary violation: newly created file became reparse point '$dst'"
-                        }
+                        Assert-NewDestinationOwnedByPublish -DestinationPath $dst -StagedSha256 $stagedSha -TempPaths @($je['TempPaths'])
                         $script:RecoveryMutatedDestination = $true
                         [System.IO.File]::Delete($dst)
                     }
@@ -1531,11 +1522,14 @@ function Publish-VerifiedFileAtomic {
         StagedSha256 = $stagedSha256
         Rx           = [bool]$AllowUsersReadExecute
         Restored     = $false
+        MoveFailed   = $false
     }
+    $script:PublishTerminalStatePersisted = $null
     [void]$script:PublishedRollbackLog.Add($entry)
     if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
         Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
     }
+    $moveFailed = $false
     try {
         [System.IO.File]::Copy($SourcePath, $tmpPath, $true)
         Set-ExactProtectedFileAcl -Path $tmpPath -AllowUsersReadExecute:$AllowUsersReadExecute
@@ -1564,13 +1558,12 @@ function Publish-VerifiedFileAtomic {
             try {
                 [System.IO.File]::Move($tmpPath, $DestinationPath)
             } catch {
-                if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
-                    $entry.State = "applied"
-                    if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                        try { Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal } catch { Write-Warning "Failed recording applied journal state for '$DestinationPath': $_" }
-                    }
-                }
-                throw
+                # R11 P2: A failed Move NEVER proves ownership of a same-named destination (e.g. a competing writer created
+                # it after the `$hadExisting` probe). Keep the entry `prepared`, keep the `.tmp-<GUID>` source as on-disk
+                # evidence that this Move never happened, and flag the destination as foreign so rollback refuses deletion.
+                $moveFailed = $true
+                $entry.MoveFailed = $true
+                throw "Atomic Move onto new destination '$DestinationPath' failed (entry kept 'prepared'; any same-named destination is foreign and will NOT be deleted): $_"
             }
             $entry.State = "applied"
             if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
@@ -1579,9 +1572,42 @@ function Publish-VerifiedFileAtomic {
         }
         Set-ExactProtectedFileAcl -Path $DestinationPath -AllowUsersReadExecute:$AllowUsersReadExecute
     } finally {
-        if (Test-Path -LiteralPath $tmpPath) {
+        if ((-not $moveFailed) -and (Test-Path -LiteralPath $tmpPath)) {
             try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Stop } catch { Write-Warning "Temp publish file cleanup warning for '$tmpPath': $_" }
         }
+    }
+}
+
+function Assert-NewDestinationOwnedByPublish {
+    # R11 P2: Gate EVERY deletion of a HadExisting=false destination (in-process rollback and cross-process recovery).
+    # Deletion is allowed only when this transaction provably moved the file there: the Move did not fail, the recorded
+    # `.tmp-<GUID>` source no longer exists (a successful rename consumes it), and the destination SHA-256 equals the
+    # recorded staged_sha256. Otherwise the destination is foreign/unknown and its bytes MUST be preserved.
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [string]$StagedSha256 = "",
+        [AllowEmptyCollection()][array]$TempPaths = @(),
+        [bool]$MoveFailed = $false
+    )
+    if (Test-IsReparsePoint -Path $DestinationPath) {
+        throw "Security boundary violation: newly created file became reparse point '$DestinationPath'"
+    }
+    if ($MoveFailed) {
+        throw "New destination '$DestinationPath' was not created by this transaction (atomic Move failed); refusing to delete foreign destination file"
+    }
+    foreach ($tp in @($TempPaths)) {
+        if ([string]::IsNullOrWhiteSpace([string]$tp)) { continue }
+        $tpLeaf = Split-Path -Leaf ([string]$tp)
+        if ($tpLeaf -cmatch '^\.tmp-[0-9a-f]{32}$' -and (Test-Path -LiteralPath ([string]$tp) -PathType Leaf)) {
+            throw "New destination '$DestinationPath' ownership unproven: staged source '$tp' still exists so the atomic Move never happened; refusing to delete foreign destination file"
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($StagedSha256)) {
+        throw "New destination '$DestinationPath' lacks staged_sha256 fingerprint; refusing unverified deletion"
+    }
+    $actualSha = Get-FileSha256Hex -Path $DestinationPath
+    if ($actualSha -ne $StagedSha256.ToLowerInvariant()) {
+        throw "New destination '$DestinationPath' SHA-256 ($actualSha) does not match recorded staged_sha256 ($StagedSha256); refusing unverified deletion"
     }
 }
 
@@ -1598,6 +1624,7 @@ function Invoke-PublishRollback {
         ""
     }
     $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+    $script:PublishTerminalStatePersisted = $null
     $rollbackFailures = [System.Collections.ArrayList]::new()
     for ($i = $script:PublishedRollbackLog.Count - 1; $i -ge 0; $i--) {
         $item = $script:PublishedRollbackLog[$i]
@@ -1652,32 +1679,13 @@ function Invoke-PublishRollback {
                     Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "in_progress"
                 }
             } else {
-                if ($itemState -eq "prepared") {
-                    if (Test-Path -LiteralPath $item.Dest) {
-                        if (Test-IsReparsePoint -Path $item.Dest) {
-                            throw "Newly created file '$($item.Dest)' became a reparse point"
-                        }
-                        $expectedSha = if ($item.ContainsKey('StagedSha256') -and $null -ne $item['StagedSha256']) { ([string]$item['StagedSha256']).ToLowerInvariant() } else { "" }
-                        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
-                            throw "Prepared new file '$($item.Dest)' lacks staged_sha256 fingerprint; refusing unverified deletion"
-                        }
-                        $actualSha = Get-FileSha256Hex -Path $item.Dest
-                        if ($actualSha -ne $expectedSha) {
-                            throw "Prepared new file '$($item.Dest)' SHA-256 ($actualSha) does not match staged_sha256 ($expectedSha); refusing unverified deletion"
-                        }
-                        [System.IO.File]::Delete($item.Dest)
-                    }
-                    $item.State = "rolled_back"
-                    $item.Restored = $true
-                    if ($ownsJournal -and -not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                        Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "in_progress"
-                    }
-                    continue
-                }
+                # R11 P2: For BOTH `prepared` and `applied` new files, delete only when ownership is proven
+                # (Move did not fail, staged `.tmp-<GUID>` consumed, SHA-256 == staged_sha256); else preserve bytes & fail.
                 if (Test-Path -LiteralPath $item.Dest) {
-                    if (Test-IsReparsePoint -Path $item.Dest) {
-                        throw "Newly created file '$($item.Dest)' became a reparse point"
-                    }
+                    $expectedSha = if ($item.ContainsKey('StagedSha256') -and $null -ne $item['StagedSha256']) { ([string]$item['StagedSha256']).ToLowerInvariant() } else { "" }
+                    $itemTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item['TempPaths']) { @($item['TempPaths']) } else { @() }
+                    $itemMoveFailed = $item.ContainsKey('MoveFailed') -and [bool]$item['MoveFailed']
+                    Assert-NewDestinationOwnedByPublish -DestinationPath $item.Dest -StagedSha256 $expectedSha -TempPaths $itemTemps -MoveFailed $itemMoveFailed
                     [System.IO.File]::Delete($item.Dest)
                 }
                 $item.State = "rolled_back"
@@ -1700,6 +1708,60 @@ function Invoke-PublishRollback {
     return $rollbackFailures
 }
 
+function Save-PublishTerminalState {
+    # R11 P1: Durable transaction commit point. Atomically persists every journal entry as `$TerminalState` with
+    # recovery_state=settled, re-reads the journal from disk to CONFIRM the terminal state landed, and only then
+    # flips the in-memory rollback log. Any failure throws (callers inside the install transaction MUST roll back);
+    # the in-memory log keeps its pre-commit states so Invoke-PublishRollback can still restore every file.
+    param(
+        [string]$BackupJournalPath = "",
+        [ValidateSet("committed", "rolled_back")][string]$TerminalState = "committed"
+    )
+    if (-not (Test-Path Variable:script:PublishedRollbackLog) -or $null -eq $script:PublishedRollbackLog -or $script:PublishedRollbackLog.Count -eq 0) {
+        $script:PublishTerminalStatePersisted = $TerminalState
+        return
+    }
+    $effectiveJournal = if (-not [string]::IsNullOrWhiteSpace($BackupJournalPath)) {
+        $BackupJournalPath
+    } elseif (Test-Path Variable:script:InstallBackupJournalPath) {
+        [string]$script:InstallBackupJournalPath
+    } else {
+        ""
+    }
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+    if ($ownsJournal -and (-not [string]::IsNullOrWhiteSpace($effectiveJournal))) {
+        $snapshot = New-Object System.Collections.ArrayList
+        foreach ($item in $script:PublishedRollbackLog) {
+            $clone = @{}
+            foreach ($k in @($item.Keys)) { $clone[$k] = $item[$k] }
+            $clone['State'] = $TerminalState
+            [void]$snapshot.Add($clone)
+        }
+        try {
+            Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "settled" -MarkOwnedByCurrentRun
+            if (-not (Test-Path -LiteralPath $effectiveJournal -PathType Leaf) -or (Test-IsReparsePoint -Path $effectiveJournal)) {
+                throw "journal '$effectiveJournal' missing or not a regular file after terminal write"
+            }
+            $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -ErrorAction Stop | ConvertFrom-Json
+            $diskBackups = @($onDisk.backups)
+            if ([string]$onDisk.recovery_state -ne "settled" -or $diskBackups.Count -ne $snapshot.Count) {
+                throw "journal '$effectiveJournal' read-back mismatch (recovery_state='$($onDisk.recovery_state)', entries=$($diskBackups.Count)/$($snapshot.Count))"
+            }
+            foreach ($db in $diskBackups) {
+                if (([string]$db.state).ToLowerInvariant() -ne $TerminalState) {
+                    throw "journal '$effectiveJournal' entry '$($db.dest)' read back state '$($db.state)' instead of '$TerminalState'"
+                }
+            }
+        } catch {
+            throw "Failed durably persisting '$TerminalState'/settled terminal state to install backup journal; transaction NOT committed: $_"
+        }
+    }
+    foreach ($item in $script:PublishedRollbackLog) {
+        $item.State = $TerminalState
+    }
+    $script:PublishTerminalStatePersisted = $TerminalState
+}
+
 function Clear-PublishBackups {
     param(
         [string]$BackupJournalPath = "",
@@ -1712,14 +1774,19 @@ function Clear-PublishBackups {
     } else {
         ""
     }
-    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
-    if ($ownsJournal -and (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) -and (Test-Path Variable:script:PublishedRollbackLog) -and ($null -ne $script:PublishedRollbackLog) -and ($script:PublishedRollbackLog.Count -gt 0)) {
-        # Window 1: Atomically record terminal state (`committed` or `rolled_back`) BEFORE deleting ANY backup file!
+    # Window 1 / R11 P1: Backups/temps/journal are deleted ONLY after the terminal state is durably confirmed on disk.
+    # Inside the install transaction the commit is persisted by Save-PublishTerminalState; here it is skipped when
+    # already persisted, otherwise persisted now (a failure throws BEFORE any `.bak-*` is touched).
+    $alreadyPersisted = (Test-Path Variable:script:PublishTerminalStatePersisted) -and ([string]$script:PublishTerminalStatePersisted -eq $TerminalState)
+    if ($alreadyPersisted -and (Test-Path Variable:script:PublishedRollbackLog) -and ($null -ne $script:PublishedRollbackLog)) {
         foreach ($item in $script:PublishedRollbackLog) {
-            $item.State = $TerminalState
+            if (([string]$item.State).ToLowerInvariant() -ne $TerminalState) { $alreadyPersisted = $false }
         }
-        Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "settled"
     }
+    if (-not $alreadyPersisted) {
+        Save-PublishTerminalState -BackupJournalPath $effectiveJournal -TerminalState $TerminalState
+    }
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
     $removedAllTrackedBackups = $true
     if (Test-Path Variable:script:PublishedRollbackLog) {
         foreach ($item in $script:PublishedRollbackLog) {
@@ -2337,6 +2404,7 @@ $ProductMarkerPath = Join-Path $StateDir ".claude-guard-product-root"
 $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
 $script:InstallBackupJournalPath = Join-Path $DataDir "install-backups.json"
 $script:CurrentRunModifiedBackupJournal = $false
+$script:PublishTerminalStatePersisted = $null
 $script:RecoveryMutatedDestination = $false
 $script:RecoveryIncomplete = $false
 
@@ -2447,6 +2515,11 @@ try {
             throw "ClaudeGuardService failed reaching Running state within timeout"
         }
     }
+
+    # 6. R11 P1: Transaction commit point INSIDE the success boundary. Durably persist and read back every journal entry as
+    #    `committed` + recovery_state=settled BEFORE reporting success. Any failure here enters the catch below and rolls
+    #    back files + SCM; the installer NEVER reports success while the on-disk journal still says `applied`.
+    Save-PublishTerminalState -TerminalState "committed"
 } catch {
     Invoke-InstallFailureRollback `
         -InstallError $_ `
@@ -2461,9 +2534,10 @@ try {
         -PreserveDirsNote "'$BinDir', '$DataDir', '$StateDir', '$InstallDir'"
 }
 
-# 6. Post-commit best-effort backup cleanup OUTSIDE transaction try/catch (warnings never trigger rollback!).
+# 7. Post-commit best-effort cleanup OUTSIDE the transaction: the journal is already durably `committed`/settled on disk,
+#    so deleting `.tmp-*`/`.bak-*`/journal may only warn; a retry merely prunes leftovers and NEVER rolls back published files.
 try {
     Clear-PublishBackups -TerminalState "committed"
 } catch {
-    Write-Warning "Post-install backup cleanup warning (service already installed cleanly): $_"
+    Write-Warning "Post-install backup cleanup warning (transaction already committed on disk; leftovers pruned on next run): $_"
 }

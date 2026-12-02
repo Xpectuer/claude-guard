@@ -1316,6 +1316,53 @@ for rendered_s in "${RENDERED_SCRIPTS_OUT}/preinstall" "${RENDERED_SCRIPTS_OUT}/
 done
 echo "  PASS: rendered preinstall, postinstall, and uninstall.sh use exact injected non-default pubkey (never placeholder)"
 
+# 7b-R11 P3: decodeBase64Strict MUST NOT trim. Like Rust's strict envelope decoding, any Base64 field (nonce /
+# ciphertext / signature, and the trusted pubkey argument) with leading or trailing whitespace (space, LF, TAB, CRLF)
+# MUST be rejected by all 3 rendered scripts, while the untouched valid envelope keeps verifying.
+WS_VARIANT_DIR="${TMP_ROOT}/b64_ws_variants"
+mkdir -p "${WS_VARIANT_DIR}"
+ws_generated="$(VALID_TEAMKEY_JSON="${VALID_TEAMKEY_JSON}" /usr/bin/python3 - "${WS_VARIANT_DIR}" <<'PY'
+import json, os, sys
+out_dir = sys.argv[1]
+env = json.loads(os.environ["VALID_TEAMKEY_JSON"])
+count = 0
+for field in ("nonce", "ciphertext", "signature"):
+    for ws_name, ws in (("sp", " "), ("lf", "\n"), ("tab", "\t"), ("crlf", "\r\n")):
+        for pos in ("lead", "trail"):
+            variant = dict(env)
+            variant[field] = (ws + env[field]) if pos == "lead" else (env[field] + ws)
+            with open(os.path.join(out_dir, "tk_%s_%s_%s.json" % (field, pos, ws_name)), "w") as fh:
+                fh.write(json.dumps(variant) + "\n")
+            count += 1
+print(count)
+PY
+)"
+[ "${ws_generated}" = "24" ]
+ws_rejected=0
+for rendered_s in "${RENDERED_SCRIPTS_OUT}/preinstall" "${RENDERED_SCRIPTS_OUT}/postinstall" "${RENDERED_SCRIPTS_OUT}/uninstall.sh"; do
+    R_LIB="${TMP_ROOT}/r_lib_$(basename "${rendered_s}").sh"
+    for ws_tk in "${WS_VARIANT_DIR}"/tk_*.json; do
+        if bash -c "source '${TMP_ROOT}/common_shims.sh'; source '${R_LIB}'; verify_signed_teamkey_for_trust_root '${ws_tk}'"; then
+            echo "FAIL (R11 P3): rendered $(basename "${rendered_s}") accepted whitespace-padded Base64 envelope field: $(basename "${ws_tk}")" >&2
+            exit 1
+        fi
+        ws_rejected=$((ws_rejected + 1))
+    done
+    for ws_pk in " ${TRUSTED_PK_B64}" "${TRUSTED_PK_B64} " "${TRUSTED_PK_B64}"$'\n' $'\t'"${TRUSTED_PK_B64}" "${TRUSTED_PK_B64}"$'\r\n'; do
+        if bash -c "source '${TMP_ROOT}/common_shims.sh'; source '${R_LIB}'; verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' \"\$1\"" _ "${ws_pk}"; then
+            echo "FAIL (R11 P3): rendered $(basename "${rendered_s}") accepted whitespace-padded trusted pubkey Base64" >&2
+            exit 1
+        fi
+        ws_rejected=$((ws_rejected + 1))
+    done
+    if ! bash -c "source '${TMP_ROOT}/common_shims.sh'; source '${R_LIB}'; verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' '${TRUSTED_PK_B64}'"; then
+        echo "FAIL (R11 P3): rendered $(basename "${rendered_s}") rejected the untouched valid envelope (positive control)" >&2
+        exit 1
+    fi
+done
+[ "${ws_rejected}" -eq 87 ]
+echo "  PASS (R11 P3): decodeBase64Strict rejected all ${ws_rejected} leading/trailing-whitespace Base64 inputs across preinstall/postinstall/uninstall.sh; untouched envelope still verifies"
+
 # Negative template tests: missing placeholder or duplicate placeholder MUST fail immediately!
 BAD_TMPL_DIR="${TMP_ROOT}/bad_templates"
 mkdir -p "${BAD_TMPL_DIR}"
