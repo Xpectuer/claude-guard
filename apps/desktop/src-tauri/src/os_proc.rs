@@ -1818,27 +1818,6 @@ mod tests {
         use std::process::{Child, Command, ExitStatus, Stdio};
         use std::time::{Duration, Instant};
 
-        fn bounded_try_wait(child: &mut Child, timeout: Duration) -> ExitStatus {
-            let deadline = Instant::now() + timeout;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => return status,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Ok(None) => {
-                        let _ = child.kill();
-                        let kill_deadline = Instant::now() + Duration::from_secs(1);
-                        while matches!(child.try_wait(), Ok(None)) && Instant::now() < kill_deadline {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        panic!("child failed to terminate within bounded wait ({timeout:?})");
-                    }
-                    Err(e) => panic!("try_wait failed: {e}"),
-                }
-            }
-        }
-
         struct BoundedChildGuard {
             child: Option<Child>,
         }
@@ -1857,8 +1836,25 @@ mod tests {
             }
 
             fn wait_bounded(mut self, timeout: Duration) -> ExitStatus {
-                let mut child = self.child.take().expect("child still owned");
-                bounded_try_wait(&mut child, timeout)
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let status = {
+                        let child = self.child.as_mut().expect("child still owned");
+                        child
+                            .try_wait()
+                            .unwrap_or_else(|e| panic!("try_wait failed: {e}"))
+                    };
+                    if let Some(status) = status {
+                        // Release ownership ONLY AFTER `try_wait()` reaped the child so any
+                        // panic during `try_wait()` or timeout still triggers `Drop`.
+                        let _ = self.child.take();
+                        return status;
+                    }
+                    if Instant::now() >= deadline {
+                        panic!("child failed to terminate within bounded wait ({timeout:?})");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
 

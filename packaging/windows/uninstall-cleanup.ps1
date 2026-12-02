@@ -67,12 +67,20 @@ function Assert-TrustedChain {
     if ([string]::IsNullOrWhiteSpace($root) -or $full.Length -le $root.Length) {
         throw "Invalid path for ${Label}: $TargetPath"
     }
-    $parts = $full.Substring($root.Length).Split('\', [System.StringSplitOptions]::RemoveEmptyEntries)
+    $parts = @($full.Substring($root.Length).Split('\', [System.StringSplitOptions]::RemoveEmptyEntries))
+    $productIdx = $parts.Count - 1
+    for ($j = $parts.Count - 1; $j -ge 0; $j--) {
+        $segLower = $parts[$j].ToLowerInvariant()
+        if ($segLower -in @("claudeguard", "claude-guard")) {
+            $productIdx = $j
+            break
+        }
+    }
     $cur = $root.TrimEnd('\')
     for ($i = 0; $i -lt $parts.Count; $i++) {
         $cur = "$cur\$($parts[$i])"
         if (-not (Test-Path -LiteralPath $cur)) { break }
-        if ($i -le 0) {
+        if ($i -lt $productIdx) {
             Assert-PathDaclSafe -Path $cur -TrustedOwners $SystemParentOwners -ForbiddenBitMask $AncestorModifyMask64 -Label "$Label ancestor" -IgnoreInheritOnly
         } else {
             Assert-PathDaclSafe -Path $cur -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label $Label
@@ -269,6 +277,48 @@ function Try-GetNetAdapterNetLuid {
     return $null
 }
 
+function Get-LocalDriveInspection {
+    param([Parameter(Mandatory = $true)][string]$DriveRoot)
+    if (-not ([System.Management.Automation.PSTypeName]'ClaudeGuardNative.DriveGuard').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace ClaudeGuardNative {
+    public static class DriveGuard {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint GetDriveTypeW(string lpRootPathName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint QueryDosDeviceW(string lpDeviceName, [Out] char[] lpTargetPath, uint ucchMax);
+
+        public static string QueryDosTarget(string dosDeviceName) {
+            var buf = new char[1024];
+            uint n = QueryDosDeviceW(dosDeviceName, buf, (uint)buf.Length);
+            if (n == 0) {
+                return "";
+            }
+            int end = Array.IndexOf(buf, '\0');
+            if (end < 0) {
+                end = (int)Math.Min(n, (uint)buf.Length);
+            }
+            return new string(buf, 0, end);
+        }
+    }
+}
+"@ -ErrorAction Stop
+    }
+    $driveInfoType = ([System.IO.DriveInfo]::new($DriveRoot)).DriveType.ToString()
+    $win32Type = [uint32][ClaudeGuardNative.DriveGuard]::GetDriveTypeW($DriveRoot)
+    $dosName = $DriveRoot.Substring(0, 2)
+    $dosTarget = [ClaudeGuardNative.DriveGuard]::QueryDosTarget($dosName)
+    return [PSCustomObject]@{
+        DriveType      = $driveInfoType
+        Win32DriveType = $win32Type
+        DosTarget      = $dosTarget
+    }
+}
+
 function Resolve-ValidatedLocalAbsolutePath {
     param(
         [Parameter(Mandatory = $true)][string]$TargetPath,
@@ -287,27 +337,97 @@ function Resolve-ValidatedLocalAbsolutePath {
     if ($full -notmatch '^[A-Za-z]:\\') {
         throw "Security boundary violation ($Label): '$full' is not a canonical local drive path"
     }
+    $driveRoot = $full.Substring(0, 2) + "\"
+    $drv = Get-LocalDriveInspection -DriveRoot $driveRoot
+    if (($drv.Win32DriveType -eq 4) -or ($drv.DriveType -eq "Network")) {
+        throw "Security boundary violation ($Label): '$full' resides on a session-mapped or network drive ($driveRoot, DriveType=Network / DRIVE_REMOTE), forbidden for LocalSystem"
+    }
+    if (($drv.DosTarget -like "\Device\LanmanRedirector*") -or ($drv.DosTarget -like "\Device\Mup*") -or ($drv.DosTarget -like "\Device\WebDavRedirector*")) {
+        throw "Security boundary violation ($Label): '$full' resolves through a network redirector ($driveRoot -> $($drv.DosTarget)), forbidden"
+    }
+    if ($drv.DosTarget -like "\??\*") {
+        throw "Security boundary violation ($Label): '$full' resolves through a per-session subst drive mapping ($driveRoot -> $($drv.DosTarget)), invisible to LocalSystem"
+    }
+    if (($drv.Win32DriveType -ne 3) -or ($drv.DriveType -ne "Fixed")) {
+        throw "Security boundary violation ($Label): '$full' must reside on a local fixed drive (got $driveRoot DriveType=$($drv.DriveType), Win32=$($drv.Win32DriveType))"
+    }
     return $full
 }
 
-function Test-WindowsLegacyRootLooksGenuine {
+function Test-WindowsNativePeBinary {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-IsReparsePoint -Path $Path) { return $false }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item -or $item.PSIsContainer -or $item.Length -lt 64) { return $false }
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $hdr = New-Object 'byte[]' 64
+            if ($fs.Read($hdr, 0, 64) -ne 64) { return $false }
+            if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return $false }
+            $peOff = [BitConverter]::ToInt32($hdr, 60)
+            if ($peOff -lt 64 -or ($peOff + 4) -gt $item.Length -or $peOff -gt 1048576) { return $false }
+            $fs.Seek($peOff, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $sig = New-Object 'byte[]' 4
+            if ($fs.Read($sig, 0, 4) -ne 4) { return $false }
+            return ($sig[0] -eq 0x50 -and $sig[1] -eq 0x45 -and $sig[2] -eq 0 -and $sig[3] -eq 0)
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Test-VerifiedWindowsServiceBinary {
+    param([Parameter(Mandatory = $true)][string]$SvcExePath)
+    if (-not (Test-WindowsNativePeBinary -Path $SvcExePath)) { return $false }
+    try {
+        $rawBytes = [System.IO.File]::ReadAllBytes($SvcExePath)
+        $asciiText = [System.Text.Encoding]::ASCII.GetString($rawBytes)
+        if (-not ($asciiText.Contains("release_trust_root") -and $asciiText.Contains("builtin_pubkey_b64"))) {
+            return $false
+        }
+        $outRaw = & $SvcExePath --print-build-info 2>$null
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $info = ($outRaw | Out-String) | ConvertFrom-Json
+        if ($info.target_os -ne "windows") { return $false }
+        if ($info.trust_root_mode -notin @("release", "dev")) { return $false }
+        if ([string]::IsNullOrWhiteSpace($info.pubkey_sha256) -or ($info.pubkey_sha256 -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
+        if ([string]::IsNullOrWhiteSpace($info.builtin_pubkey_b64)) { return $false }
+        $vkBytes = [Convert]::FromBase64String([string]$info.builtin_pubkey_b64)
+        return ($vkBytes.Length -eq 32)
+    } catch {
+        return $false
+    }
+}
+
+function Test-SignedTeamkeyEnvelopeFile {
+    param([Parameter(Mandatory = $true)][string]$TeamkeyPath)
+    if (Test-IsReparsePoint -Path $TeamkeyPath) { return $false }
+    if (-not (Test-Path -LiteralPath $TeamkeyPath -PathType Leaf)) { return $false }
+    try {
+        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ([int]$tkEnvelope.v -ne 1) { return $false }
+        $nonce = [Convert]::FromBase64String([string]$tkEnvelope.nonce)
+        $ct = [Convert]::FromBase64String([string]$tkEnvelope.ciphertext)
+        $sig = [Convert]::FromBase64String([string]$tkEnvelope.signature)
+        return ($nonce.Length -eq 12 -and $ct.Length -ge 16 -and $sig.Length -eq 64)
+    } catch {
+        return $false
+    }
+}
+
+function Test-WindowsKnownSupportTreeEntries {
     param([Parameter(Mandatory = $true)][string]$RootDir)
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
-    if ($entries.Count -eq 0) {
-        return $true
-    }
-    $hasUnmistakableProof = $false
     foreach ($entry in $entries) {
         if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             return $false
         }
         $nameLower = $entry.Name.ToLowerInvariant()
         if (-not $entry.PSIsContainer) {
-            if ($nameLower -in @("teamkey.bin", "ipc-handshake.token")) {
-                $hasUnmistakableProof = $true
-            } elseif ($nameLower -eq "assets-manifest.json") {
-                # Generic manifest alone is not unmistakable proof.
-            } else {
+            if ($nameLower -notin @(".claude-guard-product-root", "teamkey.bin", "ipc-handshake.token", "assets-manifest.json")) {
                 return $false
             }
         } else {
@@ -322,11 +442,12 @@ function Test-WindowsLegacyRootLooksGenuine {
                 switch ($nameLower) {
                     "bin" {
                         if ($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) { return $false }
-                        if ($subLower -eq "claude-guard-service.exe") { $hasUnmistakableProof = $true }
                     }
                     "data" {
-                        if ($subLower -notin @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json")) { return $false }
-                        if ($subLower -in @("runtime.yaml", "mihomo.state.json")) { $hasUnmistakableProof = $true }
+                        if (($subLower -notin @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db")) -and
+                            (-not ($subLower.StartsWith("runtime.yaml.tmp.") -and $subLower.Length -gt "runtime.yaml.tmp.".Length))) {
+                            return $false
+                        }
                     }
                     "scripts" {
                         if ($subLower -ne "uninstall-cleanup.ps1") { return $false }
@@ -338,7 +459,44 @@ function Test-WindowsLegacyRootLooksGenuine {
             }
         }
     }
-    return $hasUnmistakableProof
+    return $true
+}
+
+function Test-WindowsLegacyRootLooksGenuine {
+    param([Parameter(Mandatory = $true)][string]$RootDir)
+    $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
+    if ($entries.Count -eq 0) {
+        return $true
+    }
+    if (-not (Test-WindowsKnownSupportTreeEntries -RootDir $RootDir)) {
+        return $false
+    }
+    $svcExe = Join-Path $RootDir "bin\claude-guard-service.exe"
+    if (-not (Test-VerifiedWindowsServiceBinary -SvcExePath $svcExe)) {
+        return $false
+    }
+    if (Test-SignedTeamkeyEnvelopeFile -TeamkeyPath (Join-Path $RootDir "teamkey.bin")) {
+        return $true
+    }
+    $mihomoExe = Join-Path $RootDir "bin\mihomo.exe"
+    $geoipFile = Join-Path $RootDir "data\geoip.metadb"
+    if ((Test-WindowsNativePeBinary -Path $mihomoExe) -and (Test-Path -LiteralPath $geoipFile -PathType Leaf)) {
+        $geoText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($geoipFile))
+        if ($geoText.Contains("MaxMind.com")) {
+            return $true
+        }
+    }
+    try {
+        $targetSvcName = if ($null -ne (Get-Variable -Name ServiceName -ErrorAction SilentlyContinue)) { $ServiceName } else { "ClaudeGuardService" }
+        $svcCim = Get-CimInstance Win32_Service -Filter "Name='$targetSvcName'" -ErrorAction Stop
+        if ($null -ne $svcCim -and -not [string]::IsNullOrWhiteSpace($svcCim.PathName)) {
+            $svcExeFull = [System.IO.Path]::GetFullPath($svcExe)
+            if ($svcCim.PathName.IndexOf($svcExeFull, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return $true
+            }
+        }
+    } catch {}
+    return $false
 }
 
 function Assert-StateRootIdentityBeforeDelete {
@@ -400,6 +558,9 @@ function Assert-StateRootIdentityBeforeDelete {
             if ($actualBytes[$i] -ne $expectedBytes[$i]) {
                 throw "Security boundary violation (StateDir): invalid Claude Guard product marker content at '$markerPath'"
             }
+        }
+        if (-not (Test-WindowsKnownSupportTreeEntries -RootDir $full)) {
+            throw "Security boundary violation (StateDir): mixed or unexpected non-product files inside '$full'; refusing to delete"
         }
         return $full
     }
@@ -689,9 +850,11 @@ function Invoke-WindowsNetworkOwnershipCleanup {
             $OwnershipMarkerFilePath,
             $RetryScriptFilePath,
             (Join-Path $BinDirPath "claude-guard-service.exe"),
+            (Join-Path $BinDirPath "mihomo.exe"),
             (Join-Path $StateDirPath "teamkey.bin"),
             (Join-Path $StateDirPath "ipc-handshake.token"),
             (Join-Path $DataDirPath "geoip.metadb"),
+            (Join-Path $DataDirPath "geosite.dat"),
             (Join-Path $DataDirPath "runtime.yaml"),
             (Join-Path $DataDirPath "mihomo.state.json")
         )

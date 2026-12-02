@@ -178,6 +178,124 @@ verify_product_root_marker_exact() {
     fi
 }
 
+is_valid_macos_macho_binary() {
+    local bin_path="$1"
+    verify_no_symlink_if_exists "${bin_path}"
+    [ -f "${bin_path}" ] && [ -x "${bin_path}" ] || return 1
+    local size_bytes magic_hex
+    size_bytes="$(/usr/bin/stat -f '%z' "${bin_path}" 2>/dev/null || echo 0)"
+    [ "${size_bytes}" -ge 64 ] || return 1
+    magic_hex="$(/usr/bin/od -An -tx1 -N4 "${bin_path}" 2>/dev/null | tr -d ' \n' || true)"
+    case "${magic_hex}" in
+        cffaedfe|feedfacf|cefaedfe|feedface|cafebabe|bebafeca) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_pkg_receipt_bound_to_root() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    local info_plist files_list pkg_vol pkg_loc pkg_base canon_base canon_support rel_support
+    info_plist="$(mktemp /tmp/cg-pre-pkginfo.XXXXXX)"
+    if ! /usr/sbin/pkgutil --pkg-info-plist com.claudeguard.pkg.core >"${info_plist}" 2>/dev/null; then
+        rm -f "${info_plist}"
+        return 1
+    fi
+    pkg_vol="$(/usr/bin/plutil -extract volume raw -o - "${info_plist}" 2>/dev/null || true)"
+    pkg_loc="$(/usr/bin/plutil -extract install-location raw -o - "${info_plist}" 2>/dev/null || true)"
+    rm -f "${info_plist}"
+    pkg_vol="${pkg_vol%/}"
+    pkg_loc="${pkg_loc#/}"
+    pkg_loc="${pkg_loc%/}"
+    if [ -n "${pkg_loc}" ]; then
+        pkg_base="${pkg_vol}/${pkg_loc}"
+    else
+        pkg_base="${pkg_vol:-/}"
+    fi
+    canon_base="$(cd "${pkg_base}" 2>/dev/null && pwd -P || true)"
+    canon_support="$(cd "${support_dir}" 2>/dev/null && pwd -P || true)"
+    if [ -z "${canon_base}" ] || [ -z "${canon_support}" ]; then
+        return 1
+    fi
+    if [ "${canon_base}" = "/" ]; then
+        rel_support="${canon_support#/}"
+    else
+        case "${canon_support}" in
+            "${canon_base}/"*) rel_support="${canon_support#"${canon_base}/"}" ;;
+            *) return 1 ;;
+        esac
+    fi
+    files_list="$(mktemp /tmp/cg-pre-pkgfiles.XXXXXX)"
+    if ! /usr/sbin/pkgutil --files com.claudeguard.pkg.core >"${files_list}" 2>/dev/null; then
+        rm -f "${files_list}"
+        return 1
+    fi
+    local matched=0 line trimmed
+    while IFS= read -r line; do
+        trimmed="${line#/}"
+        if [ "${trimmed}" = "${rel_support}/bin/claude-guard-service" ] && is_valid_macos_macho_binary "${support_dir}/bin/claude-guard-service"; then
+            matched=1
+            break
+        fi
+        if [ "${trimmed}" = "${rel_support}/bin/mihomo" ] && is_valid_macos_macho_binary "${support_dir}/bin/mihomo"; then
+            matched=1
+            break
+        fi
+    done < "${files_list}"
+    rm -f "${files_list}"
+    [ "${matched}" -eq 1 ]
+}
+
+verify_native_service_binary_for_legacy() {
+    local svc_bin="$1"
+    is_valid_macos_macho_binary "${svc_bin}" || return 1
+    local uid mode_oct mode_dec
+    uid="$(/usr/bin/stat -f '%u' "${svc_bin}")"
+    mode_oct="$(/usr/bin/stat -f '%OLp' "${svc_bin}")"
+    mode_dec=$((8#${mode_oct}))
+    [ "${uid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+    if ! LANG=C grep -aq "release_trust_root" "${svc_bin}" 2>/dev/null || ! LANG=C grep -aq "builtin_pubkey_b64" "${svc_bin}" 2>/dev/null; then
+        return 1
+    fi
+    local out_json build_os build_mode pub_sha pub_b64
+    if ! out_json="$("${svc_bin}" --print-build-info </dev/null 2>/dev/null)"; then
+        return 1
+    fi
+    if ! printf '%s\n' "${out_json}" | /usr/bin/plutil -convert json -o /dev/null - >/dev/null 2>&1; then
+        return 1
+    fi
+    build_os="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract target_os raw -o - - 2>/dev/null || true)"
+    build_mode="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract trust_root_mode raw -o - - 2>/dev/null || true)"
+    pub_sha="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract pubkey_sha256 raw -o - - 2>/dev/null || true)"
+    pub_b64="$(printf '%s\n' "${out_json}" | /usr/bin/plutil -extract builtin_pubkey_b64 raw -o - - 2>/dev/null || true)"
+    [ "${build_os}" = "macos" ] || return 1
+    case "${build_mode}" in
+        release|dev) ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "${pub_sha}" | grep -Eq '^[0-9a-fA-F]{64}$' || return 1
+    [ -n "${pub_b64}" ] || return 1
+    return 0
+}
+
+verify_signed_teamkey_envelope_if_exists() {
+    local tk_path="$1"
+    verify_no_symlink_if_exists "${tk_path}"
+    [ -f "${tk_path}" ] || return 1
+    local v_type v_val n_b64 c_b64 s_b64 n_len c_len s_len
+    /usr/bin/plutil -convert json -o /dev/null "${tk_path}" >/dev/null 2>&1 || return 1
+    v_type="$(/usr/bin/plutil -type v "${tk_path}" 2>/dev/null || true)"
+    v_val="$(/usr/bin/plutil -extract v raw -o - "${tk_path}" 2>/dev/null || true)"
+    [ "${v_type}" = "integer" ] && [ "${v_val}" = "1" ] || return 1
+    n_b64="$(/usr/bin/plutil -extract nonce raw -o - "${tk_path}" 2>/dev/null || true)"
+    c_b64="$(/usr/bin/plutil -extract ciphertext raw -o - "${tk_path}" 2>/dev/null || true)"
+    s_b64="$(/usr/bin/plutil -extract signature raw -o - "${tk_path}" 2>/dev/null || true)"
+    [ -n "${n_b64}" ] && [ -n "${c_b64}" ] && [ -n "${s_b64}" ] || return 1
+    n_len="$(printf '%s' "${n_b64}" | /usr/bin/base64 -d 2>/dev/null | wc -c | tr -d '[:space:]' || echo 0)"
+    c_len="$(printf '%s' "${c_b64}" | /usr/bin/base64 -d 2>/dev/null | wc -c | tr -d '[:space:]' || echo 0)"
+    s_len="$(printf '%s' "${s_b64}" | /usr/bin/base64 -d 2>/dev/null | wc -c | tr -d '[:space:]' || echo 0)"
+    [ "${n_len}" -eq 12 ] && [ "${c_len}" -ge 16 ] && [ "${s_len}" -eq 64 ]
+}
+
 verify_known_support_tree_entries() {
     local support_dir="${1:-${SUPPORT_DIR}}"
     local scan_list scan_err="" entry rel
@@ -203,7 +321,8 @@ verify_known_support_tree_entries() {
             esac
         elif [ -f "${entry}" ]; then
             case "${rel}" in
-                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json) ;;
+                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db) ;;
+                data/runtime.yaml.tmp.?*) ;;
                 *)
                     scan_err="ERROR: security boundary violation: unexpected unknown file '${rel}' inside ${support_dir}; refusing to take over or modify mixed directory"
                     break
@@ -221,6 +340,64 @@ verify_known_support_tree_entries() {
     fi
 }
 
+verify_known_log_dir_entries() {
+    local log_dir="${1:-${LOG_DIR}}"
+    verify_no_symlink_if_exists "${log_dir}"
+    if [ ! -e "${log_dir}" ]; then
+        return 0
+    fi
+    if [ ! -d "${log_dir}" ]; then
+        echo "ERROR: expected directory at ${log_dir}, found non-directory" >&2
+        exit 1
+    fi
+    local scan_list scan_err="" entry rel
+    scan_list="$(mktemp /tmp/cg-pre-log-scan.XXXXXX)"
+    if ! find "${log_dir}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        echo "ERROR: security boundary violation: failed enumerating ${log_dir}" >&2
+        exit 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected symlink inside ${log_dir}: ${entry}"
+            break
+        fi
+        rel="${entry#"${log_dir}/"}"
+        if [ ! -f "${entry}" ]; then
+            scan_err="ERROR: security boundary violation: unexpected non-regular entry '${rel}' inside ${log_dir}; refusing to modify external log directory"
+            break
+        fi
+        case "${rel}" in
+            service.stdout.log|service.stderr.log) ;;
+            *)
+                scan_err="ERROR: security boundary violation: unexpected foreign log file '${rel}' inside ${log_dir}; refusing to take over external log directory"
+                break
+                ;;
+        esac
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    if [ -n "${scan_err}" ]; then
+        echo "${scan_err}" >&2
+        exit 1
+    fi
+}
+
+verify_unmarked_legacy_support_proof() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    if verify_pkg_receipt_bound_to_root "${support_dir}"; then
+        return 0
+    fi
+    if verify_native_service_binary_for_legacy "${support_dir}/bin/claude-guard-service"; then
+        if verify_signed_teamkey_envelope_if_exists "${support_dir}/teamkey.bin"; then
+            return 0
+        fi
+        if is_valid_macos_macho_binary "${support_dir}/bin/mihomo" && [ ! -L "${support_dir}/data/geoip.metadb" ] && [ -f "${support_dir}/data/geoip.metadb" ] && LANG=C grep -aq "MaxMind.com" "${support_dir}/data/geoip.metadb" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 verify_product_root_ownership_if_exists() {
     local support_dir="${1:-${SUPPORT_DIR}}"
     verify_no_symlink_if_exists "${support_dir}"
@@ -234,11 +411,12 @@ verify_product_root_ownership_if_exists() {
     local marker_path="${support_dir}/.claude-guard-product-root"
     if [ -L "${marker_path}" ] || [ -e "${marker_path}" ]; then
         verify_product_root_marker_exact "${marker_path}"
+        verify_known_support_tree_entries "${support_dir}"
         return 0
     fi
 
     # Marker absent: allow ONLY (a) completely empty directory, OR (b) clean legacy installation
-    # with zero unknown sibling files/dirs AND unmistakable Claude Guard receipt or product files.
+    # with zero unknown sibling files/dirs AND a receipt-bound pkg payload OR verified binary/signed-config combo.
     local first_entry
     if ! first_entry="$(find "${support_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
         echo "ERROR: security boundary violation: failed checking contents of ${support_dir}" >&2
@@ -250,29 +428,11 @@ verify_product_root_ownership_if_exists() {
 
     verify_known_support_tree_entries "${support_dir}"
 
-    local has_proof=0 rel_top rel_pair cand sub_dir sub_file
-    for rel_top in teamkey.bin ipc-handshake.token; do
-        cand="${support_dir}/${rel_top}"
-        if [ ! -L "${cand}" ] && [ -f "${cand}" ]; then
-            has_proof=1
-            break
-        fi
-    done
-    if [ "${has_proof}" -eq 0 ]; then
-        for rel_pair in "bin/claude-guard-service" "data/runtime.yaml" "data/mihomo.state.json"; do
-            sub_dir="${support_dir}/${rel_pair%%/*}"
-            sub_file="${support_dir}/${rel_pair}"
-            if [ ! -L "${sub_dir}" ] && [ -d "${sub_dir}" ] && [ ! -L "${sub_file}" ] && [ -f "${sub_file}" ]; then
-                has_proof=1
-                break
-            fi
-        done
-    fi
-    if [ "${has_proof}" -eq 1 ]; then
+    if verify_unmarked_legacy_support_proof "${support_dir}"; then
         return 0
     fi
 
-    echo "ERROR: security boundary violation: ${support_dir} lacks verified .claude-guard-product-root ownership proof; refusing to alter external directory" >&2
+    echo "ERROR: security boundary violation: ${support_dir} lacks verified .claude-guard-product-root, bound pkgutil receipt, or verifiable binary/signed-config proof; refusing to alter external directory" >&2
     exit 1
 }
 
@@ -349,6 +509,8 @@ verify_dir_files_if_exists() {
     fi
     if [ "${dir_path}" = "${SUPPORT_DIR}" ]; then
         verify_product_root_ownership_if_exists "${SUPPORT_DIR}"
+    elif [ "${dir_path}" = "${LOG_DIR}" ]; then
+        verify_known_log_dir_entries "${LOG_DIR}"
     fi
     local scan_list scan_err=""
     scan_list="$(mktemp /tmp/cg-pre-scan.XXXXXX)"
@@ -370,7 +532,14 @@ verify_dir_files_if_exists() {
             elif [ "${entry}" = "${SUPPORT_DIR}/teamkey.bin" ] || [ "${entry}" = "${SUPPORT_DIR}/.claude-guard-product-root" ] || [ "${entry}" = "${DATA_DIR}/runtime.yaml" ] || [ "${entry}" = "${DATA_DIR}/mihomo.state.json" ]; then
                 verify_secret_file_if_exists "${entry}"
             else
-                verify_root_file_if_exists "${entry}" '^0$'
+                case "${entry}" in
+                    "${DATA_DIR}/runtime.yaml.tmp."?*)
+                        verify_secret_file_if_exists "${entry}"
+                        ;;
+                    *)
+                        verify_root_file_if_exists "${entry}" '^0$'
+                        ;;
+                esac
             fi
         else
             scan_err="ERROR: unexpected non-regular entry in protected tree: ${entry}"
@@ -384,6 +553,93 @@ verify_dir_files_if_exists() {
     fi
 }
 
+verify_app_bundle_identity_if_exists() {
+    local app_path="${1:-${APP_PATH}}"
+    verify_no_symlink_if_exists "${app_path}"
+    if [ ! -e "${app_path}" ]; then
+        return 0
+    fi
+    if [ ! -d "${app_path}" ]; then
+        echo "ERROR: ${app_path} exists and is not a directory" >&2
+        exit 1
+    fi
+    local first_entry
+    if ! first_entry="$(find "${app_path}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
+        echo "ERROR: security boundary violation: failed inspecting ${app_path}" >&2
+        exit 1
+    fi
+    [ -z "${first_entry}" ] && return 0
+
+    local info_plist="${app_path}/Contents/Info.plist"
+    local bundle_id="" bundle_exe=""
+    if [ ! -L "${info_plist}" ] && [ -f "${info_plist}" ]; then
+        bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist}" 2>/dev/null || true)"
+        bundle_exe="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "${info_plist}" 2>/dev/null || true)"
+    fi
+    if [ -n "${bundle_id}" ] && [ "${bundle_id}" != "com.team.claude-guard" ]; then
+        echo "ERROR: security boundary violation: ${app_path} belongs to foreign bundle '${bundle_id}'; refusing to overwrite or delete" >&2
+        exit 1
+    fi
+    if [ "${bundle_id}" = "com.team.claude-guard" ] && [ "${bundle_exe}" = "claude-guard-ui" ] && is_valid_macos_macho_binary "${app_path}/Contents/MacOS/claude-guard-ui"; then
+        return 0
+    fi
+
+    # Fallback check: bound pkgutil receipt listing entries under APP_PATH.
+    local pkg_plist pkg_files pkg_vol pkg_loc pkg_base canon_base canon_app rel_app
+    pkg_plist="$(mktemp /tmp/cg-pre-app-pkginfo.XXXXXX)"
+    if /usr/sbin/pkgutil --pkg-info-plist com.claudeguard.pkg.core >"${pkg_plist}" 2>/dev/null; then
+        pkg_vol="$(/usr/bin/plutil -extract volume raw -o - "${pkg_plist}" 2>/dev/null || true)"
+        pkg_loc="$(/usr/bin/plutil -extract install-location raw -o - "${pkg_plist}" 2>/dev/null || true)"
+        rm -f "${pkg_plist}"
+        pkg_vol="${pkg_vol%/}"
+        pkg_loc="${pkg_loc#/}"
+        pkg_loc="${pkg_loc%/}"
+        if [ -n "${pkg_loc}" ]; then
+            pkg_base="${pkg_vol}/${pkg_loc}"
+        else
+            pkg_base="${pkg_vol:-/}"
+        fi
+        canon_base="$(cd "${pkg_base}" 2>/dev/null && pwd -P || true)"
+        canon_app="$(cd "${app_path}" 2>/dev/null && pwd -P || true)"
+        if [ -n "${canon_base}" ] && [ -n "${canon_app}" ]; then
+            if [ "${canon_base}" = "/" ]; then
+                rel_app="${canon_app#/}"
+            else
+                case "${canon_app}" in
+                    "${canon_base}/"*) rel_app="${canon_app#"${canon_base}/"}" ;;
+                    *) rel_app="" ;;
+                esac
+            fi
+            if [ -n "${rel_app}" ]; then
+                pkg_files="$(mktemp /tmp/cg-pre-app-pkgfiles.XXXXXX)"
+                if /usr/sbin/pkgutil --files com.claudeguard.pkg.core >"${pkg_files}" 2>/dev/null; then
+                    local matched_app=0 rline rtrim
+                    while IFS= read -r rline; do
+                        rtrim="${rline#/}"
+                        case "${rtrim}" in
+                            "${rel_app}/"*)
+                                if [ -e "${pkg_base%/}/${rtrim}" ]; then
+                                    matched_app=1
+                                    break
+                                fi
+                                ;;
+                        esac
+                    done < "${pkg_files}"
+                    rm -f "${pkg_files}"
+                    [ "${matched_app}" -eq 1 ] && return 0
+                else
+                    rm -f "${pkg_files}"
+                fi
+            fi
+        fi
+    else
+        rm -f "${pkg_plist}"
+    fi
+
+    echo "ERROR: security boundary violation: ${app_path} lacks verified Claude Guard bundle identity or bound pkg receipt; refusing to take over or remove external directory" >&2
+    exit 1
+}
+
 verify_existing_app_bundle() {
     local app_path="$1"
     verify_no_symlink_if_exists "${app_path}"
@@ -394,6 +650,7 @@ verify_existing_app_bundle() {
         echo "ERROR: ${app_path} exists and is not a directory" >&2
         exit 1
     fi
+    verify_app_bundle_identity_if_exists "${app_path}"
     verify_root_dir_component "${app_path}" '^(0|80)$' 0
     local app_real scan_list scan_err=""
     app_real="$(cd "${app_path}" && pwd -P)"

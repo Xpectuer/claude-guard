@@ -440,6 +440,11 @@ fn macos_path_is_case_sensitive(resolved: &Path) -> Option<bool> {
         let cand = cur?;
         match fs::symlink_metadata(cand) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => break cand,
+            // If an existing path component is a regular file (e.g. `teamkey.bin` or `DATA`),
+            // query the volume's case-sensitivity on its parent directory rather than returning None.
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                cur = cand.parent();
+            }
             Ok(_) => return None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 cur = cand.parent();
@@ -467,35 +472,116 @@ fn macos_path_is_case_sensitive(resolved: &Path) -> Option<bool> {
     }
 }
 
-fn resolved_paths_case_sensitivity(a: &Path, b: &Path) -> Option<bool> {
+fn host_prefix_is_case_sensitive(existing_prefix: &Path) -> Option<bool> {
     #[cfg(windows)]
     {
-        let _ = (a, b);
+        let _ = existing_prefix;
         Some(false)
     }
     #[cfg(target_os = "macos")]
     {
-        match (
-            macos_path_is_case_sensitive(a),
-            macos_path_is_case_sensitive(b),
-        ) {
-            (Some(true), Some(true)) => Some(true),
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            _ => None,
-        }
+        macos_path_is_case_sensitive(existing_prefix)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = (a, b);
+        let _ = existing_prefix;
         Some(true)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (a, b);
+        let _ = existing_prefix;
         None
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedPathParts {
+    resolved: PathBuf,
+    existing_len: usize,
+}
+
+fn resolve_existing_prefix_and_tail_parts(
+    norm: &Path,
+) -> Result<ResolvedPathParts, CompileError> {
+    let mut cur: &Path = norm;
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut resolved = fs::canonicalize(cur).map_err(|source| CompileError::Io {
+                    path: cur.to_path_buf(),
+                    source,
+                })?;
+                let existing_len = resolved.components().count();
+                for part in missing_tail.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(ResolvedPathParts {
+                    resolved,
+                    existing_len,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name() else {
+                    return Ok(ResolvedPathParts {
+                        resolved: norm.to_path_buf(),
+                        existing_len: 0,
+                    });
+                };
+                missing_tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    return Ok(ResolvedPathParts {
+                        resolved: norm.to_path_buf(),
+                        existing_len: 0,
+                    });
+                };
+                cur = parent;
+            }
+            Err(source) => {
+                return Err(CompileError::Io {
+                    path: cur.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn build_path_prefix(path: &Path, take_count: usize) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components().take(take_count) {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn component_eq_under_case(
+    ca: Component<'_>,
+    cb: Component<'_>,
+    case_sensitive: Option<bool>,
+) -> bool {
+    match (ca, cb) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            let sa = pa.as_os_str().to_string_lossy().to_lowercase();
+            let sb = pb.as_os_str().to_string_lossy().to_lowercase();
+            sa.strip_prefix(r"\\?\").unwrap_or(&sa) == sb.strip_prefix(r"\\?\").unwrap_or(&sb)
+        }
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::CurDir, Component::CurDir) => true,
+        (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => {
+            if case_sensitive == Some(true) {
+                na == nb
+            } else {
+                na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, test))]
 fn path_starts_with_case_policy(
     candidate: &Path,
     dir: &Path,
@@ -504,55 +590,140 @@ fn path_starts_with_case_policy(
     if case_sensitive == Some(true) {
         return candidate.starts_with(dir);
     }
-    // Case-insensitive (`Some(false)`) or unknown (`None`): conservatively fold components.
-    let mut norm_c: Vec<String> = Vec::new();
-    let mut norm_d: Vec<String> = Vec::new();
-    for (src, dst) in [(candidate, &mut norm_c), (dir, &mut norm_d)] {
-        for comp in src.components() {
-            match comp {
-                Component::Prefix(p) => {
-                    let s = p.as_os_str().to_string_lossy().to_lowercase();
-                    dst.push(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
-                }
-                Component::RootDir => dst.push("/".to_string()),
-                Component::Normal(n) => dst.push(n.to_string_lossy().to_lowercase()),
-                Component::CurDir | Component::ParentDir => {}
-            }
-        }
+    let cand_comps: Vec<Component<'_>> = candidate.components().collect();
+    let dir_comps: Vec<Component<'_>> = dir.components().collect();
+    if cand_comps.len() < dir_comps.len() {
+        return false;
     }
-    norm_c.len() >= norm_d.len() && norm_c[..norm_d.len()] == norm_d[..]
+    cand_comps
+        .iter()
+        .zip(dir_comps.iter())
+        .all(|(&ca, &cb)| component_eq_under_case(ca, cb, case_sensitive))
 }
 
+#[cfg(windows)]
 fn paths_equal_under_case_policy(a: &Path, b: &Path, case_sensitive: Option<bool>) -> bool {
     path_starts_with_case_policy(a, b, case_sensitive)
         && path_starts_with_case_policy(b, a, case_sensitive)
 }
 
+/// Compare two resolved paths geometrically:
+/// 1) Shared existing prefix MUST match by OS inode `(dev, ino)` on Unix (never folded even if
+///    another mount/side is case-insensitive, preventing distinct mount points from aliasing).
+/// 2) Only the remaining missing tail past the matched existing prefix is compared using the
+///    case-sensitivity property of that shared existing prefix directory.
+fn resolved_paths_overlap_prefix_with_probe<F>(
+    candidate: &ResolvedPathParts,
+    dir: &ResolvedPathParts,
+    case_probe: &mut F,
+) -> bool
+where
+    F: FnMut(&Path) -> Option<bool>,
+{
+    let cand_comps: Vec<Component<'_>> = candidate.resolved.components().collect();
+    let dir_comps: Vec<Component<'_>> = dir.resolved.components().collect();
+    if cand_comps.len() < dir_comps.len() {
+        return false;
+    }
+    let k = dir_comps.len();
+    let common_existing_len = candidate.existing_len.min(dir.existing_len).min(k);
+
+    if common_existing_len > 0 {
+        let cand_existing = build_path_prefix(&candidate.resolved, common_existing_len);
+        #[cfg(unix)]
+        {
+            let dir_existing = build_path_prefix(&dir.resolved, common_existing_len);
+            if !matches!(unix_same_inode(&cand_existing, &dir_existing), Some(true)) {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        if !cand_comps[..common_existing_len]
+            .iter()
+            .zip(dir_comps[..common_existing_len].iter())
+            .all(|(&ca, &cb)| component_eq_under_case(ca, cb, Some(false)))
+        {
+            return false;
+        }
+        if common_existing_len == k {
+            return true;
+        }
+        let tail_case = case_probe(&cand_existing);
+        return cand_comps[common_existing_len..k]
+            .iter()
+            .zip(dir_comps[common_existing_len..k].iter())
+            .all(|(&ca, &cb)| component_eq_under_case(ca, cb, tail_case));
+    }
+
+    let tail_case = case_probe(&candidate.resolved);
+    cand_comps[..k]
+        .iter()
+        .zip(dir_comps[..k].iter())
+        .all(|(&ca, &cb)| component_eq_under_case(ca, cb, tail_case))
+}
+
+fn ensure_no_non_ascii_missing_tail(
+    parts: &ResolvedPathParts,
+    original: &Path,
+    label: &str,
+) -> Result<(), CompileError> {
+    let comps: Vec<Component<'_>> = parts.resolved.components().collect();
+    let tail_start = parts.existing_len.min(comps.len());
+    for comp in &comps[tail_start..] {
+        if let Component::Normal(seg) = comp {
+            let Some(s) = seg.to_str() else {
+                return Err(CompileError::SecurityBoundary {
+                    path: original.to_path_buf(),
+                    reason: format!(
+                        "{label} contains non-UTF-8 not-yet-created segment on APFS; refusing unverified path before write"
+                    ),
+                });
+            };
+            if !s.is_ascii() {
+                return Err(CompileError::SecurityBoundary {
+                    path: original.to_path_buf(),
+                    reason: format!(
+                        "{label} contains non-ASCII not-yet-created segment `{s}` with APFS Unicode NFC/NFD normalization risk; create canonical ASCII parent path before writing"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn same_directory_target(a: &Path, b: &Path, label: &str) -> Result<bool, CompileError> {
     let norm_a = normalize_lexical_abs_path(a, label)?;
     let norm_b = normalize_lexical_abs_path(b, label)?;
-    let res_a = resolve_existing_prefix_and_tail(&norm_a, label)?;
-    let res_b = resolve_existing_prefix_and_tail(&norm_b, label)?;
+    let parts_a = resolve_existing_prefix_and_tail_parts(&norm_a)?;
+    let parts_b = resolve_existing_prefix_and_tail_parts(&norm_b)?;
 
-    #[cfg(unix)]
+    let comps_a: Vec<Component<'_>> = parts_a.resolved.components().collect();
+    let comps_b: Vec<Component<'_>> = parts_b.resolved.components().collect();
+    if comps_a.len() != comps_b.len() {
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "macos")]
     {
-        if let Some(same_ino) =
-            unix_same_inode(&res_a, &res_b).or_else(|| unix_same_inode(&norm_a, &norm_b))
+        let start_a = parts_a.existing_len.min(comps_a.len());
+        let start_b = parts_b.existing_len.min(comps_b.len());
+        if comps_a[start_a..] != comps_b[start_b..]
+            && (ensure_no_non_ascii_missing_tail(&parts_a, a, label).is_err()
+                || ensure_no_non_ascii_missing_tail(&parts_b, b, label).is_err())
         {
-            return Ok(same_ino);
+            return Err(CompileError::SecurityBoundary {
+                path: a.to_path_buf(),
+                reason: format!(
+                    "{label} contains distinct non-ASCII missing segments with APFS Unicode NFC/NFD ambiguity"
+                ),
+            });
         }
-        // Only treat case-differing missing paths as equal if confirmed case-insensitive;
-        // if case-sensitive or unknown, require exact equality (fail-closed for identity equality).
-        if resolved_paths_case_sensitivity(&res_a, &res_b) == Some(false) {
-            return Ok(paths_equal_under_case_policy(&res_a, &res_b, Some(false)));
-        }
-        Ok(res_a == res_b)
     }
 
-    #[cfg(not(unix))]
-    {
-        Ok(paths_equal_under_case_policy(&res_a, &res_b, Some(false)))
-    }
+    let mut probe = host_prefix_is_case_sensitive;
+    Ok(resolved_paths_overlap_prefix_with_probe(&parts_a, &parts_b, &mut probe)
+        && resolved_paths_overlap_prefix_with_probe(&parts_b, &parts_a, &mut probe))
 }
 
 fn is_official_os_product_state_root(dir: &Path) -> bool {
@@ -592,9 +763,8 @@ fn is_official_os_product_state_root(dir: &Path) -> bool {
 fn inspect_legacy_subdir_entries(
     sub_dir: &Path,
     allowed_names: &[&str],
-    proof_names: &[&str],
+    allowed_prefixes: &[&str],
     allow_log_files: bool,
-    has_unmistakable_proof: &mut bool,
 ) -> bool {
     let Ok(rd) = fs::read_dir(sub_dir) else {
         return false;
@@ -614,6 +784,9 @@ fn inspect_legacy_subdir_entries(
             return false;
         };
         let allowed = allowed_names.contains(&name.as_str())
+            || allowed_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
             || (allow_log_files
                 && Path::new(&name)
                     .extension()
@@ -621,21 +794,284 @@ fn inspect_legacy_subdir_entries(
         if !allowed {
             return false;
         }
-        if proof_names.contains(&name.as_str()) {
-            *has_unmistakable_proof = true;
-        }
     }
     true
 }
 
+fn is_valid_native_executable(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o022) != 0 || (mode & 0o111) == 0 {
+            return false;
+        }
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4096];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    let buf = &header[..n];
+    if buf.len() < 4 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            [buf[0], buf[1], buf[2], buf[3]],
+            [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xce]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        buf.starts_with(b"\x7fELF")
+    }
+    #[cfg(windows)]
+    {
+        if !buf.starts_with(b"MZ") || buf.len() < 0x40 {
+            return false;
+        }
+        let pe_off = u32::from_le_bytes([buf[0x3c], buf[0x3d], buf[0x3e], buf[0x3f]]) as usize;
+        if pe_off + 4 <= buf.len() {
+            return &buf[pe_off..pe_off + 4] == b"PE\0\0";
+        }
+        // Check beyond 4096 bytes if DOS stub is unusually large (bounded to 1 MiB).
+        use std::io::Seek;
+        if pe_off <= 1024 * 1024 && f.seek(std::io::SeekFrom::Start(pe_off as u64)).is_ok() {
+            let mut sig = [0u8; 4];
+            return f.read_exact(&mut sig).is_ok() && &sig == b"PE\0\0";
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn file_contains_all_subsequences(path: &Path, markers: &[&[u8]], max_bytes: usize) -> bool {
+    use std::io::Read;
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if f.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    markers
+        .iter()
+        .all(|needle| buf.windows(needle.len()).any(|w| w == *needle))
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedServiceBinaryInfo {
+    verifying_key_b64: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawBuildInfoJson {
+    target_os: String,
+    trust_root_mode: String,
+    pubkey_sha256: String,
+    builtin_pubkey_b64: String,
+}
+
+fn verify_native_service_build_info(svc_bin: &Path) -> Option<VerifiedServiceBinaryInfo> {
+    if !is_valid_native_executable(svc_bin) {
+        return None;
+    }
+    // Require embedded Claude Guard identity bytes BEFORE ever spawning the binary.
+    if !file_contains_all_subsequences(
+        svc_bin,
+        &[b"release_trust_root", b"builtin_pubkey_b64"],
+        64 * 1024 * 1024,
+    ) {
+        return None;
+    }
+    let out = std::process::Command::new(svc_bin)
+        .arg("--print-build-info")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&out.stdout).ok()?;
+    let info: RawBuildInfoJson = serde_yaml::from_str(stdout).ok()?;
+    if info.target_os != std::env::consts::OS {
+        return None;
+    }
+    if info.trust_root_mode != "release" && info.trust_root_mode != "dev" {
+        return None;
+    }
+    if info.pubkey_sha256.len() != 64 || !info.pubkey_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    shared_types::decode_verifying_key(&info.builtin_pubkey_b64).ok()?;
+    Some(VerifiedServiceBinaryInfo {
+        verifying_key_b64: info.builtin_pubkey_b64,
+    })
+}
+
+fn verify_geoip_mmdb_file(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let tail_len = meta.len().min(128 * 1024);
+    if f.seek(SeekFrom::End(-(tail_len as i64))).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(tail_len as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let magic = b"\xab\xcd\xefMaxMind.com";
+    buf.windows(magic.len()).any(|w| w == magic)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_pkgutil_receipt_bound_to_root(root_dir: &Path) -> bool {
+    use std::io::Write as _;
+    #[derive(serde::Deserialize)]
+    struct PkgInfoPlistJson {
+        volume: String,
+        #[serde(rename = "install-location")]
+        install_location: String,
+    }
+
+    let Ok(info_out) = std::process::Command::new("/usr/sbin/pkgutil")
+        .args(["--pkg-info-plist", "com.claudeguard.pkg.core"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !info_out.status.success() {
+        return false;
+    }
+    let Ok(mut plutil) = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut sin) = plutil.stdin.take() {
+        if sin.write_all(&info_out.stdout).is_err() {
+            let _ = plutil.kill();
+            let _ = plutil.wait();
+            return false;
+        }
+    }
+    let Ok(plutil_out) = plutil.wait_with_output() else {
+        return false;
+    };
+    if !plutil_out.status.success() {
+        return false;
+    }
+    let Ok(json_str) = std::str::from_utf8(&plutil_out.stdout) else {
+        return false;
+    };
+    let Ok(pkg_info) = serde_yaml::from_str::<PkgInfoPlistJson>(json_str) else {
+        return false;
+    };
+    let vol = pkg_info.volume.trim_end_matches('/');
+    let loc = pkg_info.install_location.trim_matches('/');
+    let mut pkg_base = PathBuf::from(if vol.is_empty() { "/" } else { vol });
+    if !loc.is_empty() {
+        pkg_base.push(loc);
+    }
+    let Ok(canon_base) = fs::canonicalize(&pkg_base) else {
+        return false;
+    };
+    let Ok(canon_root) = fs::canonicalize(root_dir) else {
+        return false;
+    };
+    let Ok(rel_root) = canon_root.strip_prefix(&canon_base) else {
+        return false;
+    };
+    let Ok(files_out) = std::process::Command::new("/usr/sbin/pkgutil")
+        .args(["--files", "com.claudeguard.pkg.core"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !files_out.status.success() {
+        return false;
+    }
+    let Ok(files_str) = std::str::from_utf8(&files_out.stdout) else {
+        return false;
+    };
+    let expected_svc_rel = rel_root.join("bin").join("claude-guard-service");
+    let expected_mihomo_rel = rel_root.join("bin").join("mihomo");
+    let has_bound_payload = files_str.lines().any(|line| {
+        let trimmed = line.trim().trim_start_matches('/');
+        let p = Path::new(trimmed);
+        (p == expected_svc_rel && is_valid_native_executable(&root_dir.join("bin").join("claude-guard-service")))
+            || (p == expected_mihomo_rel && is_valid_native_executable(&root_dir.join("bin").join("mihomo")))
+    });
+    has_bound_payload
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_macos_pkgutil_receipt_bound_to_root(_root_dir: &Path) -> bool {
+    false
+}
+
 fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
+    official_legacy_root_looks_genuine_with(
+        root_dir,
+        verify_macos_pkgutil_receipt_bound_to_root,
+        verify_native_service_build_info,
+        is_valid_native_executable,
+        verify_geoip_mmdb_file,
+    )
+}
+
+fn official_legacy_root_looks_genuine_with<R, S, M, G>(
+    root_dir: &Path,
+    mut receipt_checker: R,
+    mut service_verifier: S,
+    mut mihomo_verifier: M,
+    mut geoip_verifier: G,
+) -> bool
+where
+    R: FnMut(&Path) -> bool,
+    S: FnMut(&Path) -> Option<VerifiedServiceBinaryInfo>,
+    M: FnMut(&Path) -> bool,
+    G: FnMut(&Path) -> bool,
+{
     let Ok(rd) = fs::read_dir(root_dir) else {
         return false;
     };
 
     let mut is_empty = true;
-    let mut has_unmistakable_proof = false;
-
     for entry_res in rd {
         is_empty = false;
         let Ok(entry) = entry_res else {
@@ -654,12 +1090,7 @@ fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
 
         if meta.is_file() {
             match name.as_str() {
-                "teamkey.bin" | "ipc-handshake.token" => {
-                    has_unmistakable_proof = true;
-                }
-                // `assets-manifest.json` alone is too generic; permit it only alongside
-                // unmistakable Claude Guard artifacts.
-                "assets-manifest.json" => {}
+                "teamkey.bin" | "ipc-handshake.token" | "assets-manifest.json" => {}
                 _ => return false,
             }
         } else if meta.is_dir() {
@@ -673,9 +1104,8 @@ fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
                         "mihomo.exe",
                         "wintun.dll",
                     ],
-                    &["claude-guard-service", "claude-guard-service.exe"],
+                    &[],
                     false,
-                    &mut has_unmistakable_proof,
                 ),
                 "data" => inspect_legacy_subdir_entries(
                     &path,
@@ -685,21 +1115,17 @@ fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
                         "runtime.yaml",
                         "mihomo.state.json",
                         "managed-network-state.json",
+                        // Product-generated runtime/temp files allowed ONLY for cleanup/upgrade
+                        // once root ownership is independently verified; NEVER proof themselves.
+                        "cache.db",
                     ],
-                    &["runtime.yaml", "mihomo.state.json"],
+                    &["runtime.yaml.tmp."],
                     false,
-                    &mut has_unmistakable_proof,
                 ),
-                "scripts" => inspect_legacy_subdir_entries(
-                    &path,
-                    &["uninstall-cleanup.ps1"],
-                    &[],
-                    false,
-                    &mut has_unmistakable_proof,
-                ),
-                "logs" => {
-                    inspect_legacy_subdir_entries(&path, &[], &[], true, &mut has_unmistakable_proof)
+                "scripts" => {
+                    inspect_legacy_subdir_entries(&path, &["uninstall-cleanup.ps1"], &[], false)
                 }
+                "logs" => inspect_legacy_subdir_entries(&path, &[], &[], true),
                 _ => false,
             };
             if !sub_ok {
@@ -710,7 +1136,43 @@ fn official_legacy_root_looks_genuine(root_dir: &Path) -> bool {
         }
     }
 
-    is_empty || has_unmistakable_proof
+    if is_empty {
+        return true;
+    }
+
+    if receipt_checker(root_dir) {
+        return true;
+    }
+
+    let svc_name = if cfg!(windows) {
+        "claude-guard-service.exe"
+    } else {
+        "claude-guard-service"
+    };
+    let svc_path = root_dir.join("bin").join(svc_name);
+    let Some(build_info) = service_verifier(&svc_path) else {
+        return false;
+    };
+
+    // Require either a cryptographically verifiable signed `teamkey.bin` OR a verified native
+    // `mihomo` + `geoip.metadb` asset pair alongside the verified `claude-guard-service` binary.
+    let teamkey_path = root_dir.join("teamkey.bin");
+    if let Ok(teamkey_bytes) = fs::read(&teamkey_path) {
+        if let Ok(vk) = shared_types::decode_verifying_key(&build_info.verifying_key_b64) {
+            if shared_types::open_teamkey_from_bytes(&teamkey_bytes, &vk).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    let mihomo_name = if cfg!(windows) {
+        "mihomo.exe"
+    } else {
+        "mihomo"
+    };
+    let mihomo_path = root_dir.join("bin").join(mihomo_name);
+    let geoip_path = root_dir.join("data").join("geoip.metadb");
+    mihomo_verifier(&mihomo_path) && geoip_verifier(&geoip_path)
 }
 
 /// Write the `ServiceOnly` product-root boundary marker inside a verified Claude Guard state root.
@@ -979,6 +1441,26 @@ pub fn ensure_distinct_service_dirs(
     handshake_token_path: &Path,
     teamkey_path: &Path,
 ) -> Result<(), CompileError> {
+    let mut probe = host_prefix_is_case_sensitive;
+    ensure_distinct_service_dirs_with_case_probe(
+        data_dir,
+        handshake_token_path,
+        teamkey_path,
+        cfg!(target_os = "macos"),
+        &mut probe,
+    )
+}
+
+fn ensure_distinct_service_dirs_with_case_probe<F>(
+    data_dir: &Path,
+    handshake_token_path: &Path,
+    teamkey_path: &Path,
+    reject_non_ascii_missing_tails: bool,
+    case_probe: &mut F,
+) -> Result<(), CompileError>
+where
+    F: FnMut(&Path) -> Option<bool>,
+{
     validate_handshake_token_file_path(handshake_token_path)?;
 
     let norm_data = normalize_lexical_abs_path(data_dir, "mihomo data_dir")?;
@@ -1003,19 +1485,23 @@ pub fn ensure_distinct_service_dirs(
             reason: "IPC handshake token path has no parent directory".into(),
         })?;
 
-    let resolved_data = resolve_existing_prefix_and_tail(&norm_data, "mihomo data_dir")?;
-    let resolved_token_parent =
-        resolve_existing_prefix_and_tail(token_parent, "IPC handshake token parent directory")?;
-    let resolved_token = resolve_existing_prefix_and_tail(&norm_token, "IPC handshake token path")?;
-    let resolved_teamkey = resolve_existing_prefix_and_tail(&norm_teamkey, "teamkey_path")?;
+    let parts_data = resolve_existing_prefix_and_tail_parts(&norm_data)?;
+    let parts_token_parent = resolve_existing_prefix_and_tail_parts(token_parent)?;
+    let parts_token = resolve_existing_prefix_and_tail_parts(&norm_token)?;
+    let parts_teamkey = resolve_existing_prefix_and_tail_parts(&norm_teamkey)?;
 
-    let token_overlap_case =
-        resolved_paths_case_sensitivity(&resolved_token_parent, &resolved_data);
-    let teamkey_overlap_case = resolved_paths_case_sensitivity(&resolved_teamkey, &resolved_data);
-    let token_teamkey_case = resolved_paths_case_sensitivity(&resolved_token, &resolved_teamkey);
+    if reject_non_ascii_missing_tails {
+        ensure_no_non_ascii_missing_tail(&parts_data, data_dir, "mihomo data_dir")?;
+        ensure_no_non_ascii_missing_tail(
+            &parts_token,
+            handshake_token_path,
+            "IPC handshake token path",
+        )?;
+        ensure_no_non_ascii_missing_tail(&parts_teamkey, teamkey_path, "teamkey_path")?;
+    }
 
-    if path_starts_with_case_policy(token_parent, &norm_data, token_overlap_case)
-        || path_starts_with_case_policy(&resolved_token_parent, &resolved_data, token_overlap_case)
+    if token_parent.starts_with(&norm_data)
+        || resolved_paths_overlap_prefix_with_probe(&parts_token_parent, &parts_data, case_probe)
     {
         return Err(CompileError::SecurityBoundary {
             path: handshake_token_path.to_path_buf(),
@@ -1024,8 +1510,8 @@ pub fn ensure_distinct_service_dirs(
         });
     }
 
-    if path_starts_with_case_policy(&norm_teamkey, &norm_data, teamkey_overlap_case)
-        || path_starts_with_case_policy(&resolved_teamkey, &resolved_data, teamkey_overlap_case)
+    if norm_teamkey.starts_with(&norm_data)
+        || resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_data, case_probe)
     {
         return Err(CompileError::SecurityBoundary {
             path: teamkey_path.to_path_buf(),
@@ -1034,13 +1520,19 @@ pub fn ensure_distinct_service_dirs(
     }
 
     #[cfg(unix)]
-    let same_token_and_teamkey = unix_same_inode(&resolved_token, &resolved_teamkey)
+    let same_token_and_teamkey = unix_same_inode(&parts_token.resolved, &parts_teamkey.resolved)
         .unwrap_or_else(|| {
-            paths_equal_under_case_policy(&resolved_token, &resolved_teamkey, token_teamkey_case)
+            resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, case_probe)
+                && resolved_paths_overlap_prefix_with_probe(
+                    &parts_teamkey,
+                    &parts_token,
+                    case_probe,
+                )
         });
     #[cfg(not(unix))]
     let same_token_and_teamkey =
-        paths_equal_under_case_policy(&resolved_token, &resolved_teamkey, token_teamkey_case);
+        resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, case_probe)
+            && resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_token, case_probe);
 
     if same_token_and_teamkey {
         return Err(CompileError::SecurityBoundary {
@@ -3919,8 +4411,8 @@ mod tests {
             assert!(verify_product_root_marker(&root, "valid marker mode").is_ok());
         }
 
-        // 2. Unmarked dir with unrelated files OR mixed legacy+unrelated files MUST be rejected
-        //    without mutating files or permissions.
+        // 2. Unmarked dir with unrelated files OR mixed legacy+unrelated files OR plain `data/runtime.yaml`
+        //    ONLY (without pkg receipt or verifiable binary/signed config) MUST be rejected without mutating files.
         let foreign = dir.path().join("foreign_files_wrap").join("ClaudeGuard");
         fs::create_dir_all(&foreign).unwrap();
         let unrelated = foreign.join("unrelated-user-file.txt");
@@ -3931,10 +4423,13 @@ mod tests {
         assert!(init_verified_product_root(&foreign).is_err());
         assert!(!official_legacy_root_looks_genuine(&foreign));
 
-        // Even adding genuine legacy files alongside `unrelated-user-file.txt` MUST still reject!
+        // Even adding stub files alongside `unrelated-user-file.txt` MUST still reject!
         fs::create_dir_all(foreign.join("bin")).unwrap();
+        fs::create_dir_all(foreign.join("data")).unwrap();
         fs::write(foreign.join("bin").join("claude-guard-service"), b"stub").unwrap();
         fs::write(foreign.join("teamkey.bin"), b"stub-key").unwrap();
+        fs::write(foreign.join("data").join("runtime.yaml"), b"mixed-port: 0\n").unwrap();
+        fs::set_permissions(foreign.join("data").join("runtime.yaml"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!official_legacy_root_looks_genuine(&foreign));
         assert!(init_verified_product_root(&foreign).is_err());
         assert!(!foreign.join(PRODUCT_ROOT_MARKER_FILENAME).exists());
@@ -3948,15 +4443,161 @@ mod tests {
             0o700
         );
 
-        // Generic `assets-manifest.json` alone MUST NOT count as unmistakable Claude Guard proof.
-        let generic_only = dir.path().join("generic_only").join("ClaudeGuard");
-        fs::create_dir_all(&generic_only).unwrap();
-        fs::write(generic_only.join("assets-manifest.json"), b"{}").unwrap();
-        assert!(!official_legacy_root_looks_genuine(&generic_only));
+        // Plain `data/runtime.yaml` + `data/cache.db` + `data/runtime.yaml.tmp.*` + `assets-manifest.json`
+        // ALONE (with no pkg receipt and no verified binary) MUST NEVER count as ownership proof!
+        let plain_yaml_only = dir.path().join("plain_yaml_only").join("ClaudeGuard");
+        fs::create_dir_all(plain_yaml_only.join("data")).unwrap();
+        let plain_yaml = plain_yaml_only.join("data").join("runtime.yaml");
+        fs::write(&plain_yaml, b"mixed-port: 7890\n").unwrap();
+        fs::set_permissions(&plain_yaml, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(plain_yaml_only.join("data").join("mihomo.state.json"), b"{}").unwrap();
+        fs::write(plain_yaml_only.join("data").join("cache.db"), b"bolt").unwrap();
+        fs::write(plain_yaml_only.join("data").join("runtime.yaml.tmp.999"), b"tmp").unwrap();
+        fs::write(plain_yaml_only.join("assets-manifest.json"), b"{}").unwrap();
+        fs::set_permissions(&plain_yaml_only, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!official_legacy_root_looks_genuine(&plain_yaml_only));
+        assert!(init_verified_product_root(&plain_yaml_only).is_err());
+        assert!(!plain_yaml_only.join(PRODUCT_ROOT_MARKER_FILENAME).exists());
+        assert_eq!(fs::read(&plain_yaml).unwrap(), b"mixed-port: 7890\n");
+        assert_eq!(
+            fs::symlink_metadata(&plain_yaml).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&plain_yaml_only).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
 
-        // Pure clean legacy tree (zero unknown entries + genuine binary/secret) succeeds.
+        // Stub text `claude-guard-service` + unverified `teamkey.bin` (without pkg receipt) MUST ALSO reject!
         fs::remove_file(&unrelated).unwrap();
-        assert!(official_legacy_root_looks_genuine(&foreign));
+        assert!(!official_legacy_root_looks_genuine(&foreign));
+
+        // Genuine verified legacy root: verified service binary + cryptographically signed `teamkey.bin`
+        // (and runtime-generated `data/cache.db` + `data/runtime.yaml.tmp.*`) MUST pass, while a wrong
+        // signing key or ANY unknown sibling entry MUST fail!
+        let (sk, vk) = shared_types::generate_keypair().unwrap();
+        let (other_sk, _) = shared_types::generate_keypair().unwrap();
+        let pub_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [7u8; 32],
+        );
+        let tk = shared_types::TeamKey {
+            schema_version: shared_types::TEAMKEY_SCHEMA_VERSION,
+            member_name: "member-legacy-test".into(),
+            issued_at: "2026-12-01T00:00:00Z".into(),
+            dns_profile: shared_types::DnsProfile::Global,
+            relay: shared_types::RelayConfig {
+                server: "1.1.1.1".into(),
+                port: 443,
+                uuid: "11111111-2222-4333-8444-555555555555".into(),
+                flow: "xtls-rprx-vision".into(),
+                sni: "www.icloud.com".into(),
+                fingerprint: "chrome".into(),
+                public_key: pub_b64,
+                short_id: "01234567".into(),
+            },
+            constraints: shared_types::TeamConstraints {
+                expected_exit_ip: "1.1.1.1".into(),
+                probe_urls: vec!["https://one.one.one.one/cdn-cgi/trace".into()],
+                claude_domains: shared_types::DEFAULT_CLAUDE_DOMAINS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            },
+        };
+        let signed_bytes = shared_types::seal_teamkey_to_json(&tk, &sk)
+            .unwrap()
+            .into_bytes();
+        let wrong_signed_bytes = shared_types::seal_teamkey_to_json(&tk, &other_sk)
+            .unwrap()
+            .into_bytes();
+        let vk_b64 = shared_types::encode_verifying_key(&vk);
+
+        fs::write(foreign.join("teamkey.bin"), &wrong_signed_bytes).unwrap();
+        assert!(
+            !official_legacy_root_looks_genuine_with(
+                &foreign,
+                |_| false,
+                |_| Some(VerifiedServiceBinaryInfo {
+                    verifying_key_b64: vk_b64.clone(),
+                }),
+                |_| false,
+                |_| false,
+            ),
+            "teamkey signed by untrusted key must not validate legacy ownership"
+        );
+
+        fs::write(foreign.join("teamkey.bin"), &signed_bytes).unwrap();
+        fs::write(foreign.join("data").join("cache.db"), b"bbolt-cache").unwrap();
+        fs::write(foreign.join("data").join("runtime.yaml.tmp.4242"), b"yaml-tmp").unwrap();
+        assert!(
+            official_legacy_root_looks_genuine_with(
+                &foreign,
+                |_| false,
+                |_| Some(VerifiedServiceBinaryInfo {
+                    verifying_key_b64: vk_b64.clone(),
+                }),
+                |_| false,
+                |_| false,
+            ),
+            "verified service binary + Ed25519-signed teamkey + cache.db/runtime.yaml.tmp.* must pass"
+        );
+
+        // Bound receipt succeeds even without teamkey.bin; unbound receipt + only cache.db fails.
+        assert!(official_legacy_root_looks_genuine_with(
+            &plain_yaml_only,
+            |_| true,
+            |_| None,
+            |_| false,
+            |_| false,
+        ));
+        assert!(!official_legacy_root_looks_genuine_with(
+            &plain_yaml_only,
+            |_| false,
+            |_| None,
+            |_| false,
+            |_| false,
+        ));
+
+        // Adding a foreign sibling alongside cache.db + signed teamkey MUST still reject!
+        fs::write(foreign.join("data").join("unexpected-foreign.bin"), b"nope").unwrap();
+        assert!(!official_legacy_root_looks_genuine_with(
+            &foreign,
+            |_| true,
+            |_| Some(VerifiedServiceBinaryInfo {
+                verifying_key_b64: vk_b64.clone(),
+            }),
+            |_| false,
+            |_| false,
+        ));
+
+        // Verify real host native-executable & GeoIP checks (text scripts and unrelated OS binaries never pass).
+        let cur_exe = std::env::current_exe().unwrap();
+        assert!(is_valid_native_executable(&cur_exe));
+        assert!(verify_native_service_build_info(&cur_exe).is_none());
+        let unrelated_bin = Path::new("/usr/bin/true");
+        if unrelated_bin.exists() {
+            assert!(!file_contains_all_subsequences(
+                unrelated_bin,
+                &[b"release_trust_root", b"builtin_pubkey_b64"],
+                1024 * 1024,
+            ));
+            assert!(verify_native_service_build_info(unrelated_bin).is_none());
+        }
+        let shell_stub = dir.path().join("fake-script.sh");
+        fs::write(&shell_stub, b"#!/bin/sh\necho fake\n").unwrap();
+        fs::set_permissions(&shell_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_valid_native_executable(&shell_stub));
+        assert!(verify_native_service_build_info(&shell_stub).is_none());
+
+        let mmdb_ok = dir.path().join("valid.metadb");
+        let mut mmdb_bytes = vec![0u8; 2048];
+        mmdb_bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com\0");
+        fs::write(&mmdb_ok, &mmdb_bytes).unwrap();
+        assert!(verify_geoip_mmdb_file(&mmdb_ok));
+        let mmdb_bad = dir.path().join("bad.metadb");
+        fs::write(&mmdb_bad, b"plain-text-not-mmdb").unwrap();
+        assert!(!verify_geoip_mmdb_file(&mmdb_bad));
     }
 
     #[cfg(unix)]
@@ -4107,5 +4748,157 @@ mod tests {
         let distinct = dir.path().join("OtherDir");
         fs::create_dir_all(&distinct).unwrap();
         assert!(!same_directory_target(&upper, &distinct, "distinct sibling").unwrap());
+
+        // Boundary ①: Existing regular file queries parent directory volume rather than returning None.
+        let reg_vol_dir = dir.path().join("RegFileVol");
+        fs::create_dir_all(&reg_vol_dir).unwrap();
+        let existing_upper_file = reg_vol_dir.join("DATA");
+        fs::write(&existing_upper_file, b"regular-file-teamkey").unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let file_cs = macos_path_is_case_sensitive(&existing_upper_file);
+            assert!(
+                file_cs.is_some(),
+                "existing regular file must resolve parent volume case-sensitivity, never None"
+            );
+            assert_eq!(file_cs, macos_path_is_case_sensitive(&reg_vol_dir));
+        }
+        let canon_vol_dir = fs::canonicalize(&reg_vol_dir).unwrap();
+        let parts_existing_file = resolve_existing_prefix_and_tail_parts(&existing_upper_file).unwrap();
+        let parts_missing_lower_data = ResolvedPathParts {
+            resolved: canon_vol_dir.join("data"),
+            existing_len: canon_vol_dir.components().count(),
+        };
+        // Case-sensitive volume (`Some(true)`): existing regular file `DATA` != missing `data`!
+        let mut cs_probe = |_: &Path| Some(true);
+        assert!(
+            !resolved_paths_overlap_prefix_with_probe(
+                &parts_existing_file,
+                &parts_missing_lower_data,
+                &mut cs_probe,
+            ),
+            "case-sensitive volume must allow existing regular file `DATA` beside missing `data`"
+        );
+        // Case-insensitive volume (`Some(false)`) or unknown (`None`): `DATA` collides with missing `data`!
+        let mut ci_probe = |_: &Path| Some(false);
+        assert!(
+            resolved_paths_overlap_prefix_with_probe(
+                &parts_existing_file,
+                &parts_missing_lower_data,
+                &mut ci_probe,
+            ),
+            "case-insensitive volume must reject existing regular file `DATA` overlapping missing `data`"
+        );
+        // Also verify real on-disk `ensure_distinct_service_dirs` honors host volume case policy.
+        let missing_lower_data = reg_vol_dir.join("data");
+        let reg_tok = reg_vol_dir.join("tokens").join("ipc-handshake.token");
+        let real_reg_sep = ensure_distinct_service_dirs(&missing_lower_data, &reg_tok, &existing_upper_file);
+        #[cfg(target_os = "macos")]
+        match macos_path_is_case_sensitive(&existing_upper_file) {
+            Some(true) => assert!(real_reg_sep.is_ok()),
+            Some(false) | None => assert!(matches!(real_reg_sep, Err(CompileError::SecurityBoundary { .. }))),
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert!(real_reg_sep.is_ok());
+
+        // Boundary ②: Existing prefix `(dev, ino)` is compared first; ONLY the missing tail past the
+        // matched existing prefix uses THAT shared prefix's volume case-sensitivity (never folding an
+        // entire path just because another mount/child volume is case-insensitive).
+        let sens_parent = dir.path().join("CaseSensParent");
+        let mount_a = sens_parent.join("MountA");
+        let sibling_b = sens_parent.join("MountB");
+        fs::create_dir_all(&mount_a).unwrap();
+        fs::create_dir_all(&sibling_b).unwrap();
+        let canon_mount_a = fs::canonicalize(&mount_a).unwrap();
+        let canon_sens_parent = fs::canonicalize(&sens_parent).unwrap();
+        let mut mixed_vol_probe = |prefix: &Path| {
+            if prefix == canon_mount_a {
+                Some(false) // child mount is case-insensitive
+            } else {
+                // Parent volume `canon_sens_parent` and any other mount root are case-sensitive.
+                let _ = &canon_sens_parent;
+                Some(true)
+            }
+        };
+        // Differing existing inodes (`MountA` vs `MountB`) NEVER fold even if one mount returns `Some(false)`!
+        let parts_mount_a_sub = resolve_existing_prefix_and_tail_parts(&canon_mount_a.join("sub")).unwrap();
+        let parts_sibling_b_sub = ResolvedPathParts {
+            resolved: fs::canonicalize(&sibling_b).unwrap().join("sub"),
+            existing_len: canon_mount_a.components().count(),
+        };
+        assert!(!resolved_paths_overlap_prefix_with_probe(
+            &parts_mount_a_sub,
+            &parts_sibling_b_sub,
+            &mut ci_probe,
+        ));
+        // Missing tail `mounta/sub` inside case-sensitive `CaseSensParent` uses parent's `Some(true)`,
+        // NOT `MountA`'s `Some(false)`, so `MountA/sub` vs missing `mounta/sub` stays distinct!
+        let parts_mounta_missing_sub = ResolvedPathParts {
+            resolved: canon_sens_parent.join("mounta").join("sub"),
+            existing_len: canon_sens_parent.components().count(),
+        };
+        assert!(
+            !resolved_paths_overlap_prefix_with_probe(
+                &parts_mount_a_sub,
+                &parts_mounta_missing_sub,
+                &mut mixed_vol_probe,
+            ),
+            "case-insensitive child mount must not collapse distinct-case path on case-sensitive parent"
+        );
+        // Inside `MountA` itself (`common_existing_prefix == MountA`), `MountA`'s `Some(false)` catches `data` vs `DATA`!
+        assert!(
+            matches!(
+                ensure_distinct_service_dirs_with_case_probe(
+                    &mount_a.join("data"),
+                    &mount_a.join("DATA").join("ipc-handshake.token"),
+                    &sens_parent.join("teamkey.bin"),
+                    false,
+                    &mut mixed_vol_probe,
+                ),
+                Err(CompileError::SecurityBoundary { .. })
+            ),
+            "missing tail directly inside case-insensitive MountA must fold case and reject collision"
+        );
+
+        // Boundary ③: Non-ASCII not-yet-created token/teamkey tails with APFS NFC/NFD risk must be
+        // rejected conservatively before writing rather than relying on `.to_lowercase()`.
+        let nfc_data = reg_vol_dir.join("caf\u{00e9}");
+        let nfd_tok = reg_vol_dir.join("cafe\u{0301}").join("ipc-handshake.token");
+        let ascii_teamkey = reg_vol_dir.join("teamkey.bin");
+        assert!(matches!(
+            ensure_distinct_service_dirs_with_case_probe(
+                &nfc_data,
+                &nfd_tok,
+                &ascii_teamkey,
+                true,
+                &mut cs_probe,
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        let ascii_data = reg_vol_dir.join("data");
+        assert!(matches!(
+            ensure_distinct_service_dirs_with_case_probe(
+                &ascii_data,
+                &reg_tok,
+                &reg_vol_dir.join("团队-key.bin"),
+                true,
+                &mut cs_probe,
+            ),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        // Once the non-ASCII directory already exists on disk (`existing_len` covers it) and missing tail
+        // is ASCII, deterministic inode identity succeeds cleanly.
+        let existing_non_ascii_parent = reg_vol_dir.join("caf\u{00e9}_existing");
+        fs::create_dir_all(&existing_non_ascii_parent).unwrap();
+        assert!(
+            ensure_distinct_service_dirs_with_case_probe(
+                &ascii_data,
+                &existing_non_ascii_parent.join("ipc-handshake.token"),
+                &existing_non_ascii_parent.join("teamkey.bin"),
+                true,
+                &mut cs_probe,
+            )
+            .is_ok()
+        );
     }
 }
