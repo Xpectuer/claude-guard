@@ -840,7 +840,11 @@ rules:
     $script:ScmState = "Running"
     $script:ScmDeleteCount = 0
     $origInvokeScExe = (Get-Item -Path Function:\Invoke-ScExe -ErrorAction Stop).ScriptBlock
+    $installScmBinding = ${function:Test-WindowsServiceScmBoundToRoot}
+    $uninstallScmBinding = [scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $UninstallScript -Names @("Test-WindowsServiceScmBoundToRoot")))
     try {
+        # The two scripts now use different SCM read paths. Exercise the uninstall binding for the uninstall cases.
+        . $uninstallScmBinding
         function Get-CimInstance {
             param([string]$ClassName, [string]$Filter, $ErrorAction)
             if ($ClassName -eq "Win32_Service") {
@@ -893,7 +897,15 @@ rules:
         }
         # Because SCM binding remained intact without teamkey.bin, retry gate STILL passes!
         [void](Assert-StateRootIdentityBeforeDelete -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot)
-        [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+        & {
+            ${function:local:Test-WindowsServiceScmBoundToRoot} = $installScmBinding
+            function Snapshot-ExistingScmServiceState {
+                param([string]$Name)
+                $service = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+                return @{ Exists = ($null -ne $service); ImagePath = $service.PathName }
+            }
+            [void](Assert-ProductDirectoryIdentity -TargetPath $OfficialSimRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+        }
 
         # Clear network fault -> reload transaction strictly from persisted disk & SCM binding -> deletes SCM strictly AFTER route cleanup!
         $script:SimulateRouteFailure = $false
@@ -1015,6 +1027,7 @@ rules:
         }
         Write-Output "  PASS: Unmarked SCM+PE-only uninstall solidified durable marker & survived post-SCM final-phase failure"
     } finally {
+        ${function:Test-WindowsServiceScmBoundToRoot} = $installScmBinding
         Set-Item -Path Function:\Invoke-ScExe -Value $origInvokeScExe
         if (Test-Path -LiteralPath Function:\Get-CimInstance) {
             Remove-Item -Path Function:\Get-CimInstance -ErrorAction SilentlyContinue
