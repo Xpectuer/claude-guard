@@ -3671,9 +3671,12 @@ try {
         Sddl              = $null
     }
     Save-InstallScmSnapshotAtomic -JournalPath $directJournal -ScmSnapshot $directSnapTrue -RecoveryState "in_progress"
+    $directRaw = Get-Content -LiteralPath $directJournal -Raw
     $directRead = Get-TrustedRecordedBackupEntries -RootDir $sbDirect.State -InstallDirPath $sbDirect.App
     if (-not $directRead.Valid -or -not $directRead.Exists -or $null -eq $directRead.ScmSnapshot -or (-not $directRead.ScmSnapshot.Exists) -or ($directRead.ScmSnapshot.BinaryPathName -ne $sbDirect.V1ImagePath)) {
-        throw "FAIL (R13 #1 direct): Save-InstallScmSnapshotAtomic did not persist and read back valid scm_snapshot"
+        $directDoc = $directRaw | ConvertFrom-Json
+        $directSnapTest = ConvertTo-ValidJournalScmSnapshot -ScmSnapshotRaw $directDoc.scm_snapshot
+        throw "FAIL (R13 #1 direct): Save-InstallScmSnapshotAtomic did not persist and read back valid scm_snapshot. Valid=$($directRead.Valid) Exists=$($directRead.Exists) Rec=$($directRead.RecoveryState) SnapNull=$($null -eq $directRead.ScmSnapshot) DirectSnapNull=$($null -eq $directSnapTest) ExpectedImg=$($sbDirect.V1ImagePath) Raw=$directRaw"
     }
     $script:InstallScmSnapshot = $null
     $script:CurrentRunModifiedBackupJournal = $false
