@@ -174,6 +174,8 @@ pub const RESERVED_SERVICE_ROOT_FILENAMES: &[&str] = &[
     "mihomo.state.json",
     "assets-manifest.json",
     "managed-network-state.json",
+    #[cfg(unix)]
+    ".app-cleanup-tx",
     "claude-guard-service",
     "claude-guard-service.exe",
     "mihomo",
@@ -1107,9 +1109,10 @@ fn inspect_legacy_subdir_entries(
             && (matches!(
                 name.as_str(),
                 "runtime.yaml" | "mihomo.state.json" | "managed-network-state.json"
-            ) || allowed_hex24_prefixes
-                .iter()
-                .any(|prefix| is_exact_hex24_temp_name(&name, prefix)));
+            ) || (cfg!(unix) && name == ".app-cleanup-tx")
+                || allowed_hex24_prefixes
+                    .iter()
+                    .any(|prefix| is_exact_hex24_temp_name(&name, prefix)));
         let require_exec = subdir_name == "bin"
             && matches!(
                 name.as_str(),
@@ -1468,6 +1471,8 @@ where
                         // Product-generated runtime/temp files allowed ONLY for cleanup/upgrade
                         // once root ownership is independently verified; NEVER proof themselves.
                         "cache.db",
+                        #[cfg(unix)]
+                        ".app-cleanup-tx",
                     ],
                     &[
                         "runtime.yaml.tmp.",

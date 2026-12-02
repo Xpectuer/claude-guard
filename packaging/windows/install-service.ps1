@@ -596,6 +596,11 @@ function Test-IsBakGuidName {
     return ($Name -cmatch '^\.bak-[0-9a-f]{32}$')
 }
 
+function Test-IsPublishTempGuidName {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    return ($Name -cmatch '^\.(tmp|rbk)-[0-9a-f]{32}$')
+}
+
 function Get-TrustedRecordedBackupEntries {
     param(
         [Parameter(Mandatory = $true)][string]$RootDir,
@@ -634,30 +639,23 @@ function Get-TrustedRecordedBackupEntries {
         foreach ($entry in @($bProp.Value)) {
             $destProp = $entry.PSObject.Properties['dest']
             $bakProp = $entry.PSObject.Properties['backup']
+            $tempProp = $entry.PSObject.Properties['temp_paths']
             $rxProp = $entry.PSObject.Properties['rx']
             $hadProp = $entry.PSObject.Properties['had_existing']
             $stateProp = $entry.PSObject.Properties['state']
-            if ($null -eq $destProp -or $null -eq $bakProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value) -or [string]::IsNullOrWhiteSpace([string]$bakProp.Value)) {
+            if ($null -eq $destProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value)) {
                 return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
+            $rxVal = if ($null -ne $rxProp -and $null -ne $rxProp.Value) { [bool]$rxProp.Value } else { $false }
+            $hadVal = if ($null -ne $hadProp -and $null -ne $hadProp.Value) { [bool]$hadProp.Value } else { $true }
             $stateVal = if ($null -ne $stateProp -and -not [string]::IsNullOrWhiteSpace([string]$stateProp.Value)) { ([string]$stateProp.Value).ToLowerInvariant() } else { "applied" }
-            if ($stateVal -notin @("prepared", "applied")) {
+            if ($stateVal -notin @("prepared", "applied", "rolled_back")) {
                 return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
-            $bakRaw = [string]$bakProp.Value
-            if ($destRaw.Contains('..') -or $bakRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+            if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
             $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
-            $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
             $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
-            $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
-            if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
-            }
-            $bakName = Split-Path -Leaf $bakFull
-            if (-not (Test-IsBakGuidName -Name $bakName)) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
-            }
             $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
             $parentOk = $false
             if ([string]::Equals($destParent, $normRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -698,21 +696,78 @@ function Get-TrustedRecordedBackupEntries {
             if (-not $parentOk) {
                 return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
             }
-            if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
-            if (Test-Path -LiteralPath $bakFull) {
-                $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
-                if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
-                Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
+
+            $bakRaw = if ($null -ne $bakProp -and $null -ne $bakProp.Value) { [string]$bakProp.Value } else { "" }
+            $bakFull = $null
+            $bakLower = ""
+            if ($hadVal) {
+                if ([string]::IsNullOrWhiteSpace($bakRaw) -or $bakRaw.Contains('..')) {
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                }
+                $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
+                $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
+                if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                }
+                $bakName = Split-Path -Leaf $bakFull
+                if (-not (Test-IsBakGuidName -Name $bakName)) {
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                }
+                if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                if (Test-Path -LiteralPath $bakFull) {
+                    $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
+                    if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                    Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
+                }
+                $bakLower = $bakFull.ToLowerInvariant()
+            } else {
+                if (-not [string]::IsNullOrWhiteSpace($bakRaw)) {
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                }
             }
-            $rxVal = if ($null -ne $rxProp -and $null -ne $rxProp.Value) { [bool]$rxProp.Value } else { $false }
-            $hadVal = if ($null -ne $hadProp -and $null -ne $hadProp.Value) { [bool]$hadProp.Value } else { $true }
+
+            $tempPathsList = New-Object System.Collections.ArrayList
+            $tempPathsLowerList = New-Object System.Collections.ArrayList
+            if ($null -ne $tempProp -and $null -ne $tempProp.Value) {
+                if (($tempProp.Value -is [string]) -or (-not ($tempProp.Value -is [System.Collections.IEnumerable]))) {
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                }
+                foreach ($tpRawObj in @($tempProp.Value)) {
+                    $tpRaw = if ($null -ne $tpRawObj) { [string]$tpRawObj } else { "" }
+                    if ([string]::IsNullOrWhiteSpace($tpRaw) -or $tpRaw.Contains('..')) {
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    }
+                    $tpFull = [System.IO.Path]::GetFullPath($tpRaw).TrimEnd('\')
+                    $tpParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $tpFull)).TrimEnd('\')
+                    if (-not [string]::Equals($destParent, $tpParent, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    }
+                    $tpName = Split-Path -Leaf $tpFull
+                    if (-not (Test-IsPublishTempGuidName -Name $tpName)) {
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    }
+                    if (Test-IsReparsePoint -Path $tpFull) {
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    }
+                    if (Test-Path -LiteralPath $tpFull) {
+                        $tItem = Get-Item -LiteralPath $tpFull -Force -ErrorAction SilentlyContinue
+                        if ($null -eq $tItem -or $tItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                        Assert-PathDaclSafe -Path $tpFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded temp artifact"
+                    }
+                    [void]$tempPathsList.Add($tpFull)
+                    [void]$tempPathsLowerList.Add($tpFull.ToLowerInvariant())
+                }
+            }
+
             [void]$validated.Add([PSCustomObject]@{
-                Dest        = $destFull
-                Backup      = $bakFull
-                BackupLower = $bakFull.ToLowerInvariant()
-                Rx          = $rxVal
-                HadExisting = $hadVal
-                State       = $stateVal
+                Dest           = $destFull
+                Backup         = $bakFull
+                BackupLower    = $bakLower
+                TempPaths      = [string[]]@($tempPathsList.ToArray())
+                TempPathsLower = [string[]]@($tempPathsLowerList.ToArray())
+                Rx             = $rxVal
+                HadExisting    = $hadVal
+                State          = $stateVal
             })
         }
         return [PSCustomObject]@{ Valid = $true; Exists = $true; Entries = @($validated.ToArray()) }
@@ -728,8 +783,16 @@ function Test-WindowsKnownSupportTreeEntries {
         return $false
     }
     $recordedBackupMap = @{}
+    $recordedTempMap = @{}
     foreach ($rb in @($backupRes.Entries)) {
-        $recordedBackupMap[$rb.BackupLower] = $true
+        if (-not [string]::IsNullOrWhiteSpace($rb.BackupLower)) {
+            $recordedBackupMap[$rb.BackupLower] = $true
+        }
+        foreach ($tpLower in @($rb.TempPathsLower)) {
+            if (-not [string]::IsNullOrWhiteSpace($tpLower)) {
+                $recordedTempMap[$tpLower] = $true
+            }
+        }
     }
     $entries = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
     foreach ($entry in $entries) {
@@ -744,7 +807,8 @@ function Test-WindowsKnownSupportTreeEntries {
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-hs-token.") -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".claude-guard-protected.tmp.") -or
                 (Test-IsHex24TempName -Name $nameOrig -Prefix ".cg-root-marker.") -or
-                ((Test-IsBakGuidName -Name $nameOrig) -and $recordedBackupMap.ContainsKey($entryFullLower))
+                ((Test-IsBakGuidName -Name $nameOrig) -and $recordedBackupMap.ContainsKey($entryFullLower)) -or
+                ((Test-IsPublishTempGuidName -Name $nameOrig) -and $recordedTempMap.ContainsKey($entryFullLower))
             if (-not $rootOk) {
                 return $false
             }
@@ -760,21 +824,23 @@ function Test-WindowsKnownSupportTreeEntries {
                 $subLower = $subOrig.ToLowerInvariant()
                 $subFullLower = [System.IO.Path]::GetFullPath($sub.FullName).TrimEnd('\').ToLowerInvariant()
                 $isRecordedBak = (Test-IsBakGuidName -Name $subOrig) -and $recordedBackupMap.ContainsKey($subFullLower)
+                $isRecordedTemp = (Test-IsPublishTempGuidName -Name $subOrig) -and $recordedTempMap.ContainsKey($subFullLower)
                 switch ($nameLower) {
                     "bin" {
-                        if (($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) -and (-not $isRecordedBak)) { return $false }
+                        if (($subLower -notin @("claude-guard-service.exe", "mihomo.exe", "wintun.dll")) -and (-not $isRecordedBak) -and (-not $isRecordedTemp)) { return $false }
                     }
                     "data" {
                         $dataOk = ($subLower -in @("geoip.metadb", "geosite.dat", "runtime.yaml", "mihomo.state.json", "managed-network-state.json", "cache.db", "install-backups.json")) -or
                             (Test-IsHex24TempName -Name $subOrig -Prefix "runtime.yaml.tmp.") -or
                             (Test-IsHex24TempName -Name $subOrig -Prefix ".claude-guard-protected.tmp.") -or
-                            $isRecordedBak
+                            $isRecordedBak -or
+                            $isRecordedTemp
                         if (-not $dataOk) {
                             return $false
                         }
                     }
                     "scripts" {
-                        if (($subLower -ne "uninstall-cleanup.ps1") -and (-not $isRecordedBak)) { return $false }
+                        if (($subLower -ne "uninstall-cleanup.ps1") -and (-not $isRecordedBak) -and (-not $isRecordedTemp)) { return $false }
                     }
                     "logs" {
                         if (-not $subLower.EndsWith(".log")) { return $false }
@@ -1074,8 +1140,12 @@ $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
 $script:InstallBackupJournalPath = ""
 $script:CurrentRunModifiedBackupJournal = $false
 
-function Save-InstallBackupJournalAtomic {
-    param([Parameter(Mandatory = $true)][string]$JournalPath)
+function Write-InstallBackupJournalPayloadAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [AllowEmptyCollection()][array]$Entries = @(),
+        [switch]$MarkOwnedByCurrentRun
+    )
     if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
     $jDir = Split-Path -Parent $JournalPath
     if (-not (Test-Path -LiteralPath $jDir -PathType Container)) { return }
@@ -1084,18 +1154,38 @@ function Save-InstallBackupJournalAtomic {
         throw "Refusing to overwrite reparse point backup journal: '$JournalPath'"
     }
     $entriesOut = @()
-    if (Test-Path Variable:script:PublishedRollbackLog) {
-        foreach ($item in $script:PublishedRollbackLog) {
-            if ($null -ne $item.Backup) {
-                $itemState = if ($item.ContainsKey('State') -and -not [string]::IsNullOrWhiteSpace([string]$item.State)) { [string]$item.State } else { "prepared" }
-                $entriesOut += [PSCustomObject]@{
-                    dest         = [string]$item.Dest
-                    backup       = [string]$item.Backup
-                    rx           = [bool]$item.Rx
-                    had_existing = [bool]$item.HadExisting
-                    state        = $itemState
-                }
+    foreach ($item in @($Entries)) {
+        if ($null -eq $item) { continue }
+        $isDict = $item -is [System.Collections.IDictionary]
+        $itemDest = if ($isDict) { [string]$item['Dest'] } else { [string]$item.Dest }
+        $itemBakRaw = if ($isDict) { $item['Backup'] } else { $item.Backup }
+        $itemRx = if ($isDict) { [bool]$item['Rx'] } else { [bool]$item.Rx }
+        $itemHad = if ($isDict) { [bool]$item['HadExisting'] } else { [bool]$item.HadExisting }
+        $rawState = if ($isDict) {
+            if ($item.Contains('State') -and -not [string]::IsNullOrWhiteSpace([string]$item['State'])) { [string]$item['State'] } else { "prepared" }
+        } else {
+            if (-not [string]::IsNullOrWhiteSpace([string]$item.State)) { [string]$item.State } else { "prepared" }
+        }
+        $rawTemps = if ($isDict) {
+            if ($item.Contains('TempPaths') -and $null -ne $item['TempPaths']) { $item['TempPaths'] } else { @() }
+        } else {
+            if ($null -ne $item.TempPaths) { $item.TempPaths } else { @() }
+        }
+        $tempArrList = New-Object System.Collections.ArrayList
+        foreach ($tp in @($rawTemps)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$tp)) {
+                [void]$tempArrList.Add([string]$tp)
             }
+        }
+        [string[]]$tempArr = @($tempArrList.ToArray())
+        $itemBakOut = if ($null -ne $itemBakRaw -and -not [string]::IsNullOrWhiteSpace([string]$itemBakRaw)) { [string]$itemBakRaw } else { $null }
+        $entriesOut += [PSCustomObject]@{
+            dest         = $itemDest
+            backup       = $itemBakOut
+            temp_paths   = $tempArr
+            rx           = $itemRx
+            had_existing = $itemHad
+            state        = $rawState
         }
     }
     $payloadObj = [PSCustomObject]@{
@@ -1112,13 +1202,22 @@ function Save-InstallBackupJournalAtomic {
         } else {
             [System.IO.File]::Move($tmpJournal, $JournalPath)
         }
-        $script:CurrentRunModifiedBackupJournal = $true
+        if ($MarkOwnedByCurrentRun) {
+            $script:CurrentRunModifiedBackupJournal = $true
+        }
         Set-ExactProtectedFileAcl -Path $JournalPath
     } finally {
         if (Test-Path -LiteralPath $tmpJournal) {
             Remove-Item -LiteralPath $tmpJournal -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+function Save-InstallBackupJournalAtomic {
+    param([Parameter(Mandatory = $true)][string]$JournalPath)
+    if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
+    $entriesToSave = if (Test-Path Variable:script:PublishedRollbackLog) { @($script:PublishedRollbackLog) } else { @() }
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -MarkOwnedByCurrentRun
 }
 
 function Recover-InterruptedInstallBackups {
@@ -1134,27 +1233,144 @@ function Recover-InterruptedInstallBackups {
     if (-not $backupRes.Exists) {
         return
     }
+    $journalStateList = New-Object System.Collections.ArrayList
     foreach ($entry in @($backupRes.Entries)) {
-        $bak = $entry.Backup
-        $dst = $entry.Dest
-        if (Test-Path -LiteralPath $bak -PathType Leaf) {
-            if (Test-IsReparsePoint -Path $bak) {
-                throw "Security boundary violation: recorded backup became reparse point '$bak'"
-            }
-            if ($entry.HadExisting -and (-not (Test-Path -LiteralPath $dst))) {
-                $restoreTmp = Join-Path (Split-Path -Parent $dst) (".claude-guard-protected.tmp." + [Guid]::NewGuid().ToString("N").Substring(0, 24))
+        [void]$journalStateList.Add(@{
+            Dest        = $entry.Dest
+            Backup      = $entry.Backup
+            TempPaths   = [string[]]@($entry.TempPaths)
+            Rx          = $entry.Rx
+            HadExisting = $entry.HadExisting
+            State       = $entry.State
+        })
+    }
+
+    for ($i = $journalStateList.Count - 1; $i -ge 0; $i--) {
+        $je = $journalStateList[$i]
+        $st = ([string]$je['State']).ToLowerInvariant()
+        $bak = $je['Backup']
+        $dst = $je['Dest']
+        $rx = [bool]$je['Rx']
+        $hadExisting = [bool]$je['HadExisting']
+
+        if ($st -eq "prepared") {
+            # Replacement/move did not commit; keep original Dest untouched unless a prior File.Replace already created .bak.
+            $bakCreatedBeforeCrash = $hadExisting -and (-not [string]::IsNullOrWhiteSpace([string]$bak)) -and (Test-Path -LiteralPath $bak -PathType Leaf)
+            if ($bakCreatedBeforeCrash) {
+                if (Test-IsReparsePoint -Path $bak) {
+                    throw "Security boundary violation: recorded backup became reparse point '$bak'"
+                }
+                if ((Test-Path -LiteralPath $dst) -and (Test-IsReparsePoint -Path $dst)) {
+                    throw "Security boundary violation: destination became reparse point '$dst'"
+                }
+                $restoreTmp = Join-Path (Split-Path -Parent $dst) (".rbk-" + [Guid]::NewGuid().ToString("N"))
+                $je['TempPaths'] = @($je['TempPaths']) + @($restoreTmp)
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList
                 try {
                     [System.IO.File]::Copy($bak, $restoreTmp, $true)
-                    Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:($entry.Rx)
-                    [System.IO.File]::Move($restoreTmp, $dst)
-                    Set-ExactProtectedFileAcl -Path $dst -AllowUsersReadExecute:($entry.Rx)
+                    Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:$rx
+                    if (Test-Path -LiteralPath $dst) {
+                        [System.IO.File]::Replace($restoreTmp, $dst, [System.Management.Automation.Language.NullString]::Value, $true)
+                    } else {
+                        [System.IO.File]::Move($restoreTmp, $dst)
+                    }
+                    Set-ExactProtectedFileAcl -Path $dst -AllowUsersReadExecute:$rx
                 } finally {
                     if (Test-Path -LiteralPath $restoreTmp) {
                         Remove-Item -LiteralPath $restoreTmp -Force -ErrorAction SilentlyContinue
                     }
                 }
             }
-            Remove-Item -LiteralPath $bak -Force -ErrorAction Stop
+            foreach ($tp in @($je['TempPaths'])) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$tp)) {
+                    if (Test-IsReparsePoint -Path $tp) {
+                        throw "Security boundary violation: recorded temp artifact became reparse point '$tp'"
+                    }
+                    if (Test-Path -LiteralPath $tp -PathType Leaf) {
+                        Remove-Item -LiteralPath $tp -Force -ErrorAction Stop
+                    }
+                }
+            }
+        } elseif ($st -eq "applied") {
+            if ($hadExisting) {
+                if ([string]::IsNullOrWhiteSpace([string]$bak) -or (-not (Test-Path -LiteralPath $bak -PathType Leaf))) {
+                    throw "Pre-existing file '$dst' cannot be recovered because recorded backup '$bak' is missing"
+                }
+                if (Test-IsReparsePoint -Path $bak) {
+                    throw "Security boundary violation: recorded backup became reparse point '$bak'"
+                }
+                if ((Test-Path -LiteralPath $dst) -and (Test-IsReparsePoint -Path $dst)) {
+                    throw "Security boundary violation: destination became reparse point '$dst'"
+                }
+                $restoreTmp = Join-Path (Split-Path -Parent $dst) (".rbk-" + [Guid]::NewGuid().ToString("N"))
+                $je['TempPaths'] = @($je['TempPaths']) + @($restoreTmp)
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList
+                try {
+                    [System.IO.File]::Copy($bak, $restoreTmp, $true)
+                    Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:$rx
+                    if (Test-Path -LiteralPath $dst) {
+                        [System.IO.File]::Replace($restoreTmp, $dst, [System.Management.Automation.Language.NullString]::Value, $true)
+                    } else {
+                        [System.IO.File]::Move($restoreTmp, $dst)
+                    }
+                    Set-ExactProtectedFileAcl -Path $dst -AllowUsersReadExecute:$rx
+                } finally {
+                    if (Test-Path -LiteralPath $restoreTmp) {
+                        Remove-Item -LiteralPath $restoreTmp -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            } else {
+                if (Test-Path -LiteralPath $dst) {
+                    if (Test-IsReparsePoint -Path $dst) {
+                        throw "Security boundary violation: newly created file became reparse point '$dst'"
+                    }
+                    [System.IO.File]::Delete($dst)
+                }
+            }
+            foreach ($tp in @($je['TempPaths'])) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$tp)) {
+                    if (Test-IsReparsePoint -Path $tp) {
+                        throw "Security boundary violation: recorded temp artifact became reparse point '$tp'"
+                    }
+                    if (Test-Path -LiteralPath $tp -PathType Leaf) {
+                        Remove-Item -LiteralPath $tp -Force -ErrorAction Stop
+                    }
+                }
+            }
+        } elseif ($st -eq "rolled_back") {
+            foreach ($tp in @($je['TempPaths'])) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$tp)) {
+                    if (Test-IsReparsePoint -Path $tp) {
+                        throw "Security boundary violation: recorded temp artifact became reparse point '$tp'"
+                    }
+                    if (Test-Path -LiteralPath $tp -PathType Leaf) {
+                        Remove-Item -LiteralPath $tp -Force -ErrorAction Stop
+                    }
+                }
+            }
+        }
+    }
+
+    $hasAnyBak = $false
+    foreach ($je in @($journalStateList)) {
+        $bak = $je['Backup']
+        if (-not [string]::IsNullOrWhiteSpace([string]$bak) -and (Test-Path -LiteralPath $bak -PathType Leaf)) {
+            $hasAnyBak = $true
+        }
+        $je['State'] = "rolled_back"
+        $je['TempPaths'] = @()
+    }
+    if ($hasAnyBak) {
+        # Persist post-restore state before deleting `.bak-*` so any interruption mid-cleanup stays retry-safe.
+        Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList
+        foreach ($je in @($journalStateList)) {
+            $bak = $je['Backup']
+            if (-not [string]::IsNullOrWhiteSpace([string]$bak) -and (Test-Path -LiteralPath $bak -PathType Leaf)) {
+                if (Test-IsReparsePoint -Path $bak) {
+                    throw "Security boundary violation: recorded backup became reparse point '$bak'"
+                }
+                Remove-Item -LiteralPath $bak -Force -ErrorAction Stop
+            }
         }
     }
     if (Test-Path -LiteralPath $journalPath) {
@@ -1190,16 +1406,25 @@ function Publish-VerifiedFileAtomic {
     $id = [Guid]::NewGuid().ToString("N")
     $tmpPath = Join-Path $dstDir ".tmp-$id"
     $bakPath = Join-Path $dstDir ".bak-$id"
+    $hadExisting = (Test-Path -LiteralPath $DestinationPath)
+    # WAL phase 1 ("prepared"): persist journal entry + `.tmp-<GUID>` BEFORE creating temp artifact on disk.
+    $entry = @{
+        Dest        = $DestinationPath
+        Backup      = if ($hadExisting) { $bakPath } else { $null }
+        TempPaths   = @($tmpPath)
+        HadExisting = $hadExisting
+        State       = "prepared"
+        Rx          = [bool]$AllowUsersReadExecute
+        Restored    = $false
+    }
+    [void]$script:PublishedRollbackLog.Add($entry)
+    if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+        Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
+    }
     try {
         [System.IO.File]::Copy($SourcePath, $tmpPath, $true)
         Set-ExactProtectedFileAcl -Path $tmpPath -AllowUsersReadExecute:$AllowUsersReadExecute
-        if (Test-Path -LiteralPath $DestinationPath) {
-            # WAL phase 1 ("prepared"): persist journal entry BEFORE File.Replace mutates the destination.
-            $entry = @{ Dest = $DestinationPath; Backup = $bakPath; HadExisting = $true; State = "prepared"; Rx = [bool]$AllowUsersReadExecute; Restored = $false }
-            [void]$script:PublishedRollbackLog.Add($entry)
-            if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
-            }
+        if ($hadExisting) {
             try {
                 [System.IO.File]::Replace($tmpPath, $DestinationPath, $bakPath, $true)
             } catch {
@@ -1217,17 +1442,21 @@ function Publish-VerifiedFileAtomic {
                 Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
             }
         } else {
-            $entry = @{ Dest = $DestinationPath; Backup = $null; HadExisting = $false; State = "prepared"; Rx = [bool]$AllowUsersReadExecute; Restored = $false }
-            [void]$script:PublishedRollbackLog.Add($entry)
             try {
                 [System.IO.File]::Move($tmpPath, $DestinationPath)
             } catch {
                 if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
                     $entry.State = "applied"
+                    if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                        try { Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal } catch { Write-Warning "Failed recording applied journal state for '$DestinationPath': $_" }
+                    }
                 }
                 throw
             }
             $entry.State = "applied"
+            if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
+            }
         }
         Set-ExactProtectedFileAcl -Path $DestinationPath -AllowUsersReadExecute:$AllowUsersReadExecute
     } finally {
@@ -1238,8 +1467,16 @@ function Publish-VerifiedFileAtomic {
 }
 
 function Invoke-PublishRollback {
+    param([string]$BackupJournalPath = "")
     if (-not (Test-Path Variable:script:PublishedRollbackLog) -or $null -eq $script:PublishedRollbackLog) {
         return @()
+    }
+    $effectiveJournal = if (-not [string]::IsNullOrWhiteSpace($BackupJournalPath)) {
+        $BackupJournalPath
+    } elseif (Test-Path Variable:script:InstallBackupJournalPath) {
+        [string]$script:InstallBackupJournalPath
+    } else {
+        ""
     }
     $rollbackFailures = [System.Collections.ArrayList]::new()
     for ($i = $script:PublishedRollbackLog.Count - 1; $i -ge 0; $i--) {
@@ -1268,6 +1505,11 @@ function Invoke-PublishRollback {
                     throw "Destination '$($item.Dest)' became a reparse point"
                 }
                 $restoreTmp = Join-Path $dstDir (".rbk-" + [Guid]::NewGuid().ToString("N"))
+                $existingTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item.TempPaths) { @($item.TempPaths) } else { @() }
+                $item.TempPaths = @($existingTemps) + @($restoreTmp)
+                if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
+                }
                 [System.IO.File]::Copy($item.Backup, $restoreTmp, $true)
                 Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:($item.Rx)
                 if (Test-Path -LiteralPath $item.Dest) {
@@ -1316,6 +1558,16 @@ function Clear-PublishBackups {
     $removedAllTrackedBackups = $true
     if (Test-Path Variable:script:PublishedRollbackLog) {
         foreach ($item in $script:PublishedRollbackLog) {
+            if ($item.ContainsKey('TempPaths') -and $null -ne $item.TempPaths) {
+                foreach ($tp in @($item.TempPaths)) {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$tp) -and (Test-Path -LiteralPath $tp -PathType Leaf)) {
+                        Remove-Item -LiteralPath $tp -Force -ErrorAction Stop
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace([string]$tp) -and (Test-Path -LiteralPath $tp)) {
+                        $removedAllTrackedBackups = $false
+                    }
+                }
+            }
             if ($null -ne $item.Backup -and (Test-Path -LiteralPath $item.Backup -PathType Leaf)) {
                 Remove-Item -LiteralPath $item.Backup -Force -ErrorAction Stop
             }
@@ -1358,7 +1610,7 @@ function Invoke-InstallFailureRollback {
         }
 
         if ($null -eq $stopNewError -and $FilesPublished) {
-            $fileRollbackFailures = @(Invoke-PublishRollback)
+            $fileRollbackFailures = @(Invoke-PublishRollback -BackupJournalPath $BackupJournalPath)
         } elseif ($null -ne $stopNewError -and $FilesPublished) {
             $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
         }

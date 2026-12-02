@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
 
 # Claude Guard macOS uninstaller:
 # 1) Validates full path trust boundaries (uid, gid, perms, ACLs, symlinks) BEFORE cleanup (R2-P2-01)
@@ -37,8 +39,8 @@ if ! resolve_trusted_admin_pubkey_b64 >/dev/null; then
     exit 1
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
-    echo "ERROR: uninstall.sh must be run with root privileges (e.g., sudo bash $0)" >&2
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+    echo "ERROR: uninstall.sh must be run with root privileges (e.g., sudo /bin/bash $0)" >&2
     exit 1
 fi
 
@@ -408,8 +410,118 @@ verify_app_bundle_identity_if_exists() {
         verify_app_bundle_no_receipt_entries_clean "${app_path}" || exit 1
         return 0
     fi
+    if verify_app_cleanup_transaction_for_path "${app_path}" "${SUPPORT_DIR}" "${DATA_DIR}"; then
+        return 0
+    fi
 
     echo "ERROR: security boundary violation: ${app_path} lacks verified Claude Guard bundle identity or bound pkg receipt; refusing to remove external directory" >&2
+    exit 1
+}
+
+verify_app_cleanup_transaction_for_path() {
+    local app_path="$1"
+    local support_dir="${2:-${SUPPORT_DIR}}"
+    local data_dir="${3:-${DATA_DIR}}"
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    local tx_path="${data_dir}/.app-cleanup-tx"
+
+    verify_no_symlink_if_exists "${app_path}"
+    [ -d "${app_path}" ] || return 1
+    verify_no_symlink_if_exists "${support_dir}"
+    verify_no_symlink_if_exists "${data_dir}"
+    verify_no_symlink_if_exists "${marker_path}"
+    verify_no_symlink_if_exists "${tx_path}"
+    [ -d "${support_dir}" ] && [ -d "${data_dir}" ] || return 1
+    [ -f "${marker_path}" ] && [ -f "${tx_path}" ] || return 1
+
+    verify_root_dir_component "${support_dir}" '^0$' 0 1 forbid_all
+    verify_root_dir_component "${data_dir}" '^0$' 0 1 forbid_all
+    verify_product_root_marker_exact "${marker_path}"
+    verify_root_file_if_exists "${tx_path}" '^0$'
+
+    local tx_mode tx_size
+    tx_mode="$(/usr/bin/stat -f '%Mp%OLp' "${tx_path}")"
+    case "${tx_mode}" in
+        0600|0400) ;;
+        *)
+            echo "ERROR: security boundary violation: unexpected mode ${tx_mode} on ${tx_path}" >&2
+            return 1
+            ;;
+    esac
+    tx_size="$(/usr/bin/stat -f '%z' "${tx_path}")"
+    if [ "${tx_size}" -le 0 ] || [ "${tx_size}" -gt 4096 ]; then
+        return 1
+    fi
+
+    local app_real
+    app_real="$(cd "${app_path}" && pwd -P)"
+    if ! printf 'v=1\naction=remove-unreceipted-app\napp_path=%s\n' "${app_real}" | cmp -s - "${tx_path}"; then
+        return 1
+    fi
+
+    verify_app_bundle_no_receipt_entries_clean "${app_path}" || return 1
+    return 0
+}
+
+persist_app_cleanup_transaction_for_path() {
+    local app_path="$1"
+    local support_dir="${2:-${SUPPORT_DIR}}"
+    local data_dir="${3:-${DATA_DIR}}"
+    verify_no_symlink_if_exists "${support_dir}"
+    [ -d "${support_dir}" ] || return 0
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    verify_no_symlink_if_exists "${marker_path}"
+    if [ ! -e "${marker_path}" ]; then
+        return 0
+    fi
+    verify_root_dir_component "${support_dir}" '^0$' 0 1 forbid_all
+    verify_product_root_marker_exact "${marker_path}"
+    verify_no_symlink_if_exists "${data_dir}"
+    if [ ! -e "${data_dir}" ]; then
+        mkdir -m 0700 "${data_dir}"
+        chown -h root:wheel "${data_dir}"
+        chmod -h 0700 "${data_dir}"
+        chmod -N "${data_dir}" >/dev/null 2>&1 || true
+    elif [ ! -d "${data_dir}" ]; then
+        echo "ERROR: expected directory at ${data_dir}, found non-directory" >&2
+        exit 1
+    fi
+    verify_root_dir_component "${data_dir}" '^0$' 0 1 forbid_all
+
+    local app_real
+    app_real="$(cd "${app_path}" && pwd -P)"
+    case "${app_real}" in
+        *$'\n'*|*$'\r'*)
+            echo "ERROR: security boundary violation: newline in app path ${app_real}" >&2
+            exit 1
+            ;;
+    esac
+    local tx_path="${data_dir}/.app-cleanup-tx"
+    verify_no_symlink_if_exists "${tx_path}"
+    if [ -d "${tx_path}" ]; then
+        echo "ERROR: expected regular file at ${tx_path}, found directory" >&2
+        exit 1
+    fi
+
+    local attempt=0 rand_hex tmp_path=""
+    while [ "${attempt}" -lt 16 ]; do
+        rand_hex="$(LC_ALL=C /usr/bin/od -An -N12 -tx1 /dev/urandom | LC_ALL=C /usr/bin/tr -d ' \t\r\n')"
+        if [ "${#rand_hex}" -ne 24 ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        tmp_path="${data_dir}/.claude-guard-protected.tmp.${rand_hex}"
+        if ( umask 0177; set -C; printf 'v=1\naction=remove-unreceipted-app\napp_path=%s\n' "${app_real}" > "${tmp_path}" ) 2>/dev/null; then
+            chown -h root:wheel "${tmp_path}"
+            chmod -h 0600 "${tmp_path}"
+            chmod -N "${tmp_path}" >/dev/null 2>&1 || true
+            mv -f "${tmp_path}" "${tx_path}" || { rm -f "${tmp_path}"; exit 1; }
+            verify_root_file_if_exists "${tx_path}" '^0$'
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+    echo "ERROR: failed materializing app cleanup transaction at ${tx_path}" >&2
     exit 1
 }
 
@@ -442,7 +554,7 @@ verify_app_bundle_if_exists() {
         fi
         if [ -L "${entry}" ]; then
             local link_dir link_dest dest_parent resolved_parent
-            link_dir="$(dirname "${entry}")"
+            link_dir="$(/usr/bin/dirname "${entry}")"
             link_dest="$(readlink "${entry}")"
             case "${link_dest}" in
                 /*)
@@ -450,7 +562,7 @@ verify_app_bundle_if_exists() {
                     break
                     ;;
             esac
-            dest_parent="$(dirname -- "${link_dest}")"
+            dest_parent="$(/usr/bin/dirname -- "${link_dest}")"
             resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
             if [ -z "${resolved_parent}" ]; then
                 scan_err="ERROR: broken symlink inside ${app_path}: ${entry} -> ${link_dest}"
@@ -574,11 +686,11 @@ verify_sip_system_tool() {
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
-        walk="$(dirname "${walk}")"
+        walk="$(/usr/bin/dirname "${walk}")"
     done
     local tool_dir tool_base resolved_dir resolved_tool
-    tool_dir="$(dirname "${tool_path}")"
-    tool_base="$(basename "${tool_path}")"
+    tool_dir="$(/usr/bin/dirname "${tool_path}")"
+    tool_base="$(/usr/bin/basename "${tool_path}")"
     resolved_dir="$(cd "${tool_dir}" 2>/dev/null && pwd -P)" || return 1
     resolved_tool="${resolved_dir}/${tool_base}"
     [ ! -L "${resolved_tool}" ] && [ -f "${resolved_tool}" ] && [ -x "${resolved_tool}" ] || return 1
@@ -593,7 +705,7 @@ verify_sip_system_tool() {
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
-        walk="$(dirname "${walk}")"
+        walk="$(/usr/bin/dirname "${walk}")"
     done
     local flags_hex parent_flags_hex
     flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_tool}" 2>/dev/null || echo 0)"
@@ -642,9 +754,9 @@ verify_launchdaemon_bound_to_root() {
         fi
         prog0="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "${plist_candidate}" 2>/dev/null || true)"
         [ -n "${prog0}" ] || continue
-        prog_dir="$(dirname "${prog0}")"
+        prog_dir="$(/usr/bin/dirname "${prog0}")"
         prog_real="$(cd "${prog_dir}" 2>/dev/null && pwd -P || true)"
-        if [ -n "${prog_real}" ] && [ "${prog_real}/$(basename "${prog0}")" = "${target_svc}" ]; then
+        if [ -n "${prog_real}" ] && [ "${prog_real}/$(/usr/bin/basename "${prog0}")" = "${target_svc}" ]; then
             if verify_static_root_service_binary "${support_dir}/bin/claude-guard-service"; then
                 return 0
             fi
@@ -963,7 +1075,7 @@ verify_known_support_tree_entries() {
             esac
         elif [ -f "${entry}" ]; then
             case "${rel}" in
-                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db|scripts/uninstall.sh) ;;
+                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db|data/.app-cleanup-tx|scripts/uninstall.sh) ;;
                 data/runtime.yaml.tmp.*)
                     is_exact_hex24_temp_name "${rel}" "data/runtime.yaml.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
                     ;;
@@ -1130,6 +1242,18 @@ remove_known_claude_guard_support_tree() {
             rm -f "${support_dir}/${rel}"
         fi
     done
+    local tx_file="${support_dir}/data/.app-cleanup-tx"
+    verify_no_symlink_if_exists "${tx_file}"
+    if [ -e "${tx_file}" ]; then
+        verify_root_file_if_exists "${tx_file}" '^0$'
+        local recorded_app
+        recorded_app="$(sed -n 's/^app_path=//p' "${tx_file}" | head -n 1 || true)"
+        if [ -n "${recorded_app}" ] && { [ -e "${recorded_app}" ] || [ -L "${recorded_app}" ]; }; then
+            echo "ERROR: refusing to remove ${tx_file} while recorded app bundle ${recorded_app} still exists" >&2
+            exit 1
+        fi
+        rm -f "${tx_file}"
+    fi
     local sub
     for sub in "bin" "data" "scripts"; do
         if [ -d "${support_dir}/${sub}" ]; then
@@ -1244,8 +1368,10 @@ remove_verified_app_bundle() {
 
     if [ "${receipt_matched}" -eq 0 ]; then
         # Refuse partial deletion BEFORE mutating Info.plist / binary if an unreceipted bundle
-        # contains any foreign files (preventing an unidentifiable mixed-bundle dead-end).
+        # contains any foreign files, and persist `.app-cleanup-tx` BEFORE removing `Info.plist`
+        # so an interrupted cleanup remains retryable across uninstall or pkg reinstall.
         verify_app_bundle_no_receipt_entries_clean "${app_path}" || exit 1
+        persist_app_cleanup_transaction_for_path "${app_path}" "${SUPPORT_DIR}" "${DATA_DIR}"
         local rel_f f_item
         for rel_f in \
             "Contents/Info.plist" \
@@ -1272,6 +1398,13 @@ remove_verified_app_bundle() {
             rmdir "${app_path}"
         else
             echo "INFO: preserved non-product compliant files in ${app_path}; leaving directory intact."
+        fi
+    fi
+    if [ ! -e "${app_path}" ] && [ ! -L "${app_path}" ]; then
+        local tx_cleanup_file="${DATA_DIR}/.app-cleanup-tx"
+        verify_no_symlink_if_exists "${tx_cleanup_file}"
+        if [ -e "${tx_cleanup_file}" ]; then
+            rm -f "${tx_cleanup_file}"
         fi
     fi
 }
@@ -1339,6 +1472,17 @@ verify_protected_subtree_if_exists() {
                 verify_handshake_token_for_uninstall_if_exists "${entry}"
             else
                 verify_root_file_if_exists "${entry}" '^0$'
+                if [ "${entry}" = "${DATA_DIR}/.app-cleanup-tx" ]; then
+                    local tx_mode
+                    tx_mode="$(/usr/bin/stat -f '%Mp%OLp' "${entry}")"
+                    case "${tx_mode}" in
+                        0600|0400) ;;
+                        *)
+                            scan_err="ERROR: overly permissive mode on ${entry} (mode=${tx_mode}, expected 0600/0400)"
+                            break
+                            ;;
+                    esac
+                fi
             fi
         else
             scan_err="ERROR: unexpected non-regular entry during uninstall: ${entry}"
@@ -1381,8 +1525,8 @@ ensure_product_root_marker_for_uninstall "${SUPPORT_DIR}"
 resolve_real_path() {
     local p="$1"
     local d base
-    d="$(dirname "${p}")"
-    base="$(basename "${p}")"
+    d="$(/usr/bin/dirname "${p}")"
+    base="$(/usr/bin/basename "${p}")"
     if [ -d "${d}" ]; then
         printf '%s/%s\n' "$(cd "${d}" && pwd -P)" "${base}"
     else
@@ -1718,7 +1862,7 @@ persist_entry_progress() {
             return 1
             ;;
     esac
-    marker_dir="$(dirname "${OWNERSHIP_MARKER}")"
+    marker_dir="$(/usr/bin/dirname "${OWNERSHIP_MARKER}")"
     while [ "${attempt}" -lt 16 ]; do
         rand_hex="$(LC_ALL=C /usr/bin/od -An -N12 -tx1 /dev/urandom | LC_ALL=C /usr/bin/tr -d ' \t\r\n')"
         if [ "${#rand_hex}" -ne 24 ]; then

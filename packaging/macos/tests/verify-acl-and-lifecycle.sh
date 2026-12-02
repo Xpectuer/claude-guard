@@ -98,6 +98,7 @@ UNINST_LIB="${TMP_ROOT}/uninst_lib.sh"
 
 {
     echo "set -euo pipefail"
+    echo "chown() { :; }"
     extract_bash_funcs "${MACOS_PKG_DIR}/preinstall" \
         verify_no_symlink_if_exists inspect_extended_acl_lines check_no_allow_acl \
         check_no_extended_acl verify_root_dir_component verify_root_file_if_exists \
@@ -111,6 +112,7 @@ UNINST_LIB="${TMP_ROOT}/uninst_lib.sh"
         verify_product_root_ownership_if_exists verify_handshake_token_file_if_exists \
         verify_dir_files_if_exists verify_app_bundle_receipt_entries_clean \
         verify_app_bundle_no_receipt_entries_clean \
+        verify_app_cleanup_transaction_for_path ensure_product_root_marker_for_preinstall \
         verify_app_bundle_identity_if_exists verify_existing_app_bundle
 } > "${PRE_LIB}"
 
@@ -160,6 +162,7 @@ SHIM
         verify_pinned_official_assets_in_root verify_signed_teamkey_for_trust_root \
         verify_known_support_tree_entries verify_unmarked_legacy_support_proof \
         ensure_product_root_marker_for_uninstall \
+        verify_app_cleanup_transaction_for_path persist_app_cleanup_transaction_for_path \
         prune_support_volatile_artifacts remove_known_claude_guard_support_tree \
         remove_known_claude_guard_log_dir remove_verified_app_bundle \
         perform_uninstall_cleanup_transaction verify_product_root_ownership_if_exists \
@@ -1395,5 +1398,218 @@ assert_pass "retry uninstall transaction after late rmdir fault clears finishes 
 [ ! -e "${P6_ROOT}" ]
 [ ! -e "${CANARY_EXECUTED_FLAG}" ]
 echo "  PASS: Unmarked LaunchDaemon-plist-only root solidified durable marker & survived late final-phase failure"
+
+# 7e. R9 P1 #1: Lock system PATH & prefer absolute /usr/bin tools (immune to poisoned PATH entries).
+POISON_BIN="${TMP_ROOT}/poison_bin"
+POISON_HIT_FLAG="${TMP_ROOT}/poison_path_hit.flag"
+mkdir -p "${POISON_BIN}"
+for poison_tool in id dirname basename jsc; do
+    cat > "${POISON_BIN}/${poison_tool}" <<EOF
+#!/bin/sh
+printf '%s\n' "${poison_tool}" >> "${POISON_HIT_FLAG}"
+exit 99
+EOF
+    chmod 0755 "${POISON_BIN}/${poison_tool}"
+done
+
+for entry_script in "${RENDERED_SCRIPTS_OUT}/preinstall" "${RENDERED_SCRIPTS_OUT}/postinstall" "${RENDERED_SCRIPTS_OUT}/uninstall.sh"; do
+    set +e
+    out_msg="$(env -i PATH="${POISON_BIN}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" bash "${entry_script}" 2>&1)"
+    out_rc=$?
+    set -e
+    if [ "${out_rc}" -eq 0 ] || [ "${out_rc}" -eq 99 ] || [ -e "${POISON_HIT_FLAG}" ]; then
+        echo "FAIL: ${entry_script} invoked poisoned PATH binary or bypassed root guard (rc=${out_rc}): ${out_msg}" >&2
+        exit 1
+    fi
+done
+# Extracted helpers inside PRE_LIB / POST_LIB / UNINST_LIB must ALSO ignore poisoned PATH for dirname/basename/jsc!
+JSC_SYS_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+assert_pass "extracted preinstall verify_sip_system_tool & verify_signed_teamkey_for_trust_root ignore poisoned dirname/basename/jsc on PATH" \
+    bash -c "
+        export PATH='${POISON_BIN}:${PATH}'
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${TMP_ROOT}/PathTestRoot'; BIN_DIR='${TMP_ROOT}/PathTestRoot/bin'; DATA_DIR='${TMP_ROOT}/PathTestRoot/data'
+        source '${PRE_LIB}'
+        verify_sip_system_tool '${JSC_SYS_BIN}' >/dev/null
+        verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' '${TRUSTED_PK_B64}'
+    "
+assert_pass "postinstall verify_sip_system_tool ignores poisoned dirname/basename/jsc on PATH" \
+    bash -c "
+        export PATH='${POISON_BIN}:${PATH}'
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${TMP_ROOT}/PathTestRoot'; BIN_DIR='${TMP_ROOT}/PathTestRoot/bin'; DATA_DIR='${TMP_ROOT}/PathTestRoot/data'
+        source '${POST_LIB}'
+        verify_sip_system_tool '${JSC_SYS_BIN}' >/dev/null
+    "
+assert_pass "uninstall verify_sip_system_tool & verify_signed_teamkey_for_trust_root ignore poisoned dirname/basename/jsc on PATH" \
+    bash -c "
+        export PATH='${POISON_BIN}:${PATH}'
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${TMP_ROOT}/PathTestRoot'; BIN_DIR='${TMP_ROOT}/PathTestRoot/bin'; DATA_DIR='${TMP_ROOT}/PathTestRoot/data'
+        source '${UNINST_LIB}'
+        verify_sip_system_tool '${JSC_SYS_BIN}' >/dev/null
+        verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' '${TRUSTED_PK_B64}'
+    "
+[ ! -e "${POISON_HIT_FLAG}" ]
+echo "  PASS (R9 #1): macOS root entrypoints and helpers locked PATH and ignored poisoned id/dirname/basename/jsc"
+
+# 7f. R9 P2 #4a: Unreceipted .app cleanup interrupted right after deleting Contents/Info.plist
+# must persist data/.app-cleanup-tx so retry uninstall AND pkg upgrade preinstall/postinstall recover cleanly,
+# while missing/tampered tx or mixed foreign files inside .app continue rejecting.
+A4_ROOT="${TMP_ROOT}/A4Support/ClaudeGuard"
+A4_LOG="${TMP_ROOT}/A4Logs/ClaudeGuard"
+A4_APP="${TMP_ROOT}/A4Apps/Claude Guard.app"
+A4_PLIST_DIR="${TMP_ROOT}/A4LaunchDaemons"
+A4_RUN_DIR="${TMP_ROOT}/A4Run"
+mkdir -p "${A4_ROOT}/bin" "${A4_ROOT}/data" "${A4_ROOT}/scripts" "${A4_LOG}" \
+    "${A4_APP}/Contents/MacOS" "${A4_APP}/Contents/Resources" "${A4_PLIST_DIR}" "${A4_RUN_DIR}"
+chmod 0755 "${A4_ROOT}" "${A4_ROOT}/bin"
+chmod 0700 "${A4_ROOT}/data" "${A4_ROOT}/scripts" "${A4_LOG}"
+printf 'claude-guard-product-root-v1\n' > "${A4_ROOT}/.claude-guard-product-root"
+printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${A4_ROOT}/teamkey.bin"
+cp "${CANARY_SVC_BIN}" "${A4_ROOT}/bin/claude-guard-service"
+cp "${RENDERED_SCRIPTS_OUT}/uninstall.sh" "${A4_ROOT}/scripts/uninstall.sh"
+chmod 0755 "${A4_ROOT}/bin/claude-guard-service"
+chmod 0700 "${A4_ROOT}/scripts/uninstall.sh"
+chmod 0600 "${A4_ROOT}/.claude-guard-product-root" "${A4_ROOT}/teamkey.bin"
+
+cat > "${A4_APP}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.team.claude-guard</string><key>CFBundleExecutable</key><string>claude-guard-ui</string></dict></plist>
+PLIST
+printf 'APPL????' > "${A4_APP}/Contents/PkgInfo"
+cp "${CANARY_SVC_BIN}" "${A4_APP}/Contents/MacOS/claude-guard-ui"
+printf 'icon' > "${A4_APP}/Contents/Resources/icon.icns"
+chmod 0755 "${A4_APP}/Contents/MacOS/claude-guard-ui"
+chmod 0644 "${A4_APP}/Contents/Info.plist" "${A4_APP}/Contents/PkgInfo" "${A4_APP}/Contents/Resources/icon.icns"
+
+# Simulate interruption immediately AFTER Contents/Info.plist deletion (fault-inject rm on Contents/PkgInfo)!
+assert_fail "unreceipted .app uninstall interrupted right after Info.plist leaves data/.app-cleanup-tx" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${A4_ROOT}'; BIN_DIR='${A4_ROOT}/bin'; DATA_DIR='${A4_ROOT}/data'
+        LOG_DIR='${A4_LOG}'; APP_PATH='${A4_APP}'
+        PLIST_PATH='${A4_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${A4_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${A4_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${A4_RUN_DIR}/claude-guard.sock.lock'
+        rm() {
+            case \"\$*\" in
+                *Contents/PkgInfo)
+                    echo 'Simulated crash after Info.plist removal' >&2
+                    return 1
+                    ;;
+            esac
+            command rm \"\$@\"
+        }
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${A4_ROOT}' '${A4_LOG}' '${A4_APP}'
+    "
+[ ! -e "${A4_APP}/Contents/Info.plist" ]
+[ -f "${A4_APP}/Contents/MacOS/claude-guard-ui" ]
+[ -f "${A4_ROOT}/data/.app-cleanup-tx" ]
+
+# Negative checks on interrupted .app:
+# 1) Missing tx fails both uninstall and preinstall
+mv "${A4_ROOT}/data/.app-cleanup-tx" "${TMP_ROOT}/a4_saved_tx"
+assert_fail "uninstall rejects unreceipted headless .app when .app-cleanup-tx is missing" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; DATA_DIR='${A4_ROOT}/data'; source '${UNINST_LIB}'; verify_app_bundle_identity_if_exists '${A4_APP}'"
+assert_fail "preinstall rejects unreceipted headless .app when .app-cleanup-tx is missing" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; DATA_DIR='${A4_ROOT}/data'; source '${PRE_LIB}'; verify_existing_app_bundle '${A4_APP}'"
+mv "${TMP_ROOT}/a4_saved_tx" "${A4_ROOT}/data/.app-cleanup-tx"
+
+# 2) Foreign file inside .app fails even WITH valid .app-cleanup-tx
+printf 'foreign' > "${A4_APP}/Contents/rogue.txt"
+assert_fail "uninstall rejects headless .app containing foreign file even with .app-cleanup-tx" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; DATA_DIR='${A4_ROOT}/data'; source '${UNINST_LIB}'; verify_app_bundle_identity_if_exists '${A4_APP}'"
+assert_fail "preinstall rejects headless .app containing foreign file even with .app-cleanup-tx" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; DATA_DIR='${A4_ROOT}/data'; source '${PRE_LIB}'; verify_existing_app_bundle '${A4_APP}'"
+rm -f "${A4_APP}/Contents/rogue.txt"
+
+# 3) Overly permissive mode 0644 on .app-cleanup-tx fails both preinstall & uninstall
+chmod 0644 "${A4_ROOT}/data/.app-cleanup-tx"
+assert_fail "preinstall rejects permissive 0644 .app-cleanup-tx" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; DATA_DIR='${A4_ROOT}/data'; source '${PRE_LIB}'; verify_dir_files_if_exists '${A4_ROOT}'"
+assert_fail "uninstall rejects permissive 0644 .app-cleanup-tx" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; DATA_DIR='${A4_ROOT}/data'; source '${UNINST_LIB}'; verify_protected_subtree_if_exists '${A4_ROOT}'"
+chmod 0600 "${A4_ROOT}/data/.app-cleanup-tx"
+
+# Positive Recovery Path A: preinstall & postinstall checks PASS across interrupted .app cleanup!
+assert_pass "preinstall accepts interrupted unreceipted .app cleanup via verified .app-cleanup-tx" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; BIN_DIR='${A4_ROOT}/bin'; DATA_DIR='${A4_ROOT}/data'; source '${PRE_LIB}'; verify_dir_files_if_exists '${A4_ROOT}'; verify_existing_app_bundle '${A4_APP}'"
+assert_pass "postinstall accepts data/.app-cleanup-tx inside existing support dir" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${A4_ROOT}'; BIN_DIR='${A4_ROOT}/bin'; DATA_DIR='${A4_ROOT}/data'; LOG_DIR='${A4_LOG}'; source '${POST_LIB}'; verify_existing_install_dirs_and_ownership_before_mutate"
+
+# Positive Recovery Path B: retry uninstall completes full removal cleanly including .app-cleanup-tx AFTER .app gone!
+assert_pass "retry uninstall finishes removing headless .app and clears .app-cleanup-tx cleanly" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${A4_ROOT}'; BIN_DIR='${A4_ROOT}/bin'; DATA_DIR='${A4_ROOT}/data'
+        LOG_DIR='${A4_LOG}'; APP_PATH='${A4_APP}'
+        PLIST_PATH='${A4_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${A4_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${A4_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${A4_RUN_DIR}/claude-guard.sock.lock'
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${A4_ROOT}' '${A4_LOG}' '${A4_APP}'
+    "
+[ ! -e "${A4_APP}" ]
+[ ! -e "${A4_ROOT}" ]
+echo "  PASS (R9 #4a): Unreceipted .app cleanup tx survived mid-deletion crash & recovered via both preinstall/postinstall and retry uninstall"
+
+# 7g. R9 P2 #4b: preinstall on unmarked LaunchDaemon-plist-only root solidifies .claude-guard-product-root
+# BEFORE deleting LEGACY_PLIST_PATH so interruption between preinstall and postinstall remains recoverable!
+L4_ROOT="${TMP_ROOT}/L4LegacySupport/ClaudeGuard"
+L4_LOG="${TMP_ROOT}/L4LegacyLogs/ClaudeGuard"
+L4_APP="${TMP_ROOT}/L4LegacyApps/Claude Guard.app"
+L4_PLIST_DIR="${TMP_ROOT}/L4LaunchDaemons"
+L4_RUN_DIR="${TMP_ROOT}/L4Run"
+mkdir -p "${L4_ROOT}/bin" "${L4_ROOT}/data" "${L4_ROOT}/scripts" "${L4_LOG}" "${L4_PLIST_DIR}" "${L4_RUN_DIR}"
+chmod 0755 "${L4_ROOT}" "${L4_ROOT}/bin"
+chmod 0700 "${L4_ROOT}/data" "${L4_ROOT}/scripts" "${L4_LOG}"
+cp "${CANARY_SVC_BIN}" "${L4_ROOT}/bin/claude-guard-service"
+printf 'mixed-port: 0\n' > "${L4_ROOT}/data/runtime.yaml"
+cp "${RENDERED_SCRIPTS_OUT}/uninstall.sh" "${L4_ROOT}/scripts/uninstall.sh"
+chmod 0755 "${L4_ROOT}/bin/claude-guard-service"
+chmod 0600 "${L4_ROOT}/data/runtime.yaml"
+chmod 0700 "${L4_ROOT}/scripts/uninstall.sh"
+cat > "${L4_PLIST_DIR}/com.team.claude-guard.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>com.team.claude-guard</string><key>ProgramArguments</key><array><string>${L4_ROOT}/bin/claude-guard-service</string></array></dict></plist>
+PLIST
+chmod 0644 "${L4_PLIST_DIR}/com.team.claude-guard.plist"
+[ ! -e "${L4_ROOT}/.claude-guard-product-root" ]
+
+assert_pass "preinstall validates unmarked legacy plist root and solidifies .claude-guard-product-root before removing LEGACY_PLIST_PATH" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${L4_ROOT}'; BIN_DIR='${L4_ROOT}/bin'; DATA_DIR='${L4_ROOT}/data'
+        LOG_DIR='${L4_LOG}'; PLIST_PATH='${L4_PLIST_DIR}/com.claudeguard.service.plist'; LEGACY_PLIST_PATH='${L4_PLIST_DIR}/com.team.claude-guard.plist'
+        source '${PRE_LIB}'
+        verify_dir_files_if_exists '${L4_ROOT}'
+        ensure_product_root_marker_for_preinstall '${L4_ROOT}'
+    "
+[ -f "${L4_ROOT}/.claude-guard-product-root" ]
+printf 'claude-guard-product-root-v1\n' | cmp -s - "${L4_ROOT}/.claude-guard-product-root"
+
+# Simulate interruption RIGHT AFTER preinstall deleted LEGACY_PLIST_PATH before postinstall runs:
+rm -f "${L4_PLIST_DIR}/com.team.claude-guard.plist"
+assert_pass "re-running preinstall after LEGACY_PLIST_PATH removal passes via solidified marker" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${L4_ROOT}'; BIN_DIR='${L4_ROOT}/bin'; DATA_DIR='${L4_ROOT}/data'; PLIST_PATH='${L4_PLIST_DIR}/com.claudeguard.service.plist'; LEGACY_PLIST_PATH='${L4_PLIST_DIR}/com.team.claude-guard.plist'; source '${PRE_LIB}'; verify_dir_files_if_exists '${L4_ROOT}'"
+assert_pass "postinstall after LEGACY_PLIST_PATH removal passes via solidified marker" \
+    bash -c "source '${TMP_ROOT}/common_shims.sh'; SUPPORT_DIR='${L4_ROOT}'; BIN_DIR='${L4_ROOT}/bin'; DATA_DIR='${L4_ROOT}/data'; LOG_DIR='${L4_LOG}'; PLIST_PATH='${L4_PLIST_DIR}/com.claudeguard.service.plist'; LEGACY_PLIST_PATH='${L4_PLIST_DIR}/com.team.claude-guard.plist'; source '${POST_LIB}'; verify_existing_install_dirs_and_ownership_before_mutate"
+assert_pass "uninstall after preinstall+LEGACY_PLIST_PATH interruption cleans everything cleanly via solidified marker" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${L4_ROOT}'; BIN_DIR='${L4_ROOT}/bin'; DATA_DIR='${L4_ROOT}/data'
+        LOG_DIR='${L4_LOG}'; APP_PATH='${L4_APP}'
+        PLIST_PATH='${L4_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${L4_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${L4_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${L4_RUN_DIR}/claude-guard.sock.lock'
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${L4_ROOT}' '${L4_LOG}' '${L4_APP}'
+    "
+[ ! -e "${L4_ROOT}" ]
+echo "  PASS (R9 #4b): preinstall solidified .claude-guard-product-root before LEGACY_PLIST_PATH removal"
 
 echo "ALL_MACOS_PKG_LIFECYCLE_TESTS_PASSED"

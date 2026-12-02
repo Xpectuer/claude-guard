@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
 
 # Claude Guard macOS pkg preinstall script (runs as root BEFORE payload extraction).
 # - R2-P2-01: Validates full ancestor, target dir/file, ACL, gid, and existing .app subtree BEFORE unpacking.
@@ -20,7 +22,7 @@ SOCKET_LOCK_PATH="${RUN_DIR}/claude-guard.sock.lock"
 SERVICE_LABEL="com.claudeguard.service"
 LEGACY_LABEL="com.team.claude-guard"
 
-if [ "$(id -u)" -ne 0 ]; then
+if [ "$(/usr/bin/id -u)" -ne 0 ]; then
     echo "ERROR: preinstall must run as root" >&2
     exit 1
 fi
@@ -320,9 +322,9 @@ verify_launchdaemon_bound_to_root() {
         fi
         prog0="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "${plist_candidate}" 2>/dev/null || true)"
         [ -n "${prog0}" ] || continue
-        prog_dir="$(dirname "${prog0}")"
+        prog_dir="$(/usr/bin/dirname "${prog0}")"
         prog_real="$(cd "${prog_dir}" 2>/dev/null && pwd -P || true)"
-        if [ -n "${prog_real}" ] && [ "${prog_real}/$(basename "${prog0}")" = "${target_svc}" ]; then
+        if [ -n "${prog_real}" ] && [ "${prog_real}/$(/usr/bin/basename "${prog0}")" = "${target_svc}" ]; then
             if verify_static_root_service_binary "${support_dir}/bin/claude-guard-service"; then
                 return 0
             fi
@@ -378,11 +380,11 @@ verify_sip_system_tool() {
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
-        walk="$(dirname "${walk}")"
+        walk="$(/usr/bin/dirname "${walk}")"
     done
     local tool_dir tool_base resolved_dir resolved_tool
-    tool_dir="$(dirname "${tool_path}")"
-    tool_base="$(basename "${tool_path}")"
+    tool_dir="$(/usr/bin/dirname "${tool_path}")"
+    tool_base="$(/usr/bin/basename "${tool_path}")"
     resolved_dir="$(cd "${tool_dir}" 2>/dev/null && pwd -P)" || return 1
     resolved_tool="${resolved_dir}/${tool_base}"
     [ ! -L "${resolved_tool}" ] && [ -f "${resolved_tool}" ] && [ -x "${resolved_tool}" ] || return 1
@@ -397,7 +399,7 @@ verify_sip_system_tool() {
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
-        walk="$(dirname "${walk}")"
+        walk="$(/usr/bin/dirname "${walk}")"
     done
     local flags_hex parent_flags_hex
     flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_tool}" 2>/dev/null || echo 0)"
@@ -687,7 +689,7 @@ verify_known_support_tree_entries() {
             esac
         elif [ -f "${entry}" ]; then
             case "${rel}" in
-                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db|scripts/uninstall.sh) ;;
+                .claude-guard-product-root|teamkey.bin|ipc-handshake.token|bin/claude-guard-service|bin/mihomo|data/geoip.metadb|data/geosite.dat|data/runtime.yaml|data/mihomo.state.json|data/managed-network-state.json|data/cache.db|data/.app-cleanup-tx|scripts/uninstall.sh) ;;
                 data/runtime.yaml.tmp.*)
                     is_exact_hex24_temp_name "${rel}" "data/runtime.yaml.tmp." || scan_err="ERROR: security boundary violation: invalid temp filename '${rel}' inside ${support_dir}"
                     ;;
@@ -925,7 +927,7 @@ verify_dir_files_if_exists() {
                         verify_root_file_if_exists "${entry}" '^0$'
                     fi
                     ;;
-                "${SUPPORT_DIR}/teamkey.bin"|"${SUPPORT_DIR}/.claude-guard-product-root"|"${DATA_DIR}/runtime.yaml"|"${DATA_DIR}/mihomo.state.json"|"${DATA_DIR}/managed-network-state.json")
+                "${SUPPORT_DIR}/teamkey.bin"|"${SUPPORT_DIR}/.claude-guard-product-root"|"${DATA_DIR}/runtime.yaml"|"${DATA_DIR}/mihomo.state.json"|"${DATA_DIR}/managed-network-state.json"|"${DATA_DIR}/.app-cleanup-tx")
                     verify_secret_file_if_exists "${entry}"
                     ;;
                 "${DATA_DIR}/runtime.yaml.tmp."*)
@@ -1185,9 +1187,49 @@ verify_app_bundle_identity_if_exists() {
         verify_app_bundle_no_receipt_entries_clean "${app_path}" || exit 1
         return 0
     fi
+    if verify_app_cleanup_transaction_for_path "${app_path}" "${SUPPORT_DIR}" "${DATA_DIR}"; then
+        return 0
+    fi
 
     echo "ERROR: security boundary violation: ${app_path} lacks verified Claude Guard bundle identity or bound pkg receipt; refusing to take over or remove external directory" >&2
     exit 1
+}
+
+verify_app_cleanup_transaction_for_path() {
+    local app_path="$1"
+    local support_dir="${2:-${SUPPORT_DIR}}"
+    local data_dir="${3:-${DATA_DIR}}"
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    local tx_path="${data_dir}/.app-cleanup-tx"
+
+    verify_no_symlink_if_exists "${app_path}"
+    [ -d "${app_path}" ] || return 1
+    verify_no_symlink_if_exists "${support_dir}"
+    verify_no_symlink_if_exists "${data_dir}"
+    verify_no_symlink_if_exists "${marker_path}"
+    verify_no_symlink_if_exists "${tx_path}"
+    [ -d "${support_dir}" ] && [ -d "${data_dir}" ] || return 1
+    [ -f "${marker_path}" ] && [ -f "${tx_path}" ] || return 1
+
+    verify_root_dir_component "${support_dir}" '^0$' 0 1 forbid_all
+    verify_root_dir_component "${data_dir}" '^0$' 0 1 forbid_all
+    verify_product_root_marker_exact "${marker_path}"
+    verify_secret_file_if_exists "${tx_path}"
+
+    local tx_size
+    tx_size="$(/usr/bin/stat -f '%z' "${tx_path}")"
+    if [ "${tx_size}" -le 0 ] || [ "${tx_size}" -gt 4096 ]; then
+        return 1
+    fi
+
+    local app_real
+    app_real="$(cd "${app_path}" && pwd -P)"
+    if ! printf 'v=1\naction=remove-unreceipted-app\napp_path=%s\n' "${app_real}" | cmp -s - "${tx_path}"; then
+        return 1
+    fi
+
+    verify_app_bundle_no_receipt_entries_clean "${app_path}" || return 1
+    return 0
 }
 
 verify_existing_app_bundle() {
@@ -1219,7 +1261,7 @@ verify_existing_app_bundle() {
         fi
         if [ -L "${entry}" ]; then
             local link_dir link_dest dest_parent resolved_parent
-            link_dir="$(dirname "${entry}")"
+            link_dir="$(/usr/bin/dirname "${entry}")"
             link_dest="$(readlink "${entry}")"
             case "${link_dest}" in
                 /*)
@@ -1227,7 +1269,7 @@ verify_existing_app_bundle() {
                     break
                     ;;
             esac
-            dest_parent="$(dirname -- "${link_dest}")"
+            dest_parent="$(/usr/bin/dirname -- "${link_dest}")"
             resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
             if [ -z "${resolved_parent}" ]; then
                 scan_err="ERROR: invalid or broken symlink inside ${app_path}: ${entry} -> ${link_dest}"
@@ -1289,8 +1331,8 @@ verify_existing_install_tree() {
 resolve_real_path() {
     local p="$1"
     local d base
-    d="$(dirname "${p}")"
-    base="$(basename "${p}")"
+    d="$(/usr/bin/dirname "${p}")"
+    base="$(/usr/bin/basename "${p}")"
     if [ -d "${d}" ]; then
         printf '%s/%s\n' "$(cd "${d}" && pwd -P)" "${base}"
     else
@@ -1465,7 +1507,49 @@ terminate_and_confirm_binary_exit() {
     exit 1
 }
 
+ensure_product_root_marker_for_preinstall() {
+    local support_dir="${1:-${SUPPORT_DIR}}"
+    verify_no_symlink_if_exists "${support_dir}"
+    [ -d "${support_dir}" ] || return 0
+    local first_entry
+    first_entry="$(find "${support_dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
+    [ -n "${first_entry}" ] || return 0
+
+    local marker_path="${support_dir}/.claude-guard-product-root"
+    verify_no_symlink_if_exists "${marker_path}"
+    if [ -e "${marker_path}" ]; then
+        verify_product_root_marker_exact "${marker_path}"
+        return 0
+    fi
+
+    verify_product_root_ownership_if_exists "${support_dir}"
+
+    # Solidify verified legacy/receipt/LaunchDaemon ownership into durable marker BEFORE
+    # unloading or deleting LEGACY_PLIST_PATH so an interruption before postinstall stays retryable.
+    local attempt=0 rand_hex tmp_path=""
+    while [ "${attempt}" -lt 16 ]; do
+        rand_hex="$(LC_ALL=C /usr/bin/od -An -N12 -tx1 /dev/urandom | LC_ALL=C /usr/bin/tr -d ' \t\r\n')"
+        if [ "${#rand_hex}" -ne 24 ]; then
+            attempt=$((attempt + 1))
+            continue
+        fi
+        tmp_path="${support_dir}/.cg-root-marker.${rand_hex}"
+        if ( umask 0177; set -C; printf 'claude-guard-product-root-v1\n' > "${tmp_path}" ) 2>/dev/null; then
+            chown -h root:wheel "${tmp_path}"
+            chmod -h 0600 "${tmp_path}"
+            chmod -N "${tmp_path}" >/dev/null 2>&1 || true
+            mv -f "${tmp_path}" "${marker_path}" || { rm -f "${tmp_path}"; exit 1; }
+            verify_product_root_marker_exact "${marker_path}"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+    echo "ERROR: failed materializing product root marker inside ${support_dir}" >&2
+    exit 1
+}
+
 verify_existing_install_tree
+ensure_product_root_marker_for_preinstall "${SUPPORT_DIR}"
 
 if launchctl print "system/${SERVICE_LABEL}" >/dev/null 2>&1; then
     echo "==> Booting out existing ${SERVICE_LABEL} prior to upgrade..."

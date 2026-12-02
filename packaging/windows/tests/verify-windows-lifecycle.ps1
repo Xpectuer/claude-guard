@@ -71,11 +71,13 @@ $ExpectedAdminPubkeyB64 = ""
     "Test-WindowsPinnedOfficialAssets",
     "Test-SignedTeamkeyEnvelopeFile",
     "Test-IsBakGuidName",
+    "Test-IsPublishTempGuidName",
     "Get-TrustedRecordedBackupEntries",
     "Test-WindowsKnownSupportTreeEntries",
     "Test-WindowsLegacyRootLooksGenuine",
     "Assert-ProductDirectoryIdentity",
     "Write-ProductRootMarkerAtomic",
+    "Write-InstallBackupJournalPayloadAtomic",
     "Save-InstallBackupJournalAtomic",
     "Recover-InterruptedInstallBackups",
     "Publish-VerifiedFileAtomic",
@@ -1236,6 +1238,126 @@ rules:
             }
         }
     }
+
+    # R9 P1 #2 & P2 #3: Uninstall StrictMode journal iteration, unrecorded .tmp/.rbk rejection,
+    # and whole-transaction reverse-order Recover-InterruptedInstallBackups across prepared+applied entries!
+    $R9Root = Join-Path (Join-Path $Sandbox "R9RecoveryState") "ClaudeGuard"
+    $R9AppRoot = Join-Path (Join-Path $Sandbox "R9RecoveryApp") "ClaudeGuard"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $R9Root) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $R9AppRoot) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $R9Root -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $R9Root "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $R9Root "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $R9Root "scripts") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $R9AppRoot -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $R9Root
+
+    $r9Svc = Join-Path $R9Root "bin\claude-guard-service.exe"
+    $r9Geoip = Join-Path $R9Root "data\geoip.metadb"
+    $r9Ui = Join-Path $R9AppRoot "claude-guard-ui.exe"
+    $r9Runtime = Join-Path $R9Root "data\runtime.yaml"
+    $r9OwnedNet = Join-Path $R9Root "data\managed-network-state.json"
+    $r9Retry = Join-Path $R9Root "scripts\uninstall-cleanup.ps1"
+    [System.IO.File]::Copy($RealPeSvc, $r9Svc, $true); Set-ExactProtectedFileAcl -Path $r9Svc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($r9Ui, "orig-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Ui -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($r9Runtime, "mixed-port: 0`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Runtime
+    [System.IO.File]::WriteAllText($r9OwnedNet, "{}`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9OwnedNet
+    [System.IO.File]::WriteAllText($r9Retry, "# retry`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Retry
+
+    # R9 #2A: Normal install WITHOUT install-backups.json MUST NOT throw in StrictMode during
+    # Remove-StateDirVolatileArtifacts or Invoke-WindowsNetworkOwnershipCleanup catch block!
+    Assert-ThrowsContaining "R9 #2A: Invoke-WindowsNetworkOwnershipCleanup catch succeeds without install-backups.json in StrictMode" {
+        Invoke-WindowsNetworkOwnershipCleanup `
+            -OwnershipState ([PSCustomObject]@{}) `
+            -StateDirPath $R9Root `
+            -BinDirPath (Join-Path $R9Root "bin") `
+            -DataDirPath (Join-Path $R9Root "data") `
+            -OwnershipMarkerFilePath $r9OwnedNet `
+            -RetryScriptFilePath $r9Retry `
+            -ProductMarkerFilePath (Join-Path $R9Root ".claude-guard-product-root")
+    } "Route ownership cleanup failed; retained"
+    Remove-StateDirVolatileArtifacts -StateDirPath $R9Root -InstallDirPath $R9AppRoot
+    if (-not (Test-Path -LiteralPath (Join-Path $R9Root ".claude-guard-product-root") -PathType Leaf) -or (Test-Path -LiteralPath $r9Runtime)) {
+        throw "FAIL (R9 #2A): Remove-StateDirVolatileArtifacts failed pruning runtime.yaml without install-backups.json!"
+    }
+
+    # R9 #3A: Unrecorded `.tmp-<32hex>` or `.rbk-<32hex>` in bin/data/scripts MUST be rejected (never prefix-only allowlist)!
+    $rogueTmp = Join-Path (Join-Path $R9Root "bin") ".tmp-0123456789abcdef0123456789abcdef"
+    $rogueRbk = Join-Path (Join-Path $R9Root "data") ".rbk-0123456789abcdef0123456789abcdef"
+    [System.IO.File]::WriteAllText($rogueTmp, "rogue", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $rogueTmp
+    Assert-ThrowsContaining "R9 #3A: unrecorded .tmp-<32hex> in bin rejected" {
+        Assert-ProductDirectoryIdentity -TargetPath $R9Root -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof
+    } "mixed or unexpected"
+    [System.IO.File]::Delete($rogueTmp)
+    [System.IO.File]::WriteAllText($rogueRbk, "rogue", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $rogueRbk
+    Assert-ThrowsContaining "R9 #3A: unrecorded .rbk-<32hex> in data rejected" {
+        Assert-StateRootIdentityBeforeDelete -TargetPath $R9Root -OfficialDefaultPath $OfficialSimRoot
+    } "mixed or unexpected"
+    [System.IO.File]::Delete($rogueRbk)
+
+    # R9 #3B: Mixed cross-process crash journal (applied HadExisting=$true + applied HadExisting=$false + prepared)
+    # MUST pass Test-WindowsKnownSupportTreeEntries when temp_paths/backups are journaled, and Recover-InterruptedInstallBackups
+    # MUST roll back in reverse order strictly by State (prepared preserves untouched Dest; applied restores Backup / removes new Dest; all temps & journal cleaned)!
+    $bak0 = Join-Path (Join-Path $R9Root "bin") ".bak-11111111111111111111111111111111"
+    $tmp0 = Join-Path (Join-Path $R9Root "bin") ".tmp-11111111111111111111111111111111"
+    $tmp1 = Join-Path (Join-Path $R9Root "data") ".tmp-22222222222222222222222222222222"
+    $bak2Unused = Join-Path $R9AppRoot ".bak-33333333333333333333333333333333"
+    $tmp2 = Join-Path $R9AppRoot ".tmp-33333333333333333333333333333333"
+    $rbk2 = Join-Path $R9AppRoot ".rbk-33333333333333333333333333333333"
+    $r9Journal = Join-Path (Join-Path $R9Root "data") "install-backups.json"
+
+    [System.IO.File]::Copy($RealPeSvc, $bak0, $true); Set-ExactProtectedFileAcl -Path $bak0
+    [System.IO.File]::WriteAllText($r9Svc, "crashed-new-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Svc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($tmp0, "tmp0", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp0
+    [System.IO.File]::WriteAllText($r9Geoip, "newly-created-geoip", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Geoip
+    [System.IO.File]::WriteAllText($tmp1, "tmp1", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp1
+    [System.IO.File]::WriteAllText($tmp2, "tmp2", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp2
+    [System.IO.File]::WriteAllText($rbk2, "rbk2", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $rbk2
+
+    $crashEntries = @(
+        @{ Dest = $r9Svc; Backup = $bak0; TempPaths = @($tmp0); Rx = $true; HadExisting = $true; State = "applied" },
+        @{ Dest = $r9Geoip; Backup = $null; TempPaths = @($tmp1); Rx = $false; HadExisting = $false; State = "applied" },
+        @{ Dest = $r9Ui; Backup = $bak2Unused; TempPaths = @($tmp2, $rbk2); Rx = $true; HadExisting = $true; State = "prepared" }
+    )
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $r9Journal -Entries $crashEntries
+    [void](Assert-ProductDirectoryIdentity -TargetPath $R9Root -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
+    [void](Assert-StateRootIdentityBeforeDelete -TargetPath $R9Root -OfficialDefaultPath $OfficialSimRoot)
+
+    # Also prove Invoke-WindowsNetworkOwnershipCleanup catch retains recorded Backup & TempPaths cleanly in StrictMode!
+    [System.IO.File]::WriteAllText($r9OwnedNet, "{}`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9OwnedNet
+    Assert-ThrowsContaining "R9 #2B: Invoke-WindowsNetworkOwnershipCleanup catch retains journaled backups and temps" {
+        Invoke-WindowsNetworkOwnershipCleanup `
+            -OwnershipState ([PSCustomObject]@{}) `
+            -StateDirPath $R9Root `
+            -BinDirPath (Join-Path $R9Root "bin") `
+            -DataDirPath (Join-Path $R9Root "data") `
+            -OwnershipMarkerFilePath $r9OwnedNet `
+            -RetryScriptFilePath $r9Retry `
+            -ProductMarkerFilePath (Join-Path $R9Root ".claude-guard-product-root")
+    } "Route ownership cleanup failed; retained"
+    if (-not (Test-Path -LiteralPath $bak0 -PathType Leaf) -or (-not (Test-Path -LiteralPath $tmp0 -PathType Leaf)) -or (-not (Test-Path -LiteralPath $r9Journal -PathType Leaf))) {
+        throw "FAIL (R9 #2B): Invoke-WindowsNetworkOwnershipCleanup catch dropped recorded Backup or TempPaths!"
+    }
+
+    Recover-InterruptedInstallBackups -StateDirPath $R9Root -InstallDirPath $R9AppRoot
+    if (-not (Test-WindowsNativePeBinary -Path $r9Svc)) {
+        throw "FAIL (R9 #3B): Recover-InterruptedInstallBackups did not restore applied HadExisting=true target!"
+    }
+    if (Test-Path -LiteralPath $r9Geoip) {
+        throw "FAIL (R9 #3B): Recover-InterruptedInstallBackups did not delete applied HadExisting=false new target!"
+    }
+    if ([System.IO.File]::ReadAllText($r9Ui) -ne "orig-ui") {
+        throw "FAIL (R9 #3B): Recover-InterruptedInstallBackups corrupted untouched prepared target!"
+    }
+    foreach ($shouldBeGone in @($bak0, $tmp0, $tmp1, $tmp2, $rbk2, $r9Journal)) {
+        if (Test-Path -LiteralPath $shouldBeGone) {
+            throw "FAIL (R9 #3B): Recover-InterruptedInstallBackups left artifact '$shouldBeGone'!"
+        }
+    }
+
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $R9Root)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $R9AppRoot)
+    Write-Output "  PASS (R9 #2 & #3): Uninstall StrictMode journal handling, temp registration, and state-aware rollback verified"
 
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)
