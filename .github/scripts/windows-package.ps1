@@ -72,8 +72,75 @@ $debugDir = "target/$env:CARGO_BUILD_TARGET/debug"
 $inputs = Get-Content (Join-Path $env:RUNNER_TEMP "cg-build-inputs.json") -Raw | ConvertFrom-Json
 $pubBytes = [Convert]::FromBase64String($inputs.CLAUDE_GUARD_ADMIN_PUBKEY_B64)
 $expected = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($pubBytes)).ToLowerInvariant()
-& ./packaging/windows/build-installer.ps1 -StageDir (Join-Path $env:RUNNER_TEMP "cg-pinned-assets") -MakeNsisExe $nsis -ServiceBin "$debugDir/claude-guard-service.exe" -UiBin "$debugDir/claude-guard-ui.exe" -ExpectedPubkeySha256 $expected
-if ($LASTEXITCODE -ne 0) { throw "NSIS build exit=$LASTEXITCODE" }
+
+# Probe the same !system launch as the product and a native 64-bit control.
+# Keep both the benign test input and the empty NSIS output off the product tree.
+$probe = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N')))).FullName
+$savedModulePath = $env:PSModulePath
+try {
+    [IO.File]::WriteAllText("$probe/sample.txt", 'abc')
+    @'
+param($Phase, $Route)
+$ErrorActionPreference = 'Stop'
+$winPS = 'WindowsPowerShell\v1.0'
+$windows = [Environment]::GetFolderPath('Windows')
+$hosts = "$windows\System32\$winPS", "$windows\SysWOW64\$winPS"
+$bits = [IntPtr]::Size * 8
+if ($hosts -notcontains $PSHOME -or $PSVersionTable.PSEdition -ne 'Desktop' -or
+    $PSVersionTable.PSVersion.ToString(2) -ne '5.1' -or ($Route -eq 'native64' -and $bits -ne 64)) {
+    throw 'Unexpected Windows PowerShell probe host'
+}
+$utility = 'Microsoft.PowerShell.Utility'
+$roots = $env:PSModulePath -split ';'
+$hasHome = $roots -contains "$PSHOME\Modules"
+$hasCore = [bool]($roots -match '\\PowerShell\\7[^\\]*\\Modules\\?$')
+$cmd = Get-Command Get-FileHash -ErrorAction SilentlyContinue
+$inbox = $null -ne $cmd -and $cmd.ModuleName -eq $utility -and $cmd.Module.ModuleBase -eq "$PSHOME\Modules\$utility"
+$verified = $false
+if ($inbox) {
+    try {
+        $hash = (& $cmd -Algorithm SHA256 -LiteralPath "$PSScriptRoot\sample.txt").Hash
+        $verified = $hash -eq 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+    } catch { $verified = $false }
+}
+$result = "module_probe phase=$Phase route=$Route desktop=5.1 bits=$bits home_root=$hasHome core_root=$hasCore found=$($null -ne $cmd) inbox_utility=$inbox sample_ok=$verified"
+[IO.File]::AppendAllText("$PSScriptRoot\$Phase.log", $result + [Environment]::NewLine)
+if ($Phase -eq 'default' -and (!$verified -or $hasCore)) { exit 1 }
+exit 0
+'@ | Set-Content -Encoding ascii -LiteralPath "$probe/probe.ps1"
+    @'
+!define ARGS '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File probe.ps1 ${PHASE}'
+!system 'powershell.exe ${ARGS} product' = 0
+!if /FileExists "$%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  !define NATIVE64 "$%SystemRoot%\Sysnative"
+!else
+  !define NATIVE64 "$%SystemRoot%\System32"
+!endif
+!system '"${NATIVE64}\WindowsPowerShell\v1.0\powershell.exe" ${ARGS} native64' = 0
+Name probe
+OutFile probe.exe
+RequestExecutionLevel user
+Section
+SectionEnd
+'@ | Set-Content -Encoding ascii -LiteralPath "$probe/probe.nsi"
+    Write-Output "module_probe parent=$($PSVersionTable.PSEdition) version=$($PSVersionTable.PSVersion) bits=$([IntPtr]::Size * 8)"
+    foreach ($phase in 'inherited', 'default') {
+        if ($phase -eq 'default') {
+            # Let Windows PowerShell reconstruct its own module roots at startup.
+            Remove-Item -LiteralPath Env:PSModulePath -ErrorAction SilentlyContinue
+            if ($null -ne $env:PSModulePath) { throw "Could not remove process PSModulePath" }
+        }
+        & $nsis /V2 "/DPHASE=$phase" "$probe/probe.nsi"
+        $probeExit = $LASTEXITCODE
+        if (Test-Path -LiteralPath "$probe/$phase.log") { Get-Content -LiteralPath "$probe/$phase.log" }
+        if ($probeExit -ne 0) { throw "NSIS module probe phase=$phase exit=$probeExit" }
+    }
+    & ./packaging/windows/build-installer.ps1 -StageDir (Join-Path $env:RUNNER_TEMP "cg-pinned-assets") -MakeNsisExe $nsis -ServiceBin "$debugDir/claude-guard-service.exe" -UiBin "$debugDir/claude-guard-ui.exe" -ExpectedPubkeySha256 $expected
+    if ($LASTEXITCODE -ne 0) { throw "NSIS build exit=$LASTEXITCODE" }
+} finally {
+    $env:PSModulePath = $savedModulePath
+    Remove-Item -Recurse -Force -LiteralPath $probe
+}
 $file = Get-Item -LiteralPath "dist/windows/ClaudeGuard-0.1.0-windows-x64-setup.exe"
 if (!$file.Length) { throw "Empty unsigned installer" }
 $sha = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
