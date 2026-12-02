@@ -1965,6 +1965,7 @@ function Write-InstallBackupJournalPayloadAtomic {
         }
     }
     $entriesOut = @()
+    if ($null -eq $Entries) { $Entries = @() }
     foreach ($item in @($Entries)) {
         if ($null -eq $item) { continue }
         $isDict = $item -is [System.Collections.IDictionary]
@@ -2077,7 +2078,10 @@ function Save-InstallScmSnapshotAtomic {
     }
     $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $ScmSnapshot
     $script:InstallScmSnapshot = $normSnap
-    $entriesToSave = if (Test-Path Variable:script:PublishedRollbackLog) { @($script:PublishedRollbackLog) } else { @() }
+    [array]$entriesToSave = @()
+    if ((Test-Path Variable:script:PublishedRollbackLog) -and ($null -ne $script:PublishedRollbackLog) -and ($script:PublishedRollbackLog.Count -gt 0)) {
+        $entriesToSave = @($script:PublishedRollbackLog.ToArray())
+    }
     Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -RecoveryState $RecoveryState -MarkOwnedByCurrentRun -ScmSnapshot $normSnap
     Assert-JournalScmSnapshotReadback -JournalPath $JournalPath -ExpectedSnapshot $normSnap -ExpectedRecoveryState $RecoveryState -Label "pre-SCM snapshot journal"
 }
@@ -2096,7 +2100,10 @@ function Save-InstallBackupJournalAtomic {
     } else {
         $null
     }
-    $entriesToSave = if (Test-Path Variable:script:PublishedRollbackLog) { @($script:PublishedRollbackLog) } else { @() }
+    [array]$entriesToSave = @()
+    if ((Test-Path Variable:script:PublishedRollbackLog) -and ($null -ne $script:PublishedRollbackLog) -and ($script:PublishedRollbackLog.Count -gt 0)) {
+        $entriesToSave = @($script:PublishedRollbackLog.ToArray())
+    }
     if ($null -ne $effectiveScm) {
         Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -RecoveryState $RecoveryState -MarkOwnedByCurrentRun -ScmSnapshot $effectiveScm
     } else {
@@ -2683,7 +2690,10 @@ function Invoke-PublishRollback {
                     throw "Destination '$($item.Dest)' became a reparse point"
                 }
                 $restoreTmp = Join-Path $dstDir (".rbk-" + [Guid]::NewGuid().ToString("N"))
-                $existingTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item.TempPaths) { @($item.TempPaths) } else { @() }
+                [array]$existingTemps = @()
+                if ($item.ContainsKey('TempPaths') -and $null -ne $item.TempPaths) {
+                    $existingTemps = @($item.TempPaths)
+                }
                 $item.TempPaths = @($existingTemps) + @($restoreTmp)
                 if ($ownsJournal -and -not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
                     Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "rolling_back"
@@ -2705,7 +2715,10 @@ function Invoke-PublishRollback {
                 # R12 P2: For BOTH `prepared` and `applied` new files, verify & delete on ONE Win32 handle only when Move
                 # succeeded, `.tmp-<GUID>` was consumed, VolumeSerialNumber+FileIndex match WAL, and SHA-256 == staged_sha256.
                 $expectedSha = if ($item.ContainsKey('StagedSha256') -and $null -ne $item['StagedSha256']) { ([string]$item['StagedSha256']).ToLowerInvariant() } else { "" }
-                $itemTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item['TempPaths']) { @($item['TempPaths']) } else { @() }
+                [array]$itemTemps = @()
+                if ($item.ContainsKey('TempPaths') -and $null -ne $item['TempPaths']) {
+                    $itemTemps = @($item['TempPaths'])
+                }
                 $itemMoveFailed = $item.ContainsKey('MoveFailed') -and [bool]$item['MoveFailed']
                 $itemVolSerial = if ($item.ContainsKey('StagedVolumeSerial')) { $item['StagedVolumeSerial'] } else { $null }
                 $itemIdxHigh = if ($item.ContainsKey('StagedFileIndexHigh')) { $item['StagedFileIndexHigh'] } else { $null }

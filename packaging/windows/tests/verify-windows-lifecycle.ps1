@@ -2511,9 +2511,10 @@ function Write-InstallBackupJournalPayloadAtomic {
         [switch]$MarkOwnedByCurrentRun,
         $ScmSnapshot = $null
     )
-    $all = @($Entries)
+    $all = @(if ($null -ne $Entries) { @($Entries) } else { @() })
     $committedCount = 0
     foreach ($e in $all) {
+        if ($null -eq $e) { continue }
         $st = if ($e -is [System.Collections.IDictionary]) { [string]$e['State'] } else { [string]$e.State }
         if ($st -eq "committed") { $committedCount++ }
     }
@@ -2981,9 +2982,10 @@ function Write-InstallBackupJournalPayloadAtomic {
         [switch]$MarkOwnedByCurrentRun,
         $ScmSnapshot = $null
     )
-    $all = @($Entries)
+    $all = @(if ($null -ne $Entries) { @($Entries) } else { @() })
     $committedCount = 0
     foreach ($e in $all) {
+        if ($null -eq $e) { continue }
         $st = if ($e -is [System.Collections.IDictionary]) { [string]$e['State'] } else { [string]$e.State }
         if ($st -eq "committed") { $committedCount++ }
     }
