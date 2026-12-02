@@ -1503,6 +1503,8 @@ $ExpectedAdminPubkeyB64 = ""
             $exitCode = [int]$LASTEXITCODE
         } finally {
             $ErrorActionPreference = $oldEap
+            # Expected-failure children must not leak a non-zero $LASTEXITCODE into the CI shell wrapper (`exit $LASTEXITCODE`).
+            $global:LASTEXITCODE = 0
         }
         return [PSCustomObject]@{ ExitCode = $exitCode; Output = $rawOut }
     }
@@ -2423,3 +2425,4 @@ try {
 }
 
 Write-Output "ALL_WINDOWS_PKG_LIFECYCLE_TESTS_PASSED"
+exit 0
