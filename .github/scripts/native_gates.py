@@ -1,0 +1,255 @@
+"""Run native probes. Publish test names and source locations without runtime payloads."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import redirect_stdout
+from io import StringIO
+
+# runas can start with a fresh process environment. Restore only build inputs
+# for the restricted child. The parent writes no credentials into this file.
+if len(sys.argv) == 4 and sys.argv[2] == "--standard-child":
+    env_path = Path(sys.argv[3]).with_name("build-env.json")
+    os.environ.update(json.loads(env_path.read_text(encoding="utf-8")))
+
+TEMP = Path(os.environ["RUNNER_TEMP"])
+STAGE = TEMP / "cg-pinned-assets"
+BINARY = STAGE / ("mihomo.exe" if os.name == "nt" else "mihomo")
+FIXTURE = TEMP / "cg-build-inputs.json"
+KEY = "CLAUDE_GUARD_ADMIN_PUBKEY_B64"
+DIGEST = "CLAUDE_GUARD_SERVICE_SHA256"
+SVC = ["-p", "guard-service", "--features", "release-trust-root"]
+UI = ["-p", "claude-guard-ui", "--features", "release-service-identity"]
+EXCLUDED_TESTS = (
+    "ipc_client::tests::t7_forged_server_proof_rejected_without_sending_auth_or_rpc",
+    "ipc_client::tests::t7_unix_rogue_same_user_server_holding_valid_token_rejected_with_zero_frames",
+    "ipc_client::tests::t7_windows_rogue_same_user_pipe_holding_valid_token_rejected_with_zero_frames",
+)
+SKIP = ["--exact"]
+for excluded in EXCLUDED_TESTS:
+    SKIP.extend(["--skip", excluded])
+REQUIRED_UI = (
+    "ipc_client::tests::t7_in_memory_untrusted_peer_verifier_rejects_with_zero_bytes_written",
+    "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
+)
+if os.name == "nt":
+    REQUIRED_UI += (
+        "chrome_launcher::tests::prelaunch_always_resets_tampered_doh_and_proxy_and_builds_required_args",
+        "user_storage::tests::roundtrip_save_load_clear_and_rejects_oversized_or_teamkey",
+        "user_storage::tests::load_rejects_invalid_utf8_and_oversized_on_disk",
+        "fs_guard::tests::windows_write_atomic_enforces_strict_leaf_name_and_handles_existing_target",
+        "win_proxy::tests::native_windows_hkcu_read_returns_known_state",
+    )
+CASE7 = "tests::case7_validation_atomic_write_permissions_redaction_drain_and_real_mihomo_t"
+JOB_OBJECT = "mihomo::tests::windows_job_object_kill_on_close_terminates_child_within_3s"
+
+
+def run(argv, env=None):
+    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    log = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return result.returncode, log
+
+
+def tests(label, options, filters=(), env=None, expected=()):
+    argv = ["cargo", "test", *options, "--", "--test-threads=1", *filters]
+    print("Running", " ".join(argv), flush=True)
+    code, log = run(argv, env)
+    # Arbitrary panic values may contain a user SID, proxy setting, or RPC data.
+    # Keep libtest outcomes, compiler diagnostics and panic source locations.
+    for line in log.splitlines():
+        if (re.fullmatch(r"test [\w:]+ \.\.\. (?:ok|FAILED|ignored)", line)
+                or line.startswith(("test result:", "running ", "   Doc-tests ", "error[E"))
+                or re.match(r"^\s*Running (?:unittests|tests[/\\])", line)):
+            print(line)
+        elif match := re.search(r"panicked at (?:.*[/\\])?([\w.-]+\.rs:\d+:\d+)", line):
+            print("panic location:", match[1])
+        elif match := re.search(r"(?:os error |code: )(-?\d+)", line):
+            print("system error code:", match[1])
+        elif match := re.search(r"\b(ProfileBoundary|SecurityBoundary|InvalidUtf8|PayloadTooLarge)\b", line):
+            print("product error class:", match[1])
+            for marker in ("diverged from verified target", "GetFinalPathNameByHandleW failed",
+                           "GetFileInformationByHandle failed", "reparse point", "must be absolute"):
+                if marker in line:
+                    print("product diagnostic:", marker)
+        elif line.startswith("error: could not compile"):
+            print(line.split(" due to ")[0])
+    count = len(re.findall(r"^test [\w:]+ \.\.\. ok$", log, re.M))
+    print(f"{label} cargo_exit={code} named_passed={count}")
+    lines = set(log.splitlines())
+    for name in expected:
+        if f"test {name} ... ok" not in lines:
+            print(f"missing named pass: {name}")
+            return code or 1
+    return code
+
+
+def make_inputs():
+    js = """const c = require('node:crypto');
+const { publicKey } = c.generateKeyPairSync('ed25519');
+const x = publicKey.export({format:'jwk'}).x;
+process.stdout.write(Buffer.from(x,'base64url').toString('base64'));"""
+    public = subprocess.check_output(["node", "-e", js], text=True)
+    digest = hashlib.sha256(os.urandom(32)).hexdigest()
+    FIXTURE.write_text(json.dumps({KEY: public, DIGEST: digest}))
+    return 0
+
+
+def release_env():
+    return {**os.environ, **json.loads(FIXTURE.read_text())}
+
+
+def negative():
+    source = Path("crates/guard-service/src/trust_root_validation.rs").read_text()
+    placeholder = re.search(r'DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64: &str =\s*"([^"]+)"', source)[1]
+    service_gate = "guard-service `release-trust-root` compile-time gate failed: "
+    cases = [
+        (SVC, KEY, None, service_gate + "CLAUDE_GUARD_ADMIN_PUBKEY_B64 must be set"),
+        (SVC, KEY, placeholder, service_gate + "DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64 is strictly forbidden"),
+        (UI, DIGEST, None, "feature `release-service-identity` requires CLAUDE_GUARD_SERVICE_SHA256 to be set"),
+        (UI, DIGEST, "0" * 64, "invalid CLAUDE_GUARD_SERVICE_SHA256: CLAUDE_GUARD_SERVICE_SHA256 cannot be all zeros"),
+    ]
+    ok = True
+    for args, key, value, signature in cases:
+        env = os.environ.copy()
+        env.pop(key, None)
+        if value is not None:
+            env[key] = value
+        code, log = run(["cargo", "check", "--all-targets", "--locked", *args], env)
+        matched = signature in log
+        print(f"{args[-1]} input={'missing' if value is None else 'forbidden'} cargo_exit={code} gate_matched={matched}", flush=True)
+        ok = ok and code != 0 and matched
+    return 0 if ok else 1
+
+
+def config_test():
+    # An extra, direct syntax check provides the positive kernel log that case7 captures internally.
+    with tempfile.TemporaryDirectory(dir=TEMP) as scratch:
+        data = Path(scratch)
+        for name in ("geoip.metadb", "geosite.dat"):
+            shutil.copyfile(STAGE / name, data / name)
+        cfg = data / "smoke.yaml"
+        cfg.write_text("mode: rule\nrules:\n  - GEOIP,CN,DIRECT\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n")
+        code, log = run([str(BINARY), "-t", "-d", str(data), "-f", str(cfg)])
+        success = re.search(r"test is successful", log, re.I)
+        offline = "start download" not in log.lower()
+        print(f"mihomo -t exit={code} positive_marker={success[0] if success else 'absent'} offline={offline}")
+        return 0 if code == 0 and success and offline else 1
+
+
+def standard_user_probe(action):
+    """The hosted Windows account can have an administrative token by default."""
+    import ctypes
+
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        print(f"probe={action} administrative_token=False", flush=True)
+        return main(action)
+    # Use the built-in Normal User trust level. runas returns after launching
+    # the child, so wait for its own exit record before publishing the outcome.
+    with tempfile.TemporaryDirectory(dir=TEMP) as scratch:
+        result = Path(scratch) / "result.json"
+        env_keys = ("RUNNER_TEMP", "PATH", "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN",
+                    "CARGO_BUILD_TARGET", "CARGO_TERM_COLOR", "CARGO_INCREMENTAL",
+                    "CARGO_PROFILE_TEST_DEBUG", "CARGO_PROFILE_DEV_DEBUG")
+        result.with_name("build-env.json").write_text(
+            json.dumps({k: os.environ[k] for k in env_keys if k in os.environ}), encoding="utf-8"
+        )
+        command = subprocess.list2cmdline(
+            [sys.executable, str(Path(__file__).resolve()), action, "--standard-child", str(result)]
+        )
+        launched = subprocess.run(
+            ["runas.exe", "/trustlevel:0x20000", command],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=45,
+        )
+        print(f"Normal User launch exit={launched.returncode}", flush=True)
+        if launched.returncode:
+            return launched.returncode
+        deadline = time.monotonic() + 240
+        while not result.exists() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if not result.exists():
+            print("Normal User child supplied no completion record")
+            return 1
+        code, log = json.loads(result.read_text(encoding="utf-8"))
+        print(log, end="")
+        return code
+
+
+def standard_child(action, result):
+    import ctypes
+
+    log = StringIO()
+    with redirect_stdout(log):
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            print("Administrative token still active; probe skipped")
+            code = 1
+        else:
+            print(f"probe={action} administrative_token=False")
+            try:
+                os.chdir(Path(__file__).resolve().parents[2])
+                code = main(action)
+            except Exception as exc:
+                print("Standard-user probe failed:", type(exc).__name__)
+                code = 1
+    pending = result.with_suffix(".pending")
+    pending.write_text(json.dumps([code, log.getvalue()]), encoding="utf-8")
+    pending.replace(result)
+    return code
+
+
+def main(action):
+    if action == "inputs":
+        return make_inputs()
+    if action == "negative":
+        return negative()
+    if action == "workspace":
+        return tests(action, ["--no-fail-fast", "--workspace", "--all-targets", "--locked"], SKIP,
+                     expected=REQUIRED_UI)
+    if action == "guard-windows":
+        return tests(action, ["--no-fail-fast", "-p", "guard-service", "--all-targets", "--locked"],
+                     expected=("p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs",))
+    if action == "job-object":
+        return tests(action, ["-p", "guard-service", "--lib", "--locked", JOB_OBJECT], ["--exact"],
+                     expected=(JOB_OBJECT,))
+    if action == "doc":
+        return tests(action, ["--workspace", "--doc", "--locked"])
+    if action == "case7":
+        env = {**os.environ, "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO": "1", "MIHOMO_BIN": str(BINARY),
+               "CLAUDE_GUARD_TEST_GEO_DIR": str(STAGE)}
+        return tests(action, ["-p", "config-compiler", "--lib", "--locked", CASE7], ["--exact"], env, (CASE7,))
+    if action == "kernel-log":
+        return config_test()
+    env = release_env()
+    if action in ("service-positive", "ui-positive"):
+        args, filters = (SVC, []) if action == "service-positive" else (UI, SKIP)
+        return tests(action, ["--no-fail-fast", "--all-targets", "--locked", *args], filters, env,
+                     REQUIRED_UI if action == "ui-positive" else ())
+    if action == "dual":
+        return subprocess.call(["cargo", "check", "--workspace", "--all-targets", "--locked", "--features",
+                                "guard-service/release-trust-root,claude-guard-ui/release-service-identity"], env=env)
+    if action == "package-binaries":
+        # Bind the packaged UI to the actual service built on this runner.
+        code = subprocess.call(["cargo", "build", "--locked", *SVC, "--bin", "claude-guard-service"], env=env)
+        if code:
+            return code
+        service = Path("target") / env["CARGO_BUILD_TARGET"] / "debug/claude-guard-service.exe"
+        env[DIGEST] = hashlib.sha256(service.read_bytes()).hexdigest()
+        return subprocess.call(["cargo", "build", "--locked", *UI, "--bin", "claude-guard-ui"], env=env)
+    raise ValueError("unknown native gate")
+
+
+if __name__ == "__main__":
+    action = sys.argv[1]
+    if os.name == "nt" and action in ("kernel-log", "case7", "job-object"):
+        if len(sys.argv) == 4 and sys.argv[2] == "--standard-child":
+            sys.exit(standard_child(action, Path(sys.argv[3])))
+        status = standard_user_probe(action)
+    else:
+        status = main(action)
+    print(f"gate={sys.argv[1]} exit={status}", flush=True)
+    sys.exit(status)
