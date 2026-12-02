@@ -869,6 +869,31 @@ chmod 0600 "${SUPPORT_DIR}/.claude-guard-protected.tmp.${HEX24_B}"
 printf 'mrk-tmp' > "${SUPPORT_DIR}/.cg-root-marker.${HEX24_A}"
 chmod 0600 "${SUPPORT_DIR}/.cg-root-marker.${HEX24_A}"
 
+if ! FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}" >/dev/null 2>&1; then
+    echo "=== DIAGNOSTIC for line 872 preinstall failure ===" >&2
+    csrutil status >&2 || true
+    FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" run_pre_fn "" "0" verify_static_root_service_binary "${SUPPORT_DIR}/bin/claude-guard-service" >&2 && echo "diag: static_svc_bin=OK" >&2 || echo "diag: static_svc_bin=FAIL" >&2
+    diag_jsc="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+    diag_w="${diag_jsc}"
+    while [ "${diag_w}" != "/" ]; do
+        /usr/bin/stat -f 'diag_walk: %HT mode=%OLp uid=%u gid=%g flags=%Xf %N' "${diag_w}" >&2 || true
+        diag_w="$(/usr/bin/dirname "${diag_w}")"
+    done
+    diag_r="$(cd "$(/usr/bin/dirname "${diag_jsc}")" 2>/dev/null && pwd -P || echo UNRESOLVED)/$(/usr/bin/basename "${diag_jsc}")"
+    echo "diag_resolved=${diag_r}" >&2
+    diag_w="${diag_r}"
+    while [ "${diag_w}" != "/" ]; do
+        /usr/bin/stat -f 'diag_res_walk: %HT mode=%OLp uid=%u gid=%g flags=%Xf %N' "${diag_w}" >&2 || true
+        diag_w="$(/usr/bin/dirname "${diag_w}")"
+    done
+    /usr/bin/stat -f 'diag_extra: %HT mode=%OLp uid=%u gid=%g flags=%Xf %N' /System/Cryptexes/OS /usr/bin /usr/bin/codesign >&2 || true
+    /usr/bin/codesign --verify --strict -R='anchor apple' "${diag_r}" >&2 && echo "diag: codesign_anchor_apple=OK" >&2 || echo "diag: codesign_anchor_apple=FAIL($?)" >&2
+    diag_sip="$(run_pre_fn "" "0" verify_sip_system_tool "${diag_jsc}" 2>&1)" && echo "diag: verify_sip_system_tool=OK(${diag_sip})" >&2 || echo "diag: verify_sip_system_tool=FAIL(${diag_sip})" >&2
+    if [ -x "${diag_r}" ]; then
+        /usr/bin/env -i LC_ALL=C PATH=/bin:/usr/bin:/usr/sbin "${diag_r}" -e 'print("jsc_args=" + JSON.stringify(typeof arguments !== "undefined" ? arguments : null)); const r = read(arguments[0], "binary"); print("jsc_read_type=" + Object.prototype.toString.call(r) + " len=" + r.length);' -- "${SUPPORT_DIR}/teamkey.bin" "${TRUSTED_PK_B64}" >&2 || echo "diag: minimal_jsc=FAIL($?)" >&2
+    fi
+fi
+
 FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_pass "preinstall accepts canary Mach-O + offline Ed25519 teamkey + real cache.db + 24-hex temps (ZERO execution)" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_pass "postinstall accepts canary Mach-O + offline Ed25519 teamkey + real cache.db + 24-hex temps (ZERO execution)" \
