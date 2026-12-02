@@ -960,6 +960,308 @@ function Test-IsPublishTempGuidName {
     return ($Name -cmatch '^\.(tmp|rbk)-[0-9a-f]{32}$')
 }
 
+function ConvertTo-ScmStartTypeFromValue {
+    param([Parameter(Mandatory = $true)][int]$StartValue)
+    switch ($StartValue) {
+        0 { return "boot" }
+        1 { return "system" }
+        2 { return "auto" }
+        3 { return "demand" }
+        4 { return "disabled" }
+        default { throw "Unsupported SCM StartValue '$StartValue'" }
+    }
+}
+
+function ConvertTo-ScmStartValueFromType {
+    param([Parameter(Mandatory = $true)][string]$StartType)
+    switch ($StartType.Trim().ToLowerInvariant()) {
+        "boot"      { return 0 }
+        "system"    { return 1 }
+        "auto"      { return 2 }
+        "automatic" { return 2 }
+        "demand"    { return 3 }
+        "manual"    { return 3 }
+        "disabled"  { return 4 }
+        default { throw "Unsupported SCM StartType '$StartType'" }
+    }
+}
+
+function Get-SnapshotPropOrKey {
+    param(
+        [Parameter(Mandatory = $true)]$Obj,
+        [Parameter(Mandatory = $true)][string[]]$Names
+    )
+    if ($Obj -is [System.Collections.IDictionary]) {
+        foreach ($n in $Names) {
+            if ($Obj.Contains($n)) {
+                return [PSCustomObject]@{ Found = $true; Value = $Obj[$n] }
+            }
+        }
+        return [PSCustomObject]@{ Found = $false; Value = $null }
+    }
+    foreach ($n in $Names) {
+        $p = $Obj.PSObject.Properties[$n]
+        if ($null -ne $p) {
+            return [PSCustomObject]@{ Found = $true; Value = $p.Value }
+        }
+    }
+    return [PSCustomObject]@{ Found = $false; Value = $null }
+}
+
+function ConvertTo-NormalizedScmSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [string]$DefaultServiceName = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($DefaultServiceName)) {
+        $svcVar = Get-Variable -Name ServiceName -ErrorAction SilentlyContinue
+        $DefaultServiceName = if ($null -ne $svcVar -and -not [string]::IsNullOrWhiteSpace([string]$svcVar.Value)) { [string]$svcVar.Value } else { "ClaudeGuardService" }
+    }
+    $exInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("Exists", "existed")
+    if (-not $exInfo.Found -or -not ($exInfo.Value -is [bool])) {
+        throw "SCM snapshot is missing required boolean Exists/existed field"
+    }
+    $existedVal = [bool]$exInfo.Value
+
+    $svcInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("ServiceName", "service_name")
+    $svcNameVal = if ($svcInfo.Found -and $null -ne $svcInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$svcInfo.Value)) {
+        ([string]$svcInfo.Value).Trim()
+    } else {
+        $DefaultServiceName
+    }
+
+    $cfgVerInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("ConfigVersion", "config_version")
+
+    if (-not $existedVal) {
+        $res = @{
+            Exists            = $false
+            ServiceName       = $svcNameVal
+            WasRunning        = $false
+            ImagePath         = $null
+            BinaryPathName    = $null
+            StartValue        = $null
+            StartType         = $null
+            ObjectName        = $null
+            DisplayName       = $null
+            HasDescription    = $false
+            Description       = $null
+            FailureActions    = $null
+            FailureActionsB64 = $null
+            FailureFlag       = $null
+            Sddl              = $null
+        }
+        if ($cfgVerInfo.Found) { $res['ConfigVersion'] = $cfgVerInfo.Value }
+        return $res
+    }
+
+    $wrInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("WasRunning", "was_running")
+    $wasRunningVal = if ($wrInfo.Found -and $null -ne $wrInfo.Value) { [bool]$wrInfo.Value } else { $false }
+
+    $binInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("BinaryPathName", "ImagePath", "binary_path_name", "image_path")
+    $binPathVal = if ($binInfo.Found -and $null -ne $binInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$binInfo.Value)) {
+        [string]$binInfo.Value
+    } else {
+        throw "SCM snapshot with existed=true is missing non-empty BinaryPathName/ImagePath"
+    }
+
+    $svInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("StartValue", "start_value")
+    $stInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("StartType", "start_type", "StartMode", "start_mode")
+    $startValInt = $null
+    $startTypeStr = $null
+    if ($svInfo.Found -and $null -ne $svInfo.Value) {
+        $startValInt = [int]$svInfo.Value
+        $startTypeStr = ConvertTo-ScmStartTypeFromValue -StartValue $startValInt
+    }
+    if ($stInfo.Found -and $null -ne $stInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$stInfo.Value)) {
+        $parsedStartVal = ConvertTo-ScmStartValueFromType -StartType ([string]$stInfo.Value)
+        $parsedStartType = ConvertTo-ScmStartTypeFromValue -StartValue $parsedStartVal
+        if ($null -ne $startValInt -and $startValInt -ne $parsedStartVal) {
+            throw "SCM snapshot start_value ($startValInt) mismatches start_type ($($stInfo.Value))"
+        }
+        $startValInt = $parsedStartVal
+        $startTypeStr = $parsedStartType
+    }
+    if ($null -eq $startValInt) {
+        $startValInt = 2
+        $startTypeStr = "auto"
+    }
+
+    $objInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("ObjectName", "object_name", "StartName", "start_name")
+    $objNameVal = if ($objInfo.Found -and $null -ne $objInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$objInfo.Value)) {
+        [string]$objInfo.Value
+    } else {
+        "LocalSystem"
+    }
+
+    $dispInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("DisplayName", "display_name")
+    $displayNameVal = if ($dispInfo.Found -and $null -ne $dispInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$dispInfo.Value)) {
+        [string]$dispInfo.Value
+    } else {
+        throw "SCM snapshot with existed=true is missing non-empty DisplayName"
+    }
+
+    $descInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("Description", "description")
+    $hdInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("HasDescription", "has_description")
+    $hasDescVal = if ($hdInfo.Found -and $null -ne $hdInfo.Value) {
+        [bool]$hdInfo.Value
+    } else {
+        ($descInfo.Found -and $null -ne $descInfo.Value -and [string]$descInfo.Value -ne "")
+    }
+    $descVal = if ($hasDescVal -and $descInfo.Found -and $null -ne $descInfo.Value) { [string]$descInfo.Value } else { $null }
+
+    $faBytesInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("FailureActions", "failure_actions")
+    $faB64Info = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("FailureActionsB64", "failure_actions_b64")
+    [byte[]]$failActBytes = $null
+    $failActB64 = $null
+    if ($faBytesInfo.Found -and $null -ne $faBytesInfo.Value) {
+        $failActBytes = [byte[]]$faBytesInfo.Value
+        if ($failActBytes.Length -gt 0) {
+            $failActB64 = [Convert]::ToBase64String($failActBytes)
+        } else {
+            $failActBytes = $null
+        }
+    } elseif ($faB64Info.Found -and $null -ne $faB64Info.Value -and -not [string]::IsNullOrWhiteSpace([string]$faB64Info.Value)) {
+        $failActB64 = [string]$faB64Info.Value
+        $failActBytes = [Convert]::FromBase64String($failActB64)
+        if ($failActBytes.Length -eq 0) {
+            $failActBytes = $null
+            $failActB64 = $null
+        }
+    }
+
+    $ffInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("FailureFlag", "failure_flag")
+    $failFlagVal = if ($ffInfo.Found -and $null -ne $ffInfo.Value) { [int]$ffInfo.Value } else { $null }
+
+    $sddlInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("Sddl", "sddl")
+    $sddlVal = if ($sddlInfo.Found -and $null -ne $sddlInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$sddlInfo.Value)) { [string]$sddlInfo.Value } else { $null }
+
+    $res = @{
+        Exists            = $true
+        ServiceName       = $svcNameVal
+        WasRunning        = $wasRunningVal
+        ImagePath         = $binPathVal
+        BinaryPathName    = $binPathVal
+        StartValue        = $startValInt
+        StartType         = $startTypeStr
+        ObjectName        = $objNameVal
+        DisplayName       = $displayNameVal
+        HasDescription    = $hasDescVal
+        Description       = $descVal
+        FailureActions    = $failActBytes
+        FailureActionsB64 = $failActB64
+        FailureFlag       = $failFlagVal
+        Sddl              = $sddlVal
+    }
+    if ($cfgVerInfo.Found) { $res['ConfigVersion'] = $cfgVerInfo.Value }
+    return $res
+}
+
+function ConvertTo-ValidJournalScmSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$ScmSnapshotRaw,
+        [string]$ExpectedServiceName = ""
+    )
+    try {
+        if ($null -eq $ScmSnapshotRaw) { return $null }
+        if (($ScmSnapshotRaw -is [string]) -or ($ScmSnapshotRaw -is [bool]) -or ($ScmSnapshotRaw -is [ValueType]) -or
+            (($ScmSnapshotRaw -is [System.Collections.IEnumerable]) -and -not ($ScmSnapshotRaw -is [System.Collections.IDictionary]))) {
+            return $null
+        }
+        if ([string]::IsNullOrWhiteSpace($ExpectedServiceName)) {
+            $svcVar = Get-Variable -Name ServiceName -ErrorAction SilentlyContinue
+            $ExpectedServiceName = if ($null -ne $svcVar -and -not [string]::IsNullOrWhiteSpace([string]$svcVar.Value)) { [string]$svcVar.Value } else { "ClaudeGuardService" }
+        }
+        $allowedKeys = @(
+            'existed', 'service_name', 'was_running', 'binary_path_name',
+            'start_type', 'start_value', 'object_name', 'display_name',
+            'has_description', 'description', 'failure_actions_b64', 'failure_flag', 'sddl'
+        )
+        $propNames = @($ScmSnapshotRaw.PSObject.Properties | ForEach-Object { $_.Name })
+        foreach ($pn in $propNames) {
+            if ($allowedKeys -notcontains $pn) { return $null }
+        }
+
+        $exProp = $ScmSnapshotRaw.PSObject.Properties['existed']
+        $snProp = $ScmSnapshotRaw.PSObject.Properties['service_name']
+        $wrProp = $ScmSnapshotRaw.PSObject.Properties['was_running']
+        $hdProp = $ScmSnapshotRaw.PSObject.Properties['has_description']
+        if ($null -eq $exProp -or -not ($exProp.Value -is [bool])) { return $null }
+        if ($null -eq $wrProp -or -not ($wrProp.Value -is [bool])) { return $null }
+        if ($null -eq $hdProp -or -not ($hdProp.Value -is [bool])) { return $null }
+        if ($null -eq $snProp -or -not ($snProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($snProp.Value)) { return $null }
+        $svcNameVal = $snProp.Value.Trim()
+        if ($svcNameVal -cne $snProp.Value -or $svcNameVal -notmatch '^[A-Za-z0-9_.-]{1,256}$') { return $null }
+        if (-not [string]::Equals($svcNameVal, $ExpectedServiceName, [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
+
+        $existedVal = [bool]$exProp.Value
+        $wasRunningVal = [bool]$wrProp.Value
+        $hasDescVal = [bool]$hdProp.Value
+
+        $bpProp = $ScmSnapshotRaw.PSObject.Properties['binary_path_name']
+        $stProp = $ScmSnapshotRaw.PSObject.Properties['start_type']
+        $svProp = $ScmSnapshotRaw.PSObject.Properties['start_value']
+        $onProp = $ScmSnapshotRaw.PSObject.Properties['object_name']
+        $dnProp = $ScmSnapshotRaw.PSObject.Properties['display_name']
+        $dsProp = $ScmSnapshotRaw.PSObject.Properties['description']
+        $faProp = $ScmSnapshotRaw.PSObject.Properties['failure_actions_b64']
+        $ffProp = $ScmSnapshotRaw.PSObject.Properties['failure_flag']
+        $sdProp = $ScmSnapshotRaw.PSObject.Properties['sddl']
+
+        if (-not $existedVal) {
+            if ($wasRunningVal -or $hasDescVal) { return $null }
+            foreach ($mustNullProp in @($bpProp, $stProp, $svProp, $onProp, $dnProp, $dsProp, $faProp, $ffProp, $sdProp)) {
+                if ($null -ne $mustNullProp -and $null -ne $mustNullProp.Value) { return $null }
+            }
+            return (ConvertTo-NormalizedScmSnapshot -Snapshot $ScmSnapshotRaw -DefaultServiceName $ExpectedServiceName)
+        }
+
+        if ($null -eq $bpProp -or -not ($bpProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($bpProp.Value)) { return $null }
+        $binPathVal = $bpProp.Value
+        if ($binPathVal -match '[\x00\r\n]' -or $binPathVal.Contains('..')) { return $null }
+        $exeExtracted = Get-WindowsServiceExecutablePath -PathName $binPathVal
+        if ([string]::IsNullOrWhiteSpace($exeExtracted) -or $exeExtracted.Contains('..') -or ($exeExtracted -notmatch '^[A-Za-z]:\\')) { return $null }
+
+        if ($null -eq $stProp -or -not ($stProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($stProp.Value)) { return $null }
+        $startTypeRaw = $stProp.Value
+        $startTypeLower = $startTypeRaw.ToLowerInvariant()
+        if ($startTypeRaw -cne $startTypeLower -or ($startTypeLower -notin @("boot", "system", "auto", "demand", "disabled"))) { return $null }
+        $expectedStartVal = ConvertTo-ScmStartValueFromType -StartType $startTypeLower
+
+        if ($null -ne $svProp -and $null -ne $svProp.Value) {
+            $svTyped = ConvertTo-OptionalUInt32 -Value $svProp.Value -FieldName "scm_snapshot.start_value"
+            if ([int]$svTyped -ne $expectedStartVal) { return $null }
+        }
+
+        if ($null -eq $onProp -or -not ($onProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($onProp.Value) -or ($onProp.Value -match '[\x00\r\n]')) { return $null }
+        if ($null -eq $dnProp -or -not ($dnProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($dnProp.Value) -or ($dnProp.Value -match '[\x00\r\n]')) { return $null }
+
+        if ($hasDescVal) {
+            if ($null -eq $dsProp -or -not ($dsProp.Value -is [string]) -or ($dsProp.Value -match '\x00')) { return $null }
+        } else {
+            if ($null -ne $dsProp -and $null -ne $dsProp.Value) { return $null }
+        }
+
+        if ($null -ne $faProp -and $null -ne $faProp.Value) {
+            if (-not ($faProp.Value -is [string]) -or [string]::IsNullOrEmpty($faProp.Value) -or ($faProp.Value -match '\s')) { return $null }
+            $decodedFa = [Convert]::FromBase64String($faProp.Value)
+            if ($null -eq $decodedFa -or $decodedFa.Length -le 0 -or $decodedFa.Length -gt 65536) { return $null }
+        }
+
+        if ($null -ne $ffProp -and $null -ne $ffProp.Value) {
+            $ffTyped = ConvertTo-OptionalUInt32 -Value $ffProp.Value -FieldName "scm_snapshot.failure_flag"
+            if (([int]$ffTyped) -notin @(0, 1)) { return $null }
+        }
+
+        if ($null -ne $sdProp -and $null -ne $sdProp.Value) {
+            if (-not ($sdProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($sdProp.Value) -or ($sdProp.Value -match '[\x00\r\n]')) { return $null }
+        }
+
+        return (ConvertTo-NormalizedScmSnapshot -Snapshot $ScmSnapshotRaw -DefaultServiceName $ExpectedServiceName)
+    } catch {
+        return $null
+    }
+}
+
 function Get-TrustedRecordedBackupEntries {
     param(
         [Parameter(Mandatory = $true)][string]$RootDir,
@@ -968,29 +1270,37 @@ function Get-TrustedRecordedBackupEntries {
     )
     $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
     if (Test-IsReparsePoint -Path $journalPath) {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
     $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
     if ($null -eq $jItem) {
-        return [PSCustomObject]@{ Valid = $true; Exists = $false; RecoveryState = "none"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $true; Exists = $false; RecoveryState = "none"; ScmSnapshot = $null; Entries = @() }
     }
     if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
     try {
         Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
         $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
+        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
         $vProp = $doc.PSObject.Properties['v']
         $bProp = $doc.PSObject.Properties['backups']
         $recProp = $doc.PSObject.Properties['recovery_state']
-        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
+        $scmProp = $doc.PSObject.Properties['scm_snapshot']
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
         $recStateVal = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "none" }
         if ($recStateVal -notin @("none", "in_progress", "rolling_back", "incomplete", "settled")) {
-            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
+        }
+        $validatedScmSnapshot = $null
+        if ($null -ne $scmProp -and $null -ne $scmProp.Value) {
+            $validatedScmSnapshot = ConvertTo-ValidJournalScmSnapshot -ScmSnapshotRaw $scmProp.Value
+            if ($null -eq $validatedScmSnapshot) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
+            }
         }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
-            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
         }
         $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
         $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
@@ -1012,22 +1322,22 @@ function Get-TrustedRecordedBackupEntries {
             $idxHighProp = $entry.PSObject.Properties['staged_file_index_high']
             $idxLowProp = $entry.PSObject.Properties['staged_file_index_low']
             if ($null -eq $destProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value)) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             $rxVal = if ($null -ne $rxProp -and $null -ne $rxProp.Value) { [bool]$rxProp.Value } else { $false }
             $hadVal = if ($null -ne $hadProp -and $null -ne $hadProp.Value) { [bool]$hadProp.Value } else { $true }
             $stateVal = if ($null -ne $stateProp -and -not [string]::IsNullOrWhiteSpace([string]$stateProp.Value)) { ([string]$stateProp.Value).ToLowerInvariant() } else { "applied" }
             if ($stateVal -notin @("prepared", "applied", "committed", "rolled_back")) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             if ($stateVal -eq "committed" -and $recStateVal -in @("in_progress", "rolling_back", "incomplete")) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             $stagedShaVal = ""
             if ($null -ne $shaProp -and -not [string]::IsNullOrWhiteSpace([string]$shaProp.Value)) {
                 $rawSha = ([string]$shaProp.Value).Trim()
                 if ($rawSha -notmatch '^[0-9a-fA-F]{64}$') {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 $stagedShaVal = $rawSha.ToLowerInvariant()
             }
@@ -1039,10 +1349,10 @@ function Get-TrustedRecordedBackupEntries {
                 if ($null -eq $idPart) { $idNullCount++ }
             }
             if ($idNullCount -ne 0 -and $idNullCount -ne 3) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
-            if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+            if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
             $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
             $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
             $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
@@ -1083,7 +1393,7 @@ function Get-TrustedRecordedBackupEntries {
                 }
             }
             if (-not $parentOk) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
 
             $bakRaw = if ($null -ne $bakProp -and $null -ne $bakProp.Value) { [string]$bakProp.Value } else { "" }
@@ -1091,27 +1401,27 @@ function Get-TrustedRecordedBackupEntries {
             $bakLower = ""
             if ($hadVal) {
                 if ([string]::IsNullOrWhiteSpace($bakRaw) -or $bakRaw.Contains('..')) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
                 $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
                 if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 $bakName = Split-Path -Leaf $bakFull
                 if (-not (Test-IsBakGuidName -Name $bakName)) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
-                if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
                 if (Test-Path -LiteralPath $bakFull) {
                     $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
-                    if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                    if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
                     Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
                 }
                 $bakLower = $bakFull.ToLowerInvariant()
             } else {
                 if (-not [string]::IsNullOrWhiteSpace($bakRaw)) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
             }
 
@@ -1119,28 +1429,28 @@ function Get-TrustedRecordedBackupEntries {
             $tempPathsLowerList = New-Object System.Collections.ArrayList
             if ($null -ne $tempProp -and $null -ne $tempProp.Value) {
                 if (($tempProp.Value -is [string]) -or (-not ($tempProp.Value -is [System.Collections.IEnumerable]))) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 foreach ($tpRawObj in @($tempProp.Value)) {
                     $tpRaw = if ($null -ne $tpRawObj) { [string]$tpRawObj } else { "" }
                     if ([string]::IsNullOrWhiteSpace($tpRaw) -or $tpRaw.Contains('..')) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     $tpFull = [System.IO.Path]::GetFullPath($tpRaw).TrimEnd('\')
                     $tpParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $tpFull)).TrimEnd('\')
                     if (-not [string]::Equals($destParent, $tpParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     $tpName = Split-Path -Leaf $tpFull
                     if (-not (Test-IsPublishTempGuidName -Name $tpName)) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     if (Test-IsReparsePoint -Path $tpFull) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     if (Test-Path -LiteralPath $tpFull) {
                         $tItem = Get-Item -LiteralPath $tpFull -Force -ErrorAction SilentlyContinue
-                        if ($null -eq $tItem -or $tItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                        if ($null -eq $tItem -or $tItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
                         Assert-PathDaclSafe -Path $tpFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded temp artifact"
                     }
                     [void]$tempPathsList.Add($tpFull)
@@ -1163,9 +1473,9 @@ function Get-TrustedRecordedBackupEntries {
                 StagedFileIndexLow  = $stagedIdxLow
             })
         }
-        return [PSCustomObject]@{ Valid = $true; Exists = $true; RecoveryState = $recStateVal; Entries = @($validated.ToArray()) }
+        return [PSCustomObject]@{ Valid = $true; Exists = $true; RecoveryState = $recStateVal; ScmSnapshot = $validatedScmSnapshot; Entries = @($validated.ToArray()) }
     } catch {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
 }
 
@@ -1535,13 +1845,91 @@ $script:CurrentRunModifiedBackupJournal = $false
 $script:PublishTerminalStatePersisted = $null
 $script:RecoveryMutatedDestination = $false
 $script:RecoveryIncomplete = $false
+$script:InstallScmSnapshot = $null
+$script:RecoveryExpectedServiceExePath = ""
+
+function Test-NullableStringsEqualExact {
+    param($Left, $Right)
+    if ($null -eq $Left -and $null -eq $Right) { return $true }
+    if ($null -eq $Left -or $null -eq $Right) { return $false }
+    return ([string]$Left -ceq [string]$Right)
+}
+
+function Test-NullableIntsEqualExact {
+    param($Left, $Right)
+    if ($null -eq $Left -and $null -eq $Right) { return $true }
+    if ($null -eq $Left -or $null -eq $Right) { return $false }
+    return ([int64]$Left -eq [int64]$Right)
+}
+
+function Assert-JournalScmSnapshotMatchesExpected {
+    param(
+        [Parameter(Mandatory = $true)]$OnDiskDoc,
+        [Parameter(Mandatory = $true)]$ExpectedSnapshot,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $normExp = ConvertTo-NormalizedScmSnapshot -Snapshot $ExpectedSnapshot
+    $scmProp = $OnDiskDoc.PSObject.Properties['scm_snapshot']
+    if ($null -eq $scmProp -or $null -eq $scmProp.Value) {
+        throw "$Label read back missing scm_snapshot"
+    }
+    $readSnap = ConvertTo-ValidJournalScmSnapshot -ScmSnapshotRaw $scmProp.Value -ExpectedServiceName $normExp.ServiceName
+    if ($null -eq $readSnap) {
+        throw "$Label read back invalid scm_snapshot"
+    }
+    if (([bool]$readSnap.Exists -ne [bool]$normExp.Exists) -or
+        (-not [string]::Equals([string]$readSnap.ServiceName, [string]$normExp.ServiceName, [System.StringComparison]::OrdinalIgnoreCase)) -or
+        ([bool]$readSnap.WasRunning -ne [bool]$normExp.WasRunning) -or
+        ([bool]$readSnap.HasDescription -ne [bool]$normExp.HasDescription) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.BinaryPathName $normExp.BinaryPathName)) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.StartType $normExp.StartType)) -or
+        (-not (Test-NullableIntsEqualExact $readSnap.StartValue $normExp.StartValue)) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.ObjectName $normExp.ObjectName)) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.DisplayName $normExp.DisplayName)) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.Description $normExp.Description)) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.FailureActionsB64 $normExp.FailureActionsB64)) -or
+        (-not (Test-NullableIntsEqualExact $readSnap.FailureFlag $normExp.FailureFlag)) -or
+        (-not (Test-NullableStringsEqualExact $readSnap.Sddl $normExp.Sddl))) {
+        throw "$Label read-back scm_snapshot mismatch"
+    }
+}
+
+function Assert-JournalScmSnapshotReadback {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [Parameter(Mandatory = $true)]$ExpectedSnapshot,
+        [string]$ExpectedRecoveryState = "",
+        [string]$Label = "install backup journal"
+    )
+    if (-not (Test-Path -LiteralPath $JournalPath -PathType Leaf) -or (Test-IsReparsePoint -Path $JournalPath)) {
+        throw "$Label '$JournalPath' missing or not a regular file after write"
+    }
+    Assert-PathDaclSafe -Path $JournalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label $Label
+    $onDisk = Get-Content -LiteralPath $JournalPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($null -eq $onDisk) {
+        throw "$Label '$JournalPath' read back null JSON"
+    }
+    $vProp = $onDisk.PSObject.Properties['v']
+    $recProp = $onDisk.PSObject.Properties['recovery_state']
+    if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) {
+        throw "$Label '$JournalPath' read back invalid schema version"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedRecoveryState)) {
+        $diskRecState = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "" }
+        if ($diskRecState -ne $ExpectedRecoveryState.ToLowerInvariant()) {
+            throw "$Label '$JournalPath' read-back mismatch: expected recovery_state='$ExpectedRecoveryState', got '$diskRecState'"
+        }
+    }
+    Assert-JournalScmSnapshotMatchesExpected -OnDiskDoc $onDisk -ExpectedSnapshot $ExpectedSnapshot -Label $Label
+}
 
 function Write-InstallBackupJournalPayloadAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [AllowEmptyCollection()][array]$Entries = @(),
         [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
-        [switch]$MarkOwnedByCurrentRun
+        [switch]$MarkOwnedByCurrentRun,
+        $ScmSnapshot = $null
     )
     if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
     $jDir = Split-Path -Parent $JournalPath
@@ -1549,6 +1937,32 @@ function Write-InstallBackupJournalPayloadAtomic {
     if (Test-IsReparsePoint -Path $jDir) { throw "Backup journal directory is a reparse point: '$jDir'" }
     if ((Test-Path -LiteralPath $JournalPath) -and (Test-IsReparsePoint -Path $JournalPath)) {
         throw "Refusing to overwrite reparse point backup journal: '$JournalPath'"
+    }
+    $effectiveScmInput = if ($PSBoundParameters.ContainsKey('ScmSnapshot')) {
+        $ScmSnapshot
+    } elseif ((Test-Path Variable:script:InstallScmSnapshot) -and ($null -ne $script:InstallScmSnapshot)) {
+        $script:InstallScmSnapshot
+    } else {
+        $null
+    }
+    $scmOutObj = $null
+    if ($null -ne $effectiveScmInput) {
+        $normScm = ConvertTo-NormalizedScmSnapshot -Snapshot $effectiveScmInput
+        $scmOutObj = [PSCustomObject]@{
+            existed             = [bool]$normScm.Exists
+            service_name        = [string]$normScm.ServiceName
+            was_running         = [bool]$normScm.WasRunning
+            binary_path_name    = $normScm.BinaryPathName
+            start_type          = $normScm.StartType
+            start_value         = $normScm.StartValue
+            object_name         = $normScm.ObjectName
+            display_name        = $normScm.DisplayName
+            has_description     = [bool]$normScm.HasDescription
+            description         = $normScm.Description
+            failure_actions_b64 = $normScm.FailureActionsB64
+            failure_flag        = $normScm.FailureFlag
+            sddl                = $normScm.Sddl
+        }
     }
     $entriesOut = @()
     foreach ($item in @($Entries)) {
@@ -1617,12 +2031,21 @@ function Write-InstallBackupJournalPayloadAtomic {
             staged_file_index_low  = $itemIdxLOut
         }
     }
-    $payloadObj = [PSCustomObject]@{
-        v              = 1
-        recovery_state = $RecoveryState
-        backups        = @($entriesOut)
+    if ($null -ne $scmOutObj) {
+        $payloadObj = [PSCustomObject]@{
+            v              = 1
+            recovery_state = $RecoveryState
+            scm_snapshot   = $scmOutObj
+            backups        = @($entriesOut)
+        }
+    } else {
+        $payloadObj = [PSCustomObject]@{
+            v              = 1
+            recovery_state = $RecoveryState
+            backups        = @($entriesOut)
+        }
     }
-    $jsonText = ($payloadObj | ConvertTo-Json -Depth 4 -Compress) + "`n"
+    $jsonText = ($payloadObj | ConvertTo-Json -Depth 6 -Compress) + "`n"
     $tmpJournal = Join-Path $jDir (".claude-guard-protected.tmp." + [Guid]::NewGuid().ToString("N").Substring(0, 24))
     try {
         [System.IO.File]::WriteAllText($tmpJournal, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
@@ -1643,14 +2066,42 @@ function Write-InstallBackupJournalPayloadAtomic {
     }
 }
 
+function Save-InstallScmSnapshotAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [Parameter(Mandatory = $true)]$ScmSnapshot,
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "in_progress"
+    )
+    if ([string]::IsNullOrWhiteSpace($JournalPath)) {
+        throw "Backup journal path is required before persisting SCM snapshot"
+    }
+    $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $ScmSnapshot
+    $script:InstallScmSnapshot = $normSnap
+    $entriesToSave = if (Test-Path Variable:script:PublishedRollbackLog) { @($script:PublishedRollbackLog) } else { @() }
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -RecoveryState $RecoveryState -MarkOwnedByCurrentRun -ScmSnapshot $normSnap
+    Assert-JournalScmSnapshotReadback -JournalPath $JournalPath -ExpectedSnapshot $normSnap -ExpectedRecoveryState $RecoveryState -Label "pre-SCM snapshot journal"
+}
+
 function Save-InstallBackupJournalAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
-        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none"
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
+        $ScmSnapshot = $null
     )
     if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
+    $effectiveScm = if ($PSBoundParameters.ContainsKey('ScmSnapshot')) {
+        $ScmSnapshot
+    } elseif ((Test-Path Variable:script:InstallScmSnapshot) -and ($null -ne $script:InstallScmSnapshot)) {
+        $script:InstallScmSnapshot
+    } else {
+        $null
+    }
     $entriesToSave = if (Test-Path Variable:script:PublishedRollbackLog) { @($script:PublishedRollbackLog) } else { @() }
-    Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -RecoveryState $RecoveryState -MarkOwnedByCurrentRun
+    if ($null -ne $effectiveScm) {
+        Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -RecoveryState $RecoveryState -MarkOwnedByCurrentRun -ScmSnapshot $effectiveScm
+    } else {
+        Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries $entriesToSave -RecoveryState $RecoveryState -MarkOwnedByCurrentRun
+    }
 }
 
 function Recover-InterruptedInstallBackups {
@@ -1668,6 +2119,7 @@ function Recover-InterruptedInstallBackups {
         $script:RecoveryIncomplete = $false
         return
     }
+    $journalScmSnapshot = $backupRes.ScmSnapshot
     $journalStateList = New-Object System.Collections.ArrayList
     foreach ($entry in @($backupRes.Entries)) {
         [void]$journalStateList.Add(@{
@@ -1697,8 +2149,13 @@ function Recover-InterruptedInstallBackups {
     $priorRecoveryInFlight = ($recStateIn -in @("in_progress", "rolling_back", "incomplete")) -or ($hasRolledBack -and $hasPending)
     $script:RecoveryMutatedDestination = $priorRecoveryInFlight
     $script:RecoveryIncomplete = $priorRecoveryInFlight
+    $scmRecoveryEntered = $false
 
     try {
+        if ((-not $allCommitted) -and ($null -ne $journalScmSnapshot) -and $hasPending) {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $journalScmSnapshot.ServiceName)
+        }
+
         for ($i = $journalStateList.Count - 1; $i -ge 0; $i--) {
             $je = $journalStateList[$i]
             $st = ([string]$je['State']).ToLowerInvariant()
@@ -1733,7 +2190,7 @@ function Recover-InterruptedInstallBackups {
                         }
                         $restoreTmp = Join-Path (Split-Path -Parent $dst) (".rbk-" + [Guid]::NewGuid().ToString("N"))
                         $je['TempPaths'] = @($je['TempPaths']) + @($restoreTmp)
-                        Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress"
+                        Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress" -ScmSnapshot $journalScmSnapshot
                         try {
                             [System.IO.File]::Copy($bak, $restoreTmp, $true)
                             Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:$rx
@@ -1776,7 +2233,7 @@ function Recover-InterruptedInstallBackups {
                 }
                 $je['State'] = "rolled_back"
                 $je['TempPaths'] = @()
-                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress"
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress" -ScmSnapshot $journalScmSnapshot
             } elseif ($st -eq "applied") {
                 if ($hadExisting) {
                     if ([string]::IsNullOrWhiteSpace([string]$bak) -or (-not (Test-Path -LiteralPath $bak -PathType Leaf))) {
@@ -1790,7 +2247,7 @@ function Recover-InterruptedInstallBackups {
                     }
                     $restoreTmp = Join-Path (Split-Path -Parent $dst) (".rbk-" + [Guid]::NewGuid().ToString("N"))
                     $je['TempPaths'] = @($je['TempPaths']) + @($restoreTmp)
-                    Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress"
+                    Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress" -ScmSnapshot $journalScmSnapshot
                     try {
                         [System.IO.File]::Copy($bak, $restoreTmp, $true)
                         Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:$rx
@@ -1830,7 +2287,7 @@ function Recover-InterruptedInstallBackups {
                 }
                 $je['State'] = "rolled_back"
                 $je['TempPaths'] = @()
-                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress"
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "in_progress" -ScmSnapshot $journalScmSnapshot
             }
         }
 
@@ -1845,9 +2302,24 @@ function Recover-InterruptedInstallBackups {
             }
             $je['TempPaths'] = @()
         }
+
+        if ((-not $allCommitted) -and ($null -ne $journalScmSnapshot)) {
+            $preScmRecState = if ($recStateIn -eq "rolling_back") { "rolling_back" } else { "in_progress" }
+            Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState $preScmRecState -ScmSnapshot $journalScmSnapshot
+            $scmRecoveryEntered = $true
+            $expectedSvcExe = Join-Path (Join-Path $StateDirPath "bin") "claude-guard-service.exe"
+            Invoke-UnifiedScmRecovery `
+                -SvcName $journalScmSnapshot.ServiceName `
+                -Snapshot $journalScmSnapshot `
+                -ScmReconfigured $true `
+                -ServiceStopAttempted $true `
+                -AllowRestartPrevious $true `
+                -ExpectedServiceExePath $expectedSvcExe
+        }
+
         if ($hasAnyBak -and (-not $allCommitted)) {
-            # Persist post-restore state before deleting `.bak-*` so any interruption mid-cleanup stays retry-safe.
-            Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "settled"
+            # Persist post-restore state ONLY after both file restore and SCM recovery succeeded, before deleting `.bak-*`.
+            Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "settled" -ScmSnapshot $journalScmSnapshot
         }
         if ($hasAnyBak) {
             foreach ($je in @($journalStateList)) {
@@ -1867,14 +2339,14 @@ function Recover-InterruptedInstallBackups {
         $script:RecoveryIncomplete = $false
     } catch {
         $recErr = $_
-        if ($script:RecoveryMutatedDestination -or $priorRecoveryInFlight) {
+        if ($script:RecoveryMutatedDestination -or $priorRecoveryInFlight -or $scmRecoveryEntered) {
             $script:RecoveryIncomplete = $true
             try {
-                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "incomplete"
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "incomplete" -ScmSnapshot $journalScmSnapshot
             } catch {
                 Write-Warning "Failed persisting incomplete recovery state to '$journalPath': $_"
             }
-            throw "Prior install backup recovery stopped incomplete after mutating destination files (recovery_state=incomplete; refusing old service restart until recovery completes): $recErr"
+            throw "Prior install backup recovery stopped incomplete after mutating destination files or SCM (recovery_state=incomplete; refusing old service restart until recovery completes): $recErr"
         }
         $script:RecoveryIncomplete = $false
         throw $recErr
@@ -2072,6 +2544,11 @@ function Confirm-RollbackJournalNonTerminal {
     if (-not $ownsJournal -and -not ($hasEntries -and $journalExistsOnDisk)) {
         return
     }
+    $effectiveScm = if ((Test-Path Variable:script:InstallScmSnapshot) -and ($null -ne $script:InstallScmSnapshot)) {
+        $script:InstallScmSnapshot
+    } else {
+        $null
+    }
 
     $snapshot = New-Object System.Collections.ArrayList
     if ($hasEntries) {
@@ -2094,7 +2571,11 @@ function Confirm-RollbackJournalNonTerminal {
     }
 
     $script:PublishTerminalStatePersisted = $null
-    Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "rolling_back" -MarkOwnedByCurrentRun
+    if ($null -ne $effectiveScm) {
+        Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "rolling_back" -MarkOwnedByCurrentRun -ScmSnapshot $effectiveScm
+    } else {
+        Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "rolling_back" -MarkOwnedByCurrentRun
+    }
 
     if (-not (Test-Path -LiteralPath $effectiveJournal -PathType Leaf) -or (Test-IsReparsePoint -Path $effectiveJournal)) {
         throw "Non-terminal rollback journal '$effectiveJournal' missing or not a regular file after write"
@@ -2113,6 +2594,9 @@ function Confirm-RollbackJournalNonTerminal {
     $diskRecState = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "" }
     if ($diskRecState -ne "rolling_back") {
         throw "Non-terminal rollback journal '$effectiveJournal' read-back mismatch: expected recovery_state='rolling_back', got '$diskRecState'"
+    }
+    if ($null -ne $effectiveScm) {
+        Assert-JournalScmSnapshotMatchesExpected -OnDiskDoc $onDisk -ExpectedSnapshot $effectiveScm -Label "Non-terminal rollback journal '$effectiveJournal'"
     }
     if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
         throw "Non-terminal rollback journal '$effectiveJournal' read back missing/invalid backups array"
@@ -2263,7 +2747,9 @@ function Save-PublishTerminalState {
         [string]$BackupJournalPath = "",
         [ValidateSet("committed", "rolled_back")][string]$TerminalState = "committed"
     )
-    if (-not (Test-Path Variable:script:PublishedRollbackLog) -or $null -eq $script:PublishedRollbackLog -or $script:PublishedRollbackLog.Count -eq 0) {
+    $hasEntries = (Test-Path Variable:script:PublishedRollbackLog) -and ($null -ne $script:PublishedRollbackLog) -and ($script:PublishedRollbackLog.Count -gt 0)
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+    if (-not $hasEntries -and (-not ($ownsJournal -and ($TerminalState -eq "committed")))) {
         $script:PublishTerminalStatePersisted = $TerminalState
         return
     }
@@ -2274,17 +2760,27 @@ function Save-PublishTerminalState {
     } else {
         ""
     }
-    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+    $effectiveScm = if ((Test-Path Variable:script:InstallScmSnapshot) -and ($null -ne $script:InstallScmSnapshot)) {
+        $script:InstallScmSnapshot
+    } else {
+        $null
+    }
     if ($ownsJournal -and (-not [string]::IsNullOrWhiteSpace($effectiveJournal))) {
         $snapshot = New-Object System.Collections.ArrayList
-        foreach ($item in $script:PublishedRollbackLog) {
-            $clone = @{}
-            foreach ($k in @($item.Keys)) { $clone[$k] = $item[$k] }
-            $clone['State'] = $TerminalState
-            [void]$snapshot.Add($clone)
+        if ($hasEntries) {
+            foreach ($item in $script:PublishedRollbackLog) {
+                $clone = @{}
+                foreach ($k in @($item.Keys)) { $clone[$k] = $item[$k] }
+                $clone['State'] = $TerminalState
+                [void]$snapshot.Add($clone)
+            }
         }
         try {
-            Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "settled" -MarkOwnedByCurrentRun
+            if ($null -ne $effectiveScm) {
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "settled" -MarkOwnedByCurrentRun -ScmSnapshot $effectiveScm
+            } else {
+                Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "settled" -MarkOwnedByCurrentRun
+            }
             if (-not (Test-Path -LiteralPath $effectiveJournal -PathType Leaf) -or (Test-IsReparsePoint -Path $effectiveJournal)) {
                 throw "journal '$effectiveJournal' missing or not a regular file after terminal write"
             }
@@ -2293,6 +2789,9 @@ function Save-PublishTerminalState {
             $diskBackups = @($onDisk.backups)
             if ([string]$onDisk.recovery_state -ne "settled" -or $diskBackups.Count -ne $snapshot.Count) {
                 throw "journal '$effectiveJournal' read-back mismatch (recovery_state='$($onDisk.recovery_state)', entries=$($diskBackups.Count)/$($snapshot.Count))"
+            }
+            if ($null -ne $effectiveScm) {
+                Assert-JournalScmSnapshotMatchesExpected -OnDiskDoc $onDisk -ExpectedSnapshot $effectiveScm -Label "terminal backup journal '$effectiveJournal'"
             }
             foreach ($db in $diskBackups) {
                 if (([string]$db.state).ToLowerInvariant() -ne $TerminalState) {
@@ -2303,8 +2802,10 @@ function Save-PublishTerminalState {
             throw "Failed durably persisting '$TerminalState'/settled terminal state to install backup journal; transaction NOT committed: $_"
         }
     }
-    foreach ($item in $script:PublishedRollbackLog) {
-        $item.State = $TerminalState
+    if ($hasEntries) {
+        foreach ($item in $script:PublishedRollbackLog) {
+            $item.State = $TerminalState
+        }
     }
     $script:PublishTerminalStatePersisted = $TerminalState
 }
@@ -2379,6 +2880,7 @@ function Invoke-InstallFailureRollback {
     $scmRollbackError = $null
     $fileRollbackFailures = @()
     $isRecoveryIncomplete = $RecoveryIncomplete -or ((Test-Path Variable:script:RecoveryIncomplete) -and ([bool]$script:RecoveryIncomplete))
+    $normPrevSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $PreviousScmSnapshot -DefaultServiceName $SvcName
 
     # R12 P1: Atomically persist and read back a verified non-terminal journal state (`rolling_back` with pre-commit
     # entry states) BEFORE stopping/reconfiguring SCM or modifying/deleting ANY target file or backup. Fail closed on error.
@@ -2403,24 +2905,37 @@ function Invoke-InstallFailureRollback {
             $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
         }
 
-        if ($null -eq $stopNewError) {
-            $canRestartPrev = ($fileRollbackFailures.Count -eq 0) -and (-not $isRecoveryIncomplete)
-            try {
-                if ($ScmReconfigured) {
-                    Restore-PreviousScmServiceState -Name $SvcName -Snapshot $PreviousScmSnapshot -AllowRestartPrevious:$canRestartPrev
-                } elseif ($canRestartPrev -and $PreviousScmSnapshot.Exists -and $PreviousScmSnapshot.WasRunning) {
-                    Restart-ServiceAndConfirmRunning -Name $SvcName
+        if ($null -eq $stopNewError -and ($fileRollbackFailures.Count -eq 0) -and (-not $isRecoveryIncomplete)) {
+            $expectedSvcExe = ""
+            foreach ($tp in @($TargetExePaths)) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$tp) -and ((Split-Path -Leaf ([string]$tp)) -ieq "claude-guard-service.exe")) {
+                    $expectedSvcExe = [string]$tp
+                    break
                 }
+            }
+            try {
+                Invoke-UnifiedScmRecovery `
+                    -SvcName $SvcName `
+                    -Snapshot $normPrevSnap `
+                    -ScmReconfigured $ScmReconfigured `
+                    -ServiceStopAttempted $ServiceStopAttempted `
+                    -AllowRestartPrevious $true `
+                    -ExpectedServiceExePath $expectedSvcExe
             } catch {
                 $scmRollbackError = $_
             }
         }
-    } elseif ($ServiceStopAttempted -and $PreviousScmSnapshot.Exists -and $PreviousScmSnapshot.WasRunning) {
+    } elseif ($ServiceStopAttempted -and $normPrevSnap.Exists -and $normPrevSnap.WasRunning) {
         if ($isRecoveryIncomplete) {
             $scmRollbackError = "Refusing to restart pre-upgrade service '$SvcName' because prior install backup recovery stopped incomplete (file/SCM version consistency unverified)"
         } else {
             try {
-                Restart-ServiceAndConfirmRunning -Name $SvcName
+                Invoke-UnifiedScmRecovery `
+                    -SvcName $SvcName `
+                    -Snapshot $normPrevSnap `
+                    -ScmReconfigured $false `
+                    -ServiceStopAttempted $true `
+                    -AllowRestartPrevious $true
             } catch {
                 $scmRollbackError = "Failed restarting untouched pre-upgrade service after early failure: $_"
             }
@@ -2571,6 +3086,7 @@ function Assert-ScmServiceNotMarkedForDeletion {
     param([Parameter(Mandatory = $true)][string]$Name)
     & sc.exe qc $Name | Out-Null
     $rc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
     if ($rc -eq 0) {
         return $true
     }
@@ -2587,7 +3103,23 @@ function Snapshot-ExistingScmServiceState {
     param([Parameter(Mandatory = $true)][string]$Name)
     $exists = Assert-ScmServiceNotMarkedForDeletion -Name $Name
     if (-not $exists) {
-        return @{ Exists = $false; WasRunning = $false }
+        return @{
+            Exists            = $false
+            ServiceName       = $Name
+            WasRunning        = $false
+            ImagePath         = $null
+            BinaryPathName    = $null
+            StartValue        = $null
+            StartType         = $null
+            ObjectName        = $null
+            DisplayName       = $null
+            HasDescription    = $false
+            Description       = $null
+            FailureActions    = $null
+            FailureActionsB64 = $null
+            FailureFlag       = $null
+            Sddl              = $null
+        }
     }
     $cim = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
     if ($null -eq $cim) {
@@ -2595,109 +3127,247 @@ function Snapshot-ExistingScmServiceState {
     }
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
     $regProps = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-    $imgPath = if ($regProps.PSObject.Properties['ImagePath']) { [string]$regProps.ImagePath } else { [string]$cim.PathName }
+    $imgPath = if ($regProps.PSObject.Properties['ImagePath'] -and -not [string]::IsNullOrWhiteSpace([string]$regProps.ImagePath)) { [string]$regProps.ImagePath } else { [string]$cim.PathName }
     $startVal = if ($regProps.PSObject.Properties['Start']) { [int]$regProps.Start } else { 2 }
-    $objName = if ($regProps.PSObject.Properties['ObjectName']) { [string]$regProps.ObjectName } else { [string]$cim.StartName }
+    $startType = ConvertTo-ScmStartTypeFromValue -StartValue $startVal
+    $objName = if ($regProps.PSObject.Properties['ObjectName'] -and -not [string]::IsNullOrWhiteSpace([string]$regProps.ObjectName)) { [string]$regProps.ObjectName } elseif (-not [string]::IsNullOrWhiteSpace([string]$cim.StartName)) { [string]$cim.StartName } else { "LocalSystem" }
     $hasDescProp = ($null -ne $regProps.PSObject.Properties['Description'])
-    $failureActions = if ($regProps.PSObject.Properties['FailureActions']) { $regProps.FailureActions } else { $null }
+    $descVal = if ($hasDescProp) {
+        if ($null -ne $cim.Description) { [string]$cim.Description } elseif ($null -ne $regProps.Description) { [string]$regProps.Description } else { "" }
+    } else {
+        $null
+    }
+    [byte[]]$failureActions = if ($regProps.PSObject.Properties['FailureActions'] -and $null -ne $regProps.FailureActions) { [byte[]]$regProps.FailureActions } else { $null }
+    $failureActionsB64 = if ($null -ne $failureActions -and $failureActions.Length -gt 0) { [Convert]::ToBase64String($failureActions) } else { $null }
+    if ($null -eq $failureActionsB64) { $failureActions = $null }
     $failureFlag = if ($regProps.PSObject.Properties['FailureActionsOnNonCrashFailures']) { [int]$regProps.FailureActionsOnNonCrashFailures } else { $null }
     $wasRunning = ($cim.State -eq "Running" -or $cim.State -eq "Start Pending")
     return @{
-        Exists = $true
-        WasRunning = $wasRunning
-        ImagePath = $imgPath
-        StartValue = $startVal
-        ObjectName = $objName
-        DisplayName = [string]$cim.DisplayName
-        HasDescription = $hasDescProp
-        Description = if ($null -ne $cim.Description) { [string]$cim.Description } else { "" }
-        FailureActions = $failureActions
-        FailureFlag = $failureFlag
+        Exists            = $true
+        ServiceName       = $Name
+        WasRunning        = $wasRunning
+        ImagePath         = $imgPath
+        BinaryPathName    = $imgPath
+        StartValue        = $startVal
+        StartType         = $startType
+        ObjectName        = $objName
+        DisplayName       = [string]$cim.DisplayName
+        HasDescription    = $hasDescProp
+        Description       = $descVal
+        FailureActions    = $failureActions
+        FailureActionsB64 = $failureActionsB64
+        FailureFlag       = $failureFlag
+        Sddl              = $null
     }
 }
 
 function Restore-PreviousScmServiceState {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)][hashtable]$Snapshot,
+        [Parameter(Mandatory = $true)]$Snapshot,
         [switch]$AllowRestartPrevious
     )
-    if (-not $Snapshot.Exists) {
+    $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $Snapshot -DefaultServiceName $Name
+    if (-not $normSnap.Exists) {
         & sc.exe qc $Name | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        $qcRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        if ($qcRc -eq 0) {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
             & sc.exe delete $Name | Out-Null
-            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1060) {
-                throw "SCM rollback failed deleting newly created '$Name' (exit $LASTEXITCODE)"
+            $delRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($delRc -ne 0 -and $delRc -ne 1060) {
+                throw "SCM rollback failed deleting newly created '$Name' (exit $delRc)"
             }
             $delDeadline = (Get-Date).AddSeconds(10)
             $confirmed = $false
             while ((Get-Date) -lt $delDeadline) {
                 & sc.exe qc $Name | Out-Null
-                if ($LASTEXITCODE -eq 1060) { $confirmed = $true; break }
+                $pollRc = $LASTEXITCODE
+                $global:LASTEXITCODE = 0
+                if ($pollRc -eq 1060) { $confirmed = $true; break }
                 Start-Sleep -Milliseconds 250
             }
             if (-not $confirmed) {
                 throw "SCM rollback could not confirm deletion of '$Name' (1060 not observed)"
             }
-        } elseif ($LASTEXITCODE -ne 1060) {
-            throw "SCM rollback failed querying '$Name' (exit $LASTEXITCODE)"
+        } elseif ($qcRc -eq 1072) {
+            throw "SCM rollback failed: service '$Name' is marked for deletion (1072)"
+        } elseif ($qcRc -ne 1060) {
+            throw "SCM rollback failed querying '$Name' (exit $qcRc)"
         }
         return
     }
 
-    $startMode = switch ($Snapshot.StartValue) {
-        2 { "auto" }
-        3 { "demand" }
-        4 { "disabled" }
-        default { "auto" }
+    $existsNow = Assert-ScmServiceNotMarkedForDeletion -Name $Name
+    if (-not $existsNow) {
+        throw "SCM rollback failed: pre-existing service '$Name' is missing from SCM (1060)"
     }
-    $objName = if ([string]::IsNullOrWhiteSpace($Snapshot.ObjectName)) { "LocalSystem" } else { $Snapshot.ObjectName }
-    & sc.exe config $Name start= $startMode obj= $objName DisplayName= $Snapshot.DisplayName | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "SCM rollback failed restoring config for '$Name' (exit $LASTEXITCODE)"
+    $curCim = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+    if ($null -eq $curCim) {
+        throw "SCM rollback failed: Win32_Service query returned null for '$Name'"
     }
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
-    Set-ItemProperty -LiteralPath $regPath -Name "ImagePath" -Value $Snapshot.ImagePath -ErrorAction Stop
-    if ($Snapshot.HasDescription -and -not [string]::IsNullOrWhiteSpace($Snapshot.Description)) {
-        & sc.exe description $Name $Snapshot.Description | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "SCM rollback failed restoring description for '$Name' (exit $LASTEXITCODE)"
-        }
+    $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+    $curImg = if ($curReg.PSObject.Properties['ImagePath'] -and -not [string]::IsNullOrWhiteSpace([string]$curReg.ImagePath)) { [string]$curReg.ImagePath } else { [string]$curCim.PathName }
+    $curStart = if ($curReg.PSObject.Properties['Start']) { [int]$curReg.Start } else { -1 }
+    $curObj = if ($curReg.PSObject.Properties['ObjectName'] -and -not [string]::IsNullOrWhiteSpace([string]$curReg.ObjectName)) { [string]$curReg.ObjectName } else { [string]$curCim.StartName }
+    $curDisp = [string]$curCim.DisplayName
+    $curHasDesc = ($null -ne $curReg.PSObject.Properties['Description'])
+    $curDesc = if ($curHasDesc) {
+        if ($null -ne $curCim.Description) { [string]$curCim.Description } elseif ($null -ne $curReg.Description) { [string]$curReg.Description } else { "" }
     } else {
-        $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-        if ($null -ne $curReg.PSObject.Properties['Description']) {
-            Remove-ItemProperty -LiteralPath $regPath -Name "Description" -ErrorAction Stop
+        ""
+    }
+    [byte[]]$curFailBytes = if ($curReg.PSObject.Properties['FailureActions'] -and $null -ne $curReg.FailureActions) { [byte[]]$curReg.FailureActions } else { $null }
+    $curFailFlag = if ($curReg.PSObject.Properties['FailureActionsOnNonCrashFailures']) { [int]$curReg.FailureActionsOnNonCrashFailures } else { $null }
+
+    $targetImg = [string]$normSnap.ImagePath
+    $targetStart = if ($null -ne $normSnap.StartValue) { [int]$normSnap.StartValue } else { 2 }
+    $targetObj = if ([string]::IsNullOrWhiteSpace($normSnap.ObjectName)) { "LocalSystem" } else { [string]$normSnap.ObjectName }
+    $targetDisp = [string]$normSnap.DisplayName
+    $targetHasDesc = [bool]$normSnap.HasDescription
+    $targetDesc = if ($targetHasDesc -and $null -ne $normSnap.Description) { [string]$normSnap.Description } else { "" }
+    [byte[]]$targetFailBytes = $normSnap.FailureActions
+    $targetFailFlag = $normSnap.FailureFlag
+
+    $failBytesEqual = $false
+    if ($null -eq $curFailBytes -and $null -eq $targetFailBytes) {
+        $failBytesEqual = $true
+    } elseif ($null -ne $curFailBytes -and $null -ne $targetFailBytes -and $curFailBytes.Length -eq $targetFailBytes.Length) {
+        $failBytesEqual = $true
+        for ($bi = 0; $bi -lt $curFailBytes.Length; $bi++) {
+            if ($curFailBytes[$bi] -ne $targetFailBytes[$bi]) { $failBytesEqual = $false; break }
+        }
+    }
+    $descMatches = if ($targetHasDesc -and -not [string]::IsNullOrWhiteSpace($targetDesc)) {
+        $curHasDesc -and ($curDesc -eq $targetDesc)
+    } else {
+        (-not $curHasDesc) -or [string]::IsNullOrWhiteSpace($curDesc)
+    }
+    $configAlreadyMatches = ($curImg -eq $targetImg) -and
+        ($curStart -eq $targetStart) -and
+        [string]::Equals($curObj, $targetObj, [System.StringComparison]::OrdinalIgnoreCase) -and
+        ($curDisp -eq $targetDisp) -and
+        $descMatches -and
+        $failBytesEqual -and
+        (Test-NullableIntsEqualExact $curFailFlag $targetFailFlag)
+
+    if (-not $configAlreadyMatches) {
+        if ($curCim.State -ne "Stopped") {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+        }
+        $startMode = if (-not [string]::IsNullOrWhiteSpace($normSnap.StartType)) {
+            [string]$normSnap.StartType
+        } else {
+            ConvertTo-ScmStartTypeFromValue -StartValue $targetStart
+        }
+        & sc.exe config $Name start= $startMode obj= $targetObj DisplayName= $targetDisp | Out-Null
+        $cfgRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        if ($cfgRc -ne 0) {
+            throw "SCM rollback failed restoring config for '$Name' (exit $cfgRc)"
+        }
+        Set-ItemProperty -LiteralPath $regPath -Name "ImagePath" -Value $targetImg -ErrorAction Stop
+        if ($targetHasDesc -and -not [string]::IsNullOrWhiteSpace($targetDesc)) {
+            & sc.exe description $Name $targetDesc | Out-Null
+            $descRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($descRc -ne 0) {
+                throw "SCM rollback failed restoring description for '$Name' (exit $descRc)"
+            }
+        } else {
+            $curRegAfter = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+            if ($null -ne $curRegAfter.PSObject.Properties['Description']) {
+                Remove-ItemProperty -LiteralPath $regPath -Name "Description" -ErrorAction Stop
+            }
+        }
+
+        if ($null -ne $targetFailBytes) {
+            Set-ItemProperty -LiteralPath $regPath -Name "FailureActions" -Value ([byte[]]$targetFailBytes) -ErrorAction Stop
+        } else {
+            & sc.exe failure $Name reset= 0 actions= "" | Out-Null
+            $faRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($faRc -ne 0) {
+                throw "SCM rollback failed clearing FailureActions for '$Name' (exit $faRc)"
+            }
+            $curRegAfter = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+            if ($null -ne $curRegAfter.PSObject.Properties['FailureActions']) {
+                Remove-ItemProperty -LiteralPath $regPath -Name "FailureActions" -ErrorAction Stop
+            }
+        }
+
+        if ($null -ne $targetFailFlag) {
+            Set-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -Value ([int]$targetFailFlag) -ErrorAction Stop
+        } else {
+            & sc.exe failureflag $Name 0 | Out-Null
+            $ffRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($ffRc -ne 0) {
+                throw "SCM rollback failed clearing FailureActionsOnNonCrashFailures for '$Name' (exit $ffRc)"
+            }
+            $curRegAfter = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+            if ($null -ne $curRegAfter.PSObject.Properties['FailureActionsOnNonCrashFailures']) {
+                Remove-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -ErrorAction Stop
+            }
         }
     }
 
-    if ($null -ne $Snapshot.FailureActions) {
-        Set-ItemProperty -LiteralPath $regPath -Name "FailureActions" -Value ([byte[]]$Snapshot.FailureActions) -ErrorAction Stop
-    } else {
-        & sc.exe failure $Name reset= 0 actions= "" | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "SCM rollback failed clearing FailureActions for '$Name' (exit $LASTEXITCODE)"
-        }
-        $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-        if ($null -ne $curReg.PSObject.Properties['FailureActions']) {
-            Remove-ItemProperty -LiteralPath $regPath -Name "FailureActions" -ErrorAction Stop
+    $postReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+    $postImg = if ($postReg.PSObject.Properties['ImagePath']) { [string]$postReg.ImagePath } else { "" }
+    if ($postImg -ne $targetImg) {
+        throw "SCM rollback verification failed: restored ImagePath '$postImg' != expected '$targetImg'"
+    }
+    $postStart = if ($postReg.PSObject.Properties['Start']) { [int]$postReg.Start } else { -1 }
+    if ($postStart -ne $targetStart) {
+        throw "SCM rollback verification failed: restored Start=$postStart != expected Start=$targetStart"
+    }
+    $postExe = Get-WindowsServiceExecutablePath -PathName $postImg
+    if ([string]::IsNullOrWhiteSpace($postExe) -or (Test-IsReparsePoint -Path $postExe) -or (-not (Test-Path -LiteralPath $postExe -PathType Leaf))) {
+        throw "SCM rollback verification failed: restored service ImagePath executable '$postExe' is missing or invalid on disk"
+    }
+    if ((Test-Path Variable:script:RecoveryExpectedServiceExePath) -and (-not [string]::IsNullOrWhiteSpace([string]$script:RecoveryExpectedServiceExePath))) {
+        $normPostExe = [System.IO.Path]::GetFullPath($postExe).TrimEnd('\')
+        $normExpectExe = [System.IO.Path]::GetFullPath([string]$script:RecoveryExpectedServiceExePath).TrimEnd('\')
+        if (-not [string]::Equals($normPostExe, $normExpectExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "SCM rollback verification failed: restored ImagePath executable '$normPostExe' != disk service binary '$normExpectExe'"
         }
     }
 
-    if ($null -ne $Snapshot.FailureFlag) {
-        Set-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -Value ([int]$Snapshot.FailureFlag) -ErrorAction Stop
-    } else {
-        & sc.exe failureflag $Name 0 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "SCM rollback failed clearing FailureActionsOnNonCrashFailures for '$Name' (exit $LASTEXITCODE)"
-        }
-        $curReg = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
-        if ($null -ne $curReg.PSObject.Properties['FailureActionsOnNonCrashFailures']) {
-            Remove-ItemProperty -LiteralPath $regPath -Name "FailureActionsOnNonCrashFailures" -ErrorAction Stop
-        }
-    }
-
-    if ($AllowRestartPrevious -and $Snapshot.WasRunning) {
+    if ($AllowRestartPrevious -and $normSnap.WasRunning) {
         Restart-ServiceAndConfirmRunning -Name $Name
+    } else {
+        $postCim = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
+        if ($null -eq $postCim) {
+            throw "SCM rollback verification failed: Win32_Service returned null for '$Name'"
+        }
+        if ($postCim.State -ne "Stopped") {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+        }
+    }
+}
+
+function Invoke-UnifiedScmRecovery {
+    param(
+        [Parameter(Mandatory = $true)][string]$SvcName,
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [bool]$ScmReconfigured = $true,
+        [bool]$ServiceStopAttempted = $false,
+        [bool]$AllowRestartPrevious = $true,
+        [string]$ExpectedServiceExePath = ""
+    )
+    $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $Snapshot -DefaultServiceName $SvcName
+    if ($ScmReconfigured) {
+        $script:RecoveryExpectedServiceExePath = if (-not [string]::IsNullOrWhiteSpace($ExpectedServiceExePath)) { $ExpectedServiceExePath } else { "" }
+        try {
+            Restore-PreviousScmServiceState -Name $SvcName -Snapshot $normSnap -AllowRestartPrevious:$AllowRestartPrevious
+        } finally {
+            $script:RecoveryExpectedServiceExePath = ""
+        }
+    } elseif ($ServiceStopAttempted -and $AllowRestartPrevious -and $normSnap.Exists -and $normSnap.WasRunning) {
+        Restart-ServiceAndConfirmRunning -Name $SvcName
     }
 }
 
@@ -2727,8 +3397,10 @@ function Restart-ServiceAndConfirmRunning {
     $svcPreStart = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
     if ($null -ne $svcPreStart -and $svcPreStart.State -ne "Start Pending" -and $svcPreStart.State -ne "Running") {
         & sc.exe start $Name | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed restarting pre-upgrade '$Name' (sc.exe start exit $LASTEXITCODE)"
+        $startRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        if ($startRc -ne 0) {
+            throw "Failed restarting pre-upgrade '$Name' (sc.exe start exit $startRc)"
         }
     }
     $restartDeadline = (Get-Date).AddSeconds(20)
@@ -2780,8 +3452,10 @@ function Stop-ExistingServiceAndConfirmExit {
     try {
         if ($cim.State -ne "Stopped") {
             & sc.exe stop $Name | Out-Null
-            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062) {
-                throw "sc.exe stop $Name failed with exit code $LASTEXITCODE"
+            $stopRc = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            if ($stopRc -ne 0 -and $stopRc -ne 1062) {
+                throw "sc.exe stop $Name failed with exit code $stopRc"
             }
         }
 
@@ -2962,6 +3636,8 @@ $script:CurrentRunModifiedBackupJournal = $false
 $script:PublishTerminalStatePersisted = $null
 $script:RecoveryMutatedDestination = $false
 $script:RecoveryIncomplete = $false
+$script:InstallScmSnapshot = $null
+$script:RecoveryExpectedServiceExePath = ""
 
 # R4-P1-02 & R5-P1-02: Capture complete pre-upgrade SCM snapshot BEFORE entering transaction try/catch!
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
@@ -2974,23 +3650,61 @@ $ScmReconfigured = $false
 # 4. Unified transactional installation (covering old service stop, target process stop, directory/file ACL hardening,
 #    interrupted-backup recovery, atomic file replacement, SCM reconfiguration, and service start) with stage-aware rollback.
 try {
-    if ($serviceAlreadyExists) {
-        $ServiceStopAttempted = $true
-        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    $priorJournalCheck = Get-TrustedRecordedBackupEntries -RootDir $StateDir -InstallDirPath $InstallDir
+    if ($null -eq $priorJournalCheck -or (-not $priorJournalCheck.Valid)) {
+        throw "Security boundary violation: unreadable or untrusted install backup journal at '$($script:InstallBackupJournalPath)'"
     }
-    Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
 
-    Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
-    Write-ProductRootMarkerAtomic -StateDir $StateDir
-    [void](Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof)
-    Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
-    Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
-    Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
-    Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
-    Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
+    if ($priorJournalCheck.Exists) {
+        if ($serviceAlreadyExists) {
+            $ServiceStopAttempted = $true
+            [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+        }
+        Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
 
-    # Reclaim/clean any `.bak-<GUID>` files recorded in a prior interrupted transaction before publishing.
-    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+        Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
+        Write-ProductRootMarkerAtomic -StateDir $StateDir
+        [void](Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof)
+        Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
+        Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
+
+        # Reclaim/recover any interrupted prior transaction (both files and prior SCM state) before re-snapshotting.
+        Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+
+        $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
+        $serviceAlreadyExists = [bool]$previousScmSnapshot.Exists
+        $ServiceStopAttempted = $false
+        $script:InstallScmSnapshot = $previousScmSnapshot
+        Save-InstallScmSnapshotAtomic -JournalPath $script:InstallBackupJournalPath -ScmSnapshot $previousScmSnapshot -RecoveryState "in_progress"
+
+        if ($serviceAlreadyExists) {
+            $ServiceStopAttempted = $true
+            [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+            Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
+        }
+    } else {
+        Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
+        Write-ProductRootMarkerAtomic -StateDir $StateDir
+        [void](Assert-ProductDirectoryIdentity -TargetPath $StateDir -OfficialDefaultPath (Join-Path $env:ProgramData "ClaudeGuard") -Label "StateDir" -RequireExistingOwnershipProof)
+        Ensure-HardenedDirectory -Path $DataDir -Mode "AdminOnly"
+
+        $script:InstallScmSnapshot = $previousScmSnapshot
+        Save-InstallScmSnapshotAtomic -JournalPath $script:InstallBackupJournalPath -ScmSnapshot $previousScmSnapshot -RecoveryState "in_progress"
+
+        if ($serviceAlreadyExists) {
+            $ServiceStopAttempted = $true
+            [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+        }
+        Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
+
+        Ensure-HardenedDirectory -Path $BinDir -Mode "UsersRx"
+        Ensure-HardenedDirectory -Path $LogsDir -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
+    }
 
     foreach ($dirPair in @(
         @{ Path = $BinDir; Rx = $true },
@@ -3034,28 +3748,38 @@ try {
             -StartupType Automatic | Out-Null
     } else {
         & sc.exe config $ServiceName start= auto obj= LocalSystem DisplayName= $DisplayName | Out-Null
-        if ($LASTEXITCODE -eq 1072) {
+        $cfgRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        if ($cfgRc -eq 1072) {
             throw "Service '$ServiceName' became marked for deletion (1072); aborting"
         }
-        if ($LASTEXITCODE -ne 0) {
-            throw "sc.exe config $ServiceName failed with exit code $LASTEXITCODE"
+        if ($cfgRc -ne 0) {
+            throw "sc.exe config $ServiceName failed with exit code $cfgRc"
         }
         Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name "ImagePath" -Value $binPathCmd -ErrorAction Stop
         & sc.exe description $ServiceName $Description | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "sc.exe description $ServiceName failed with exit code $LASTEXITCODE"
+        $descRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        if ($descRc -ne 0) {
+            throw "sc.exe description $ServiceName failed with exit code $descRc"
         }
     }
 
     & sc.exe failure $ServiceName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe failure $ServiceName failed with exit code $LASTEXITCODE" }
+    $faRc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    if ($faRc -ne 0) { throw "sc.exe failure $ServiceName failed with exit code $faRc" }
     & sc.exe failureflag $ServiceName 1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag $ServiceName failed with exit code $LASTEXITCODE" }
+    $ffRc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    if ($ffRc -ne 0) { throw "sc.exe failureflag $ServiceName failed with exit code $ffRc" }
 
     if (-not $SkipStart) {
         & sc.exe start $ServiceName | Out-Null
-        if ($LASTEXITCODE -eq 1072) { throw "Service '$ServiceName' is marked for deletion (1072)" }
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe start $ServiceName failed with exit code $LASTEXITCODE" }
+        $startRc = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        if ($startRc -eq 1072) { throw "Service '$ServiceName' is marked for deletion (1072)" }
+        if ($startRc -ne 0) { throw "sc.exe start $ServiceName failed with exit code $startRc" }
         $startDeadline = (Get-Date).AddSeconds(20)
         while ((Get-Date) -lt $startDeadline) {
             $svcNow = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
@@ -3096,3 +3820,5 @@ try {
 } catch {
     Write-Warning "Post-install backup cleanup warning (transaction already committed on disk; leftovers pruned on next run): $_"
 }
+$global:LASTEXITCODE = 0
+exit 0

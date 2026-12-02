@@ -72,6 +72,11 @@ $ExpectedAdminPubkeyB64 = ""
     "Test-SignedTeamkeyEnvelopeFile",
     "Test-IsBakGuidName",
     "Test-IsPublishTempGuidName",
+    "ConvertTo-ScmStartTypeFromValue",
+    "ConvertTo-ScmStartValueFromType",
+    "Get-SnapshotPropOrKey",
+    "ConvertTo-NormalizedScmSnapshot",
+    "ConvertTo-ValidJournalScmSnapshot",
     "Initialize-FileIdentityGuardType",
     "Get-DirectoryVolumeSerial",
     "Get-FileIdentityAndSha256",
@@ -82,7 +87,12 @@ $ExpectedAdminPubkeyB64 = ""
     "Test-WindowsLegacyRootLooksGenuine",
     "Assert-ProductDirectoryIdentity",
     "Write-ProductRootMarkerAtomic",
+    "Test-NullableStringsEqualExact",
+    "Test-NullableIntsEqualExact",
+    "Assert-JournalScmSnapshotMatchesExpected",
+    "Assert-JournalScmSnapshotReadback",
     "Write-InstallBackupJournalPayloadAtomic",
+    "Save-InstallScmSnapshotAtomic",
     "Save-InstallBackupJournalAtomic",
     "Recover-InterruptedInstallBackups",
     "Publish-VerifiedFileAtomic",
@@ -91,7 +101,14 @@ $ExpectedAdminPubkeyB64 = ""
     "Invoke-PublishRollback",
     "Save-PublishTerminalState",
     "Clear-PublishBackups",
-    "Invoke-InstallFailureRollback"
+    "Invoke-InstallFailureRollback",
+    "Assert-ScmServiceNotMarkedForDeletion",
+    "Snapshot-ExistingScmServiceState",
+    "Restore-PreviousScmServiceState",
+    "Invoke-UnifiedScmRecovery",
+    "Restart-ServiceAndConfirmRunning",
+    "Stop-ExistingServiceAndConfirmExit",
+    "Stop-ExactTargetProcesses"
 ))))
 
 . ([scriptblock]::Create((Get-ExtractedScriptFunctionsCode -ScriptPath $UninstallScript -Names @(
@@ -1126,6 +1143,13 @@ rules:
 
     $prevSnap = [PSCustomObject]@{ Exists = $true; WasRunning = $true; BinaryPathName = "`"$bSvc`""; DisplayName = "Claude Guard"; Description = "desc"; StartMode = "Auto"; StartName = "LocalSystem" }
     $script:MockRestartCalls = 0
+    $savedScmFuncs = @{}
+    foreach ($fnName in @("Stop-ExistingServiceAndConfirmExit", "Stop-ExactTargetProcesses", "Restart-ServiceAndConfirmRunning", "Restore-PreviousScmServiceState")) {
+        $fnItem = Get-Item -LiteralPath "Function:\$fnName" -ErrorAction SilentlyContinue
+        if ($null -ne $fnItem) {
+            $savedScmFuncs[$fnName] = $fnItem.ScriptBlock
+        }
+    }
     function Stop-ExistingServiceAndConfirmExit { param([string]$Name) return $true }
     function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
     function Restart-ServiceAndConfirmRunning { param([string]$Name) $script:MockRestartCalls++ }
@@ -1241,7 +1265,9 @@ rules:
         Write-Output "  PASS (R8 #3 & #4): Prior journal preservation, WAL prepared vs applied rollback, and service recovery verified"
     } finally {
         foreach ($fnName in @("Stop-ExistingServiceAndConfirmExit", "Stop-ExactTargetProcesses", "Restart-ServiceAndConfirmRunning", "Restore-PreviousScmServiceState")) {
-            if (Test-Path -LiteralPath "Function:\$fnName") {
+            if ($savedScmFuncs.ContainsKey($fnName)) {
+                Set-Item -LiteralPath "Function:\$fnName" -Value $savedScmFuncs[$fnName] -ErrorAction SilentlyContinue
+            } elseif (Test-Path -LiteralPath "Function:\$fnName") {
                 Remove-Item -LiteralPath "Function:\$fnName" -ErrorAction SilentlyContinue
             }
         }
@@ -1459,6 +1485,11 @@ function Initialize-InstallChildHelpers {
         "Test-SignedTeamkeyEnvelopeFile",
         "Test-IsBakGuidName",
         "Test-IsPublishTempGuidName",
+        "ConvertTo-ScmStartTypeFromValue",
+        "ConvertTo-ScmStartValueFromType",
+        "Get-SnapshotPropOrKey",
+        "ConvertTo-NormalizedScmSnapshot",
+        "ConvertTo-ValidJournalScmSnapshot",
         "Initialize-FileIdentityGuardType",
         "Get-DirectoryVolumeSerial",
         "Get-FileIdentityAndSha256",
@@ -1469,7 +1500,12 @@ function Initialize-InstallChildHelpers {
         "Test-WindowsLegacyRootLooksGenuine",
         "Assert-ProductDirectoryIdentity",
         "Write-ProductRootMarkerAtomic",
+        "Test-NullableStringsEqualExact",
+        "Test-NullableIntsEqualExact",
+        "Assert-JournalScmSnapshotMatchesExpected",
+        "Assert-JournalScmSnapshotReadback",
         "Write-InstallBackupJournalPayloadAtomic",
+        "Save-InstallScmSnapshotAtomic",
         "Save-InstallBackupJournalAtomic",
         "Recover-InterruptedInstallBackups",
         "Publish-VerifiedFileAtomic",
@@ -1478,7 +1514,14 @@ function Initialize-InstallChildHelpers {
         "Invoke-PublishRollback",
         "Save-PublishTerminalState",
         "Clear-PublishBackups",
-        "Invoke-InstallFailureRollback"
+        "Invoke-InstallFailureRollback",
+        "Assert-ScmServiceNotMarkedForDeletion",
+        "Snapshot-ExistingScmServiceState",
+        "Restore-PreviousScmServiceState",
+        "Invoke-UnifiedScmRecovery",
+        "Restart-ServiceAndConfirmRunning",
+        "Stop-ExistingServiceAndConfirmExit",
+        "Stop-ExactTargetProcesses"
     )
     $chunks = New-Object System.Collections.Generic.List[string]
     foreach ($n in $names) {
@@ -1526,7 +1569,9 @@ param(
     [Parameter(Mandatory = $true)][string]$BootstrapPath,
     [Parameter(Mandatory = $true)][string]$InstallScript,
     [Parameter(Mandatory = $true)][string]$StateDir,
-    [Parameter(Mandatory = $true)][string]$InstallDir
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [string]$ScmFile = "",
+    [ValidateSet("none", "fail-scm-delete", "fail-scm-config", "fail-scm-verify", "fail-scm-start", "crash-during-scm-before-journal-delete", "crash-after-scm-before-journal-delete")][string]$FaultMode = "none"
 )
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
@@ -1535,6 +1580,179 @@ $script:InstallBackupJournalPath = Join-Path (Join-Path $StateDir "data") "insta
 $script:CurrentRunModifiedBackupJournal = $false
 $script:RecoveryMutatedDestination = $false
 $script:RecoveryIncomplete = $false
+$script:InstallScmSnapshot = $null
+$script:RecoveryExpectedServiceExePath = ""
+
+if (-not [string]::IsNullOrWhiteSpace($ScmFile)) {
+    $script:MockScmPath = $ScmFile
+    $script:RecoverFaultMode = $FaultMode
+    function Read-MockScm { return (Get-Content -LiteralPath $script:MockScmPath -Raw | ConvertFrom-Json) }
+    function Write-MockScm {
+        param($Obj)
+        [System.IO.File]::WriteAllText($script:MockScmPath, (($Obj | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    }
+    function Ensure-MockScmProp {
+        param($Obj, [string]$Name, $Value)
+        if ($null -eq $Obj.PSObject.Properties[$Name]) {
+            $Obj | Add-Member -MemberType NoteProperty -Name $Name -Value $Value
+        } else {
+            $Obj.$Name = $Value
+        }
+    }
+    function Stop-ExistingServiceAndConfirmExit {
+        param([Parameter(Mandatory = $true)][string]$Name)
+        $s = Read-MockScm
+        if (-not [bool]$s.Exists) { return $false }
+        if ([string]$s.State -ne "Stopped") {
+            $s.State = "Stopped"
+            $s.StopCalls = [int]$s.StopCalls + 1
+            Write-MockScm -Obj $s
+        }
+        return $true
+    }
+    function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
+    function Restart-ServiceAndConfirmRunning {
+        param([Parameter(Mandatory = $true)][string]$Name)
+        if ($script:RecoverFaultMode -eq "fail-scm-start") {
+            throw "INJECTED_RECOVERY_SCM_START_FAULT"
+        }
+        $s = Read-MockScm
+        if (-not [bool]$s.Exists) {
+            throw "Cannot restart missing service '$Name'"
+        }
+        if ([string]$s.State -ne "Running") {
+            $s.State = "Running"
+            $s.RestartCalls = [int]$s.RestartCalls + 1
+            Write-MockScm -Obj $s
+        }
+    }
+    function Restore-PreviousScmServiceState {
+        param(
+            [Parameter(Mandatory = $true)][string]$Name,
+            [Parameter(Mandatory = $true)]$Snapshot,
+            [switch]$AllowRestartPrevious
+        )
+        $journalPresentAtRestore = Test-Path -LiteralPath $script:InstallBackupJournalPath -PathType Leaf
+        $s = Read-MockScm
+        Ensure-MockScmProp -Obj $s -Name "JournalExistedDuringRestore" -Value $journalPresentAtRestore
+        Write-MockScm -Obj $s
+        if (-not $journalPresentAtRestore) {
+            throw "TRANSACTION_GATE_VIOLATION: install-backups.json deleted BEFORE SCM restore"
+        }
+
+        $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $Snapshot -DefaultServiceName $Name
+        if (-not $normSnap.Exists) {
+            if ($script:RecoverFaultMode -eq "fail-scm-delete") {
+                throw "INJECTED_RECOVERY_SCM_DELETE_FAULT"
+            }
+            $s = Read-MockScm
+            if ([bool]$s.Exists) {
+                [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+                $s = Read-MockScm
+                $s.Exists = $false
+                $s.WasRunning = $false
+                $s.State = "Absent"
+                if ($null -ne $s.PSObject.Properties['ConfigVersion']) { $s.ConfigVersion = "none" }
+                if ($null -ne $s.PSObject.Properties['ImagePath']) { $s.ImagePath = $null }
+                if ($null -ne $s.PSObject.Properties['StartType']) { $s.StartType = $null }
+                if ($null -ne $s.PSObject.Properties['ObjectName']) { $s.ObjectName = $null }
+                if ($null -ne $s.PSObject.Properties['DisplayName']) { $s.DisplayName = $null }
+                if ($null -ne $s.PSObject.Properties['HasDescription']) { $s.HasDescription = $false }
+                if ($null -ne $s.PSObject.Properties['Description']) { $s.Description = $null }
+                if ($null -ne $s.PSObject.Properties['FailureActionsB64']) { $s.FailureActionsB64 = $null }
+                if ($null -ne $s.PSObject.Properties['FailureFlag']) { $s.FailureFlag = $null }
+                $delCount = if ($null -ne $s.PSObject.Properties['DeleteCalls']) { [int]$s.DeleteCalls + 1 } else { 1 }
+                Ensure-MockScmProp -Obj $s -Name "DeleteCalls" -Value $delCount
+                Write-MockScm -Obj $s
+            }
+            if ($script:RecoverFaultMode -in @("crash-during-scm-before-journal-delete", "crash-after-scm-before-journal-delete")) {
+                [Console]::Out.WriteLine("CRASHED_BEFORE_JOURNAL_DELETE_FRESH")
+                [Environment]::Exit(52)
+            }
+            return
+        }
+
+        if ($script:RecoverFaultMode -eq "fail-scm-config") {
+            throw "INJECTED_RECOVERY_SCM_CONFIG_FAULT"
+        }
+        $s = Read-MockScm
+        $curImg = if ($null -ne $s.PSObject.Properties['ImagePath']) { [string]$s.ImagePath } else { "" }
+        $curSt = if ($null -ne $s.PSObject.Properties['StartType']) { [string]$s.StartType } else { "" }
+        $curObj = if ($null -ne $s.PSObject.Properties['ObjectName']) { [string]$s.ObjectName } else { "" }
+        $curDisp = if ($null -ne $s.PSObject.Properties['DisplayName']) { [string]$s.DisplayName } else { "" }
+        $curHd = if ($null -ne $s.PSObject.Properties['HasDescription']) { [bool]$s.HasDescription } else { $false }
+        $curDesc = if ($null -ne $s.PSObject.Properties['Description'] -and $null -ne $s.Description) { [string]$s.Description } else { "" }
+        $curFa = if ($null -ne $s.PSObject.Properties['FailureActionsB64'] -and $null -ne $s.FailureActionsB64) { [string]$s.FailureActionsB64 } else { "" }
+        $curFf = if ($null -ne $s.PSObject.Properties['FailureFlag']) { $s.FailureFlag } else { $null }
+
+        $targetDesc = if ($normSnap.HasDescription -and $null -ne $normSnap.Description) { [string]$normSnap.Description } else { "" }
+        $targetFa = if ($null -ne $normSnap.FailureActionsB64) { [string]$normSnap.FailureActionsB64 } else { "" }
+        $alreadyMatches = ([bool]$s.Exists) -and
+            ($curImg -eq [string]$normSnap.ImagePath) -and
+            ($curSt -eq [string]$normSnap.StartType) -and
+            ($curObj -eq [string]$normSnap.ObjectName) -and
+            ($curDisp -eq [string]$normSnap.DisplayName) -and
+            ($curHd -eq [bool]$normSnap.HasDescription) -and
+            ($curDesc -eq $targetDesc) -and
+            ($curFa -eq $targetFa) -and
+            (Test-NullableIntsEqualExact $curFf $normSnap.FailureFlag)
+
+        if (-not $alreadyMatches) {
+            if ([string]$s.State -ne "Stopped") {
+                [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+                $s = Read-MockScm
+            }
+            $s.Exists = $true
+            Ensure-MockScmProp -Obj $s -Name "ImagePath" -Value $normSnap.ImagePath
+            Ensure-MockScmProp -Obj $s -Name "StartType" -Value $normSnap.StartType
+            Ensure-MockScmProp -Obj $s -Name "ObjectName" -Value $normSnap.ObjectName
+            Ensure-MockScmProp -Obj $s -Name "DisplayName" -Value $normSnap.DisplayName
+            Ensure-MockScmProp -Obj $s -Name "HasDescription" -Value ([bool]$normSnap.HasDescription)
+            Ensure-MockScmProp -Obj $s -Name "Description" -Value $normSnap.Description
+            Ensure-MockScmProp -Obj $s -Name "FailureActionsB64" -Value $normSnap.FailureActionsB64
+            Ensure-MockScmProp -Obj $s -Name "FailureFlag" -Value $normSnap.FailureFlag
+            Ensure-MockScmProp -Obj $s -Name "ConfigVersion" -Value "v1"
+            $resCount = if ($null -ne $s.PSObject.Properties['RestoreCalls']) { [int]$s.RestoreCalls + 1 } else { 1 }
+            Ensure-MockScmProp -Obj $s -Name "RestoreCalls" -Value $resCount
+            Write-MockScm -Obj $s
+        }
+
+        $sCheck = Read-MockScm
+        $restoredImg = [string]$sCheck.ImagePath
+        $restoredExe = Get-WindowsServiceExecutablePath -PathName $restoredImg
+        if ([string]::IsNullOrWhiteSpace($restoredExe) -or (Test-IsReparsePoint -Path $restoredExe) -or (-not (Test-Path -LiteralPath $restoredExe -PathType Leaf))) {
+            throw "SCM rollback verification failed: restored ImagePath exe '$restoredExe' missing on disk"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:RecoveryExpectedServiceExePath)) {
+            $normRestExe = [System.IO.Path]::GetFullPath($restoredExe).TrimEnd('\')
+            $normExpExe = [System.IO.Path]::GetFullPath($script:RecoveryExpectedServiceExePath).TrimEnd('\')
+            if (-not [string]::Equals($normRestExe, $normExpExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "SCM rollback verification failed: restored ImagePath exe '$normRestExe' != '$normExpExe'"
+            }
+        }
+        if ($script:RecoverFaultMode -eq "fail-scm-verify") {
+            throw "INJECTED_RECOVERY_SCM_VERIFY_FAULT"
+        }
+        if ($script:RecoverFaultMode -eq "crash-during-scm-before-journal-delete") {
+            [Console]::Out.WriteLine("CRASHED_DURING_SCM_BEFORE_START_AND_JOURNAL_DELETE")
+            [Environment]::Exit(51)
+        }
+
+        if ($AllowRestartPrevious -and $normSnap.WasRunning) {
+            Restart-ServiceAndConfirmRunning -Name $Name
+        } else {
+            $sStopCheck = Read-MockScm
+            if ([string]$sStopCheck.State -ne "Stopped") {
+                [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+            }
+        }
+        if ($script:RecoverFaultMode -eq "crash-after-scm-before-journal-delete") {
+            [Console]::Out.WriteLine("CRASHED_AFTER_SCM_CONVERGED_BEFORE_JOURNAL_DELETE")
+            [Environment]::Exit(53)
+        }
+    }
+}
+
 Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
 '@
     [System.IO.File]::WriteAllText($ChildRecoverScript, $childRecoverCode, (New-Object System.Text.UTF8Encoding($false)))
@@ -2104,24 +2322,109 @@ function Write-MockScm {
     param($Obj)
     [System.IO.File]::WriteAllText($script:MockScmPath, (($Obj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 }
+function Ensure-MockScmProp {
+    param($Obj, [string]$Name, $Value)
+    if ($null -eq $Obj.PSObject.Properties[$Name]) {
+        $Obj | Add-Member -MemberType NoteProperty -Name $Name -Value $Value
+    } else {
+        $Obj.$Name = $Value
+    }
+}
 function Stop-ExistingServiceAndConfirmExit {
     param([Parameter(Mandatory = $true)][string]$Name)
-    $s = Read-MockScm; $s.State = "Stopped"; $s.StopCalls = [int]$s.StopCalls + 1; Write-MockScm -Obj $s
+    $s = Read-MockScm
+    if (-not [bool]$s.Exists) { return $false }
+    if ([string]$s.State -ne "Stopped") {
+        $s.State = "Stopped"; $s.StopCalls = [int]$s.StopCalls + 1; Write-MockScm -Obj $s
+    }
     return $true
 }
 function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
 function Restart-ServiceAndConfirmRunning {
     param([Parameter(Mandatory = $true)][string]$Name)
-    $s = Read-MockScm; $s.State = "Running"; $s.RestartCalls = [int]$s.RestartCalls + 1; Write-MockScm -Obj $s
+    $s = Read-MockScm
+    if (-not [bool]$s.Exists) { throw "Cannot restart non-existent service '$Name'" }
+    if ([string]$s.State -ne "Running") {
+        $s.State = "Running"; $s.RestartCalls = [int]$s.RestartCalls + 1; Write-MockScm -Obj $s
+    }
 }
 function Restore-PreviousScmServiceState {
-    param([Parameter(Mandatory = $true)][string]$Name, $Snapshot, [bool]$AllowRestartPrevious = $false)
-    $s = Read-MockScm; $s.ConfigVersion = [string]$Snapshot.ConfigVersion; Write-MockScm -Obj $s
-    if ($AllowRestartPrevious -and $Snapshot.Exists -and $Snapshot.WasRunning) { Restart-ServiceAndConfirmRunning -Name $Name }
+    param([Parameter(Mandatory = $true)][string]$Name, $Snapshot, [switch]$AllowRestartPrevious)
+    $normSnap = ConvertTo-NormalizedScmSnapshot -Snapshot $Snapshot -DefaultServiceName $Name
+    $s = Read-MockScm
+    if (-not $normSnap.Exists) {
+        if ([bool]$s.Exists) {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+            $s = Read-MockScm
+            $s.Exists = $false
+            $s.WasRunning = $false
+            $s.State = "Absent"
+            if ($null -ne $s.PSObject.Properties['ConfigVersion']) { $s.ConfigVersion = "none" }
+            if ($null -ne $s.PSObject.Properties['ImagePath']) { $s.ImagePath = $null }
+            if ($null -ne $s.PSObject.Properties['StartType']) { $s.StartType = $null }
+            if ($null -ne $s.PSObject.Properties['ObjectName']) { $s.ObjectName = $null }
+            if ($null -ne $s.PSObject.Properties['DisplayName']) { $s.DisplayName = $null }
+            if ($null -ne $s.PSObject.Properties['HasDescription']) { $s.HasDescription = $false }
+            if ($null -ne $s.PSObject.Properties['Description']) { $s.Description = $null }
+            if ($null -ne $s.PSObject.Properties['FailureActionsB64']) { $s.FailureActionsB64 = $null }
+            if ($null -ne $s.PSObject.Properties['FailureFlag']) { $s.FailureFlag = $null }
+            $delCount = if ($null -ne $s.PSObject.Properties['DeleteCalls']) { [int]$s.DeleteCalls + 1 } else { 1 }
+            Ensure-MockScmProp -Obj $s -Name "DeleteCalls" -Value $delCount
+            Write-MockScm -Obj $s
+        }
+        return
+    }
+    $s.Exists = $true
+    if ($null -ne $normSnap['ConfigVersion']) {
+        $s.ConfigVersion = [string]$normSnap['ConfigVersion']
+    } elseif ($null -ne $s.PSObject.Properties['ConfigVersion']) {
+        $s.ConfigVersion = "v1"
+    }
+    if ($null -ne $s.PSObject.Properties['ImagePath']) { $s.ImagePath = $normSnap.ImagePath }
+    if ($null -ne $s.PSObject.Properties['StartType']) { $s.StartType = $normSnap.StartType }
+    if ($null -ne $s.PSObject.Properties['ObjectName']) { $s.ObjectName = $normSnap.ObjectName }
+    if ($null -ne $s.PSObject.Properties['DisplayName']) { $s.DisplayName = $normSnap.DisplayName }
+    if ($null -ne $s.PSObject.Properties['HasDescription']) { $s.HasDescription = [bool]$normSnap.HasDescription }
+    if ($null -ne $s.PSObject.Properties['Description']) { $s.Description = $normSnap.Description }
+    if ($null -ne $s.PSObject.Properties['FailureActionsB64']) { $s.FailureActionsB64 = $normSnap.FailureActionsB64 }
+    if ($null -ne $s.PSObject.Properties['FailureFlag']) { $s.FailureFlag = $normSnap.FailureFlag }
+    if ($null -ne $s.PSObject.Properties['RestoreCalls']) { $s.RestoreCalls = [int]$s.RestoreCalls + 1 }
+    Write-MockScm -Obj $s
+    if ($AllowRestartPrevious -and $normSnap.Exists -and $normSnap.WasRunning) {
+        Restart-ServiceAndConfirmRunning -Name $Name
+    } else {
+        $sAfter = Read-MockScm
+        if ([string]$sAfter.State -ne "Stopped") {
+            [void](Stop-ExistingServiceAndConfirmExit -Name $Name)
+        }
+    }
 }
 function Set-MockScmConfiguredAndStarted {
-    param([Parameter(Mandatory = $true)][string]$Version)
-    $s = Read-MockScm; $s.ConfigVersion = $Version; $s.State = "Running"; $s.StartCalls = [int]$s.StartCalls + 1; Write-MockScm -Obj $s
+    param(
+        [Parameter(Mandatory = $true)][string]$Version,
+        [string]$ImagePath = "",
+        [string]$DisplayName = "",
+        [string]$Description = "",
+        [string]$StartType = "auto",
+        [string]$FailureActionsB64 = "",
+        $FailureFlag = $null
+    )
+    $s = Read-MockScm
+    $s.Exists = $true
+    $s.ConfigVersion = $Version
+    $s.State = "Running"
+    $s.StartCalls = [int]$s.StartCalls + 1
+    if (-not [string]::IsNullOrWhiteSpace($ImagePath)) { Ensure-MockScmProp -Obj $s -Name "ImagePath" -Value $ImagePath }
+    if (-not [string]::IsNullOrWhiteSpace($StartType)) { Ensure-MockScmProp -Obj $s -Name "StartType" -Value $StartType }
+    Ensure-MockScmProp -Obj $s -Name "ObjectName" -Value "LocalSystem"
+    if (-not [string]::IsNullOrWhiteSpace($DisplayName)) { Ensure-MockScmProp -Obj $s -Name "DisplayName" -Value $DisplayName }
+    if (-not [string]::IsNullOrWhiteSpace($Description)) {
+        Ensure-MockScmProp -Obj $s -Name "HasDescription" -Value $true
+        Ensure-MockScmProp -Obj $s -Name "Description" -Value $Description
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FailureActionsB64)) { Ensure-MockScmProp -Obj $s -Name "FailureActionsB64" -Value $FailureActionsB64 }
+    if ($null -ne $FailureFlag) { Ensure-MockScmProp -Obj $s -Name "FailureFlag" -Value ([int]$FailureFlag) }
+    Write-MockScm -Obj $s
 }
 $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
 $script:InstallBackupJournalPath = Join-Path (Join-Path $StateDir "data") "install-backups.json"
@@ -2129,19 +2432,54 @@ $script:CurrentRunModifiedBackupJournal = $false
 $script:PublishTerminalStatePersisted = $null
 $script:RecoveryMutatedDestination = $false
 $script:RecoveryIncomplete = $false
+$script:InstallScmSnapshot = $null
+$script:RecoveryExpectedServiceExePath = ""
 $svcPath = Join-Path (Join-Path $StateDir "bin") "claude-guard-service.exe"
 $uiPath = Join-Path $InstallDir "claude-guard-ui.exe"
 $geoPath = Join-Path (Join-Path $StateDir "data") "geoip.metadb"
 $snapNow = Read-MockScm
-$previousScmSnapshot = [PSCustomObject]@{
-    Exists         = [bool]$snapNow.Exists
-    WasRunning     = [bool]$snapNow.WasRunning
-    ConfigVersion  = [string]$snapNow.ConfigVersion
-    BinaryPathName = "`"$svcPath`""
-    DisplayName    = "Claude Guard"
-    Description    = "desc"
-    StartMode      = "Auto"
-    StartName      = "LocalSystem"
+if (-not [bool]$snapNow.Exists) {
+    $previousScmSnapshot = @{
+        Exists            = $false
+        ServiceName       = $ServiceName
+        WasRunning        = $false
+        ImagePath         = $null
+        BinaryPathName    = $null
+        StartValue        = $null
+        StartType         = $null
+        ObjectName        = $null
+        DisplayName       = $null
+        HasDescription    = $false
+        Description       = $null
+        FailureActions    = $null
+        FailureActionsB64 = $null
+        FailureFlag       = $null
+        Sddl              = $null
+        ConfigVersion     = [string]$snapNow.ConfigVersion
+    }
+} else {
+    $snapImg = if ($null -ne $snapNow.PSObject.Properties['ImagePath'] -and -not [string]::IsNullOrWhiteSpace([string]$snapNow.ImagePath)) { [string]$snapNow.ImagePath } else { "`"$svcPath`"" }
+    $snapSt = if ($null -ne $snapNow.PSObject.Properties['StartType'] -and -not [string]::IsNullOrWhiteSpace([string]$snapNow.StartType)) { [string]$snapNow.StartType } else { "auto" }
+    $snapObj = if ($null -ne $snapNow.PSObject.Properties['ObjectName'] -and -not [string]::IsNullOrWhiteSpace([string]$snapNow.ObjectName)) { [string]$snapNow.ObjectName } else { "LocalSystem" }
+    $snapDisp = if ($null -ne $snapNow.PSObject.Properties['DisplayName'] -and -not [string]::IsNullOrWhiteSpace([string]$snapNow.DisplayName)) { [string]$snapNow.DisplayName } else { "Claude Guard" }
+    $snapHd = if ($null -ne $snapNow.PSObject.Properties['HasDescription']) { [bool]$snapNow.HasDescription } else { $true }
+    $snapDesc = if ($snapHd) { if ($null -ne $snapNow.PSObject.Properties['Description'] -and $null -ne $snapNow.Description) { [string]$snapNow.Description } else { "desc" } } else { $null }
+    $snapFaB64 = if ($null -ne $snapNow.PSObject.Properties['FailureActionsB64'] -and -not [string]::IsNullOrWhiteSpace([string]$snapNow.FailureActionsB64)) { [string]$snapNow.FailureActionsB64 } else { $null }
+    $snapFf = if ($null -ne $snapNow.PSObject.Properties['FailureFlag'] -and $null -ne $snapNow.FailureFlag) { [int]$snapNow.FailureFlag } else { $null }
+    $previousScmSnapshot = ConvertTo-NormalizedScmSnapshot -Snapshot ([PSCustomObject]@{
+        Exists            = $true
+        ServiceName       = $ServiceName
+        WasRunning        = [bool]$snapNow.WasRunning
+        ConfigVersion     = [string]$snapNow.ConfigVersion
+        ImagePath         = $snapImg
+        StartType         = $snapSt
+        ObjectName        = $snapObj
+        DisplayName       = $snapDisp
+        HasDescription    = $snapHd
+        Description       = $snapDesc
+        FailureActionsB64 = $snapFaB64
+        FailureFlag       = $snapFf
+    }) -DefaultServiceName $ServiceName
 }
 '@
 
@@ -2160,17 +2498,13 @@ param(
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
 '@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
-$script:FaultMode = $FaultMode
-$script:CommitFaultFired = $false
-$script:FaultBinDir = Join-Path $StateDir "bin"
-$script:FaultAppDir = $InstallDir
-$script:OrigWriteJournal = ${function:Write-InstallBackupJournalPayloadAtomic}
 function Write-InstallBackupJournalPayloadAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [AllowEmptyCollection()][array]$Entries = @(),
         [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
-        [switch]$MarkOwnedByCurrentRun
+        [switch]$MarkOwnedByCurrentRun,
+        $ScmSnapshot = $null
     )
     $all = @($Entries)
     $committedCount = 0
@@ -2439,7 +2773,7 @@ try {
     if ($r12Funcs.ContainsKey("Assert-NewDestinationOwnedByPublish")) {
         throw "FAIL (R12 #2 static): legacy check-then-close Assert-NewDestinationOwnedByPublish must be removed"
     }
-    foreach ($reqFn in @("Confirm-RollbackJournalNonTerminal", "Remove-VerifiedOwnedNewDestination")) {
+    foreach ($reqFn in @("Confirm-RollbackJournalNonTerminal", "Remove-VerifiedOwnedNewDestination", "Invoke-UnifiedScmRecovery", "Save-InstallScmSnapshotAtomic")) {
         if (-not $r12Funcs.ContainsKey($reqFn)) {
             throw "FAIL (R12 static): missing required function '$reqFn' in install-service.ps1"
         }
@@ -2448,8 +2782,13 @@ try {
     if ($failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -lt 0 -or
         $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Stop-ExistingServiceAndConfirmExit") -or
         $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Invoke-PublishRollback") -or
-        $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Restore-PreviousScmServiceState")) {
+        $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Invoke-UnifiedScmRecovery")) {
         throw "FAIL (R12 #1 static): Invoke-InstallFailureRollback must confirm non-terminal journal state BEFORE SCM or file rollback"
+    }
+    $unifiedScmBody = $r12Funcs["Invoke-UnifiedScmRecovery"]
+    if ($unifiedScmBody.IndexOf("Restore-PreviousScmServiceState") -lt 0 -or
+        $unifiedScmBody.IndexOf("Restart-ServiceAndConfirmRunning") -lt 0) {
+        throw "FAIL (R12 #1 static): Invoke-UnifiedScmRecovery must delegate to Restore-PreviousScmServiceState and Restart-ServiceAndConfirmRunning"
     }
     $pubRbBody = $r12Funcs["Invoke-PublishRollback"]
     if ($pubRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -lt 0 -or
@@ -2466,7 +2805,10 @@ try {
     function New-R12Sandbox {
         param(
             [Parameter(Mandatory = $true)][string]$Tag,
-            [switch]$Fresh
+            [switch]$Fresh,
+            [bool]$InitialWasRunning = $true,
+            [string]$InitialStartType = "auto",
+            [string]$InitialDescription = ""
         )
         $st = Join-Path (Join-Path $Sandbox "R12${Tag}State") "ClaudeGuard"
         $ap = Join-Path (Join-Path $Sandbox "R12${Tag}App") "ClaudeGuard"
@@ -2480,22 +2822,14 @@ try {
         Ensure-HardenedDirectory -Path (Join-Path $st "scripts") -Mode "AdminOnly"
         Ensure-HardenedDirectory -Path $ap -Mode "UsersRx"
         Write-ProductRootMarkerAtomic -StateDir $st
-        $o = [PSCustomObject]@{
-            State     = $st
-            App       = $ap
-            Stage     = $sg
-            Svc       = Join-Path $st "bin\claude-guard-service.exe"
-            Mihomo    = Join-Path $st "bin\mihomo.exe"
-            Ui        = Join-Path $ap "claude-guard-ui.exe"
-            Geo       = Join-Path $st "data\geoip.metadb"
-            Uninstall = Join-Path $st "scripts\uninstall-cleanup.ps1"
-            Journal   = Join-Path (Join-Path $st "data") "install-backups.json"
-            Scm       = Join-Path $Sandbox "r12-$Tag-mock-scm.json"
-        }
+        $svcPath = Join-Path $st "bin\claude-guard-service.exe"
+        $mihPath = Join-Path $st "bin\mihomo.exe"
+        $uiPath = Join-Path $ap "claude-guard-ui.exe"
+        $dataPath = Join-Path $st "data"
         if (-not $Fresh) {
-            [System.IO.File]::WriteAllText($o.Svc, "r12-$Tag-v1-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Svc -AllowUsersReadExecute
-            [System.IO.File]::WriteAllText($o.Mihomo, "r12-$Tag-v1-mihomo", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Mihomo -AllowUsersReadExecute
-            [System.IO.File]::WriteAllText($o.Ui, "r12-$Tag-v1-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Ui -AllowUsersReadExecute
+            [System.IO.File]::WriteAllText($svcPath, "r12-$Tag-v1-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $svcPath -AllowUsersReadExecute
+            [System.IO.File]::WriteAllText($mihPath, "r12-$Tag-v1-mihomo", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mihPath -AllowUsersReadExecute
+            [System.IO.File]::WriteAllText($uiPath, "r12-$Tag-v1-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $uiPath -AllowUsersReadExecute
         }
         foreach ($pair in @(
             @("ui-v2.exe", "r12-$Tag-v2-ui"),
@@ -2507,12 +2841,90 @@ try {
             $p = Join-Path $sg $pair[0]
             [System.IO.File]::WriteAllText($p, $pair[1], [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $p
         }
-        $scmObj = if ($Fresh) {
-            [PSCustomObject]@{ Exists = $false; WasRunning = $false; State = "Absent"; ConfigVersion = "none"; StopCalls = 0; RestartCalls = 0; StartCalls = 0 }
-        } else {
-            [PSCustomObject]@{ Exists = $true; WasRunning = $true; State = "Running"; ConfigVersion = "v1"; StopCalls = 0; RestartCalls = 0; StartCalls = 0 }
+        $v2MihSha = Get-FileSha256Hex -Path (Join-Path $sg "mihomo-v2.exe")
+        $v2GeoSha = Get-FileSha256Hex -Path (Join-Path $sg "geoip-v2.metadb")
+        $v2ImagePath = "`"$svcPath`" --service --endpoint \\.\pipe\claude-guard --mihomo-bin `"$mihPath`" --mihomo-sha256 $v2MihSha --product-root `"$st`" --data-dir `"$dataPath`" --geoip-sha256 $v2GeoSha --allow-peer-exe `"$uiPath`""
+        $v1ImagePath = $null
+        $v1DisplayName = $null
+        $v1Description = $null
+        $v1FailB64 = $null
+        $v1FailFlag = $null
+        if (-not $Fresh) {
+            $v1MihSha = Get-FileSha256Hex -Path $mihPath
+            $v1GeoSha = "1" * 64
+            $v1ImagePath = "`"$svcPath`" --service --endpoint \\.\pipe\claude-guard --mihomo-bin `"$mihPath`" --mihomo-sha256 $v1MihSha --product-root `"$st`" --data-dir `"$dataPath`" --geoip-sha256 $v1GeoSha --allow-peer-exe `"$uiPath`""
+            $v1DisplayName = "Claude Guard Service v1"
+            $v1Description = if (-not [string]::IsNullOrWhiteSpace($InitialDescription)) { $InitialDescription } else { "Claude Guard v1 service ($Tag)" }
+            $v1FailB64 = [Convert]::ToBase64String([byte[]](1, 0, 2, 0, 3, 4))
+            $v1FailFlag = 1
         }
-        [System.IO.File]::WriteAllText($o.Scm, (($scmObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $o = [PSCustomObject]@{
+            State               = $st
+            App                 = $ap
+            Stage               = $sg
+            Svc                 = $svcPath
+            Mihomo              = $mihPath
+            Ui                  = $uiPath
+            Geo                 = Join-Path $dataPath "geoip.metadb"
+            Uninstall           = Join-Path $st "scripts\uninstall-cleanup.ps1"
+            Journal             = Join-Path $dataPath "install-backups.json"
+            Scm                 = Join-Path $Sandbox "r12-$Tag-mock-scm.json"
+            V1ImagePath         = $v1ImagePath
+            V2ImagePath         = $v2ImagePath
+            V1StartType         = if ($Fresh) { $null } else { $InitialStartType }
+            V1ObjectName        = if ($Fresh) { $null } else { "LocalSystem" }
+            V1DisplayName       = $v1DisplayName
+            V1Description       = $v1Description
+            V1FailureActionsB64 = $v1FailB64
+            V1FailureFlag       = $v1FailFlag
+            V1WasRunning        = if ($Fresh) { $false } else { $InitialWasRunning }
+        }
+        $scmObj = if ($Fresh) {
+            [PSCustomObject]@{
+                Exists                     = $false
+                ServiceName                = "ClaudeGuardService"
+                WasRunning                 = $false
+                State                      = "Absent"
+                ConfigVersion              = "none"
+                ImagePath                  = $null
+                StartType                  = $null
+                ObjectName                 = $null
+                DisplayName                = $null
+                HasDescription             = $false
+                Description                = $null
+                FailureActionsB64          = $null
+                FailureFlag                = $null
+                StopCalls                  = 0
+                RestartCalls               = 0
+                StartCalls                 = 0
+                DeleteCalls                = 0
+                RestoreCalls               = 0
+                JournalExistedDuringRestore = $null
+            }
+        } else {
+            [PSCustomObject]@{
+                Exists                     = $true
+                ServiceName                = "ClaudeGuardService"
+                WasRunning                 = $InitialWasRunning
+                State                      = if ($InitialWasRunning) { "Running" } else { "Stopped" }
+                ConfigVersion              = "v1"
+                ImagePath                  = $v1ImagePath
+                StartType                  = $InitialStartType
+                ObjectName                 = "LocalSystem"
+                DisplayName                = $v1DisplayName
+                HasDescription             = $true
+                Description                = $v1Description
+                FailureActionsB64          = $v1FailB64
+                FailureFlag                = $v1FailFlag
+                StopCalls                  = 0
+                RestartCalls               = 0
+                StartCalls                 = 0
+                DeleteCalls                = 0
+                RestoreCalls               = 0
+                JournalExistedDuringRestore = $null
+            }
+        }
+        [System.IO.File]::WriteAllText($o.Scm, (($scmObj | ConvertTo-Json -Compress -Depth 6) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
         Set-ExactProtectedFileAcl -Path $o.Scm
         return $o
     }
@@ -2541,7 +2953,7 @@ param(
     [Parameter(Mandatory = $true)][string]$InstallDir,
     [Parameter(Mandatory = $true)][string]$ScmFile,
     [Parameter(Mandatory = $true)][string]$StageDir,
-    [Parameter(Mandatory = $true)][ValidateSet("crash-after-first-delete", "fail-nonterminal-write", "fail-nonterminal-readback", "direct-publish-rollback-fail")][string]$Mode
+    [Parameter(Mandatory = $true)][ValidateSet("crash-after-first-delete", "crash-after-scm-reconfig", "fail-nonterminal-write", "fail-nonterminal-readback", "direct-publish-rollback-fail")][string]$Mode
 )
 . $BootstrapPath
 . ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
@@ -2561,7 +2973,8 @@ function Write-InstallBackupJournalPayloadAtomic {
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [AllowEmptyCollection()][array]$Entries = @(),
         [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
-        [switch]$MarkOwnedByCurrentRun
+        [switch]$MarkOwnedByCurrentRun,
+        $ScmSnapshot = $null
     )
     $all = @($Entries)
     $committedCount = 0
@@ -2619,22 +3032,32 @@ function Remove-VerifiedOwnedNewDestination {
     return $delRes
 }
 
+$v2MihSha = Get-FileSha256Hex -Path (Join-Path $StageDir "mihomo-v2.exe")
+$v2GeoSha = Get-FileSha256Hex -Path (Join-Path $StageDir "geoip-v2.metadb")
+$v2ImgPath = "`"$svcPath`" --service --endpoint \\.\pipe\claude-guard --mihomo-bin `"$mihomoPath`" --mihomo-sha256 $v2MihSha --product-root `"$StateDir`" --data-dir `"$(Join-Path $StateDir 'data')`" --geoip-sha256 $v2GeoSha --allow-peer-exe `"$uiPath`""
+$v2FaB64 = [Convert]::ToBase64String([byte[]](9, 8, 7, 6))
+
 $ServiceStopAttempted = $false
 $FilesPublished = $false
 $ScmReconfigured = $false
 try {
+    $script:InstallScmSnapshot = $previousScmSnapshot
+    Save-InstallScmSnapshotAtomic -JournalPath $script:InstallBackupJournalPath -ScmSnapshot $previousScmSnapshot -RecoveryState "in_progress"
     if ($previousScmSnapshot.Exists) {
         $ServiceStopAttempted = $true
         [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
     }
-    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
     $FilesPublished = $true
     Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "ui-v2.exe") -DestinationPath $uiPath -AllowUsersReadExecute
     Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "svc-v2.exe") -DestinationPath $svcPath -AllowUsersReadExecute
     Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "mihomo-v2.exe") -DestinationPath $mihomoPath -AllowUsersReadExecute
     Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "uninstall-v2.ps1") -DestinationPath $uninstallPath
     $ScmReconfigured = $true
-    Set-MockScmConfiguredAndStarted -Version "v2"
+    Set-MockScmConfiguredAndStarted -Version "v2" -ImagePath $v2ImgPath -DisplayName "Claude Guard Service v2" -Description "Claude Guard v2 service" -StartType "auto" -FailureActionsB64 $v2FaB64 -FailureFlag 1
+    if ($script:R12Mode -eq "crash-after-scm-reconfig") {
+        [Console]::Out.WriteLine("CRASHED_AFTER_SCM_RECONFIG")
+        [Environment]::Exit(50)
+    }
     Save-PublishTerminalState -TerminalState "committed"
 } catch {
     $txErr = $_
@@ -2690,18 +3113,32 @@ try {
             throw "FAIL (R12 #1 $p1Flavor step 1): uninstall-cleanup.ps1 should have been deleted before crash"
         }
         $p1Doc = Get-Content -LiteralPath $sbP1.Journal -Raw | ConvertFrom-Json
-        if ([string]$p1Doc.recovery_state -ne "rolling_back" -or @($p1Doc.backups | Where-Object { [string]$_.state -eq "committed" }).Count -ne 0) {
-            throw "FAIL (R12 #1 $p1Flavor step 1): disk journal must stay non-terminal rolling_back with 0 committed entries: $($p1Doc | ConvertTo-Json -Compress -Depth 4)"
+        if ([string]$p1Doc.recovery_state -ne "rolling_back" -or @($p1Doc.backups | Where-Object { [string]$_.state -eq "committed" }).Count -ne 0 -or $null -eq $p1Doc.PSObject.Properties['scm_snapshot'] -or $null -eq $p1Doc.scm_snapshot) {
+            throw "FAIL (R12 #1 $p1Flavor step 1): disk journal must stay non-terminal rolling_back with 0 committed entries and non-null scm_snapshot: $($p1Doc | ConvertTo-Json -Compress -Depth 6)"
+        }
+        if ($p1Flavor -eq "upgrade") {
+            if (-not [bool]$p1Doc.scm_snapshot.existed -or -not [bool]$p1Doc.scm_snapshot.was_running -or ([string]$p1Doc.scm_snapshot.binary_path_name -ne $sbP1.V1ImagePath)) {
+                throw "FAIL (R12 #1 upgrade step 1): persisted scm_snapshot did not preserve exact v1 SCM state!"
+            }
+        } else {
+            if ([bool]$p1Doc.scm_snapshot.existed -or [bool]$p1Doc.scm_snapshot.was_running -or $null -ne $p1Doc.scm_snapshot.binary_path_name) {
+                throw "FAIL (R12 #1 fresh step 1): persisted scm_snapshot did not record existed=false cleanly!"
+            }
         }
 
         $p1Res2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
             "-BootstrapPath", $ChildBootstrapPath,
             "-InstallScript", $InstallScript,
             "-StateDir", $sbP1.State,
-            "-InstallDir", $sbP1.App
+            "-InstallDir", $sbP1.App,
+            "-ScmFile", $sbP1.Scm
         )
         if ($p1Res2.ExitCode -ne 0) {
             throw "FAIL (R12 #1 $p1Flavor step 2): fresh-process recovery failed (rc=$($p1Res2.ExitCode)): $($p1Res2.Output)"
+        }
+        $p1ScmAfter = Get-Content -LiteralPath $sbP1.Scm -Raw | ConvertFrom-Json
+        if (-not [bool]$p1ScmAfter.JournalExistedDuringRestore) {
+            throw "FAIL (R12 #1 $p1Flavor step 2): transaction journal was deleted BEFORE SCM restore completed!"
         }
         if ($p1Flavor -eq "upgrade") {
             if (([System.IO.File]::ReadAllText($sbP1.Ui) -ne "r12-P1Crash_upgrade-v1-ui") -or
@@ -2710,23 +3147,38 @@ try {
                 (Test-Path -LiteralPath $sbP1.Uninstall)) {
                 throw "FAIL (R12 #1 upgrade step 2): recovery skipped rolling back or left inconsistent files after rolling_back crash!"
             }
+            if (-not [bool]$p1ScmAfter.Exists -or
+                ([string]$p1ScmAfter.State -ne "Running") -or
+                ([string]$p1ScmAfter.ImagePath -ne $sbP1.V1ImagePath) -or
+                ([string]$p1ScmAfter.StartType -ne $sbP1.V1StartType) -or
+                ([string]$p1ScmAfter.DisplayName -ne $sbP1.V1DisplayName) -or
+                ([string]$p1ScmAfter.Description -ne $sbP1.V1Description) -or
+                ([string]$p1ScmAfter.FailureActionsB64 -ne $sbP1.V1FailureActionsB64) -or
+                ([int]$p1ScmAfter.FailureFlag -ne [int]$sbP1.V1FailureFlag) -or
+                ([int]$p1ScmAfter.RestoreCalls -lt 1) -or
+                ([int]$p1ScmAfter.RestartCalls -lt 1)) {
+                throw "FAIL (R12 #1 upgrade step 2): cross-process recovery failed restoring exact v1 SCM config/ImagePath/Running state: $($p1ScmAfter | ConvertTo-Json -Compress)"
+            }
         } else {
             foreach ($freshF in @($sbP1.Ui, $sbP1.Svc, $sbP1.Mihomo, $sbP1.Uninstall)) {
                 if (Test-Path -LiteralPath $freshF) {
                     throw "FAIL (R12 #1 fresh step 2): recovery skipped deleting fresh-install file '$freshF' after rolling_back crash!"
                 }
             }
+            if ([bool]$p1ScmAfter.Exists -or ([string]$p1ScmAfter.State -ne "Absent") -or ($null -ne $p1ScmAfter.ImagePath) -or ([int]$p1ScmAfter.DeleteCalls -lt 1)) {
+                throw "FAIL (R12 #1 fresh step 2): cross-process recovery left lingering SCM registration/ImagePath after fresh crash: $($p1ScmAfter | ConvertTo-Json -Compress)"
+            }
         }
         $p1Left = @(Get-R12Leftovers -StateRoot $sbP1.State -AppRoot $sbP1.App)
         if ($p1Left.Count -ne 0) {
             throw "FAIL (R12 #1 $p1Flavor step 2): leftover journal/backup artifacts after recovery: $($p1Left -join ', ')"
         }
-        $p1Res3 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbP1.State, "-InstallDir", $sbP1.App)
+        $p1Res3 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbP1.State, "-InstallDir", $sbP1.App, "-ScmFile", $sbP1.Scm)
         if ($p1Res3.ExitCode -ne 0) {
             throw "FAIL (R12 #1 $p1Flavor step 3): repeat recovery failed (rc=$($p1Res3.ExitCode))"
         }
         Remove-R12Sandbox -Sb $sbP1
-        Write-Output "  PASS (R12 #1 $p1Flavor crash): rolling_back fenced committed/settled before 1st rollback delete; cross-process recovery stayed 100% consistent"
+        Write-Output "  PASS (R12 #1 $p1Flavor crash): rolling_back fenced committed/settled before 1st rollback delete; cross-process recovery restored files + SCM consistently"
     }
 
     foreach ($fcMode in @("fail-nonterminal-write", "fail-nonterminal-readback", "direct-publish-rollback-fail")) {
@@ -3108,6 +3560,404 @@ try {
     Remove-R12Sandbox -Sb $sbC3
     Write-Output "  PASS (R12 #2 Scenario C): single-handle FileBasicInfo + FileDispositionInfo deletion, 0 handle leaks, and directory/junction safety verified"
     Write-Output "  PASS (R12 #1/#2): All Windows R12 transactional rollback fencing and file-ID single-handle ownership regressions passed"
+
+    Write-Output "== 9. R13: Persistent SCM snapshot, journal deletion gate, idempotent SCM recovery, Stopped-state preservation, and AST checks =="
+    # --- R13 Static AST verification ---
+    $r13ParseErrors = $null
+    $r13Ast = [System.Management.Automation.Language.Parser]::ParseFile($InstallScript, [ref]$null, [ref]$r13ParseErrors)
+    if ($r13ParseErrors -and @($r13ParseErrors).Count -gt 0) { throw "FAIL (R13 static): install-service.ps1 parse error: $($r13ParseErrors[0].Message)" }
+    $r13Funcs = @{}
+    foreach ($fn in $r13Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        $r13Funcs[$fn.Name] = $fn.Body.Extent.Text
+    }
+    $r13TopStmts = @($r13Ast.EndBlock.Statements)
+    $r13TxStmt = $null
+    foreach ($st in $r13TopStmts) {
+        if ($st -is [System.Management.Automation.Language.TryStatementAst] -and $st.Body.Extent.Text -match 'sc\.exe start') {
+            $r13TxStmt = $st
+            break
+        }
+    }
+    if ($null -eq $r13TxStmt) { throw "FAIL (R13 static): install transaction try statement not found" }
+    $txText = $r13TxStmt.Body.Extent.Text
+    $saveSnapIdx = $txText.IndexOf("Save-InstallScmSnapshotAtomic")
+    $pubIdx = $txText.IndexOf("Publish-VerifiedFileAtomic")
+    $newSvcIdx = $txText.IndexOf("New-Service")
+    $scCfgIdx = $txText.IndexOf("sc.exe config")
+    if ($saveSnapIdx -lt 0 -or $saveSnapIdx -gt $pubIdx -or $saveSnapIdx -gt $newSvcIdx -or $saveSnapIdx -gt $scCfgIdx) {
+        throw "FAIL (R13 static): Save-InstallScmSnapshotAtomic must run inside install transaction BEFORE Publish-VerifiedFileAtomic/New-Service/sc.exe config"
+    }
+    $priorIfAst = $null
+    foreach ($innerSt in @($r13TxStmt.Body.Statements)) {
+        if ($innerSt -is [System.Management.Automation.Language.IfStatementAst] -and $innerSt.Extent.Text -match 'priorJournalCheck\.Exists') {
+            $priorIfAst = $innerSt
+            break
+        }
+    }
+    if ($null -eq $priorIfAst -or @($priorIfAst.Clauses).Count -lt 1 -or $null -eq $priorIfAst.ElseClause) {
+        throw "FAIL (R13 static): missing priorJournalCheck if/else branch in install transaction"
+    }
+    $ifBranchText = $priorIfAst.Clauses[0].Item2.Extent.Text
+    $elseBranchText = $priorIfAst.ElseClause.Extent.Text
+    if ($ifBranchText.IndexOf("Save-InstallScmSnapshotAtomic") -lt $ifBranchText.IndexOf("Recover-InterruptedInstallBackups") -or
+        $ifBranchText.IndexOf("Save-InstallScmSnapshotAtomic") -gt $ifBranchText.LastIndexOf("Stop-ExistingServiceAndConfirmExit")) {
+        throw "FAIL (R13 static): retry branch must persist new Save-InstallScmSnapshotAtomic after Recover-InterruptedInstallBackups and before Stop-ExistingServiceAndConfirmExit"
+    }
+    if ($elseBranchText.IndexOf("Save-InstallScmSnapshotAtomic") -lt 0 -or
+        $elseBranchText.IndexOf("Save-InstallScmSnapshotAtomic") -gt $elseBranchText.IndexOf("Stop-ExistingServiceAndConfirmExit")) {
+        throw "FAIL (R13 static): clean branch must persist Save-InstallScmSnapshotAtomic BEFORE Stop-ExistingServiceAndConfirmExit"
+    }
+    foreach ($fnKeepSnap in @("Save-InstallBackupJournalAtomic", "Confirm-RollbackJournalNonTerminal", "Save-PublishTerminalState", "Save-InstallScmSnapshotAtomic", "Recover-InterruptedInstallBackups")) {
+        if ($r13Funcs[$fnKeepSnap] -notmatch '-ScmSnapshot') {
+            throw "FAIL (R13 static): $fnKeepSnap must pass -ScmSnapshot to Write-InstallBackupJournalPayloadAtomic"
+        }
+    }
+    foreach ($fnReadback in @("Save-InstallScmSnapshotAtomic", "Confirm-RollbackJournalNonTerminal", "Save-PublishTerminalState")) {
+        if ($r13Funcs[$fnReadback] -notmatch 'Assert-JournalScmSnapshot') {
+            throw "FAIL (R13 static): $fnReadback must verify scm_snapshot on read-back"
+        }
+    }
+    $recovBody = $r13Funcs["Recover-InterruptedInstallBackups"]
+    $recScmIdx = $recovBody.IndexOf("Invoke-UnifiedScmRecovery")
+    $recDelJournalIdx = $recovBody.IndexOf('Remove-Item -LiteralPath $journalPath')
+    $recDelBakIdx = $recovBody.IndexOf('Remove-Item -LiteralPath $bak')
+    if ($recScmIdx -lt 0 -or $recDelJournalIdx -lt 0 -or $recScmIdx -gt $recDelJournalIdx -or ($recDelBakIdx -ge 0 -and $recScmIdx -gt $recDelBakIdx)) {
+        throw "FAIL (R13 static): Recover-InterruptedInstallBackups must finish Invoke-UnifiedScmRecovery BEFORE deleting backups or journal"
+    }
+    if ($recovBody -notmatch 'RecoveryState "incomplete".*-ScmSnapshot \$journalScmSnapshot' -or $recovBody -notmatch '\$scmRecoveryEntered') {
+        throw "FAIL (R13 static): Recover-InterruptedInstallBackups catch must preserve scm_snapshot with recovery_state=incomplete when SCM recovery fails"
+    }
+    $failRbBody2 = $r13Funcs["Invoke-InstallFailureRollback"]
+    if ($failRbBody2 -notmatch '\$fileRollbackFailures\.Count -eq 0.*-not \$isRecoveryIncomplete' -or
+        $failRbBody2 -notmatch '\$null -eq \$scmRollbackError.*\$fileRollbackFailures\.Count -eq 0') {
+        throw "FAIL (R13 static): Invoke-InstallFailureRollback must gate SCM recovery on complete file rollback and gate Clear-PublishBackups on complete SCM recovery"
+    }
+
+    $uninstErrors = $null
+    $uninstAst = [System.Management.Automation.Language.Parser]::ParseFile($UninstallScript, [ref]$null, [ref]$uninstErrors)
+    if ($uninstErrors -and @($uninstErrors).Count -gt 0) { throw "FAIL (R13 static): uninstall-cleanup.ps1 parse error: $($uninstErrors[0].Message)" }
+    $uninstFuncs = @{}
+    foreach ($fn in $uninstAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        $uninstFuncs[$fn.Name] = $fn.Body.Extent.Text
+    }
+    if (-not $uninstFuncs.ContainsKey("ConvertTo-ValidJournalScmSnapshot") -or $uninstFuncs["Get-TrustedRecordedBackupEntries"] -notmatch 'ConvertTo-ValidJournalScmSnapshot') {
+        throw "FAIL (R13 static): uninstall-cleanup.ps1 Get-TrustedRecordedBackupEntries must validate scm_snapshot via ConvertTo-ValidJournalScmSnapshot"
+    }
+    Write-Output "  PASS (R13 static): pre-SCM snapshot persistence, full-path passthrough, recovery gate, and uninstall validator verified in AST"
+
+    # --- R13 #1: Direct Save-InstallScmSnapshotAtomic readback & real Restore-PreviousScmServiceState Exists=$false 1060 idempotency ---
+    $sbDirect = New-R12Sandbox -Tag "R13Direct"
+    $directJournal = $sbDirect.Journal
+    $directSnapTrue = @{
+        Exists            = $true
+        ServiceName       = $ServiceName
+        WasRunning        = $true
+        ImagePath         = $sbDirect.V1ImagePath
+        StartValue        = 2
+        StartType         = "auto"
+        ObjectName        = "LocalSystem"
+        DisplayName       = $sbDirect.V1DisplayName
+        HasDescription    = $true
+        Description       = $sbDirect.V1Description
+        FailureActionsB64 = $sbDirect.V1FailureActionsB64
+        FailureFlag       = $sbDirect.V1FailureFlag
+        Sddl              = $null
+    }
+    Save-InstallScmSnapshotAtomic -JournalPath $directJournal -ScmSnapshot $directSnapTrue -RecoveryState "in_progress"
+    $directRead = Get-TrustedRecordedBackupEntries -RootDir $sbDirect.State -InstallDirPath $sbDirect.App
+    if (-not $directRead.Valid -or -not $directRead.Exists -or $null -eq $directRead.ScmSnapshot -or (-not $directRead.ScmSnapshot.Exists) -or ($directRead.ScmSnapshot.BinaryPathName -ne $sbDirect.V1ImagePath)) {
+        throw "FAIL (R13 #1 direct): Save-InstallScmSnapshotAtomic did not persist and read back valid scm_snapshot"
+    }
+    $script:InstallScmSnapshot = $null
+    $script:CurrentRunModifiedBackupJournal = $false
+    Remove-Item -LiteralPath $directJournal -Force
+    $nonExistentTestSvc = "ClaudeGuardNonExistentTestSvc_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    Restore-PreviousScmServiceState -Name $nonExistentTestSvc -Snapshot @{ Exists = $false; ServiceName = $nonExistentTestSvc }
+    if ($global:LASTEXITCODE -ne 0) {
+        throw "FAIL (R13 #1 direct): real Restore-PreviousScmServiceState Exists=false on 1060 leaked LASTEXITCODE=$global:LASTEXITCODE"
+    }
+    Remove-R12Sandbox -Sb $sbDirect
+
+    # --- R13 #2: Synchronized scm_snapshot validation negatives across BOTH install-service.ps1 and uninstall-cleanup.ps1 ---
+    $R13UninstProbeScript = Join-Path $ChildScriptsDir "r13-uninstall-journal-check.ps1"
+    $r13UninstCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$UninstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir
+)
+. $BootstrapPath
+$uParseErrs = $null
+$uAst = [System.Management.Automation.Language.Parser]::ParseFile($UninstallScript, [ref]$null, [ref]$uParseErrs)
+if ($uParseErrs -and @($uParseErrs).Count -gt 0) { throw "Failed parsing ${UninstallScript}: $($uParseErrs[0].Message)" }
+$uByName = @{}
+foreach ($d in $uAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    $uByName[$d.Name] = $d.Extent.Text
+}
+$uNames = @(
+    "Test-IsReparsePoint",
+    "Assert-PathDaclSafe",
+    "Get-WindowsServiceExecutablePath",
+    "Test-IsBakGuidName",
+    "Test-IsPublishTempGuidName",
+    "ConvertTo-OptionalUInt32",
+    "ConvertTo-ScmStartTypeFromValue",
+    "ConvertTo-ScmStartValueFromType",
+    "Get-SnapshotPropOrKey",
+    "ConvertTo-NormalizedScmSnapshot",
+    "ConvertTo-ValidJournalScmSnapshot",
+    "Get-TrustedRecordedBackupEntries"
+)
+$uChunks = New-Object System.Collections.Generic.List[string]
+foreach ($un in $uNames) {
+    if (-not $uByName.ContainsKey($un)) { throw "Missing function '$un' in '$UninstallScript'" }
+    $uChunks.Add($uByName[$un])
+}
+. ([scriptblock]::Create(($uChunks -join "`r`n")))
+$res = Get-TrustedRecordedBackupEntries -RootDir $StateDir -InstallDirPath $InstallDir -AllowAnyClaudeGuardInstallDir
+[Console]::Out.WriteLine("UNINST_VALID=$($res.Valid) REC=$($res.RecoveryState)")
+if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
+'@
+    [System.IO.File]::WriteAllText($R13UninstProbeScript, $r13UninstCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $R13UninstProbeScript
+
+    $sbVal = New-R12Sandbox -Tag "R13ValNeg"
+    $validSvcExeEsc = $sbVal.Svc.Replace('\', '\\')
+    $badScmPayloads = @(
+        @{ Name = "string scm_snapshot"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":"invalid","backups":[]}' },
+        @{ Name = "unknown scm_snapshot key"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":false,"service_name":"ClaudeGuardService","was_running":false,"has_description":false,"extra_key":1},"backups":[]}' },
+        @{ Name = "existed=true empty binary_path_name"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":"","start_type":"auto","object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null},"backups":[]}' },
+        @{ Name = "existed=true traversal in binary_path_name"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":"\"C:\\ProgramData\\..\\ClaudeGuard\\bin\\claude-guard-service.exe\"","start_type":"auto","object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null},"backups":[]}' },
+        @{ Name = "existed=true UNC binary_path_name"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":"\\\\attacker\\share\\svc.exe","start_type":"auto","object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null},"backups":[]}' },
+        @{ Name = "existed=true invalid start_type"; Json = ('{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":"\"' + $validSvcExeEsc + '\"","start_type":"bogus","object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null},"backups":[]}') },
+        @{ Name = "existed=true mismatched start_value"; Json = ('{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":"\"' + $validSvcExeEsc + '\"","start_type":"auto","start_value":3,"object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null},"backups":[]}') },
+        @{ Name = "existed=true whitespace-padded failure_actions_b64"; Json = ('{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":"\"' + $validSvcExeEsc + '\"","start_type":"auto","object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null,"failure_actions_b64":" AQIDBA=="},"backups":[]}') },
+        @{ Name = "existed=false forged was_running=true"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":false,"service_name":"ClaudeGuardService","was_running":true,"binary_path_name":null,"start_type":null,"object_name":null,"display_name":null,"has_description":false,"description":null},"backups":[]}' },
+        @{ Name = "existed=false forged binary_path_name"; Json = ('{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":false,"service_name":"ClaudeGuardService","was_running":false,"binary_path_name":"\"' + $validSvcExeEsc + '\"","start_type":null,"object_name":null,"display_name":null,"has_description":false,"description":null},"backups":[]}') },
+        @{ Name = "wrong service_name"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":false,"service_name":"WinDefend","was_running":false,"has_description":false},"backups":[]}' }
+    )
+    foreach ($neg in $badScmPayloads) {
+        [System.IO.File]::WriteAllText($sbVal.Journal, ($neg.Json + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Set-ExactProtectedFileAcl -Path $sbVal.Journal
+        $instRes = Get-TrustedRecordedBackupEntries -RootDir $sbVal.State -InstallDirPath $sbVal.App
+        if ($instRes.Valid) {
+            throw "FAIL (R13 #2 install validator): accepted invalid scm_snapshot case '$($neg.Name)'!"
+        }
+        Assert-ThrowsContaining "R13 #2 Recover-InterruptedInstallBackups rejects '$($neg.Name)'" {
+            Recover-InterruptedInstallBackups -StateDirPath $sbVal.State -InstallDirPath $sbVal.App
+        } "unreadable or untrusted install backup journal"
+        $uninstCheck = Invoke-IsolatedChildScript -ScriptPath $R13UninstProbeScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-UninstallScript", $UninstallScript,
+            "-StateDir", $sbVal.State,
+            "-InstallDir", $sbVal.App
+        )
+        if ($uninstCheck.ExitCode -ne 2 -or ($uninstCheck.Output -notmatch "UNINST_VALID=False")) {
+            throw "FAIL (R13 #2 uninstall validator): accepted invalid scm_snapshot case '$($neg.Name)': $($uninstCheck.Output)"
+        }
+    }
+    Remove-R12Sandbox -Sb $sbVal
+    Write-Output "  PASS (R13 #1 & #2): Direct snapshot roundtrip, real 1060 idempotency, and synchronized invalid scm_snapshot fail-closed checks passed"
+
+    # --- R13 #3: SCM recovery failure / crash retains journal + scm_snapshot and converges idempotently across retries (fresh + upgrade) ---
+    # 3A: Fresh install interrupted -> fail-scm-delete preserves journal -> crash-after-scm-before-journal-delete preserves journal -> clean retry converges & removes journal -> 3rd retry is no-op
+    $sbR13Fresh = New-R12Sandbox -Tag "R13FreshRetry" -Fresh
+    $rf1 = Invoke-IsolatedChildScript -ScriptPath $R12P1Script -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Fresh.State, "-InstallDir", $sbR13Fresh.App, "-ScmFile", $sbR13Fresh.Scm, "-StageDir", $sbR13Fresh.Stage,
+        "-Mode", "crash-after-first-delete"
+    )
+    if ($rf1.ExitCode -ne 46) { throw "FAIL (R13 #3A step 1): expected exit 46 (rc=$($rf1.ExitCode)): $($rf1.Output)" }
+
+    $rf2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Fresh.State, "-InstallDir", $sbR13Fresh.App, "-ScmFile", $sbR13Fresh.Scm,
+        "-FaultMode", "fail-scm-delete"
+    )
+    if ($rf2.ExitCode -eq 0 -or (($rf2.Output -replace "\s+", " ") -notmatch "INJECTED_RECOVERY_SCM_DELETE_FAULT")) {
+        throw "FAIL (R13 #3A step 2): expected fail-scm-delete non-zero failure (rc=$($rf2.ExitCode)): $($rf2.Output)"
+    }
+    foreach ($freshF in @($sbR13Fresh.Ui, $sbR13Fresh.Svc, $sbR13Fresh.Mihomo, $sbR13Fresh.Uninstall)) {
+        if (Test-Path -LiteralPath $freshF) { throw "FAIL (R13 #3A step 2): fresh file '$freshF' was not deleted before SCM delete fault!" }
+    }
+    if (-not (Test-Path -LiteralPath $sbR13Fresh.Journal -PathType Leaf)) {
+        throw "FAIL (R13 #3A step 2): transaction journal MUST remain on disk when SCM delete fails!"
+    }
+    $rf2Doc = Get-Content -LiteralPath $sbR13Fresh.Journal -Raw | ConvertFrom-Json
+    if ([string]$rf2Doc.recovery_state -ne "incomplete" -or
+        @($rf2Doc.backups | Where-Object { [string]$_.state -ne "rolled_back" }).Count -ne 0 -or
+        $null -eq $rf2Doc.scm_snapshot -or [bool]$rf2Doc.scm_snapshot.existed) {
+        throw "FAIL (R13 #3A step 2): expected incomplete journal with rolled_back entries and intact existed=false scm_snapshot: $($rf2Doc | ConvertTo-Json -Compress -Depth 6)"
+    }
+    if (-not (Test-WindowsKnownSupportTreeEntries -RootDir $sbR13Fresh.State)) {
+        throw "FAIL (R13 #3A step 2): state dir with incomplete recovery journal failed known support tree validation!"
+    }
+
+    $rf3 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Fresh.State, "-InstallDir", $sbR13Fresh.App, "-ScmFile", $sbR13Fresh.Scm,
+        "-FaultMode", "crash-after-scm-before-journal-delete"
+    )
+    if ($rf3.ExitCode -ne 52 -or ($rf3.Output -notmatch "CRASHED_BEFORE_JOURNAL_DELETE_FRESH")) {
+        throw "FAIL (R13 #3A step 3): expected crash exit 52 before journal delete (rc=$($rf3.ExitCode)): $($rf3.Output)"
+    }
+    $rf3Scm = Get-Content -LiteralPath $sbR13Fresh.Scm -Raw | ConvertFrom-Json
+    if ([bool]$rf3Scm.Exists -or ([string]$rf3Scm.State -ne "Absent") -or (-not (Test-Path -LiteralPath $sbR13Fresh.Journal -PathType Leaf))) {
+        throw "FAIL (R13 #3A step 3): expected SCM deleted and journal still present until post-SCM cleanup!"
+    }
+
+    $rf4 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Fresh.State, "-InstallDir", $sbR13Fresh.App, "-ScmFile", $sbR13Fresh.Scm
+    )
+    if ($rf4.ExitCode -ne 0) { throw "FAIL (R13 #3A step 4): clean retry after fresh SCM delete failed (rc=$($rf4.ExitCode)): $($rf4.Output)" }
+    $rf4Scm = Get-Content -LiteralPath $sbR13Fresh.Scm -Raw | ConvertFrom-Json
+    if ([bool]$rf4Scm.Exists -or ($null -ne $rf4Scm.ImagePath) -or (@(Get-R12Leftovers -StateRoot $sbR13Fresh.State -AppRoot $sbR13Fresh.App).Count -ne 0)) {
+        throw "FAIL (R13 #3A step 4): fresh recovery retry left SCM registration or journal leftovers!"
+    }
+    $rf5 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Fresh.State, "-InstallDir", $sbR13Fresh.App, "-ScmFile", $sbR13Fresh.Scm
+    )
+    if ($rf5.ExitCode -ne 0) { throw "FAIL (R13 #3A step 5): 3rd idempotent no-op recovery failed (rc=$($rf5.ExitCode))" }
+    Remove-R12Sandbox -Sb $sbR13Fresh
+    Write-Output "  PASS (R13 #3A fresh retry): SCM delete fault/crash preserved journal+scm_snapshot; retries converged to Absent and removed journal"
+
+    # 3B: Upgrade interrupted -> fail-scm-config -> fail-scm-start -> crash-after-scm-before-journal-delete -> clean retry (no bounce) -> 3rd no-op
+    $sbR13Upg = New-R12Sandbox -Tag "R13UpgRetry"
+    $ru1 = Invoke-IsolatedChildScript -ScriptPath $R12P1Script -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Upg.State, "-InstallDir", $sbR13Upg.App, "-ScmFile", $sbR13Upg.Scm, "-StageDir", $sbR13Upg.Stage,
+        "-Mode", "crash-after-scm-reconfig"
+    )
+    if ($ru1.ExitCode -ne 50 -or ($ru1.Output -notmatch "CRASHED_AFTER_SCM_RECONFIG")) {
+        throw "FAIL (R13 #3B step 1): expected crash exit 50 after v2 SCM reconfig (rc=$($ru1.ExitCode)): $($ru1.Output)"
+    }
+
+    $ru2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Upg.State, "-InstallDir", $sbR13Upg.App, "-ScmFile", $sbR13Upg.Scm,
+        "-FaultMode", "fail-scm-config"
+    )
+    if ($ru2.ExitCode -eq 0 -or (($ru2.Output -replace "\s+", " ") -notmatch "INJECTED_RECOVERY_SCM_CONFIG_FAULT")) {
+        throw "FAIL (R13 #3B step 2): expected fail-scm-config error (rc=$($ru2.ExitCode)): $($ru2.Output)"
+    }
+    if (([System.IO.File]::ReadAllText($sbR13Upg.Svc) -ne "r12-R13UpgRetry-v1-svc") -or
+        ([System.IO.File]::ReadAllText($sbR13Upg.Ui) -ne "r12-R13UpgRetry-v1-ui") -or
+        (Test-Path -LiteralPath $sbR13Upg.Uninstall) -or
+        (-not (Test-Path -LiteralPath $sbR13Upg.Journal -PathType Leaf))) {
+        throw "FAIL (R13 #3B step 2): files must be v1 and journal MUST remain on disk after SCM config fault!"
+    }
+    $ru2Doc = Get-Content -LiteralPath $sbR13Upg.Journal -Raw | ConvertFrom-Json
+    if ([string]$ru2Doc.recovery_state -ne "incomplete" -or
+        @($ru2Doc.backups | Where-Object { [string]$_.state -ne "rolled_back" }).Count -ne 0 -or
+        ([string]$ru2Doc.scm_snapshot.binary_path_name -ne $sbR13Upg.V1ImagePath)) {
+        throw "FAIL (R13 #3B step 2): journal must preserve incomplete + rolled_back + full v1 scm_snapshot!"
+    }
+    $ru2Baks = @(@(Get-ChildItem -LiteralPath (Join-Path $sbR13Upg.State "bin") -Filter ".bak-*" -Force) + @(Get-ChildItem -LiteralPath $sbR13Upg.App -Filter ".bak-*" -Force))
+    if ($ru2Baks.Count -ne 3 -or (-not (Test-WindowsKnownSupportTreeEntries -RootDir $sbR13Upg.State))) {
+        throw "FAIL (R13 #3B step 2): backups/journal must stay preserved and valid in support tree until SCM recovery succeeds!"
+    }
+
+    $ru3 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Upg.State, "-InstallDir", $sbR13Upg.App, "-ScmFile", $sbR13Upg.Scm,
+        "-FaultMode", "fail-scm-start"
+    )
+    if ($ru3.ExitCode -eq 0 -or (($ru3.Output -replace "\s+", " ") -notmatch "INJECTED_RECOVERY_SCM_START_FAULT")) {
+        throw "FAIL (R13 #3B step 3): expected fail-scm-start error (rc=$($ru3.ExitCode)): $($ru3.Output)"
+    }
+    $ru3Scm = Get-Content -LiteralPath $sbR13Upg.Scm -Raw | ConvertFrom-Json
+    if (([string]$ru3Scm.ImagePath -ne $sbR13Upg.V1ImagePath) -or ([string]$ru3Scm.State -ne "Stopped") -or (-not (Test-Path -LiteralPath $sbR13Upg.Journal -PathType Leaf))) {
+        throw "FAIL (R13 #3B step 3): expected v1 config restored, State=Stopped, and journal STILL retained on start fault!"
+    }
+
+    $ru4 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Upg.State, "-InstallDir", $sbR13Upg.App, "-ScmFile", $sbR13Upg.Scm,
+        "-FaultMode", "crash-after-scm-before-journal-delete"
+    )
+    if ($ru4.ExitCode -ne 53 -or ($ru4.Output -notmatch "CRASHED_AFTER_SCM_CONVERGED_BEFORE_JOURNAL_DELETE")) {
+        throw "FAIL (R13 #3B step 4): expected crash exit 53 after SCM convergence before journal delete (rc=$($ru4.ExitCode)): $($ru4.Output)"
+    }
+    $ru4Scm = Get-Content -LiteralPath $sbR13Upg.Scm -Raw | ConvertFrom-Json
+    if (([string]$ru4Scm.State -ne "Running") -or ([int]$ru4Scm.RestartCalls -ne 1) -or (-not (Test-Path -LiteralPath $sbR13Upg.Journal -PathType Leaf))) {
+        throw "FAIL (R13 #3B step 4): expected service Running (RestartCalls=1) and journal still retained prior to cleanup!"
+    }
+
+    $ru5 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Upg.State, "-InstallDir", $sbR13Upg.App, "-ScmFile", $sbR13Upg.Scm
+    )
+    if ($ru5.ExitCode -ne 0) { throw "FAIL (R13 #3B step 5): clean retry failed (rc=$($ru5.ExitCode)): $($ru5.Output)" }
+    $ru5Scm = Get-Content -LiteralPath $sbR13Upg.Scm -Raw | ConvertFrom-Json
+    if (([string]$ru5Scm.ImagePath -ne $sbR13Upg.V1ImagePath) -or
+        ([string]$ru5Scm.State -ne "Running") -or
+        ([int]$ru5Scm.RestartCalls -ne 1) -or
+        (@(Get-R12Leftovers -StateRoot $sbR13Upg.State -AppRoot $sbR13Upg.App).Count -ne 0)) {
+        throw "FAIL (R13 #3B step 5): retry after already-converged SCM should converge cleanly without bounce and clean journal/backups: $($ru5Scm | ConvertTo-Json -Compress)"
+    }
+
+    $ru6 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbR13Upg.State, "-InstallDir", $sbR13Upg.App, "-ScmFile", $sbR13Upg.Scm
+    )
+    if ($ru6.ExitCode -ne 0) { throw "FAIL (R13 #3B step 6): 3rd idempotent no-op recovery failed (rc=$($ru6.ExitCode))" }
+    $ru6Scm = Get-Content -LiteralPath $sbR13Upg.Scm -Raw | ConvertFrom-Json
+    if (([string]$ru6Scm.State -ne "Running") -or ([int]$ru6Scm.RestartCalls -ne 1) -or ([string]$ru6Scm.ImagePath -ne $sbR13Upg.V1ImagePath)) {
+        throw "FAIL (R13 #3B step 6): pure no-op retry mutated SCM or service!"
+    }
+    Remove-R12Sandbox -Sb $sbR13Upg
+    Write-Output "  PASS (R13 #3B upgrade retry): config/start faults and pre-delete crashes preserved journal; retries converged idempotently to v1+Running"
+
+    # --- R13 #4: Upgrade where pre-upgrade service was Stopped (was_running=$false, start_type=demand) MUST NOT be started on recovery ---
+    $sbStopped = New-R12Sandbox -Tag "R13StoppedUpg" -InitialWasRunning $false -InitialStartType "demand" -InitialDescription "Claude Guard v1 stopped service"
+    $rs1 = Invoke-IsolatedChildScript -ScriptPath $R12P1Script -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbStopped.State, "-InstallDir", $sbStopped.App, "-ScmFile", $sbStopped.Scm, "-StageDir", $sbStopped.Stage,
+        "-Mode", "crash-after-scm-reconfig"
+    )
+    if ($rs1.ExitCode -ne 50) { throw "FAIL (R13 #4 step 1): expected crash exit 50 (rc=$($rs1.ExitCode)): $($rs1.Output)" }
+    $rs1Doc = Get-Content -LiteralPath $sbStopped.Journal -Raw | ConvertFrom-Json
+    if ([bool]$rs1Doc.scm_snapshot.was_running -or ([string]$rs1Doc.scm_snapshot.start_type -ne "demand")) {
+        throw "FAIL (R13 #4 step 1): scm_snapshot did not record was_running=false and start_type=demand!"
+    }
+    $rs1ScmPre = Get-Content -LiteralPath $sbStopped.Scm -Raw | ConvertFrom-Json
+    if ([string]$rs1ScmPre.State -ne "Running" -or ([string]$rs1ScmPre.StartType -ne "auto")) {
+        throw "FAIL (R13 #4 step 1): expected dirty v2 SCM state Running/auto before recovery!"
+    }
+
+    $rs2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbStopped.State, "-InstallDir", $sbStopped.App, "-ScmFile", $sbStopped.Scm
+    )
+    if ($rs2.ExitCode -ne 0) { throw "FAIL (R13 #4 step 2): stopped-service recovery failed (rc=$($rs2.ExitCode)): $($rs2.Output)" }
+    if (([System.IO.File]::ReadAllText($sbStopped.Svc) -ne "r12-R13StoppedUpg-v1-svc") -or
+        ([System.IO.File]::ReadAllText($sbStopped.Ui) -ne "r12-R13StoppedUpg-v1-ui") -or
+        (Test-Path -LiteralPath $sbStopped.Uninstall)) {
+        throw "FAIL (R13 #4 step 2): files not restored to v1!"
+    }
+    $rs2Scm = Get-Content -LiteralPath $sbStopped.Scm -Raw | ConvertFrom-Json
+    if (([string]$rs2Scm.ImagePath -ne $sbStopped.V1ImagePath) -or
+        ([string]$rs2Scm.StartType -ne "demand") -or
+        ([string]$rs2Scm.Description -ne "Claude Guard v1 stopped service") -or
+        ([string]$rs2Scm.State -ne "Stopped") -or
+        ([int]$rs2Scm.RestartCalls -ne 0) -or
+        (@(Get-R12Leftovers -StateRoot $sbStopped.State -AppRoot $sbStopped.App).Count -ne 0)) {
+        throw "FAIL (R13 #4 step 2): stopped-service recovery started service or failed restoring v1 demand config: $($rs2Scm | ConvertTo-Json -Compress)"
+    }
+    $rs3 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbStopped.State, "-InstallDir", $sbStopped.App, "-ScmFile", $sbStopped.Scm
+    )
+    if ($rs3.ExitCode -ne 0) { throw "FAIL (R13 #4 step 3): repeat stopped-service recovery failed (rc=$($rs3.ExitCode))" }
+    $rs3Scm = Get-Content -LiteralPath $sbStopped.Scm -Raw | ConvertFrom-Json
+    if ([string]$rs3Scm.State -ne "Stopped" -or [int]$rs3Scm.RestartCalls -ne 0) {
+        throw "FAIL (R13 #4 step 3): repeat recovery started originally stopped service!"
+    }
+    Remove-R12Sandbox -Sb $sbStopped
+    Write-Output "  PASS (R13 #4): Upgrade with was_running=false restored v1 ImagePath + demand config and stayed Stopped (0 restarts)"
 
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)

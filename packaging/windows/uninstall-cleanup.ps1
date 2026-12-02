@@ -692,6 +692,336 @@ function Test-IsPublishTempGuidName {
     return ($Name -cmatch '^\.(tmp|rbk)-[0-9a-f]{32}$')
 }
 
+function ConvertTo-OptionalUInt32 {
+    param(
+        $Value,
+        [Parameter(Mandatory = $true)][string]$FieldName
+    )
+    if ($null -eq $Value) {
+        return $null
+    }
+    if (($Value -is [bool]) -or ($Value -is [string]) -or ($Value -is [double]) -or ($Value -is [float]) -or ($Value -is [decimal])) {
+        throw "Invalid non-integer value for journal field '$FieldName'"
+    }
+    if ($Value -is [uint64]) {
+        $u64 = [uint64]$Value
+        if ($u64 -gt [uint64][uint32]::MaxValue) {
+            throw "Out-of-range uint32 value ($u64) for journal field '$FieldName'"
+        }
+        return [uint32]$u64
+    }
+    if (-not (($Value -is [byte]) -or ($Value -is [int16]) -or ($Value -is [int32]) -or ($Value -is [int64]) -or ($Value -is [uint16]) -or ($Value -is [uint32]))) {
+        throw "Unsupported type for journal field '$FieldName'"
+    }
+    $val64 = [int64]$Value
+    if ($val64 -lt 0 -or $val64 -gt [int64][uint32]::MaxValue) {
+        throw "Out-of-range uint32 value ($val64) for journal field '$FieldName'"
+    }
+    return [uint32]$val64
+}
+
+function ConvertTo-ScmStartTypeFromValue {
+    param([Parameter(Mandatory = $true)][int]$StartValue)
+    switch ($StartValue) {
+        0 { return "boot" }
+        1 { return "system" }
+        2 { return "auto" }
+        3 { return "demand" }
+        4 { return "disabled" }
+        default { throw "Unsupported SCM StartValue '$StartValue'" }
+    }
+}
+
+function ConvertTo-ScmStartValueFromType {
+    param([Parameter(Mandatory = $true)][string]$StartType)
+    switch ($StartType.Trim().ToLowerInvariant()) {
+        "boot"      { return 0 }
+        "system"    { return 1 }
+        "auto"      { return 2 }
+        "automatic" { return 2 }
+        "demand"    { return 3 }
+        "manual"    { return 3 }
+        "disabled"  { return 4 }
+        default { throw "Unsupported SCM StartType '$StartType'" }
+    }
+}
+
+function Get-SnapshotPropOrKey {
+    param(
+        [Parameter(Mandatory = $true)]$Obj,
+        [Parameter(Mandatory = $true)][string[]]$Names
+    )
+    if ($Obj -is [System.Collections.IDictionary]) {
+        foreach ($n in $Names) {
+            if ($Obj.Contains($n)) {
+                return [PSCustomObject]@{ Found = $true; Value = $Obj[$n] }
+            }
+        }
+        return [PSCustomObject]@{ Found = $false; Value = $null }
+    }
+    foreach ($n in $Names) {
+        $p = $Obj.PSObject.Properties[$n]
+        if ($null -ne $p) {
+            return [PSCustomObject]@{ Found = $true; Value = $p.Value }
+        }
+    }
+    return [PSCustomObject]@{ Found = $false; Value = $null }
+}
+
+function ConvertTo-NormalizedScmSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [string]$DefaultServiceName = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($DefaultServiceName)) {
+        $svcVar = Get-Variable -Name ServiceName -ErrorAction SilentlyContinue
+        $DefaultServiceName = if ($null -ne $svcVar -and -not [string]::IsNullOrWhiteSpace([string]$svcVar.Value)) { [string]$svcVar.Value } else { "ClaudeGuardService" }
+    }
+    $exInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("Exists", "existed")
+    if (-not $exInfo.Found -or -not ($exInfo.Value -is [bool])) {
+        throw "SCM snapshot is missing required boolean Exists/existed field"
+    }
+    $existedVal = [bool]$exInfo.Value
+
+    $svcInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("ServiceName", "service_name")
+    $svcNameVal = if ($svcInfo.Found -and $null -ne $svcInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$svcInfo.Value)) {
+        ([string]$svcInfo.Value).Trim()
+    } else {
+        $DefaultServiceName
+    }
+
+    $cfgVerInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("ConfigVersion", "config_version")
+
+    if (-not $existedVal) {
+        $res = @{
+            Exists            = $false
+            ServiceName       = $svcNameVal
+            WasRunning        = $false
+            ImagePath         = $null
+            BinaryPathName    = $null
+            StartValue        = $null
+            StartType         = $null
+            ObjectName        = $null
+            DisplayName       = $null
+            HasDescription    = $false
+            Description       = $null
+            FailureActions    = $null
+            FailureActionsB64 = $null
+            FailureFlag       = $null
+            Sddl              = $null
+        }
+        if ($cfgVerInfo.Found) { $res['ConfigVersion'] = $cfgVerInfo.Value }
+        return $res
+    }
+
+    $wrInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("WasRunning", "was_running")
+    $wasRunningVal = if ($wrInfo.Found -and $null -ne $wrInfo.Value) { [bool]$wrInfo.Value } else { $false }
+
+    $binInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("BinaryPathName", "ImagePath", "binary_path_name", "image_path")
+    $binPathVal = if ($binInfo.Found -and $null -ne $binInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$binInfo.Value)) {
+        [string]$binInfo.Value
+    } else {
+        throw "SCM snapshot with existed=true is missing non-empty BinaryPathName/ImagePath"
+    }
+
+    $svInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("StartValue", "start_value")
+    $stInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("StartType", "start_type", "StartMode", "start_mode")
+    $startValInt = $null
+    $startTypeStr = $null
+    if ($svInfo.Found -and $null -ne $svInfo.Value) {
+        $startValInt = [int]$svInfo.Value
+        $startTypeStr = ConvertTo-ScmStartTypeFromValue -StartValue $startValInt
+    }
+    if ($stInfo.Found -and $null -ne $stInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$stInfo.Value)) {
+        $parsedStartVal = ConvertTo-ScmStartValueFromType -StartType ([string]$stInfo.Value)
+        $parsedStartType = ConvertTo-ScmStartTypeFromValue -StartValue $parsedStartVal
+        if ($null -ne $startValInt -and $startValInt -ne $parsedStartVal) {
+            throw "SCM snapshot start_value ($startValInt) mismatches start_type ($($stInfo.Value))"
+        }
+        $startValInt = $parsedStartVal
+        $startTypeStr = $parsedStartType
+    }
+    if ($null -eq $startValInt) {
+        $startValInt = 2
+        $startTypeStr = "auto"
+    }
+
+    $objInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("ObjectName", "object_name", "StartName", "start_name")
+    $objNameVal = if ($objInfo.Found -and $null -ne $objInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$objInfo.Value)) {
+        [string]$objInfo.Value
+    } else {
+        "LocalSystem"
+    }
+
+    $dispInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("DisplayName", "display_name")
+    $displayNameVal = if ($dispInfo.Found -and $null -ne $dispInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$dispInfo.Value)) {
+        [string]$dispInfo.Value
+    } else {
+        throw "SCM snapshot with existed=true is missing non-empty DisplayName"
+    }
+
+    $descInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("Description", "description")
+    $hdInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("HasDescription", "has_description")
+    $hasDescVal = if ($hdInfo.Found -and $null -ne $hdInfo.Value) {
+        [bool]$hdInfo.Value
+    } else {
+        ($descInfo.Found -and $null -ne $descInfo.Value -and [string]$descInfo.Value -ne "")
+    }
+    $descVal = if ($hasDescVal -and $descInfo.Found -and $null -ne $descInfo.Value) { [string]$descInfo.Value } else { $null }
+
+    $faBytesInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("FailureActions", "failure_actions")
+    $faB64Info = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("FailureActionsB64", "failure_actions_b64")
+    [byte[]]$failActBytes = $null
+    $failActB64 = $null
+    if ($faBytesInfo.Found -and $null -ne $faBytesInfo.Value) {
+        $failActBytes = [byte[]]$faBytesInfo.Value
+        if ($failActBytes.Length -gt 0) {
+            $failActB64 = [Convert]::ToBase64String($failActBytes)
+        } else {
+            $failActBytes = $null
+        }
+    } elseif ($faB64Info.Found -and $null -ne $faB64Info.Value -and -not [string]::IsNullOrWhiteSpace([string]$faB64Info.Value)) {
+        $failActB64 = [string]$faB64Info.Value
+        $failActBytes = [Convert]::FromBase64String($failActB64)
+        if ($failActBytes.Length -eq 0) {
+            $failActBytes = $null
+            $failActB64 = $null
+        }
+    }
+
+    $ffInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("FailureFlag", "failure_flag")
+    $failFlagVal = if ($ffInfo.Found -and $null -ne $ffInfo.Value) { [int]$ffInfo.Value } else { $null }
+
+    $sddlInfo = Get-SnapshotPropOrKey -Obj $Snapshot -Names @("Sddl", "sddl")
+    $sddlVal = if ($sddlInfo.Found -and $null -ne $sddlInfo.Value -and -not [string]::IsNullOrWhiteSpace([string]$sddlInfo.Value)) { [string]$sddlInfo.Value } else { $null }
+
+    $res = @{
+        Exists            = $true
+        ServiceName       = $svcNameVal
+        WasRunning        = $wasRunningVal
+        ImagePath         = $binPathVal
+        BinaryPathName    = $binPathVal
+        StartValue        = $startValInt
+        StartType         = $startTypeStr
+        ObjectName        = $objNameVal
+        DisplayName       = $displayNameVal
+        HasDescription    = $hasDescVal
+        Description       = $descVal
+        FailureActions    = $failActBytes
+        FailureActionsB64 = $failActB64
+        FailureFlag       = $failFlagVal
+        Sddl              = $sddlVal
+    }
+    if ($cfgVerInfo.Found) { $res['ConfigVersion'] = $cfgVerInfo.Value }
+    return $res
+}
+
+function ConvertTo-ValidJournalScmSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$ScmSnapshotRaw,
+        [string]$ExpectedServiceName = ""
+    )
+    try {
+        if ($null -eq $ScmSnapshotRaw) { return $null }
+        if (($ScmSnapshotRaw -is [string]) -or ($ScmSnapshotRaw -is [bool]) -or ($ScmSnapshotRaw -is [ValueType]) -or
+            (($ScmSnapshotRaw -is [System.Collections.IEnumerable]) -and -not ($ScmSnapshotRaw -is [System.Collections.IDictionary]))) {
+            return $null
+        }
+        if ([string]::IsNullOrWhiteSpace($ExpectedServiceName)) {
+            $svcVar = Get-Variable -Name ServiceName -ErrorAction SilentlyContinue
+            $ExpectedServiceName = if ($null -ne $svcVar -and -not [string]::IsNullOrWhiteSpace([string]$svcVar.Value)) { [string]$svcVar.Value } else { "ClaudeGuardService" }
+        }
+        $allowedKeys = @(
+            'existed', 'service_name', 'was_running', 'binary_path_name',
+            'start_type', 'start_value', 'object_name', 'display_name',
+            'has_description', 'description', 'failure_actions_b64', 'failure_flag', 'sddl'
+        )
+        $propNames = @($ScmSnapshotRaw.PSObject.Properties | ForEach-Object { $_.Name })
+        foreach ($pn in $propNames) {
+            if ($allowedKeys -notcontains $pn) { return $null }
+        }
+
+        $exProp = $ScmSnapshotRaw.PSObject.Properties['existed']
+        $snProp = $ScmSnapshotRaw.PSObject.Properties['service_name']
+        $wrProp = $ScmSnapshotRaw.PSObject.Properties['was_running']
+        $hdProp = $ScmSnapshotRaw.PSObject.Properties['has_description']
+        if ($null -eq $exProp -or -not ($exProp.Value -is [bool])) { return $null }
+        if ($null -eq $wrProp -or -not ($wrProp.Value -is [bool])) { return $null }
+        if ($null -eq $hdProp -or -not ($hdProp.Value -is [bool])) { return $null }
+        if ($null -eq $snProp -or -not ($snProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($snProp.Value)) { return $null }
+        $svcNameVal = $snProp.Value.Trim()
+        if ($svcNameVal -cne $snProp.Value -or $svcNameVal -notmatch '^[A-Za-z0-9_.-]{1,256}$') { return $null }
+        if (-not [string]::Equals($svcNameVal, $ExpectedServiceName, [System.StringComparison]::OrdinalIgnoreCase)) { return $null }
+
+        $existedVal = [bool]$exProp.Value
+        $wasRunningVal = [bool]$wrProp.Value
+        $hasDescVal = [bool]$hdProp.Value
+
+        $bpProp = $ScmSnapshotRaw.PSObject.Properties['binary_path_name']
+        $stProp = $ScmSnapshotRaw.PSObject.Properties['start_type']
+        $svProp = $ScmSnapshotRaw.PSObject.Properties['start_value']
+        $onProp = $ScmSnapshotRaw.PSObject.Properties['object_name']
+        $dnProp = $ScmSnapshotRaw.PSObject.Properties['display_name']
+        $dsProp = $ScmSnapshotRaw.PSObject.Properties['description']
+        $faProp = $ScmSnapshotRaw.PSObject.Properties['failure_actions_b64']
+        $ffProp = $ScmSnapshotRaw.PSObject.Properties['failure_flag']
+        $sdProp = $ScmSnapshotRaw.PSObject.Properties['sddl']
+
+        if (-not $existedVal) {
+            if ($wasRunningVal -or $hasDescVal) { return $null }
+            foreach ($mustNullProp in @($bpProp, $stProp, $svProp, $onProp, $dnProp, $dsProp, $faProp, $ffProp, $sdProp)) {
+                if ($null -ne $mustNullProp -and $null -ne $mustNullProp.Value) { return $null }
+            }
+            return (ConvertTo-NormalizedScmSnapshot -Snapshot $ScmSnapshotRaw -DefaultServiceName $ExpectedServiceName)
+        }
+
+        if ($null -eq $bpProp -or -not ($bpProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($bpProp.Value)) { return $null }
+        $binPathVal = $bpProp.Value
+        if ($binPathVal -match '[\x00\r\n]' -or $binPathVal.Contains('..')) { return $null }
+        $exeExtracted = Get-WindowsServiceExecutablePath -PathName $binPathVal
+        if ([string]::IsNullOrWhiteSpace($exeExtracted) -or $exeExtracted.Contains('..') -or ($exeExtracted -notmatch '^[A-Za-z]:\\')) { return $null }
+
+        if ($null -eq $stProp -or -not ($stProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($stProp.Value)) { return $null }
+        $startTypeRaw = $stProp.Value
+        $startTypeLower = $startTypeRaw.ToLowerInvariant()
+        if ($startTypeRaw -cne $startTypeLower -or ($startTypeLower -notin @("boot", "system", "auto", "demand", "disabled"))) { return $null }
+        $expectedStartVal = ConvertTo-ScmStartValueFromType -StartType $startTypeLower
+
+        if ($null -ne $svProp -and $null -ne $svProp.Value) {
+            $svTyped = ConvertTo-OptionalUInt32 -Value $svProp.Value -FieldName "scm_snapshot.start_value"
+            if ([int]$svTyped -ne $expectedStartVal) { return $null }
+        }
+
+        if ($null -eq $onProp -or -not ($onProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($onProp.Value) -or ($onProp.Value -match '[\x00\r\n]')) { return $null }
+        if ($null -eq $dnProp -or -not ($dnProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($dnProp.Value) -or ($dnProp.Value -match '[\x00\r\n]')) { return $null }
+
+        if ($hasDescVal) {
+            if ($null -eq $dsProp -or -not ($dsProp.Value -is [string]) -or ($dsProp.Value -match '\x00')) { return $null }
+        } else {
+            if ($null -ne $dsProp -and $null -ne $dsProp.Value) { return $null }
+        }
+
+        if ($null -ne $faProp -and $null -ne $faProp.Value) {
+            if (-not ($faProp.Value -is [string]) -or [string]::IsNullOrEmpty($faProp.Value) -or ($faProp.Value -match '\s')) { return $null }
+            $decodedFa = [Convert]::FromBase64String($faProp.Value)
+            if ($null -eq $decodedFa -or $decodedFa.Length -le 0 -or $decodedFa.Length -gt 65536) { return $null }
+        }
+
+        if ($null -ne $ffProp -and $null -ne $ffProp.Value) {
+            $ffTyped = ConvertTo-OptionalUInt32 -Value $ffProp.Value -FieldName "scm_snapshot.failure_flag"
+            if (([int]$ffTyped) -notin @(0, 1)) { return $null }
+        }
+
+        if ($null -ne $sdProp -and $null -ne $sdProp.Value) {
+            if (-not ($sdProp.Value -is [string]) -or [string]::IsNullOrWhiteSpace($sdProp.Value) -or ($sdProp.Value -match '[\x00\r\n]')) { return $null }
+        }
+
+        return (ConvertTo-NormalizedScmSnapshot -Snapshot $ScmSnapshotRaw -DefaultServiceName $ExpectedServiceName)
+    } catch {
+        return $null
+    }
+}
+
 function Get-TrustedRecordedBackupEntries {
     param(
         [Parameter(Mandatory = $true)][string]$RootDir,
@@ -700,29 +1030,37 @@ function Get-TrustedRecordedBackupEntries {
     )
     $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
     if (Test-IsReparsePoint -Path $journalPath) {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
     $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
     if ($null -eq $jItem) {
-        return [PSCustomObject]@{ Valid = $true; Exists = $false; RecoveryState = "none"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $true; Exists = $false; RecoveryState = "none"; ScmSnapshot = $null; Entries = @() }
     }
     if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
     try {
         Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
         $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
+        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
         $vProp = $doc.PSObject.Properties['v']
         $bProp = $doc.PSObject.Properties['backups']
         $recProp = $doc.PSObject.Properties['recovery_state']
-        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
+        $scmProp = $doc.PSObject.Properties['scm_snapshot']
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
         $recStateVal = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "none" }
         if ($recStateVal -notin @("none", "in_progress", "rolling_back", "incomplete", "settled")) {
-            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
+        }
+        $validatedScmSnapshot = $null
+        if ($null -ne $scmProp -and $null -ne $scmProp.Value) {
+            $validatedScmSnapshot = ConvertTo-ValidJournalScmSnapshot -ScmSnapshotRaw $scmProp.Value
+            if ($null -eq $validatedScmSnapshot) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
+            }
         }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
-            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
         }
         $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
         $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
@@ -740,21 +1078,21 @@ function Get-TrustedRecordedBackupEntries {
             $stateProp = $entry.PSObject.Properties['state']
             $shaProp = $entry.PSObject.Properties['staged_sha256']
             if ($null -eq $destProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value)) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             $hadVal = if ($null -ne $hadProp -and $null -ne $hadProp.Value) { [bool]$hadProp.Value } else { $true }
             $stateVal = if ($null -ne $stateProp -and -not [string]::IsNullOrWhiteSpace([string]$stateProp.Value)) { ([string]$stateProp.Value).ToLowerInvariant() } else { "applied" }
             if ($stateVal -notin @("prepared", "applied", "committed", "rolled_back")) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             if ($stateVal -eq "committed" -and $recStateVal -in @("in_progress", "rolling_back", "incomplete")) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             $stagedShaVal = ""
             if ($null -ne $shaProp -and -not [string]::IsNullOrWhiteSpace([string]$shaProp.Value)) {
                 $rawSha = ([string]$shaProp.Value).Trim()
                 if ($rawSha -notmatch '^[0-9a-fA-F]{64}$') {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 $stagedShaVal = $rawSha.ToLowerInvariant()
             }
@@ -764,26 +1102,26 @@ function Get-TrustedRecordedBackupEntries {
                 if ($null -ne $idProp -and $null -ne $idProp.Value) {
                     $idVal = $idProp.Value
                     if (($idVal -is [bool]) -or ($idVal -is [string]) -or ($idVal -is [double]) -or ($idVal -is [float]) -or ($idVal -is [decimal])) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     if ($idVal -is [uint64]) {
                         if ([uint64]$idVal -gt [uint64][uint32]::MaxValue) {
-                            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                         }
                     } else {
                         $idVal64 = [int64]$idVal
                         if ($idVal64 -lt 0 -or $idVal64 -gt [int64][uint32]::MaxValue) {
-                            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                         }
                     }
                     $idPresentCount++
                 }
             }
             if ($idPresentCount -ne 0 -and $idPresentCount -ne 3) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
-            if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+            if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
             $destFull = [System.IO.Path]::GetFullPath($destRaw).TrimEnd('\')
             $destParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $destFull)).TrimEnd('\')
             $destName = (Split-Path -Leaf $destFull).ToLowerInvariant()
@@ -822,7 +1160,7 @@ function Get-TrustedRecordedBackupEntries {
                 }
             }
             if (-not $parentOk) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
             }
 
             $bakRaw = if ($null -ne $bakProp -and $null -ne $bakProp.Value) { [string]$bakProp.Value } else { "" }
@@ -830,27 +1168,27 @@ function Get-TrustedRecordedBackupEntries {
             $bakLower = ""
             if ($hadVal) {
                 if ([string]::IsNullOrWhiteSpace($bakRaw) -or $bakRaw.Contains('..')) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 $bakFull = [System.IO.Path]::GetFullPath($bakRaw).TrimEnd('\')
                 $bakParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $bakFull)).TrimEnd('\')
                 if (-not [string]::Equals($destParent, $bakParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 $bakName = Split-Path -Leaf $bakFull
                 if (-not (Test-IsBakGuidName -Name $bakName)) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
-                if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                if (Test-IsReparsePoint -Path $bakFull) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
                 if (Test-Path -LiteralPath $bakFull) {
                     $bItem = Get-Item -LiteralPath $bakFull -Force -ErrorAction SilentlyContinue
-                    if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                    if ($null -eq $bItem -or $bItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
                     Assert-PathDaclSafe -Path $bakFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded backup"
                 }
                 $bakLower = $bakFull.ToLowerInvariant()
             } else {
                 if (-not [string]::IsNullOrWhiteSpace($bakRaw)) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
             }
 
@@ -858,28 +1196,28 @@ function Get-TrustedRecordedBackupEntries {
             $tempPathsLowerList = New-Object System.Collections.ArrayList
             if ($null -ne $tempProp -and $null -ne $tempProp.Value) {
                 if (($tempProp.Value -is [string]) -or (-not ($tempProp.Value -is [System.Collections.IEnumerable]))) {
-                    return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                 }
                 foreach ($tpRawObj in @($tempProp.Value)) {
                     $tpRaw = if ($null -ne $tpRawObj) { [string]$tpRawObj } else { "" }
                     if ([string]::IsNullOrWhiteSpace($tpRaw) -or $tpRaw.Contains('..')) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     $tpFull = [System.IO.Path]::GetFullPath($tpRaw).TrimEnd('\')
                     $tpParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $tpFull)).TrimEnd('\')
                     if (-not [string]::Equals($destParent, $tpParent, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     $tpName = Split-Path -Leaf $tpFull
                     if (-not (Test-IsPublishTempGuidName -Name $tpName)) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     if (Test-IsReparsePoint -Path $tpFull) {
-                        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
                     }
                     if (Test-Path -LiteralPath $tpFull) {
                         $tItem = Get-Item -LiteralPath $tpFull -Force -ErrorAction SilentlyContinue
-                        if ($null -eq $tItem -or $tItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+                        if ($null -eq $tItem -or $tItem.PSIsContainer) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
                         Assert-PathDaclSafe -Path $tpFull -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "recorded temp artifact"
                     }
                     [void]$tempPathsList.Add($tpFull)
@@ -898,9 +1236,9 @@ function Get-TrustedRecordedBackupEntries {
                 StagedSha256   = $stagedShaVal
             })
         }
-        return [PSCustomObject]@{ Valid = $true; Exists = $true; RecoveryState = $recStateVal; Entries = @($validated.ToArray()) }
+        return [PSCustomObject]@{ Valid = $true; Exists = $true; RecoveryState = $recStateVal; ScmSnapshot = $validatedScmSnapshot; Entries = @($validated.ToArray()) }
     } catch {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
 }
 
