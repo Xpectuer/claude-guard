@@ -217,9 +217,10 @@ if [ -n "$(pids_for_exact_binary "${BIN_DIR}/claude-guard-service")" ] || [ -n "
 fi
 
 # Create & verify protected directories:
-# SUPPORT_DIR uses 0711 (traverse-only for non-root UI to reach ipc-handshake.token);
-# BIN_DIR uses 0755; DATA_DIR and LOG_DIR use 0700 root:wheel (ServiceOnly).
-ensure_trusted_dir "${SUPPORT_DIR}" 0711
+# SUPPORT_DIR and BIN_DIR use 0755 root:wheel so the unprivileged desktop UI can safely open
+# and traverse SUPPORT_DIR/BIN_DIR to reach ipc-handshake.token (0400 + single-UID read ACL) and
+# claude-guard-service (0755), while DATA_DIR and LOG_DIR remain 0700 root:wheel (ServiceOnly).
+ensure_trusted_dir "${SUPPORT_DIR}" 0755
 ensure_trusted_dir "${BIN_DIR}" 0755
 ensure_trusted_dir "${DATA_DIR}" 0700
 ensure_trusted_dir "${LOG_DIR}" 0700

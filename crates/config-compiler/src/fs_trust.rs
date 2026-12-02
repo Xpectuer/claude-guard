@@ -170,18 +170,32 @@ pub fn apply_protected_dir_acl(dir: &Path) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// Apply traversable-by-client service directory permissions/DACL for directories holding the
-/// cross-privilege IPC handshake token file (R3-03):
-/// - Unix root (`euid == 0`): `0o711` (`rwx--x--x`) so the interactive desktop user can traverse
-///   to `ipc-handshake.token` without listing directory entries or touching `0600` secrets.
+/// Compute the Unix directory mode for a service directory that holds cross-privilege readable
+/// assets (`ipc-handshake.token` and `bin/`), while sensitive subdirectories (`data/`) remain `0o700`:
+/// - Unix root (`euid == 0`): `0o755` (`rwxr-xr-x`) so unprivileged desktop clients can open
+///   and verify the directory via both `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` and `O_SEARCH` to reach
+///   `ipc-handshake.token` (`0400` + single-UID ACL) and `bin/claude-guard-service` (`0755`), while
+///   `data/` (`0o700`), `teamkey.bin` (`0o600`), and `runtime.yaml` (`0o600`) stay strictly isolated.
 /// - Unix non-root (dev/test): `0o700` (owned by current `euid`).
-/// - Windows: protected service DACL (`SY`/`BA` Full Control; standard users retain Windows
-///   `SeChangeNotifyPrivilege` bypass-traverse to reach files explicitly granting them read).
-pub fn apply_traversable_service_dir_acl(dir: &Path) -> Result<(), CompileError> {
+#[cfg(unix)]
+pub fn traversable_service_dir_mode_for_euid(euid: u32) -> u32 {
+    if euid == 0 {
+        0o755
+    } else {
+        0o700
+    }
+}
+
+/// Apply traversable-by-client service directory permissions/DACL using an explicit effective UID
+/// (used directly by `apply_traversable_service_dir_acl` and root-behavior regression tests).
+pub fn apply_traversable_service_dir_acl_for_euid(
+    dir: &Path,
+    #[allow(unused_variables)] euid: u32,
+) -> Result<(), CompileError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if unix_geteuid() == 0 { 0o711 } else { 0o700 };
+        let mode = traversable_service_dir_mode_for_euid(euid);
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(|source| {
             CompileError::Io {
                 path: dir.to_path_buf(),
@@ -194,6 +208,22 @@ pub fn apply_traversable_service_dir_acl(dir: &Path) -> Result<(), CompileError>
         windows_trust::apply_protected_dacl_to_path(dir, true, None)?;
     }
     Ok(())
+}
+
+/// Apply traversable-by-client service directory permissions/DACL for directories holding the
+/// cross-privilege IPC handshake token file (R3-03):
+/// - Unix root (`euid == 0`): `0o755` (`rwxr-xr-x`) so the interactive desktop user can safely
+///   open/verify the directory (`O_RDONLY` or `O_SEARCH`) to reach `ipc-handshake.token` and
+///   `bin/claude-guard-service`, while `data/` (`0o700`) and `0600` secrets remain isolated.
+/// - Unix non-root (dev/test): `0o700` (owned by current `euid`).
+/// - Windows: protected service DACL (`SY`/`BA` Full Control; standard users retain Windows
+///   `SeChangeNotifyPrivilege` bypass-traverse to reach files explicitly granting them read).
+pub fn apply_traversable_service_dir_acl(dir: &Path) -> Result<(), CompileError> {
+    #[cfg(unix)]
+    let euid = unix_geteuid();
+    #[cfg(not(unix))]
+    let euid = 0;
+    apply_traversable_service_dir_acl_for_euid(dir, euid)
 }
 
 /// Guarded temporary file created with explicit handle permissions (`WRITE_DAC | DELETE` on Windows,
@@ -503,6 +533,20 @@ pub fn verify_unix_ancestor_meta(
     raw_mode: u32,
     is_leaf_dir: bool,
 ) -> Result<(), CompileError> {
+    verify_unix_ancestor_meta_with_gid(ancestor, label, euid, owner_uid, 0, raw_mode, is_leaf_dir)
+}
+
+/// Pure, testable Unix ancestor-component trust validator including owner GID verification.
+#[cfg(unix)]
+pub fn verify_unix_ancestor_meta_with_gid(
+    ancestor: &Path,
+    label: &str,
+    euid: u32,
+    owner_uid: u32,
+    owner_gid: u32,
+    raw_mode: u32,
+    is_leaf_dir: bool,
+) -> Result<(), CompileError> {
     let mode = raw_mode & 0o7777;
 
     let is_allowed_nonroot_sticky_tmp = !is_leaf_dir
@@ -511,7 +555,25 @@ pub fn verify_unix_ancestor_meta(
         && (mode & 0o1000) != 0
         && (ancestor == Path::new("/tmp") || ancestor == Path::new("/private/tmp"));
 
-    if !is_allowed_nonroot_sticky_tmp && (mode & 0o022) != 0 {
+    // Standard macOS `/private/var/run` (resolved target of `/var/run`) ships as `0775 root:daemon`
+    // (`uid=0`, `gid=1`) and is the required host parent for `/var/run/claude-guard.sock` (SPEC §3.1).
+    // Permit ONLY that exact OS system directory with `root` owner, `wheel` (0) or `daemon` (1)
+    // group, and ZERO world-write bits (`0o002`), while macOS extended ACL checks still enforce ForbidAll.
+    #[cfg(target_os = "macos")]
+    let is_allowed_macos_system_run_dir = ancestor == Path::new("/private/var/run")
+        && owner_uid == 0
+        && (owner_gid == 0 || owner_gid == 1)
+        && (mode & 0o002) == 0;
+    #[cfg(not(target_os = "macos"))]
+    let is_allowed_macos_system_run_dir = {
+        let _ = owner_gid;
+        false
+    };
+
+    if !is_allowed_nonroot_sticky_tmp
+        && !is_allowed_macos_system_run_dir
+        && (mode & 0o022) != 0
+    {
         return Err(CompileError::SecurityBoundary {
             path: ancestor.to_path_buf(),
             reason: format!(
@@ -880,11 +942,12 @@ fn verify_unix_dir_chain(dir: &Path, label: &str) -> Result<(), CompileError> {
             });
         }
 
-        verify_unix_ancestor_meta(
+        verify_unix_ancestor_meta_with_gid(
             &current,
             label,
             euid,
             effective_meta.uid(),
+            effective_meta.gid(),
             effective_meta.permissions().mode(),
             is_leaf,
         )?;
@@ -2213,5 +2276,101 @@ mod tests {
         .is_err());
 
         let _ = Command::new("/bin/chmod").arg("-N").arg(&tok).status();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_dir_0755_upgrade_preserves_data_dir_0700_and_validates_macos_var_run() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tempfile::TempDir;
+
+        // 1. Root uses 0o755 on SUPPORT_DIR so unprivileged UI can traverse & open_dir_nofollow,
+        //    while non-root dev/test retains 0o700.
+        assert_eq!(traversable_service_dir_mode_for_euid(0), 0o755);
+        assert_eq!(traversable_service_dir_mode_for_euid(501), 0o700);
+
+        let dir = TempDir::new().unwrap();
+        let support_dir = dir.path().join("ClaudeGuard");
+        let data_dir = support_dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Simulate legacy 0o700 or broken 0o711 SUPPORT_DIR; alignment upgrades it to 0o755
+        // while `apply_protected_dir_acl` keeps `data/` strictly locked at 0o700!
+        for initial_mode in [0o700, 0o711] {
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(initial_mode)).unwrap();
+            apply_protected_dir_acl(&data_dir).unwrap();
+            verify_protected_dir_chain(&support_dir, "service state dir").unwrap();
+            apply_traversable_service_dir_acl_for_euid(&support_dir, 0).unwrap();
+
+            let sup_mode = fs::symlink_metadata(&support_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let data_mode = fs::symlink_metadata(&data_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sup_mode, 0o755);
+            assert_eq!(data_mode, 0o700);
+        }
+
+        // Symlink or group/world-writable service dir MUST still be rejected fail-closed!
+        let sym_dir = dir.path().join("sym_support");
+        symlink(&support_dir, &sym_dir).unwrap();
+        assert!(matches!(
+            verify_protected_dir_chain(&sym_dir, "symlinked service dir"),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            verify_protected_dir_chain(&support_dir, "group-writable service dir"),
+            Err(CompileError::SecurityBoundary { .. })
+        ));
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2. macOS `/private/var/run` (`0775 root:daemon`) must pass ONLY with exact root owner,
+        //    wheel/daemon gid (0 or 1), and zero world-write bits (`0o002`), never for staff/other dirs!
+        #[cfg(target_os = "macos")]
+        {
+            assert!(verify_unix_ancestor_meta_with_gid(
+                Path::new("/private/var/run"),
+                "IPC socket parent directory",
+                0,
+                0,
+                1,
+                0o775,
+                true,
+            )
+            .is_ok());
+            assert!(verify_protected_dir_chain(
+                Path::new("/var/run"),
+                "IPC socket parent directory",
+            )
+            .is_ok());
+        }
+
+        for (path, uid, gid, mode) in [
+            ("/private/var/run", 0, 1, 0o777),
+            ("/private/var/run", 0, 20, 0o775),
+            ("/private/var/run", 501, 1, 0o775),
+            ("/Library/Application Support/ClaudeGuard", 0, 1, 0o775),
+            ("/Library/Application Support/ClaudeGuard", 0, 0, 0o775),
+        ] {
+            assert!(
+                verify_unix_ancestor_meta_with_gid(
+                    Path::new(path),
+                    "test dir",
+                    0,
+                    uid,
+                    gid,
+                    mode,
+                    true,
+                )
+                .is_err(),
+                "expected rejection for {path} uid={uid} gid={gid} mode={mode:04o}"
+            );
+        }
     }
 }

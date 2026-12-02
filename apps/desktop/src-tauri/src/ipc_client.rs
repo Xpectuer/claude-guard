@@ -2532,4 +2532,105 @@ mod tests {
         assert!(matches!(res_strict, Err(IpcClientError::ServerIdentityRejected(_))));
         assert_eq!(bytes_strict, 0, "missing release identity pin must transmit 0 bytes");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_ipc_client_reads_token_and_verifies_service_bin_across_0755_and_rejects_writable_dir(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let current_exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let exe_dir = current_exe.parent().unwrap().to_path_buf();
+        let dir = tempfile::Builder::new()
+            .prefix(".cg-ipc-test-")
+            .tempdir_in(&exe_dir)
+            .unwrap();
+        let support_dir = dir.path().join("ClaudeGuard");
+        let bin_dir = support_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let token_path = support_dir.join("ipc-handshake.token");
+        let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(&token_path, valid_token).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let copy_exe = bin_dir.join("claude-guard-service");
+        fs::copy(&current_exe, &copy_exe).unwrap();
+        fs::set_permissions(&copy_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let my_uid = unsafe { libc::geteuid() };
+        let mut policy = ServiceIdentityPolicy::production_default_for_profile(false);
+        policy.expected_uid = my_uid;
+        policy.allowed_executables = vec![copy_exe.clone()];
+        policy.expected_sha256 = Some(compute_executable_sha256(&copy_exe).unwrap());
+        policy.require_sha256 = true;
+        policy.enforce_binary_permissions = true;
+
+        // 1. Handshake token + server binary SHA-256 verification both succeed across 0755 SUPPORT_DIR.
+        let tok = read_handshake_token_file(&token_path, &policy).unwrap();
+        assert_eq!(tok.as_str(), valid_token);
+        let (norm_exe, _sha, _id, _matched) =
+            verify_server_executable_policy(&copy_exe, Some(my_uid), &policy).unwrap();
+        assert_eq!(norm_exe, copy_exe);
+
+        // 2. macOS O_SEARCH also succeeds across execute-only SUPPORT_DIR (0111 for owner).
+        #[cfg(target_os = "macos")]
+        {
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o111)).unwrap();
+            let res_tok = read_handshake_token_file(&token_path, &policy);
+            let res_bin = verify_server_executable_policy(&copy_exe, Some(my_uid), &policy);
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(res_tok.is_ok(), "token read over execute-only dir failed: {res_tok:?}");
+            assert!(res_bin.is_ok(), "service binary hash over execute-only dir failed: {res_bin:?}");
+        }
+
+        // 3. T7 zero-frame guarantee holds when SUPPORT_DIR is tampered to 0775 (group-writable):
+        //    neither handshake nor RPC transmits a single byte!
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let (client_stream, mut server_stream) = tokio::io::duplex(4096);
+        let bytes_rx = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&bytes_rx);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok(n) = server_stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                counter.fetch_add(n, Ordering::SeqCst);
+            }
+        });
+        let req = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+        let tok_res = load_handshake_token(&HandshakeConfig::TokenFile(token_path.clone()), &policy);
+        assert!(matches!(tok_res, Err(IpcClientError::HandshakeToken(_))));
+        let id_res = send_over_verified_stream(client_stream, "duplex-0775", Some(valid_token), &req, |_| {
+            verify_server_executable_policy(&copy_exe, Some(my_uid), &policy)
+                .map(|(exe, sha, _, _)| VerifiedServerIdentity {
+                    pid: std::process::id(),
+                    exe_path: exe,
+                    sha256: sha,
+                    uid: my_uid,
+                })
+        })
+        .await;
+        assert!(matches!(
+            id_res,
+            Err(IpcClientError::ServerIdentityRejected(_))
+        ));
+        let _ = srv.await;
+        assert_eq!(bytes_rx.load(Ordering::SeqCst), 0);
+
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let err_bin_writable = verify_server_executable_policy(&copy_exe, Some(my_uid), &policy)
+            .unwrap_err();
+        assert!(matches!(
+            err_bin_writable,
+            IpcClientError::ServerIdentityRejected(_)
+        ));
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }

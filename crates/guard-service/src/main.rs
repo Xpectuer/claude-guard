@@ -330,6 +330,16 @@ fn build_service_config(
         .teamkey_path
         .unwrap_or_else(default_protected_teamkey_path);
 
+    // Ensure sensitive `data_dir` stays strictly isolated (`0700` ServiceOnly on Unix root)
+    // even as the outer state directory (`SUPPORT_DIR`) is aligned to `0755` for UI traversal.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 && fs::symlink_metadata(&data_dir).is_ok() {
+        config_compiler::verify_protected_dir_chain(&data_dir, "mihomo data_dir")
+            .map_err(|e| (2, format!("data_dir failed trust-chain verification: {e}")))?;
+        config_compiler::apply_protected_dir_acl(&data_dir)
+            .map_err(|e| (2, format!("failed enforcing ServiceOnly ACL on data_dir: {e}")))?;
+    }
+
     // R-02, N-01, N-03, N-05, R4-01: Capture ONE single startup `SessionEpochState` snapshot and
     // derive the initial handshake token ACL, fresh 256-bit secret (unconditionally replacing any
     // stale token from a prior boot/session), initial epoch, and Windows Named Pipe SDDL from it!

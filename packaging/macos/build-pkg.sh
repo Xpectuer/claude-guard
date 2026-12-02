@@ -214,6 +214,13 @@ mkdir -p \
     "${PAYLOAD_ROOT}/Library/LaunchDaemons" \
     "${SCRIPTS_DIR}" \
     "${COMPONENT_DIR}"
+chmod 0755 \
+    "${PAYLOAD_ROOT}/Library" \
+    "${PAYLOAD_ROOT}/Library/Application Support" \
+    "${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard" \
+    "${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard/bin" \
+    "${PAYLOAD_ROOT}/Library/LaunchDaemons"
+chmod 0700 "${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard/data"
 
 PAYLOAD_MIHOMO="${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard/bin/mihomo"
 PAYLOAD_GEOIP="${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard/data/geoip.metadb"

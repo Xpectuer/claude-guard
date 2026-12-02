@@ -894,13 +894,10 @@ pub fn handshake_token_acl_policy(unix_socket_group: Option<&str>) -> ProtectedF
     handshake_token_acl_policy_for_session(unix_socket_group, &live)
 }
 
-/// Persist a handshake token atomically under the cross-privilege `policy` using unified
-/// `ProtectedTempFile` and a traversable daemon-controlled directory (N-02, N-03, N-05, R3-03).
-pub fn write_handshake_token_file(
+fn ensure_verified_handshake_parent_dir(
     path: &Path,
-    token: &str,
-    policy: &ProtectedFileAclPolicy,
-) -> Result<(), ServiceError> {
+    create_missing: bool,
+) -> Result<PathBuf, ServiceError> {
     if !path.is_absolute() {
         return Err(ServiceError::SecurityBoundary {
             path: path.to_path_buf(),
@@ -915,27 +912,43 @@ pub fn write_handshake_token_file(
         })?;
     verify_protected_dir_chain(parent, "IPC handshake token parent directory")
         .map_err(ServiceError::from_dir_trust_error)?;
+
     if fs::symlink_metadata(parent).is_err() {
-        fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        // R3-03: Ensure Unix root creates a traversable (`0711`) directory so the interactive UI
-        // user can reach `ipc-handshake.token` while `0600` `.teamkey`/`runtime.yaml` stay private!
-        apply_traversable_service_dir_acl(parent).map_err(ServiceError::from_dir_trust_error)?;
+        if create_missing {
+            fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+            // Ensure Unix root creates a `0755` service directory so the unprivileged desktop UI
+            // can open/traverse to `ipc-handshake.token` (`0400` + single-UID ACL) and `bin/`
+            // while `data/` (`0700`) and `0600` `.teamkey`/`runtime.yaml` stay strictly private.
+            apply_traversable_service_dir_acl(parent)
+                .map_err(ServiceError::from_dir_trust_error)?;
+        }
     } else {
-        // R3-03: Also upgrade an existing root-owned `0700` service dir to `0711` (traverse-only,
-        // no listing/writing) when publishing a cross-privilege handshake token.
+        // Self-heal any pre-existing root-owned `0700`/`0711` service dir to `0755` after
+        // `verify_protected_dir_chain` verified zero symlinks, root ownership, no `0o022` write
+        // bits, and zero macOS extended ACLs.
         #[cfg(unix)]
-        if platform_user::current_euid() == 0
-            && matches!(policy, ProtectedFileAclPolicy::ReadableByPrincipal { .. })
-        {
+        if platform_user::current_euid() == 0 {
             apply_traversable_service_dir_acl(parent)
                 .map_err(ServiceError::from_dir_trust_error)?;
         }
     }
 
-    let mut tmp = ProtectedTempFile::create_in(parent, ".cg-hs-token.", policy.clone())
+    Ok(parent.to_path_buf())
+}
+
+/// Persist a handshake token atomically under the cross-privilege `policy` using unified
+/// `ProtectedTempFile` and a traversable daemon-controlled directory (N-02, N-03, N-05, R3-03).
+pub fn write_handshake_token_file(
+    path: &Path,
+    token: &str,
+    policy: &ProtectedFileAclPolicy,
+) -> Result<(), ServiceError> {
+    let parent = ensure_verified_handshake_parent_dir(path, true)?;
+
+    let mut tmp = ProtectedTempFile::create_in(&parent, ".cg-hs-token.", policy.clone())
         .map_err(ServiceError::from_dir_trust_error)?;
     tmp.write_all_and_sync(token.as_bytes())
         .map_err(ServiceError::from_dir_trust_error)?;
@@ -953,20 +966,7 @@ pub fn load_or_create_handshake_token_file(
     path: &Path,
     policy: &ProtectedFileAclPolicy,
 ) -> Result<Zeroizing<String>, ServiceError> {
-    if !path.is_absolute() {
-        return Err(ServiceError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: "IPC handshake token path must be absolute".into(),
-        });
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| ServiceError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason: "IPC handshake token path has no parent directory".into(),
-        })?;
-    verify_protected_dir_chain(parent, "IPC handshake token parent directory")
-        .map_err(ServiceError::from_dir_trust_error)?;
+    let _parent = ensure_verified_handshake_parent_dir(path, false)?;
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1800,5 +1800,58 @@ mod tests {
             fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_dir_0755_handshake_token_coexists_with_isolated_0700_data_and_0600_teamkey() {
+        use config_compiler::{apply_protected_dir_acl, apply_traversable_service_dir_acl_for_euid};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let support_dir = dir.path().join("ClaudeGuard");
+        let data_dir = support_dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        apply_protected_dir_acl(&data_dir).unwrap();
+
+        // Simulate root daemon upgrading SUPPORT_DIR from 0700 -> 0755 while leaving data/ at 0700.
+        apply_traversable_service_dir_acl_for_euid(&support_dir, 0).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&support_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Persisted teamkey remains 0600 ServiceOnly inside 0755 SUPPORT_DIR.
+        let teamkey_path = support_dir.join("teamkey.bin");
+        crate::mihomo::atomic_write_protected_file(&teamkey_path, b"synthetic-teamkey").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&teamkey_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Handshake token creation & reload succeed inside 0755 SUPPORT_DIR.
+        let tok_path = support_dir.join("ipc-handshake.token");
+        let tok1 = load_or_create_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly)
+            .unwrap();
+        assert_eq!(tok1.len(), 64);
+
+        // Group-writable or symlinked SUPPORT_DIR MUST still be rejected fail-closed.
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(rotate_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly).is_err());
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sym_support = dir.path().join("sym-support");
+        symlink(&support_dir, &sym_support).unwrap();
+        assert!(rotate_handshake_token_file(
+            &sym_support.join("ipc-handshake.token"),
+            &ProtectedFileAclPolicy::ServiceOnly
+        )
+        .is_err());
     }
 }
