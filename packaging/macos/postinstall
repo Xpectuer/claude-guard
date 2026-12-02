@@ -336,7 +336,7 @@ verify_sip_system_tool() {
         /System/*) ;;
         *) return 1 ;;
     esac
-    local walk="${tool_path}" uid gid mode_oct mode_dec
+    local walk="${tool_path}" uid gid mode_oct mode_dec ssv_restricted_seen=0 comp_flags
     while [ "${walk}" != "/" ]; do
         [ -e "${walk}" ] || [ -L "${walk}" ] || return 1
         uid="$(/usr/bin/stat -f '%u' "${walk}" 2>/dev/null || echo 99999)"
@@ -344,6 +344,10 @@ verify_sip_system_tool() {
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+        comp_flags="$(/usr/bin/stat -f '%Xf' "${walk}" 2>/dev/null || echo 0)"
+        if [ "${walk}" != "/System" ] && [ $((16#${comp_flags} & 0x80000)) -ne 0 ]; then
+            ssv_restricted_seen=1
+        fi
         walk="$(/usr/bin/dirname "${walk}")"
     done
     local tool_dir tool_base resolved_dir resolved_tool
@@ -369,8 +373,25 @@ verify_sip_system_tool() {
     flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_tool}" 2>/dev/null || echo 0)"
     parent_flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_dir}" 2>/dev/null || echo 0)"
     # 0x80000 = SF_RESTRICTED (SIP protected)
-    [ $((16#${flags_hex} & 0x80000)) -ne 0 ] || return 1
-    [ $((16#${parent_flags_hex} & 0x80000)) -ne 0 ] || return 1
+    if [ $((16#${flags_hex} & 0x80000)) -eq 0 ] || [ $((16#${parent_flags_hex} & 0x80000)) -eq 0 ]; then
+        case "${resolved_tool}" in
+            /System/Volumes/Preboot/Cryptexes/OS/System/*|/System/Cryptexes/OS/System/*) ;;
+            *) return 1 ;;
+        esac
+        [ "${ssv_restricted_seen}" -eq 1 ] || return 1
+        local cx_flags cs_bin="/usr/bin/codesign" cs_uid cs_gid cs_mode cs_flags cs_dir_flags
+        cx_flags="$(/usr/bin/stat -f '%Xf' "/System/Cryptexes/OS" 2>/dev/null || echo 0)"
+        [ $((16#${cx_flags} & 0x80000)) -ne 0 ] || return 1
+        [ ! -L "${cs_bin}" ] && [ -f "${cs_bin}" ] && [ -x "${cs_bin}" ] || return 1
+        cs_uid="$(/usr/bin/stat -f '%u' "${cs_bin}" 2>/dev/null || echo 99999)"
+        cs_gid="$(/usr/bin/stat -f '%g' "${cs_bin}" 2>/dev/null || echo 99999)"
+        cs_mode="$(/usr/bin/stat -f '%OLp' "${cs_bin}" 2>/dev/null || echo 777)"
+        cs_flags="$(/usr/bin/stat -f '%Xf' "${cs_bin}" 2>/dev/null || echo 0)"
+        cs_dir_flags="$(/usr/bin/stat -f '%Xf' "/usr/bin" 2>/dev/null || echo 0)"
+        [ "${cs_uid}" -eq 0 ] && [ "${cs_gid}" -eq 0 ] && [ $((8#${cs_mode} & 0022)) -eq 0 ] || return 1
+        [ $((16#${cs_flags} & 0x80000)) -ne 0 ] && [ $((16#${cs_dir_flags} & 0x80000)) -ne 0 ] || return 1
+        "${cs_bin}" --verify --strict -R='anchor apple' "${resolved_tool}" >/dev/null 2>&1 || return 1
+    fi
     printf '%s\n' "${resolved_tool}"
 }
 
@@ -562,14 +583,32 @@ verify_signed_teamkey_for_trust_root() {
     const rhs8 = encodePoint(scalarmult(rhs1Pt, 8n));
     return bytesEq(lhs8, rhs8);
   }
+  const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_LUT = new Int16Array(128).fill(-1);
+  for (let i = 0; i < B64_ALPHA.length; i++) B64_LUT[B64_ALPHA.charCodeAt(i)] = i;
   function decodeBase64Strict(str) {
     if (typeof str !== "string") throw new Error("b64");
     const s = str.trim();
     if (s.length === 0 || (s.length % 4) !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) throw new Error("b64fmt");
-    const bin = atob(s);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    if (btoa(bin) !== s) throw new Error("b64canon");
+    const pad = s.endsWith("==") ? 2 : (s.endsWith("=") ? 1 : 0);
+    if (pad > 0 && s.indexOf("=") < s.length - pad) throw new Error("b64pad");
+    const outLen = (s.length / 4) * 3 - pad;
+    const out = new Uint8Array(outLen);
+    let oi = 0;
+    for (let i = 0; i < s.length; i += 4) {
+      const c0 = B64_LUT[s.charCodeAt(i)];
+      const c1 = B64_LUT[s.charCodeAt(i + 1)];
+      const isLast = (i + 4 === s.length);
+      const c2 = (isLast && pad >= 2) ? 0 : B64_LUT[s.charCodeAt(i + 2)];
+      const c3 = (isLast && pad >= 1) ? 0 : B64_LUT[s.charCodeAt(i + 3)];
+      if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new Error("b64char");
+      if (isLast && pad === 2 && (c1 & 0x0f) !== 0) throw new Error("b64canon");
+      if (isLast && pad === 1 && (c2 & 0x03) !== 0) throw new Error("b64canon");
+      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+      out[oi++] = (n >>> 16) & 0xff;
+      if (oi < outLen) out[oi++] = (n >>> 8) & 0xff;
+      if (oi < outLen) out[oi++] = n & 0xff;
+    }
     return out;
   }
   function decodeUtf8(bytes) {
@@ -1074,59 +1113,226 @@ for secret_file in "${SUPPORT_DIR}/teamkey.bin" "${DATA_DIR}/runtime.yaml" "${DA
     fi
 done
 
-# Lock down UI app bundle safely without dereferencing external symlinks.
-if [ -e "${APP_PATH}" ]; then
-    verify_no_symlink "${APP_PATH}"
-    if [ ! -d "${APP_PATH}" ]; then
-        echo "ERROR: ${APP_PATH} exists and is not a directory" >&2
-        exit 1
-    fi
-    app_real="$(cd "${APP_PATH}" && pwd -P)"
-    app_sym_list="$(mktemp /tmp/cg-post-syms.XXXXXX)"
-    if ! find "${APP_PATH}" -type l -print0 >"${app_sym_list}"; then
-        rm -f "${app_sym_list}"
-        echo "ERROR: security boundary violation: failed scanning symlinks inside ${APP_PATH}" >&2
-        exit 1
-    fi
-    app_sym_err=""
-    while IFS= read -r -d '' sym; do
-        link_dir="$(/usr/bin/dirname "${sym}")"
-        link_dest="$(readlink "${sym}")"
-        case "${link_dest}" in
-            /*)
-                app_sym_err="ERROR: absolute symlink inside ${APP_PATH} is forbidden: ${sym} -> ${link_dest}"
-                break
+verify_app_bundle_receipt_entries_clean() {
+    local app_path="$1"
+    local rel_app="$2"
+    local pkg_files="$3"
+    local -a receipt_subs=()
+    local rline rtrim sub_rel
+    while IFS= read -r rline; do
+        rtrim="${rline#/}"
+        rtrim="${rtrim%/}"
+        case "${rtrim}" in
+            "${rel_app}/"*)
+                sub_rel="${rtrim#"${rel_app}/"}"
+                [ -n "${sub_rel}" ] && receipt_subs+=("${sub_rel}")
                 ;;
         esac
-        dest_parent="$(/usr/bin/dirname -- "${link_dest}")"
-        resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
-        if [ -z "${resolved_parent}" ]; then
-            app_sym_err="ERROR: invalid or broken external symlink inside ${APP_PATH}: ${sym} -> ${link_dest}"
+    done < "${pkg_files}"
+
+    local scan_list scan_err="" entry rel matched_entry r_item
+    scan_list="$(mktemp /tmp/cg-post-app-rcpt-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ] || { [ ! -d "${entry}" ] && [ ! -f "${entry}" ]; }; then
+            scan_err="bad"
             break
         fi
-        case "${resolved_parent}" in
-            "${app_real}"|"${app_real}/"*) ;;
-            *)
-                app_sym_err="ERROR: escaping symlink inside ${APP_PATH}: ${sym} -> ${resolved_parent}"
-                break
-                ;;
-        esac
-    done < "${app_sym_list}"
-    rm -f "${app_sym_list}"
-    if [ -n "${app_sym_err}" ]; then
-        echo "${app_sym_err}" >&2
-        exit 1
+        rel="${entry#"${app_path}/"}"
+        matched_entry=0
+        if [ "${#receipt_subs[@]}" -gt 0 ]; then
+            for r_item in "${receipt_subs[@]}"; do
+                if [ "${rel}" = "${r_item}" ]; then
+                    matched_entry=1
+                    break
+                fi
+            done
+        fi
+        if [ "${matched_entry}" -eq 0 ]; then
+            scan_err="mixed"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    [ -z "${scan_err}" ]
+}
+
+verify_app_bundle_no_receipt_entries_clean() {
+    local app_path="$1"
+    local scan_list scan_err="" entry rel
+    scan_list="$(mktemp /tmp/cg-post-app-known-scan.XXXXXX)"
+    if ! find "${app_path}" -mindepth 1 -print0 >"${scan_list}"; then
+        rm -f "${scan_list}"
+        return 1
+    fi
+    while IFS= read -r -d '' entry; do
+        if [ -L "${entry}" ]; then
+            scan_err="sym"
+            break
+        fi
+        rel="${entry#"${app_path}/"}"
+        if [ -d "${entry}" ]; then
+            case "${rel}" in
+                Contents|Contents/MacOS|Contents/Resources|Contents/_CodeSignature) ;;
+                *) scan_err="dir"; break ;;
+            esac
+        elif [ -f "${entry}" ]; then
+            case "${rel}" in
+                Contents/Info.plist|Contents/PkgInfo|Contents/MacOS/claude-guard-ui|Contents/_CodeSignature/CodeResources|Contents/Resources/icon.icns|Contents/Resources/Assets.car) ;;
+                *) scan_err="file"; break ;;
+            esac
+        else
+            scan_err="other"
+            break
+        fi
+    done < "${scan_list}"
+    rm -f "${scan_list}"
+    [ -z "${scan_err}" ]
+}
+
+# Independently verify that an existing App bundle is a complete, authentic Claude Guard app
+# (never relying on `.app-cleanup-tx`), so `--service-only` installs preserve `.app-cleanup-tx`
+# across an interrupted headless `.app` cleanup while full installs settle it cleanly.
+verify_app_bundle_identity_independently() {
+    local app_path="${1:-${APP_PATH}}"
+    [ ! -L "${app_path}" ] && [ -d "${app_path}" ] || return 1
+    local info_plist="${app_path}/Contents/Info.plist"
+    [ ! -L "${info_plist}" ] && [ -f "${info_plist}" ] || return 1
+    local bundle_id bundle_exe
+    bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${info_plist}" 2>/dev/null || true)"
+    bundle_exe="$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "${info_plist}" 2>/dev/null || true)"
+    [ "${bundle_id}" = "com.team.claude-guard" ] && [ "${bundle_exe}" = "claude-guard-ui" ] || return 1
+    is_valid_macos_macho_binary "${app_path}/Contents/MacOS/claude-guard-ui" || return 1
+
+    local pkg_plist pkg_files pkg_vol pkg_loc pkg_base canon_base canon_app rel_app
+    pkg_plist="$(mktemp /tmp/cg-post-app-pkginfo.XXXXXX)"
+    if /usr/sbin/pkgutil --pkg-info-plist com.claudeguard.pkg.core >"${pkg_plist}" 2>/dev/null; then
+        pkg_vol="$(/usr/bin/plutil -extract volume raw -o - "${pkg_plist}" 2>/dev/null || true)"
+        pkg_loc="$(/usr/bin/plutil -extract install-location raw -o - "${pkg_plist}" 2>/dev/null || true)"
+        rm -f "${pkg_plist}"
+        pkg_vol="${pkg_vol%/}"
+        pkg_loc="${pkg_loc#/}"
+        pkg_loc="${pkg_loc%/}"
+        if [ -n "${pkg_loc}" ]; then
+            pkg_base="${pkg_vol}/${pkg_loc}"
+        else
+            pkg_base="${pkg_vol:-/}"
+        fi
+        canon_base="$(cd "${pkg_base}" 2>/dev/null && pwd -P || true)"
+        canon_app="$(cd "${app_path}" 2>/dev/null && pwd -P || true)"
+        if [ -n "${canon_base}" ] && [ -n "${canon_app}" ]; then
+            if [ "${canon_base}" = "/" ]; then
+                rel_app="${canon_app#/}"
+            else
+                case "${canon_app}" in
+                    "${canon_base}/"*) rel_app="${canon_app#"${canon_base}/"}" ;;
+                    *) rel_app="" ;;
+                esac
+            fi
+            if [ -n "${rel_app}" ]; then
+                pkg_files="$(mktemp /tmp/cg-post-app-pkgfiles.XXXXXX)"
+                if /usr/sbin/pkgutil --files com.claudeguard.pkg.core >"${pkg_files}" 2>/dev/null; then
+                    local matched_app=0 rline rtrim
+                    while IFS= read -r rline; do
+                        rtrim="${rline#/}"
+                        case "${rtrim}" in
+                            "${rel_app}/"*)
+                                if [ -e "${pkg_base%/}/${rtrim}" ]; then
+                                    matched_app=1
+                                    break
+                                fi
+                                ;;
+                        esac
+                    done < "${pkg_files}"
+                    if [ "${matched_app}" -eq 1 ]; then
+                        if verify_app_bundle_receipt_entries_clean "${app_path}" "${rel_app}" "${pkg_files}"; then
+                            rm -f "${pkg_files}"
+                            return 0
+                        fi
+                        rm -f "${pkg_files}"
+                        return 1
+                    fi
+                fi
+                rm -f "${pkg_files}"
+            fi
+        fi
+    else
+        rm -f "${pkg_plist}"
     fi
 
-    find "${APP_PATH}" -exec chown -h root:wheel {} +
-    find "${APP_PATH}" ! -type l -exec chmod go-w {} +
-    xattr -dr com.apple.quarantine "${APP_PATH}" >/dev/null 2>&1 || true
-fi
+    verify_app_bundle_no_receipt_entries_clean "${app_path}"
+}
 
-verify_no_symlink "${DATA_DIR}/.app-cleanup-tx"
-if [ -e "${DATA_DIR}/.app-cleanup-tx" ]; then
-    rm -f "${DATA_DIR}/.app-cleanup-tx"
-fi
+lockdown_app_bundle_and_settle_tx() {
+    local app_path="${1:-${APP_PATH}}"
+    local data_dir="${2:-${DATA_DIR}}"
+
+    # Lock down UI app bundle safely without dereferencing external symlinks.
+    if [ -e "${app_path}" ]; then
+        verify_no_symlink "${app_path}"
+        if [ ! -d "${app_path}" ]; then
+            echo "ERROR: ${app_path} exists and is not a directory" >&2
+            exit 1
+        fi
+        local app_real app_sym_list app_sym_err="" sym link_dir link_dest dest_parent resolved_parent
+        app_real="$(cd "${app_path}" && pwd -P)"
+        app_sym_list="$(mktemp /tmp/cg-post-syms.XXXXXX)"
+        if ! find "${app_path}" -type l -print0 >"${app_sym_list}"; then
+            rm -f "${app_sym_list}"
+            echo "ERROR: security boundary violation: failed scanning symlinks inside ${app_path}" >&2
+            exit 1
+        fi
+        while IFS= read -r -d '' sym; do
+            link_dir="$(/usr/bin/dirname "${sym}")"
+            link_dest="$(readlink "${sym}")"
+            case "${link_dest}" in
+                /*)
+                    app_sym_err="ERROR: absolute symlink inside ${app_path} is forbidden: ${sym} -> ${link_dest}"
+                    break
+                    ;;
+            esac
+            dest_parent="$(/usr/bin/dirname -- "${link_dest}")"
+            resolved_parent="$(cd "${link_dir}" 2>/dev/null && cd "${dest_parent}" 2>/dev/null && pwd -P || true)"
+            if [ -z "${resolved_parent}" ]; then
+                app_sym_err="ERROR: invalid or broken external symlink inside ${app_path}: ${sym} -> ${link_dest}"
+                break
+            fi
+            case "${resolved_parent}" in
+                "${app_real}"|"${app_real}/"*) ;;
+                *)
+                    app_sym_err="ERROR: escaping symlink inside ${app_path}: ${sym} -> ${resolved_parent}"
+                    break
+                    ;;
+            esac
+        done < "${app_sym_list}"
+        rm -f "${app_sym_list}"
+        if [ -n "${app_sym_err}" ]; then
+            echo "${app_sym_err}" >&2
+            exit 1
+        fi
+
+        find "${app_path}" -exec chown -h root:wheel {} +
+        find "${app_path}" ! -type l -exec chmod go-w {} +
+        xattr -dr com.apple.quarantine "${app_path}" >/dev/null 2>&1 || true
+    fi
+
+    local tx_path="${data_dir}/.app-cleanup-tx"
+    verify_no_symlink "${tx_path}"
+    if [ -e "${tx_path}" ]; then
+        if [ ! -e "${app_path}" ] && [ ! -L "${app_path}" ]; then
+            rm -f "${tx_path}"
+        elif verify_app_bundle_identity_independently "${app_path}"; then
+            rm -f "${tx_path}"
+        else
+            harden_regular_file "${tx_path}" 0600
+        fi
+    fi
+}
+
+lockdown_app_bundle_and_settle_tx "${APP_PATH}" "${DATA_DIR}"
 
 verify_no_symlink "${SOCKET_PATH}"
 verify_no_symlink "${SOCKET_LOCK_PATH}"

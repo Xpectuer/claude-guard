@@ -18,7 +18,7 @@ function Get-ExtractedScriptFunctionsCode {
     )
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$null, [ref]$parseErrors)
-    if ($parseErrors -and $parseErrors.Count -gt 0) {
+    if ($parseErrors -and @($parseErrors).Count -gt 0) {
         throw "Failed parsing ${ScriptPath}: $($parseErrors[0].Message)"
     }
     $defs = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
@@ -72,6 +72,7 @@ $ExpectedAdminPubkeyB64 = ""
     "Test-SignedTeamkeyEnvelopeFile",
     "Test-IsBakGuidName",
     "Test-IsPublishTempGuidName",
+    "Get-FileSha256Hex",
     "Get-TrustedRecordedBackupEntries",
     "Test-WindowsKnownSupportTreeEntries",
     "Test-WindowsLegacyRootLooksGenuine",
@@ -694,7 +695,7 @@ rules:
     $script:SimulateRouteFailure = $false
     $script:RemovedRoutes.Clear()
     $reloadedMarkedState = Read-TrustedOwnershipMarker -MarkerPath $mNet
-    if ($null -eq $reloadedMarkedState -or $reloadedMarkedState.owned_tun_routes.Count -ne 1) {
+    if ($null -eq $reloadedMarkedState -or @($reloadedMarkedState.owned_tun_routes).Count -ne 1) {
         throw "Failed reloading persisted managed-network-state.json from disk for marked retry"
     }
     Invoke-WindowsNetworkOwnershipCleanup `
@@ -764,7 +765,7 @@ rules:
     $script:SimulateRouteFailure = $false
     $script:RemovedRoutes.Clear()
     $reloadedLegacyState = Read-TrustedOwnershipMarker -MarkerPath $lNet
-    if ($null -eq $reloadedLegacyState -or $reloadedLegacyState.owned_tun_routes.Count -ne 1) {
+    if ($null -eq $reloadedLegacyState -or @($reloadedLegacyState.owned_tun_routes).Count -ne 1) {
         throw "Failed reloading persisted managed-network-state.json from disk for legacy retry"
     }
     Invoke-WindowsNetworkOwnershipCleanup `
@@ -1012,7 +1013,7 @@ rules:
     # R8 P1 #2: Missing install-backups.json MUST return Valid=$true, Exists=$false, Entries.Count=0 (NEVER $null!),
     # allowing fresh install & upgrade gates to pass while corrupt/malformed journal returns Valid=$false and rejects!
     $missingRes = Get-TrustedRecordedBackupEntries -RootDir $BakStateRoot -InstallDirPath $BakInstallRoot
-    if ($null -eq $missingRes -or (-not $missingRes.Valid) -or $missingRes.Exists -or $missingRes.Entries.Count -ne 0) {
+    if ($null -eq $missingRes -or (-not $missingRes.Valid) -or $missingRes.Exists -or @($missingRes.Entries).Count -ne 0) {
         throw "FAIL (R8 #2): missing install-backups.json did not return Valid=true, Exists=false, Entries.Count=0"
     }
     [void](Assert-ProductDirectoryIdentity -TargetPath $BakStateRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
@@ -1083,8 +1084,8 @@ rules:
     if (-not (Test-WindowsNativePeBinary -Path $bSvc)) {
         throw "Recover-InterruptedInstallBackups failed restoring missing service binary from recorded backup!"
     }
-    if ((Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
-        (Get-ChildItem -LiteralPath $BakInstallRoot -Filter ".bak-*" -Force).Count -ne 0 -or
+    if (@(Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath $BakInstallRoot -Filter ".bak-*" -Force).Count -ne 0 -or
         (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
         throw "Leftover .bak-<GUID> or install-backups.json remained after Recover-InterruptedInstallBackups!"
     }
@@ -1093,7 +1094,7 @@ rules:
     $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
     Publish-VerifiedFileAtomic -SourcePath $bStagedNew -DestinationPath $bSvc -BackupJournalPath $script:InstallBackupJournalPath -AllowUsersReadExecute
     Remove-StateDirVolatileArtifacts -StateDirPath $BakStateRoot -InstallDirPath $BakInstallRoot
-    if ((Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+    if (@(Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
         (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
         throw "Remove-StateDirVolatileArtifacts failed cleaning recorded backup + journal"
     }
@@ -1207,7 +1208,7 @@ rules:
         if (-not (Test-WindowsNativePeBinary -Path $bSvc) -or [System.IO.File]::ReadAllText($bUi) -ne $origUiText -or $script:MockRestartCalls -ne 1) {
             throw "FAIL (R8 #4B): applied+prepared rollback did not restore PE + preserve UI + restart service ($($script:MockRestartCalls))"
         }
-        if ((Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
+        if (@(Get-ChildItem -LiteralPath (Join-Path $BakStateRoot "bin") -Filter ".bak-*" -Force).Count -ne 0 -or (Test-Path -LiteralPath $script:InstallBackupJournalPath)) {
             throw "FAIL (R8 #4B): applied+prepared rollback left orphaned backups/journal!"
         }
 
@@ -1358,6 +1359,639 @@ rules:
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $R9Root)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $R9AppRoot)
     Write-Output "  PASS (R9 #2 & #3): Uninstall StrictMode journal handling, temp registration, and state-aware rollback verified"
+
+    Write-Output "== 5. R10 #5: Invalid install-backups.json during network cleanup failure aborts directory pruning cleanly =="
+    $R10NetRoot = Join-Path (Join-Path $Sandbox "R10NetCorruptJournal") "ClaudeGuard"
+    $R10NetAppRoot = Join-Path (Join-Path $Sandbox "R10NetCorruptApp") "ClaudeGuard"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $R10NetRoot) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $R10NetAppRoot) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $R10NetRoot -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $R10NetRoot "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $R10NetRoot "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $R10NetRoot "logs") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $R10NetRoot "scripts") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $R10NetAppRoot -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $R10NetRoot
+
+    $n5Svc = Join-Path $R10NetRoot "bin\claude-guard-service.exe"
+    $n5Bak = Join-Path (Join-Path $R10NetRoot "bin") ".bak-44444444444444444444444444444444"
+    $n5Cache = Join-Path $R10NetRoot "data\cache.db"
+    $n5Log = Join-Path $R10NetRoot "logs\service.log"
+    $n5Net = Join-Path $R10NetRoot "data\managed-network-state.json"
+    $n5Retry = Join-Path $R10NetRoot "scripts\uninstall-cleanup.ps1"
+    $n5Journal = Join-Path $R10NetRoot "data\install-backups.json"
+    [System.IO.File]::Copy($RealPeSvc, $n5Svc, $true); Set-ExactProtectedFileAcl -Path $n5Svc -AllowUsersReadExecute
+    [System.IO.File]::Copy($RealPeSvc, $n5Bak, $true); Set-ExactProtectedFileAcl -Path $n5Bak
+    [System.IO.File]::WriteAllText($n5Cache, "cache-bytes", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $n5Cache
+    [System.IO.File]::WriteAllText($n5Log, "log-line-keep", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $n5Log
+    [System.IO.File]::WriteAllText($n5Net, $RouteJson, (New-Object System.Text.UTF8Encoding($false))); Set-ExactProtectedFileAcl -Path $n5Net
+    [System.IO.File]::WriteAllText($n5Retry, "# retry`n", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $n5Retry
+    [System.IO.File]::WriteAllText($n5Journal, "{`"v`":1,`"backups`":[corrupt-json", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $n5Journal
+
+    $script:SimulateRouteFailure = $true
+    $n5State = Read-TrustedOwnershipMarker -MarkerPath $n5Net
+    Assert-ThrowsContaining "R10 #5: invalid install-backups.json during route cleanup failure preserves full tree and surfaces both diagnostics" {
+        Invoke-WindowsNetworkOwnershipCleanup `
+            -OwnershipState $n5State `
+            -StateDirPath $R10NetRoot `
+            -BinDirPath (Join-Path $R10NetRoot "bin") `
+            -DataDirPath (Join-Path $R10NetRoot "data") `
+            -OwnershipMarkerFilePath $n5Net `
+            -RetryScriptFilePath $n5Retry `
+            -ProductMarkerFilePath (Join-Path $R10NetRoot ".claude-guard-product-root")
+    } "Route ownership cleanup failed[\s\S]*Simulated Get-NetRoute failure[\s\S]*invalid or unreadable[\s\S]*full directory tree was preserved"
+    $script:SimulateRouteFailure = $false
+    foreach ($mustRemain in @($n5Svc, $n5Bak, $n5Cache, $n5Log, $n5Net, $n5Retry, $n5Journal, (Join-Path $R10NetRoot ".claude-guard-product-root"))) {
+        if (-not (Test-Path -LiteralPath $mustRemain -PathType Leaf)) {
+            throw "FAIL (R10 #5): Directory pruning deleted '$mustRemain' despite invalid install-backups.json!"
+        }
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $R10NetRoot)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $R10NetAppRoot)
+    Write-Output "  PASS (R10 #5): Invalid install-backups.json aborted cleanup and preserved full directory tree + both error diagnostics"
+
+    Write-Output "== 6. R10 #6: True cross-process fault-injection recovery tests (Windows 1, 2, 3) =="
+    $ChildPsExe = (Get-Process -Id $PID).Path
+    $ChildScriptsDir = Join-Path $Sandbox "child-scripts"
+    Ensure-HardenedDirectory -Path $ChildScriptsDir -Mode "AdminOnly"
+    $ChildBootstrapPath = Join-Path $ChildScriptsDir "bootstrap.ps1"
+    $childBootstrapCode = @'
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+function Initialize-InstallChildHelpers {
+    param([Parameter(Mandatory = $true)][string]$InstallScriptPath)
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($InstallScriptPath, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors -and @($parseErrors).Count -gt 0) {
+        throw "Failed parsing ${InstallScriptPath}: $($parseErrors[0].Message)"
+    }
+    $defs = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+    $byName = @{}
+    foreach ($d in $defs) { $byName[$d.Name] = $d.Extent.Text }
+    $names = @(
+        "Test-IsReparsePoint",
+        "Assert-PathDaclSafe",
+        "Assert-ExactProtectedAclSet",
+        "Assert-SubtreeTrustedTopDown",
+        "Assert-TrustedTargetFromAncestors",
+        "Build-WhitelistDirectoryRules",
+        "Set-ExactProtectedDirectoryAcl",
+        "Ensure-HardenedDirectory",
+        "Set-ExactProtectedFileAcl",
+        "Test-ExactProductRootMarkerBytes",
+        "Get-LocalDriveInspection",
+        "Resolve-ValidatedLocalAbsolutePath",
+        "Test-WindowsNativePeBinary",
+        "Test-IsHex24TempName",
+        "Get-TrustedAdminPubkeyB64",
+        "Get-WindowsServiceExecutablePath",
+        "Test-WindowsServiceScmBoundToRoot",
+        "Test-WindowsPinnedOfficialAssets",
+        "Test-SignedTeamkeyEnvelopeFile",
+        "Test-IsBakGuidName",
+        "Test-IsPublishTempGuidName",
+        "Get-FileSha256Hex",
+        "Get-TrustedRecordedBackupEntries",
+        "Test-WindowsKnownSupportTreeEntries",
+        "Test-WindowsLegacyRootLooksGenuine",
+        "Assert-ProductDirectoryIdentity",
+        "Write-ProductRootMarkerAtomic",
+        "Write-InstallBackupJournalPayloadAtomic",
+        "Save-InstallBackupJournalAtomic",
+        "Recover-InterruptedInstallBackups",
+        "Publish-VerifiedFileAtomic",
+        "Invoke-PublishRollback",
+        "Clear-PublishBackups",
+        "Invoke-InstallFailureRollback"
+    )
+    $chunks = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $names) {
+        if (-not $byName.ContainsKey($n)) { throw "Missing function '$n' in '$InstallScriptPath'" }
+        $chunks.Add($byName[$n])
+    }
+    return ($chunks -join "`r`n")
+}
+$ServiceName = "ClaudeGuardService"
+$SidSystem = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+$SidAdmins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+$SidUsers = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
+$SidTrustedInstaller = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+$AdminOwners = @($SidSystem.Value, $SidAdmins.Value)
+$SystemParentOwners = @($SidSystem.Value, $SidAdmins.Value, $SidTrustedInstaller.Value)
+$AncestorModifyMask64 = [Int64]0x500D0040
+$LeafWriteMask64 = [Int64]0x500D0156
+$ProductMarkerFileName = ".claude-guard-product-root"
+$ExpectedAdminPubkeyB64 = ""
+'@
+    [System.IO.File]::WriteAllText($ChildBootstrapPath, $childBootstrapCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $ChildBootstrapPath
+
+    function Invoke-IsolatedChildScript {
+        param(
+            [Parameter(Mandatory = $true)][string]$ScriptPath,
+            [Parameter(Mandatory = $true)][string[]]$Arguments
+        )
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $rawOut = (& $ChildPsExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ScriptPath @Arguments 2>&1 | Out-String)
+            $exitCode = [int]$LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $oldEap
+        }
+        return [PSCustomObject]@{ ExitCode = $exitCode; Output = $rawOut }
+    }
+
+    $ChildRecoverScript = Join-Path $ChildScriptsDir "recover-only.ps1"
+    $childRecoverCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+$script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+$script:InstallBackupJournalPath = Join-Path (Join-Path $StateDir "data") "install-backups.json"
+$script:CurrentRunModifiedBackupJournal = $false
+$script:RecoveryMutatedDestination = $false
+$script:RecoveryIncomplete = $false
+Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+'@
+    [System.IO.File]::WriteAllText($ChildRecoverScript, $childRecoverCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $ChildRecoverScript
+
+    # --- R10 #6 Window 1: Post-commit interruption after deleting 1st .bak-* MUST keep all v2 files & clean leftover .bak-* ---
+    $W1State = Join-Path (Join-Path $Sandbox "R10W1State") "ClaudeGuard"
+    $W1App = Join-Path (Join-Path $Sandbox "R10W1App") "ClaudeGuard"
+    $W1Stage = Join-Path $Sandbox "R10W1Stage"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W1State) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W1App) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W1Stage -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W1State -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $W1State "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $W1State "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $W1State "scripts") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W1App -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $W1State
+
+    $w1Svc = Join-Path $W1State "bin\claude-guard-service.exe"
+    $w1Mihomo = Join-Path $W1State "bin\mihomo.exe"
+    $w1Ui = Join-Path $W1App "claude-guard-ui.exe"
+    $w1SvcStaged = Join-Path $W1Stage "svc-v2.exe"
+    $w1MihStaged = Join-Path $W1Stage "mihomo-v2.exe"
+    $w1UiStaged = Join-Path $W1Stage "ui-v2.exe"
+    [System.IO.File]::Copy($RealPeSvc, $w1Svc, $true); Set-ExactProtectedFileAcl -Path $w1Svc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($w1Mihomo, "w1-v1-mihomo", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w1Mihomo -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($w1Ui, "w1-v1-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w1Ui -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($w1SvcStaged, "w1-v2-svc-committed", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w1SvcStaged
+    [System.IO.File]::WriteAllText($w1MihStaged, "w1-v2-mihomo-committed", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w1MihStaged
+    [System.IO.File]::WriteAllText($w1UiStaged, "w1-v2-ui-committed", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w1UiStaged
+    $w1SvcV2Sha = Get-FileSha256Hex -Path $w1SvcStaged
+    $w1MihV2Sha = Get-FileSha256Hex -Path $w1MihStaged
+    $w1UiV2Sha = Get-FileSha256Hex -Path $w1UiStaged
+
+    $W1CrashScript = Join-Path $ChildScriptsDir "w1-commit-crash.ps1"
+    $w1CrashCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$JournalPath,
+    [Parameter(Mandatory = $true)][string]$SrcSvc,
+    [Parameter(Mandatory = $true)][string]$DstSvc,
+    [Parameter(Mandatory = $true)][string]$SrcMih,
+    [Parameter(Mandatory = $true)][string]$DstMih,
+    [Parameter(Mandatory = $true)][string]$SrcUi,
+    [Parameter(Mandatory = $true)][string]$DstUi
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+$script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+$script:InstallBackupJournalPath = $JournalPath
+$script:CurrentRunModifiedBackupJournal = $false
+$script:RecoveryMutatedDestination = $false
+$script:RecoveryIncomplete = $false
+Publish-VerifiedFileAtomic -SourcePath $SrcSvc -DestinationPath $DstSvc -AllowUsersReadExecute
+Publish-VerifiedFileAtomic -SourcePath $SrcMih -DestinationPath $DstMih -AllowUsersReadExecute
+Publish-VerifiedFileAtomic -SourcePath $SrcUi -DestinationPath $DstUi -AllowUsersReadExecute
+
+$script:BakDeletes = 0
+function Remove-Item {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Position = 0, ValueFromPipeline = $true)][string[]]$Path,
+        [string[]]$LiteralPath,
+        [switch]$Force
+    )
+    $isBakDelete = $false
+    if ($PSBoundParameters.ContainsKey('LiteralPath')) {
+        foreach ($lp in @($LiteralPath)) {
+            if ([System.IO.Path]::GetFileName([string]$lp) -like '.bak-*') {
+                $isBakDelete = $true
+            }
+        }
+    }
+    if ($isBakDelete) {
+        foreach ($lp in @($LiteralPath)) {
+            if (Test-Path -LiteralPath ([string]$lp) -PathType Leaf) {
+                [System.IO.File]::Delete([string]$lp)
+            }
+        }
+        $script:BakDeletes++
+        if ($script:BakDeletes -eq 1) {
+            [Environment]::Exit(42)
+        }
+        return
+    }
+    Microsoft.PowerShell.Management\Remove-Item @PSBoundParameters
+}
+
+Clear-PublishBackups -TerminalState "committed"
+'@
+    [System.IO.File]::WriteAllText($W1CrashScript, $w1CrashCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $W1CrashScript
+
+    $w1JournalPath = Join-Path (Join-Path $W1State "data") "install-backups.json"
+    $w1Res1 = Invoke-IsolatedChildScript -ScriptPath $W1CrashScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-StateDir", $W1State,
+        "-JournalPath", $w1JournalPath,
+        "-SrcSvc", $w1SvcStaged, "-DstSvc", $w1Svc,
+        "-SrcMih", $w1MihStaged, "-DstMih", $w1Mihomo,
+        "-SrcUi", $w1UiStaged, "-DstUi", $w1Ui
+    )
+    if ($w1Res1.ExitCode -ne 42) {
+        throw "FAIL (R10 #6 W1): Child Process 1 did not exit cleanly at fault point (rc=$($w1Res1.ExitCode)): $($w1Res1.Output)"
+    }
+    $w1LeftoverBaks = @(@(Get-ChildItem -LiteralPath (Join-Path $W1State "bin") -Filter ".bak-*" -Force) + @(Get-ChildItem -LiteralPath $W1App -Filter ".bak-*" -Force))
+    if ($w1LeftoverBaks.Count -ne 2 -or (-not (Test-Path -LiteralPath $w1JournalPath -PathType Leaf))) {
+        throw "FAIL (R10 #6 W1): Expected 2 leftover .bak-* + committed journal after crash after 1st .bak deletion, found $($w1LeftoverBaks.Count)"
+    }
+    $w1Doc = Get-Content -LiteralPath $w1JournalPath -Raw | ConvertFrom-Json
+    if ([string]$w1Doc.recovery_state -ne "settled" -or @($w1Doc.backups | Where-Object { [string]$_.state -eq "committed" }).Count -ne 3) {
+        throw "FAIL (R10 #6 W1): Expected 3 committed entries + recovery_state=settled in journal before backup deletion"
+    }
+
+    $w1Res2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-StateDir", $W1State,
+        "-InstallDir", $W1App
+    )
+    if ($w1Res2.ExitCode -ne 0) {
+        throw "FAIL (R10 #6 W1): Child Process 2 recovery failed (rc=$($w1Res2.ExitCode)): $($w1Res2.Output)"
+    }
+    if ((Get-FileSha256Hex -Path $w1Svc) -ne $w1SvcV2Sha -or (Get-FileSha256Hex -Path $w1Mihomo) -ne $w1MihV2Sha -or (Get-FileSha256Hex -Path $w1Ui) -ne $w1UiV2Sha) {
+        throw "FAIL (R10 #6 W1): Recovery rolled back committed v2 files!"
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $W1State "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath $W1App -Filter ".bak-*" -Force).Count -ne 0 -or
+        (Test-Path -LiteralPath $w1JournalPath)) {
+        throw "FAIL (R10 #6 W1): Recovery left leftover .bak-* or install-backups.json after committed cleanup!"
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W1State)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W1App)
+    Remove-DirectoryTreeNoReparse -DirPath $W1Stage
+    Write-Output "  PASS (R10 #6 Window 1): Committed state persisted pre-delete; fresh process preserved all v2 files and purged leftover backups"
+
+    # --- R10 #6 Window 2: Partial reverse-restore failure across processes MUST keep SCM stopped until full recovery ---
+    $W2State = Join-Path (Join-Path $Sandbox "R10W2State") "ClaudeGuard"
+    $W2App = Join-Path (Join-Path $Sandbox "R10W2App") "ClaudeGuard"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W2State) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W2App) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W2State -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $W2State "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $W2State "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $W2State "scripts") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W2App -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $W2State
+
+    $w2Svc = Join-Path $W2State "bin\claude-guard-service.exe"
+    $w2Ui = Join-Path $W2App "claude-guard-ui.exe"
+    $w2Bak0 = Join-Path (Join-Path $W2State "bin") ".bak-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    $w2Bak1 = Join-Path $W2App ".bak-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    $w2Journal = Join-Path (Join-Path $W2State "data") "install-backups.json"
+    $w2ScmFile = Join-Path $Sandbox "w2-mock-scm.json"
+
+    [System.IO.File]::Copy($RealPeSvc, $w2Bak0, $true); Set-ExactProtectedFileAcl -Path $w2Bak0
+    [System.IO.File]::WriteAllText($w2Svc, "w2-v2-svc-incomplete", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w2Svc -AllowUsersReadExecute
+    [System.IO.File]::WriteAllText($w2Bak1, "w2-v1-ui-binary", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w2Bak1
+    [System.IO.File]::WriteAllText($w2Ui, "w2-v2-ui-incomplete", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w2Ui -AllowUsersReadExecute
+    $w2SvcV1Sha = Get-FileSha256Hex -Path $w2Bak0
+    $w2SvcV2Sha = Get-FileSha256Hex -Path $w2Svc
+    $w2UiV1Sha = Get-FileSha256Hex -Path $w2Bak1
+
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $w2Journal -RecoveryState "none" -Entries @(
+        @{ Dest = $w2Svc; Backup = $w2Bak0; TempPaths = @(); Rx = $true; HadExisting = $true; State = "applied" },
+        @{ Dest = $w2Ui; Backup = $w2Bak1; TempPaths = @(); Rx = $true; HadExisting = $true; State = "applied" }
+    )
+    $initScmJson = ([PSCustomObject]@{ Exists = $true; WasRunning = $true; State = "Running"; StopCalls = 0; RestartCalls = 0 } | ConvertTo-Json -Compress) + "`n"
+    [System.IO.File]::WriteAllText($w2ScmFile, $initScmJson, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $w2ScmFile
+
+    $W2StepScript = Join-Path $ChildScriptsDir "w2-recover-step.ps1"
+    $w2StepCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ScmFile,
+    [int]$RestartAfterCleanRecovery = 0
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+
+$script:MockScmPath = $ScmFile
+function Read-MockScm { return (Get-Content -LiteralPath $script:MockScmPath -Raw | ConvertFrom-Json) }
+function Write-MockScm {
+    param($Obj)
+    [System.IO.File]::WriteAllText($script:MockScmPath, (($Obj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+function Stop-ExistingServiceAndConfirmExit {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $s = Read-MockScm
+    $s.State = "Stopped"
+    $s.StopCalls = [int]$s.StopCalls + 1
+    Write-MockScm -Obj $s
+    return $true
+}
+function Stop-ExactTargetProcesses { param([string[]]$TargetExePaths) }
+function Restart-ServiceAndConfirmRunning {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $s = Read-MockScm
+    $s.State = "Running"
+    $s.RestartCalls = [int]$s.RestartCalls + 1
+    Write-MockScm -Obj $s
+}
+function Restore-PreviousScmServiceState {
+    param([Parameter(Mandatory = $true)][string]$Name, $Snapshot, [bool]$AllowRestartPrevious = $false)
+    if ($AllowRestartPrevious -and $Snapshot.Exists -and $Snapshot.WasRunning) {
+        Restart-ServiceAndConfirmRunning -Name $Name
+    }
+}
+
+$svcPath = Join-Path (Join-Path $StateDir "bin") "claude-guard-service.exe"
+$uiPath = Join-Path $InstallDir "claude-guard-ui.exe"
+$script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+$script:InstallBackupJournalPath = Join-Path (Join-Path $StateDir "data") "install-backups.json"
+$script:CurrentRunModifiedBackupJournal = $false
+$script:RecoveryMutatedDestination = $false
+$script:RecoveryIncomplete = $false
+
+$snapNow = Read-MockScm
+$previousScmSnapshot = [PSCustomObject]@{
+    Exists         = [bool]$snapNow.Exists
+    WasRunning     = [bool]$snapNow.WasRunning
+    BinaryPathName = "`"$svcPath`""
+    DisplayName    = "Claude Guard"
+    Description    = "desc"
+    StartMode      = "Auto"
+    StartName      = "LocalSystem"
+}
+$ServiceStopAttempted = $false
+$FilesPublished = $false
+$ScmReconfigured = $false
+try {
+    if ($previousScmSnapshot.Exists) {
+        $ServiceStopAttempted = $true
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    }
+    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+    if ($RestartAfterCleanRecovery -eq 1 -and $previousScmSnapshot.Exists -and $previousScmSnapshot.WasRunning) {
+        Restart-ServiceAndConfirmRunning -Name $ServiceName
+    }
+} catch {
+    try {
+        Invoke-InstallFailureRollback `
+            -InstallError $_ `
+            -SvcName $ServiceName `
+            -TargetExePaths @($svcPath, $uiPath) `
+            -PreviousScmSnapshot $previousScmSnapshot `
+            -ServiceStopAttempted $ServiceStopAttempted `
+            -FilesPublished $FilesPublished `
+            -ScmReconfigured $ScmReconfigured `
+            -RecoveryIncomplete ([bool]$script:RecoveryIncomplete) `
+            -BackupJournalPath $script:InstallBackupJournalPath
+    } catch {
+        [Console]::Error.WriteLine([string]$_)
+        [Environment]::Exit(1)
+    }
+}
+'@
+    [System.IO.File]::WriteAllText($W2StepScript, $w2StepCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $W2StepScript
+
+    $lockW2Bak0 = [System.IO.File]::Open($w2Bak0, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $w2Res1 = Invoke-IsolatedChildScript -ScriptPath $W2StepScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $W2State,
+            "-InstallDir", $W2App,
+            "-ScmFile", $w2ScmFile
+        )
+        if ($w2Res1.ExitCode -eq 0 -or ($w2Res1.Output -notmatch "Refusing to restart pre-upgrade service")) {
+            throw "FAIL (R10 #6 W2 step 1): Expected non-zero failure refusing old service restart (rc=$($w2Res1.ExitCode)): $($w2Res1.Output)"
+        }
+        if ((Get-FileSha256Hex -Path $w2Ui) -ne $w2UiV1Sha -or (Get-FileSha256Hex -Path $w2Svc) -ne $w2SvcV2Sha) {
+            throw "FAIL (R10 #6 W2 step 1): Expected UI restored to v1 while locked SVC stayed v2"
+        }
+        $scm1 = Get-Content -LiteralPath $w2ScmFile -Raw | ConvertFrom-Json
+        if ([string]$scm1.State -ne "Stopped" -or [int]$scm1.RestartCalls -ne 0) {
+            throw "FAIL (R10 #6 W2 step 1): Service restarted despite partial restore split! State=$($scm1.State), RestartCalls=$($scm1.RestartCalls)"
+        }
+        $w2J1 = Get-Content -LiteralPath $w2Journal -Raw | ConvertFrom-Json
+        $w2J1Backups = @($w2J1.backups)
+        if ([string]$w2J1.recovery_state -ne "incomplete" -or $w2J1Backups.Count -ne 2 -or [string]$w2J1Backups[0].state -ne "applied" -or [string]$w2J1Backups[1].state -ne "rolled_back") {
+            throw "FAIL (R10 #6 W2 step 1): Expected recovery_state=incomplete, entry0=applied, entry1=rolled_back"
+        }
+
+        # Retry in a SECOND fresh process while lock still held -> MUST still refuse restart via recovery_state=incomplete!
+        $w2Res2 = Invoke-IsolatedChildScript -ScriptPath $W2StepScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $W2State,
+            "-InstallDir", $W2App,
+            "-ScmFile", $w2ScmFile
+        )
+        if ($w2Res2.ExitCode -eq 0 -or ($w2Res2.Output -notmatch "Refusing to restart pre-upgrade service")) {
+            throw "FAIL (R10 #6 W2 step 2): Retry while blocked failed to refuse restart (rc=$($w2Res2.ExitCode)): $($w2Res2.Output)"
+        }
+        $scm2 = Get-Content -LiteralPath $w2ScmFile -Raw | ConvertFrom-Json
+        if ([string]$scm2.State -ne "Stopped" -or [int]$scm2.RestartCalls -ne 0) {
+            throw "FAIL (R10 #6 W2 step 2): Retry while incomplete restarted split service! State=$($scm2.State), RestartCalls=$($scm2.RestartCalls)"
+        }
+    } finally {
+        $lockW2Bak0.Dispose()
+    }
+
+    # Release lock -> Process 3 completes recovery, verifies both files == v1, then safely starts consistent service!
+    $w2Res3 = Invoke-IsolatedChildScript -ScriptPath $W2StepScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-StateDir", $W2State,
+        "-InstallDir", $W2App,
+        "-ScmFile", $w2ScmFile,
+        "-RestartAfterCleanRecovery", "1"
+    )
+    if ($w2Res3.ExitCode -ne 0) {
+        throw "FAIL (R10 #6 W2 step 3): Clean retry failed (rc=$($w2Res3.ExitCode)): $($w2Res3.Output)"
+    }
+    if (-not (Test-WindowsNativePeBinary -Path $w2Svc) -or (Get-FileSha256Hex -Path $w2Svc) -ne $w2SvcV1Sha -or (Get-FileSha256Hex -Path $w2Ui) -ne $w2UiV1Sha) {
+        throw "FAIL (R10 #6 W2 step 3): Completed recovery failed restoring BOTH files to exact v1!"
+    }
+    $scm3 = Get-Content -LiteralPath $w2ScmFile -Raw | ConvertFrom-Json
+    if ([string]$scm3.State -ne "Running" -or [int]$scm3.RestartCalls -ne 1) {
+        throw "FAIL (R10 #6 W2 step 3): Service did not reach Running once full consistency verified! State=$($scm3.State), RestartCalls=$($scm3.RestartCalls)"
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $W2State "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath $W2App -Filter ".bak-*" -Force).Count -ne 0 -or
+        (Test-Path -LiteralPath $w2Journal)) {
+        throw "FAIL (R10 #6 W2 step 3): Leftover .bak-* or install-backups.json after completed recovery!"
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W2State)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W2App)
+    Write-Output "  PASS (R10 #6 Window 2): Partial restore persisted incomplete, refused split-service restart across retries, then completed safely"
+
+    # --- R10 #6 Window 3: Crash AFTER Move(.tmp -> new Dest) BEFORE applied persisted -> staged_sha256 rollback ---
+    $W3State = Join-Path (Join-Path $Sandbox "R10W3State") "ClaudeGuard"
+    $W3App = Join-Path (Join-Path $Sandbox "R10W3App") "ClaudeGuard"
+    $W3Stage = Join-Path $Sandbox "R10W3Stage"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W3State) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W3App) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W3Stage -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W3State -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $W3State "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $W3State "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Join-Path $W3State "scripts") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W3App -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $W3State
+
+    $w3Svc = Join-Path $W3State "bin\claude-guard-service.exe"
+    $w3NewGeoip = Join-Path $W3State "data\geoip.metadb"
+    $w3SvcV2Stage = Join-Path $W3Stage "svc-v2.exe"
+    $w3GeoipStage = Join-Path $W3Stage "geoip-v2.dat"
+    [System.IO.File]::Copy($RealPeSvc, $w3Svc, $true); Set-ExactProtectedFileAcl -Path $w3Svc -AllowUsersReadExecute
+    $w3SvcV1Sha = Get-FileSha256Hex -Path $w3Svc
+    [System.IO.File]::WriteAllText($w3SvcV2Stage, "w3-v2-svc-bytes", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w3SvcV2Stage
+    [System.IO.File]::WriteAllText($w3GeoipStage, "w3-v2-new-geoip-bytes", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w3GeoipStage
+    $w3GeoipSha = Get-FileSha256Hex -Path $w3GeoipStage
+
+    # Negative check first: mismatched SHA-256 on prepared HadExisting=false target MUST refuse deletion and preserve file!
+    $W3MisState = Join-Path (Join-Path $Sandbox "R10W3MisState") "ClaudeGuard"
+    $W3MisApp = Join-Path (Join-Path $Sandbox "R10W3MisApp") "ClaudeGuard"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W3MisState) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path (Split-Path -Parent $W3MisApp) -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W3MisState -Mode "StateRoot"
+    Ensure-HardenedDirectory -Path (Join-Path $W3MisState "bin") -Mode "UsersRx"
+    Ensure-HardenedDirectory -Path (Join-Path $W3MisState "data") -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $W3MisApp -Mode "UsersRx"
+    Write-ProductRootMarkerAtomic -StateDir $W3MisState
+    $w3MisGeoip = Join-Path $W3MisState "data\geoip.metadb"
+    $w3MisJournal = Join-Path (Join-Path $W3MisState "data") "install-backups.json"
+    [System.IO.File]::WriteAllText($w3MisGeoip, "unrelated-existing-geoip-keep", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w3MisGeoip
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $w3MisJournal -RecoveryState "none" -Entries @(
+        @{ Dest = $w3MisGeoip; Backup = $null; TempPaths = @(); Rx = $false; HadExisting = $false; State = "prepared"; StagedSha256 = $w3GeoipSha }
+    )
+    $w3MisRes = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-StateDir", $W3MisState,
+        "-InstallDir", $W3MisApp
+    )
+    if ($w3MisRes.ExitCode -eq 0 -or ($w3MisRes.Output -notmatch "does not match recorded staged_sha256") -or ([System.IO.File]::ReadAllText($w3MisGeoip) -ne "unrelated-existing-geoip-keep")) {
+        throw "FAIL (R10 #6 W3 mismatch guard): Recovery failed to protect unrelated prepared file! rc=$($w3MisRes.ExitCode) out=$($w3MisRes.Output)"
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W3MisState)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W3MisApp)
+
+    $W3MoveCrashScript = Join-Path $ChildScriptsDir "w3-move-crash.ps1"
+    $w3MoveCrashCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$JournalPath,
+    [Parameter(Mandatory = $true)][string]$SrcSvc,
+    [Parameter(Mandatory = $true)][string]$DstSvc,
+    [Parameter(Mandatory = $true)][string]$SrcNew,
+    [Parameter(Mandatory = $true)][string]$DstNew
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+$script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+$script:InstallBackupJournalPath = $JournalPath
+$script:CurrentRunModifiedBackupJournal = $false
+$script:RecoveryMutatedDestination = $false
+$script:RecoveryIncomplete = $false
+Publish-VerifiedFileAtomic -SourcePath $SrcSvc -DestinationPath $DstSvc -AllowUsersReadExecute
+
+$script:TargetNewPath = $DstNew
+function Save-InstallBackupJournalAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [ValidateSet("none", "in_progress", "incomplete", "settled")][string]$RecoveryState = "none"
+    )
+    foreach ($entry in @($script:PublishedRollbackLog)) {
+        if ($entry.Dest -eq $script:TargetNewPath -and ([string]$entry.State).ToLowerInvariant() -eq "applied" -and (Test-Path -LiteralPath $script:TargetNewPath -PathType Leaf)) {
+            [Environment]::Exit(43)
+        }
+    }
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries @($script:PublishedRollbackLog) -RecoveryState $RecoveryState -MarkOwnedByCurrentRun
+}
+
+Publish-VerifiedFileAtomic -SourcePath $SrcNew -DestinationPath $DstNew
+'@
+    [System.IO.File]::WriteAllText($W3MoveCrashScript, $w3MoveCrashCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $W3MoveCrashScript
+
+    $w3JournalPath = Join-Path (Join-Path $W3State "data") "install-backups.json"
+    $w3Res1 = Invoke-IsolatedChildScript -ScriptPath $W3MoveCrashScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-JournalPath", $w3JournalPath,
+        "-SrcSvc", $w3SvcV2Stage, "-DstSvc", $w3Svc,
+        "-SrcNew", $w3GeoipStage, "-DstNew", $w3NewGeoip
+    )
+    if ($w3Res1.ExitCode -ne 43) {
+        throw "FAIL (R10 #6 W3 step 1): Child Process 1 did not exit cleanly at Move->applied window (rc=$($w3Res1.ExitCode)): $($w3Res1.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $w3NewGeoip -PathType Leaf) -or (Get-FileSha256Hex -Path $w3NewGeoip) -ne $w3GeoipSha) {
+        throw "FAIL (R10 #6 W3 step 1): Newly moved geoip file missing or hash mismatch after crash"
+    }
+    $w3Doc = Get-Content -LiteralPath $w3JournalPath -Raw | ConvertFrom-Json
+    $w3Entries = @($w3Doc.backups)
+    if ($w3Entries.Count -ne 2 -or [string]$w3Entries[1].state -ne "prepared" -or [bool]$w3Entries[1].had_existing -or [string]$w3Entries[1].staged_sha256 -ne $w3GeoipSha) {
+        throw "FAIL (R10 #6 W3 step 1): Expected prepared HadExisting=false entry with staged_sha256 before applied write"
+    }
+
+    $w3Res2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-StateDir", $W3State,
+        "-InstallDir", $W3App
+    )
+    if ($w3Res2.ExitCode -ne 0) {
+        throw "FAIL (R10 #6 W3 step 2): Child Process 2 recovery failed (rc=$($w3Res2.ExitCode)): $($w3Res2.Output)"
+    }
+    if (Test-Path -LiteralPath $w3NewGeoip) {
+        throw "FAIL (R10 #6 W3 step 2): Child Process 2 failed removing moved HadExisting=false file identified by staged_sha256!"
+    }
+    if (-not (Test-WindowsNativePeBinary -Path $w3Svc) -or (Get-FileSha256Hex -Path $w3Svc) -ne $w3SvcV1Sha) {
+        throw "FAIL (R10 #6 W3 step 2): Child Process 2 failed restoring prior service binary!"
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $W3State "bin") -Filter ".bak-*" -Force).Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath (Join-Path $W3State "data") -Filter ".tmp-*" -Force).Count -ne 0 -or
+        (Test-Path -LiteralPath $w3JournalPath)) {
+        throw "FAIL (R10 #6 W3 step 2): Recovery left leftover .bak-*/.tmp-*/journal artifacts!"
+    }
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W3State)
+    Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $W3App)
+    Remove-DirectoryTreeNoReparse -DirPath $W3Stage
+    Write-Output "  PASS (R10 #6 Window 3): Crash between Move and applied persistence verified staged_sha256 identity and rolled back cleanly across processes"
 
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)

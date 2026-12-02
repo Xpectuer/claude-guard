@@ -700,24 +700,29 @@ function Get-TrustedRecordedBackupEntries {
     )
     $journalPath = Join-Path (Join-Path $RootDir "data") "install-backups.json"
     if (Test-IsReparsePoint -Path $journalPath) {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
     }
     $jItem = Get-Item -LiteralPath $journalPath -Force -ErrorAction SilentlyContinue
     if ($null -eq $jItem) {
-        return [PSCustomObject]@{ Valid = $true; Exists = $false; Entries = @() }
+        return [PSCustomObject]@{ Valid = $true; Exists = $false; RecoveryState = "none"; Entries = @() }
     }
     if ($jItem.PSIsContainer -or $jItem.Length -le 0 -or $jItem.Length -gt 1048576) {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
     }
     try {
         Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
         $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+        if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
         $vProp = $doc.PSObject.Properties['v']
         $bProp = $doc.PSObject.Properties['backups']
-        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
+        $recProp = $doc.PSObject.Properties['recovery_state']
+        if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
+        $recStateVal = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "none" }
+        if ($recStateVal -notin @("none", "in_progress", "incomplete", "settled")) {
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+        }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
-            return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
         }
         $normRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\')
         $normInstall = if (-not [string]::IsNullOrWhiteSpace($InstallDirPath)) { [System.IO.Path]::GetFullPath($InstallDirPath).TrimEnd('\') } else { "" }
@@ -733,13 +738,22 @@ function Get-TrustedRecordedBackupEntries {
             $tempProp = $entry.PSObject.Properties['temp_paths']
             $hadProp = $entry.PSObject.Properties['had_existing']
             $stateProp = $entry.PSObject.Properties['state']
+            $shaProp = $entry.PSObject.Properties['staged_sha256']
             if ($null -eq $destProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value)) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
             }
             $hadVal = if ($null -ne $hadProp -and $null -ne $hadProp.Value) { [bool]$hadProp.Value } else { $true }
             $stateVal = if ($null -ne $stateProp -and -not [string]::IsNullOrWhiteSpace([string]$stateProp.Value)) { ([string]$stateProp.Value).ToLowerInvariant() } else { "applied" }
-            if ($stateVal -notin @("prepared", "applied", "rolled_back")) {
-                return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+            if ($stateVal -notin @("prepared", "applied", "committed", "rolled_back")) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            }
+            $stagedShaVal = ""
+            if ($null -ne $shaProp -and -not [string]::IsNullOrWhiteSpace([string]$shaProp.Value)) {
+                $rawSha = ([string]$shaProp.Value).Trim()
+                if ($rawSha -notmatch '^[0-9a-fA-F]{64}$') {
+                    return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                }
+                $stagedShaVal = $rawSha.ToLowerInvariant()
             }
             $destRaw = [string]$destProp.Value
             if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
@@ -854,11 +868,12 @@ function Get-TrustedRecordedBackupEntries {
                 TempPathsLower = [string[]]@($tempPathsLowerList.ToArray())
                 HadExisting    = $hadVal
                 State          = $stateVal
+                StagedSha256   = $stagedShaVal
             })
         }
-        return [PSCustomObject]@{ Valid = $true; Exists = $true; Entries = @($validated.ToArray()) }
+        return [PSCustomObject]@{ Valid = $true; Exists = $true; RecoveryState = $recStateVal; Entries = @($validated.ToArray()) }
     } catch {
-        return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() }
+        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
     }
 }
 
@@ -1329,6 +1344,7 @@ function Invoke-WindowsNetworkOwnershipCleanup {
             Write-Output "INFO: no Claude Guard managed-network-state.json ownership record found; preserving existing third-party VPN/TUN adapters and routes."
         }
     } catch {
+        $netCleanupErr = $_
         # Preserve product-root ownership marker (or legacy ownership proof files when unmarked) alongside
         # managed-network-state.json, install backup journal, and retry script so retry OR reinstall passes!
         $keepPaths = @(
@@ -1346,22 +1362,24 @@ function Invoke-WindowsNetworkOwnershipCleanup {
             (Join-Path $DataDirPath "install-backups.json")
         )
         $recordedBackups = Get-TrustedRecordedBackupEntries -RootDir $StateDirPath -AllowAnyClaudeGuardInstallDir
-        if ($null -ne $recordedBackups -and $recordedBackups.Valid) {
-            foreach ($rb in @($recordedBackups.Entries)) {
-                if (-not [string]::IsNullOrWhiteSpace($rb.Backup)) {
-                    $keepPaths += $rb.Backup
-                }
-                foreach ($tp in @($rb.TempPaths)) {
-                    if (-not [string]::IsNullOrWhiteSpace($tp)) {
-                        $keepPaths += $tp
-                    }
+        if ($null -eq $recordedBackups -or (-not $recordedBackups.Valid)) {
+            $journalPathDiag = Join-Path $DataDirPath "install-backups.json"
+            throw "Route ownership cleanup failed ($netCleanupErr); additionally install backup journal at '$journalPathDiag' is invalid or unreadable, so directory cleanup was aborted and the full directory tree was preserved"
+        }
+        foreach ($rb in @($recordedBackups.Entries)) {
+            if (-not [string]::IsNullOrWhiteSpace($rb.Backup)) {
+                $keepPaths += $rb.Backup
+            }
+            foreach ($tp in @($rb.TempPaths)) {
+                if (-not [string]::IsNullOrWhiteSpace($tp)) {
+                    $keepPaths += $tp
                 }
             }
         }
         if ($null -ne (Get-Item -LiteralPath $OwnershipMarkerFilePath -Force -ErrorAction SilentlyContinue)) {
             Remove-StateDirExceptRetainedPaths -RootDir $StateDirPath -PathsToKeep $keepPaths
         }
-        throw "Route ownership cleanup failed; retained $OwnershipMarkerFilePath, ownership proof, and $RetryScriptFilePath for retry: $_"
+        throw "Route ownership cleanup failed; retained $OwnershipMarkerFilePath, ownership proof, and $RetryScriptFilePath for retry: $netCleanupErr"
     }
 }
 

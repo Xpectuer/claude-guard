@@ -468,11 +468,15 @@ persist_app_cleanup_transaction_for_path() {
     local support_dir="${2:-${SUPPORT_DIR}}"
     local data_dir="${3:-${DATA_DIR}}"
     verify_no_symlink_if_exists "${support_dir}"
-    [ -d "${support_dir}" ] || return 0
+    if [ ! -d "${support_dir}" ]; then
+        echo "ERROR: security boundary violation: cannot persist verifiable app cleanup transaction for ${app_path} without existing product root ${support_dir}" >&2
+        return 1
+    fi
     local marker_path="${support_dir}/.claude-guard-product-root"
     verify_no_symlink_if_exists "${marker_path}"
     if [ ! -e "${marker_path}" ]; then
-        return 0
+        echo "ERROR: security boundary violation: cannot persist verifiable app cleanup transaction for ${app_path} without verified product marker ${marker_path}" >&2
+        return 1
     fi
     verify_root_dir_component "${support_dir}" '^0$' 0 1 forbid_all
     verify_product_root_marker_exact "${marker_path}"
@@ -678,7 +682,7 @@ verify_sip_system_tool() {
         /System/*) ;;
         *) return 1 ;;
     esac
-    local walk="${tool_path}" uid gid mode_oct mode_dec
+    local walk="${tool_path}" uid gid mode_oct mode_dec ssv_restricted_seen=0 comp_flags
     while [ "${walk}" != "/" ]; do
         [ -e "${walk}" ] || [ -L "${walk}" ] || return 1
         uid="$(/usr/bin/stat -f '%u' "${walk}" 2>/dev/null || echo 99999)"
@@ -686,6 +690,10 @@ verify_sip_system_tool() {
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+        comp_flags="$(/usr/bin/stat -f '%Xf' "${walk}" 2>/dev/null || echo 0)"
+        if [ "${walk}" != "/System" ] && [ $((16#${comp_flags} & 0x80000)) -ne 0 ]; then
+            ssv_restricted_seen=1
+        fi
         walk="$(/usr/bin/dirname "${walk}")"
     done
     local tool_dir tool_base resolved_dir resolved_tool
@@ -711,8 +719,25 @@ verify_sip_system_tool() {
     flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_tool}" 2>/dev/null || echo 0)"
     parent_flags_hex="$(/usr/bin/stat -f '%Xf' "${resolved_dir}" 2>/dev/null || echo 0)"
     # 0x80000 = SF_RESTRICTED (SIP protected)
-    [ $((16#${flags_hex} & 0x80000)) -ne 0 ] || return 1
-    [ $((16#${parent_flags_hex} & 0x80000)) -ne 0 ] || return 1
+    if [ $((16#${flags_hex} & 0x80000)) -eq 0 ] || [ $((16#${parent_flags_hex} & 0x80000)) -eq 0 ]; then
+        case "${resolved_tool}" in
+            /System/Volumes/Preboot/Cryptexes/OS/System/*|/System/Cryptexes/OS/System/*) ;;
+            *) return 1 ;;
+        esac
+        [ "${ssv_restricted_seen}" -eq 1 ] || return 1
+        local cx_flags cs_bin="/usr/bin/codesign" cs_uid cs_gid cs_mode cs_flags cs_dir_flags
+        cx_flags="$(/usr/bin/stat -f '%Xf' "/System/Cryptexes/OS" 2>/dev/null || echo 0)"
+        [ $((16#${cx_flags} & 0x80000)) -ne 0 ] || return 1
+        [ ! -L "${cs_bin}" ] && [ -f "${cs_bin}" ] && [ -x "${cs_bin}" ] || return 1
+        cs_uid="$(/usr/bin/stat -f '%u' "${cs_bin}" 2>/dev/null || echo 99999)"
+        cs_gid="$(/usr/bin/stat -f '%g' "${cs_bin}" 2>/dev/null || echo 99999)"
+        cs_mode="$(/usr/bin/stat -f '%OLp' "${cs_bin}" 2>/dev/null || echo 777)"
+        cs_flags="$(/usr/bin/stat -f '%Xf' "${cs_bin}" 2>/dev/null || echo 0)"
+        cs_dir_flags="$(/usr/bin/stat -f '%Xf' "/usr/bin" 2>/dev/null || echo 0)"
+        [ "${cs_uid}" -eq 0 ] && [ "${cs_gid}" -eq 0 ] && [ $((8#${cs_mode} & 0022)) -eq 0 ] || return 1
+        [ $((16#${cs_flags} & 0x80000)) -ne 0 ] && [ $((16#${cs_dir_flags} & 0x80000)) -ne 0 ] || return 1
+        "${cs_bin}" --verify --strict -R='anchor apple' "${resolved_tool}" >/dev/null 2>&1 || return 1
+    fi
     printf '%s\n' "${resolved_tool}"
 }
 
@@ -984,14 +1009,32 @@ verify_signed_teamkey_for_trust_root() {
     const rhs8 = encodePoint(scalarmult(rhs1Pt, 8n));
     return bytesEq(lhs8, rhs8);
   }
+  const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_LUT = new Int16Array(128).fill(-1);
+  for (let i = 0; i < B64_ALPHA.length; i++) B64_LUT[B64_ALPHA.charCodeAt(i)] = i;
   function decodeBase64Strict(str) {
     if (typeof str !== "string") throw new Error("b64");
     const s = str.trim();
     if (s.length === 0 || (s.length % 4) !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) throw new Error("b64fmt");
-    const bin = atob(s);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    if (btoa(bin) !== s) throw new Error("b64canon");
+    const pad = s.endsWith("==") ? 2 : (s.endsWith("=") ? 1 : 0);
+    if (pad > 0 && s.indexOf("=") < s.length - pad) throw new Error("b64pad");
+    const outLen = (s.length / 4) * 3 - pad;
+    const out = new Uint8Array(outLen);
+    let oi = 0;
+    for (let i = 0; i < s.length; i += 4) {
+      const c0 = B64_LUT[s.charCodeAt(i)];
+      const c1 = B64_LUT[s.charCodeAt(i + 1)];
+      const isLast = (i + 4 === s.length);
+      const c2 = (isLast && pad >= 2) ? 0 : B64_LUT[s.charCodeAt(i + 2)];
+      const c3 = (isLast && pad >= 1) ? 0 : B64_LUT[s.charCodeAt(i + 3)];
+      if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new Error("b64char");
+      if (isLast && pad === 2 && (c1 & 0x0f) !== 0) throw new Error("b64canon");
+      if (isLast && pad === 1 && (c2 & 0x03) !== 0) throw new Error("b64canon");
+      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+      out[oi++] = (n >>> 16) & 0xff;
+      if (oi < outLen) out[oi++] = (n >>> 8) & 0xff;
+      if (oi < outLen) out[oi++] = n & 0xff;
+    }
     return out;
   }
   function decodeUtf8(bytes) {
@@ -1368,10 +1411,14 @@ remove_verified_app_bundle() {
 
     if [ "${receipt_matched}" -eq 0 ]; then
         # Refuse partial deletion BEFORE mutating Info.plist / binary if an unreceipted bundle
-        # contains any foreign files, and persist `.app-cleanup-tx` BEFORE removing `Info.plist`
+        # contains any foreign files, and persist `.app-cleanup-tx` BEFORE removing the first file
         # so an interrupted cleanup remains retryable across uninstall or pkg reinstall.
         verify_app_bundle_no_receipt_entries_clean "${app_path}" || exit 1
-        persist_app_cleanup_transaction_for_path "${app_path}" "${SUPPORT_DIR}" "${DATA_DIR}"
+        persist_app_cleanup_transaction_for_path "${app_path}" "${SUPPORT_DIR}" "${DATA_DIR}" || exit 1
+        verify_app_cleanup_transaction_for_path "${app_path}" "${SUPPORT_DIR}" "${DATA_DIR}" || {
+            echo "ERROR: security boundary violation: failed verifying persisted app cleanup transaction for ${app_path}" >&2
+            exit 1
+        }
         local rel_f f_item
         for rel_f in \
             "Contents/Info.plist" \

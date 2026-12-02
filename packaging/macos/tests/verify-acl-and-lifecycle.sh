@@ -143,7 +143,9 @@ SHIM
         verify_known_log_dir_entries verify_unmarked_legacy_support_proof \
         verify_product_root_ownership_if_exists verify_existing_support_children_before_ownership \
         verify_existing_install_dirs_and_ownership_before_mutate \
-        ensure_trusted_dir harden_regular_file create_product_root_marker_atomic
+        ensure_trusted_dir harden_regular_file create_product_root_marker_atomic \
+        verify_app_bundle_receipt_entries_clean verify_app_bundle_no_receipt_entries_clean \
+        verify_app_bundle_identity_independently lockdown_app_bundle_and_settle_tx
 } > "${POST_LIB}"
 
 {
@@ -179,7 +181,7 @@ fake_stat() {
     case "\${fmt}" in
         "%u")
             case "\${path}" in
-                /System/*) printf '%s\n' "\${real_val}" ;;
+                /System/*|/usr/bin/*|/usr/bin) printf '%s\n' "\${real_val}" ;;
                 *)
                     if [ -n "\${FAKE_UID_OVERRIDE:-}" ]; then
                         printf '%s\n' "\${FAKE_UID_OVERRIDE}"
@@ -193,7 +195,7 @@ fake_stat() {
             ;;
         "%g")
             case "\${path}" in
-                /System/*) printf '%s\n' "\${real_val}" ;;
+                /System/*|/usr/bin/*|/usr/bin) printf '%s\n' "\${real_val}" ;;
                 *)
                     if [ -n "\${FAKE_TOKEN_GID:-}" ] && [ "\${path}" = "\${SUPPORT_DIR}/ipc-handshake.token" ]; then
                         printf '%s\n' "\${FAKE_TOKEN_GID}"
@@ -1105,14 +1107,38 @@ assert_fail "remove_verified_app_bundle refuses unreceipted mixed APP_PATH BEFOR
 [ -f "${APP_PATH}/Contents/Resources/en.lproj/InfoPlist.strings" ]
 [ "$(cat "${APP_PATH}/Contents/Resources/user-note.txt")" = "foreign-note" ]
 
-# Once foreign files are removed, Info.plist & claude-guard-ui were preserved intact so repeated
-# uninstall / reinstall succeed cleanly and remove the pure unreceipted bundle via rmdir!
+# R10 #7 Case 1: Once foreign files are removed, without a verified SUPPORT_DIR/.claude-guard-product-root,
+# uninstall MUST refuse BEFORE deleting the very first file (leaving Info.plist, PkgInfo, binary, and resources 100% intact).
 rm -rf "${APP_PATH}/Contents/Resources/other-foreign.icns" "${APP_PATH}/Contents/Resources/en.lproj" "${APP_PATH}/Contents/Resources/user-note.txt"
+[ ! -e "${SUPPORT_DIR}" ]
+assert_fail "uninstall refuses pure unreceipted APP_PATH BEFORE mutating when SUPPORT_DIR is absent" \
+    run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
+[ -f "${APP_PATH}/Contents/Info.plist" ]
+[ -f "${APP_PATH}/Contents/MacOS/claude-guard-ui" ]
+[ -f "${APP_PATH}/Contents/Resources/icon.icns" ]
+
+# Also reject when SUPPORT_DIR exists WITHOUT .claude-guard-product-root marker!
+mkdir -p "${SUPPORT_DIR}"
+chmod 0755 "${SUPPORT_DIR}"
+assert_fail "uninstall refuses pure unreceipted APP_PATH BEFORE mutating when .claude-guard-product-root is absent" \
+    run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
+[ -f "${APP_PATH}/Contents/Info.plist" ]
+[ -f "${APP_PATH}/Contents/MacOS/claude-guard-ui" ]
+[ -f "${APP_PATH}/Contents/Resources/icon.icns" ]
+
+# Once foreign files are removed AND verified product root marker exists, Info.plist & claude-guard-ui
+# were preserved intact so repeated uninstall succeeds cleanly and clears .app-cleanup-tx!
+mkdir -p "${DATA_DIR}"
+chmod 0700 "${DATA_DIR}"
+printf 'claude-guard-product-root-v1\n' > "${SUPPORT_DIR}/.claude-guard-product-root"
+chmod 0600 "${SUPPORT_DIR}/.claude-guard-product-root"
 assert_pass "repeated uninstall succeeds after foreign files removed (Info.plist preserved until clean)" \
     run_uninst_fn "" "0" verify_app_bundle_if_exists "${APP_PATH}"
 assert_pass "uninstall removes pure unreceipted Tauri bundle completely via rmdir" \
     run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
 [ ! -e "${APP_PATH}" ]
+[ ! -e "${DATA_DIR}/.app-cleanup-tx" ]
+rm -rf "${SUPPORT_DIR}"
 [ ! -e "${CANARY_EXECUTED_FLAG}" ]
 
 echo "== 7. Clean-Mac python3-free marker/plutil, build-pkg single-placeholder injection (positive+negative), and recoverable uninstall ordering =="
@@ -1173,6 +1199,10 @@ assert_fail "verify_sip_system_tool rejects non-SIP executable outside /System" 
     run_pre_fn "" "0" verify_sip_system_tool "${TMP_ROOT}/trap_bin/python3"
 assert_fail "verify_sip_system_tool rejects non-SIP native executable in temp dir" \
     run_pre_fn "" "0" verify_sip_system_tool "${CANARY_SVC_BIN}"
+if [ -e "/System/Volumes/Data/tmp" ]; then
+    assert_fail "verify_sip_system_tool rejects non-SIP path under /System/Volumes/Data" \
+        run_pre_fn "" "0" verify_sip_system_tool "/System/Volumes/Data/tmp"
+fi
 assert_pass "preinstall verifies signed teamkey via SIP-protected jsc with zero python3 calls" \
     bash -c "export PATH='${TMP_ROOT}/trap_bin:/bin:/usr/bin:/usr/sbin'; source '${TMP_ROOT}/common_shims.sh'; source '${PRE_LIB}'; verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_valid.json' '${TRUSTED_PK_B64}' && ! verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_wrong.json' '${TRUSTED_PK_B64}'"
 [ ! -e "${PY_TRAP_FLAG}" ]
@@ -1412,16 +1442,36 @@ EOF
     chmod 0755 "${POISON_BIN}/${poison_tool}"
 done
 
-for entry_script in "${RENDERED_SCRIPTS_OUT}/preinstall" "${RENDERED_SCRIPTS_OUT}/postinstall" "${RENDERED_SCRIPTS_OUT}/uninstall.sh"; do
+# R10 #4: Hard-refuse UID == 0 BEFORE launching whole-script PATH poisoning test so root can NEVER touch real /Library!
+if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+    echo "ERROR: refusing to run whole-script PATH poisoning test as UID 0 (would touch real /Library paths)" >&2
+    exit 1
+fi
+
+check_poison_entrypoint_denial() {
+    local script_path="$1"
+    local expected_err="$2"
+    local out_msg out_rc
     set +e
-    out_msg="$(env -i PATH="${POISON_BIN}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" bash "${entry_script}" 2>&1)"
+    out_msg="$(env -i PATH="${POISON_BIN}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" bash "${script_path}" 2>&1)"
     out_rc=$?
     set -e
-    if [ "${out_rc}" -eq 0 ] || [ "${out_rc}" -eq 99 ] || [ -e "${POISON_HIT_FLAG}" ]; then
-        echo "FAIL: ${entry_script} invoked poisoned PATH binary or bypassed root guard (rc=${out_rc}): ${out_msg}" >&2
+    if [ "${out_rc}" -ne 1 ] || [ -e "${POISON_HIT_FLAG}" ]; then
+        echo "FAIL: ${script_path} invoked poisoned PATH binary or returned unexpected exit code (rc=${out_rc}): ${out_msg}" >&2
         exit 1
     fi
-done
+    case "${out_msg}" in
+        *"${expected_err}"*) ;;
+        *)
+            echo "FAIL: ${script_path} did not emit expected permission-denial error '${expected_err}' (got: ${out_msg})" >&2
+            exit 1
+            ;;
+    esac
+}
+
+check_poison_entrypoint_denial "${RENDERED_SCRIPTS_OUT}/preinstall" "ERROR: preinstall must run as root"
+check_poison_entrypoint_denial "${RENDERED_SCRIPTS_OUT}/postinstall" "ERROR: postinstall must run as root"
+check_poison_entrypoint_denial "${RENDERED_SCRIPTS_OUT}/uninstall.sh" "ERROR: uninstall.sh must be run with root privileges"
 # Extracted helpers inside PRE_LIB / POST_LIB / UNINST_LIB must ALSO ignore poisoned PATH for dirname/basename/jsc!
 JSC_SYS_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
 assert_pass "extracted preinstall verify_sip_system_tool & verify_signed_teamkey_for_trust_root ignore poisoned dirname/basename/jsc on PATH" \
@@ -1555,6 +1605,221 @@ assert_pass "retry uninstall finishes removing headless .app and clears .app-cle
 [ ! -e "${A4_APP}" ]
 [ ! -e "${A4_ROOT}" ]
 echo "  PASS (R9 #4a): Unreceipted .app cleanup tx survived mid-deletion crash & recovered via both preinstall/postinstall and retry uninstall"
+
+# 7f-r10: R10 #7 Case 1 & Case 2:
+# - Case 1: No SUPPORT_DIR (or unmarked SUPPORT_DIR) with valid unreceipted App MUST fail BEFORE deleting Info.plist / first file (zero headless residue).
+# - Case 2: Interrupted .app cleanup (after Info.plist deleted) -> run ACTUAL rendered postinstall (--service-only, does not restore .app)
+#           -> .app-cleanup-tx MUST be preserved -> retry uninstall succeeds completely!
+S7_BASE="${TMP_ROOT}/S7ServiceOnlyRecovery"
+S7_LIB_DIR="${S7_BASE}/Library"
+S7_APPSUP="${S7_LIB_DIR}/Application Support"
+S7_ROOT="${S7_APPSUP}/ClaudeGuard"
+S7_LOGS_ANC="${S7_LIB_DIR}/Logs"
+S7_LOG="${S7_LOGS_ANC}/ClaudeGuard"
+S7_PLIST_DIR="${S7_LIB_DIR}/LaunchDaemons"
+S7_APPS_DIR="${S7_BASE}/Applications"
+S7_APP="${S7_APPS_DIR}/Claude Guard.app"
+S7_PRIV="${S7_BASE}/private"
+S7_VAR="${S7_PRIV}/var"
+S7_RUN_DIR="${S7_VAR}/run"
+mkdir -p "${S7_APPSUP}" "${S7_LOGS_ANC}" "${S7_PLIST_DIR}" "${S7_APPS_DIR}" "${S7_RUN_DIR}"
+mkdir -p "${S7_APP}/Contents/MacOS" "${S7_APP}/Contents/Resources"
+cat > "${S7_APP}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.team.claude-guard</string><key>CFBundleExecutable</key><string>claude-guard-ui</string></dict></plist>
+PLIST
+printf 'APPL????' > "${S7_APP}/Contents/PkgInfo"
+cp "${CANARY_SVC_BIN}" "${S7_APP}/Contents/MacOS/claude-guard-ui"
+printf 'icon' > "${S7_APP}/Contents/Resources/icon.icns"
+chmod 0755 "${S7_APP}/Contents/MacOS/claude-guard-ui"
+chmod 0644 "${S7_APP}/Contents/Info.plist" "${S7_APP}/Contents/PkgInfo" "${S7_APP}/Contents/Resources/icon.icns"
+
+# Case 1 (perform_uninstall_cleanup_transaction without SUPPORT_DIR):
+assert_fail "R10 #7 Case 1: uninstall without SUPPORT_DIR rejects unreceipted App BEFORE deleting first file" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${S7_ROOT}'; BIN_DIR='${S7_ROOT}/bin'; DATA_DIR='${S7_ROOT}/data'
+        LOG_DIR='${S7_LOG}'; APP_PATH='${S7_APP}'
+        PLIST_PATH='${S7_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${S7_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${S7_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${S7_RUN_DIR}/claude-guard.sock.lock'
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${S7_ROOT}' '${S7_LOG}' '${S7_APP}'
+    "
+[ -f "${S7_APP}/Contents/Info.plist" ]
+[ -f "${S7_APP}/Contents/PkgInfo" ]
+[ -f "${S7_APP}/Contents/MacOS/claude-guard-ui" ]
+[ -f "${S7_APP}/Contents/Resources/icon.icns" ]
+
+# Case 2: Interrupt after Info.plist removal -> run ACTUAL rendered postinstall (--service-only) -> retry uninstall!
+mkdir -p "${S7_ROOT}/bin" "${S7_ROOT}/data" "${S7_ROOT}/scripts" "${S7_LOG}"
+chmod 0755 "${S7_ROOT}" "${S7_ROOT}/bin"
+chmod 0700 "${S7_ROOT}/data" "${S7_ROOT}/scripts" "${S7_LOG}"
+printf 'claude-guard-product-root-v1\n' > "${S7_ROOT}/.claude-guard-product-root"
+printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${S7_ROOT}/teamkey.bin"
+cp "${CANARY_SVC_BIN}" "${S7_ROOT}/bin/claude-guard-service"
+cp "${PINNED_STAGE_DIR}/mihomo" "${S7_ROOT}/bin/mihomo"
+cp "${PINNED_STAGE_DIR}/geoip.metadb" "${S7_ROOT}/data/geoip.metadb"
+cp "${PINNED_STAGE_DIR}/geosite.dat" "${S7_ROOT}/data/geosite.dat"
+cp "${RENDERED_SCRIPTS_OUT}/uninstall.sh" "${S7_ROOT}/scripts/uninstall.sh"
+cp "${MACOS_PKG_DIR}/com.claudeguard.service.plist" "${S7_PLIST_DIR}/com.claudeguard.service.plist"
+chmod 0755 "${S7_ROOT}/bin/claude-guard-service" "${S7_ROOT}/bin/mihomo"
+chmod 0700 "${S7_ROOT}/scripts/uninstall.sh"
+chmod 0644 "${S7_ROOT}/data/geoip.metadb" "${S7_ROOT}/data/geosite.dat" "${S7_PLIST_DIR}/com.claudeguard.service.plist"
+chmod 0600 "${S7_ROOT}/.claude-guard-product-root" "${S7_ROOT}/teamkey.bin"
+
+assert_fail "R10 #7 Case 2 setup: interrupt unreceipted .app removal right after deleting Info.plist" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${S7_ROOT}'; BIN_DIR='${S7_ROOT}/bin'; DATA_DIR='${S7_ROOT}/data'
+        LOG_DIR='${S7_LOG}'; APP_PATH='${S7_APP}'
+        PLIST_PATH='${S7_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${S7_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${S7_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${S7_RUN_DIR}/claude-guard.sock.lock'
+        rm() {
+            case \"\$*\" in
+                *Contents/PkgInfo)
+                    echo 'Simulated crash after Info.plist removal' >&2
+                    return 1
+                    ;;
+            esac
+            command rm \"\$@\"
+        }
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${S7_ROOT}' '${S7_LOG}' '${S7_APP}'
+    "
+[ ! -e "${S7_APP}/Contents/Info.plist" ]
+[ -f "${S7_APP}/Contents/MacOS/claude-guard-ui" ]
+[ -f "${S7_ROOT}/data/.app-cleanup-tx" ]
+
+# Build sandboxed runner around the ACTUAL rendered postinstall (--service-only install leaves S7_APP untouched!)
+S7_SHIM_BIN="${TMP_ROOT}/s7_shim_bin"
+mkdir -p "${S7_SHIM_BIN}"
+printf '#!/bin/sh\nexit 0\n' > "${S7_SHIM_BIN}/chown"
+printf '#!/bin/sh\nexit 1\n' > "${S7_SHIM_BIN}/lsof"
+chmod 0755 "${S7_SHIM_BIN}/chown" "${S7_SHIM_BIN}/lsof"
+
+S7_POST_SANDBOX="${TMP_ROOT}/s7_postinstall_service_only.sh"
+python3 - "${RENDERED_SCRIPTS_OUT}/postinstall" "${S7_POST_SANDBOX}" "${S7_BASE}" "${TMP_ROOT}/common_shims.sh" "${S7_SHIM_BIN}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+src, out, base, shims, shim_bin = sys.argv[1:6]
+text = Path(src).read_text(encoding="utf-8")
+replacements = [
+    ('PATH="/usr/bin:/bin:/usr/sbin:/sbin"', f'PATH="{shim_bin}:/usr/bin:/bin:/usr/sbin:/sbin"'),
+    ('verify_root_dir_component "/Applications"', f'verify_root_dir_component "{base}/Applications"'),
+    ('verify_root_dir_component "/Library"', f'verify_root_dir_component "{base}/Library"'),
+    ('verify_root_dir_component "/private/var"', f'verify_root_dir_component "{base}/private/var"'),
+    ('verify_root_dir_component "/private"', f'verify_root_dir_component "{base}/private"'),
+    ("/Library/Application Support/ClaudeGuard", f"{base}/Library/Application Support/ClaudeGuard"),
+    ("/Library/Application Support", f"{base}/Library/Application Support"),
+    ("/Library/Logs/ClaudeGuard", f"{base}/Library/Logs/ClaudeGuard"),
+    ("/Library/Logs", f"{base}/Library/Logs"),
+    ("/Library/LaunchDaemons", f"{base}/Library/LaunchDaemons"),
+    ("/Applications/Claude Guard.app", f"{base}/Applications/Claude Guard.app"),
+    ("/private/var/run", f"{base}/private/var/run"),
+    ("/usr/bin/id", "fake_id"),
+    ("/usr/bin/stat", "fake_stat"),
+    ("/bin/ls", "fake_ls"),
+    ("/usr/sbin/pkgutil", "fake_pkgutil"),
+    ("/usr/sbin/lsof", f"{shim_bin}/lsof"),
+]
+rep_map = dict(replacements)
+pattern = re.compile("|".join(re.escape(k) for k in sorted(rep_map, key=len, reverse=True)))
+text = pattern.sub(lambda m: rep_map[m.group(0)], text)
+
+preamble = f"""
+source '{shims}'
+fake_id() {{
+    if [ "${{1:-}}" = "-u" ]; then printf '0\\n'; return 0; fi
+    /usr/bin/id "$@"
+}}
+chown() {{ :; }}
+install() {{
+    local -a args=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -o|-g) shift 2 ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    command install "${{args[@]}}"
+}}
+launchctl() {{
+    case "${{1:-}}" in
+        print)
+            if [ -e '{base}/Library/LaunchDaemons/.bootstrapped' ]; then return 0; fi
+            return 1
+            ;;
+        bootstrap)
+            touch '{base}/Library/LaunchDaemons/.bootstrapped'
+            return 0
+            ;;
+        bootout)
+            rm -f '{base}/Library/LaunchDaemons/.bootstrapped'
+            return 0
+            ;;
+        enable) return 0 ;;
+    esac
+    return 0
+}}
+"""
+text = text.replace("set -euo pipefail\n", "set -euo pipefail\n" + preamble, 1)
+Path(out).write_text(text, encoding="utf-8")
+PY
+
+assert_pass "R10 #7 Case 2: ACTUAL rendered postinstall (--service-only, no App payload) succeeds AND preserves .app-cleanup-tx" \
+    bash "${S7_POST_SANDBOX}"
+rm -f "${S7_PLIST_DIR}/.bootstrapped"
+[ -f "${S7_ROOT}/data/.app-cleanup-tx" ]
+[ "$(/usr/bin/stat -f '%Mp%OLp' "${S7_ROOT}/data/.app-cleanup-tx")" = "0600" ]
+[ ! -e "${S7_APP}/Contents/Info.plist" ]
+[ -f "${S7_APP}/Contents/MacOS/claude-guard-ui" ]
+
+# Now retry uninstall.sh -> MUST remove headless .app, .app-cleanup-tx, and S7_ROOT completely!
+assert_pass "R10 #7 Case 2: retry uninstall after --service-only postinstall completes full removal cleanly" \
+    bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${S7_ROOT}'; BIN_DIR='${S7_ROOT}/bin'; DATA_DIR='${S7_ROOT}/data'
+        LOG_DIR='${S7_LOG}'; APP_PATH='${S7_APP}'
+        PLIST_PATH='${S7_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${S7_PLIST_DIR}/com.team.claude-guard.plist'
+        SOCKET_PATH='${S7_RUN_DIR}/claude-guard.sock'; SOCKET_LOCK_PATH='${S7_RUN_DIR}/claude-guard.sock.lock'
+        source '${UNINST_LIB}'
+        perform_uninstall_cleanup_transaction '${S7_ROOT}' '${S7_LOG}' '${S7_APP}'
+    "
+[ ! -e "${S7_APP}" ]
+[ ! -e "${S7_ROOT}" ]
+[ ! -e "${S7_PLIST_DIR}/com.claudeguard.service.plist" ]
+
+# Also verify full-package postinstall DOES clear .app-cleanup-tx once complete App identity is restored!
+mkdir -p "${S7_ROOT}/data" "${S7_APP}/Contents/MacOS"
+printf 'v=1\naction=remove-unreceipted-app\napp_path=%s\n' "$(cd "${S7_APPS_DIR}" && pwd -P)/Claude Guard.app" > "${S7_ROOT}/data/.app-cleanup-tx"
+chmod 0600 "${S7_ROOT}/data/.app-cleanup-tx"
+cat > "${S7_APP}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.team.claude-guard</string><key>CFBundleExecutable</key><string>claude-guard-ui</string></dict></plist>
+PLIST
+cp "${CANARY_SVC_BIN}" "${S7_APP}/Contents/MacOS/claude-guard-ui"
+chmod 0755 "${S7_APP}/Contents/MacOS/claude-guard-ui"
+assert_pass "postinstall clears .app-cleanup-tx when full package restores independently verified App bundle" \
+    bash -c "
+        export PATH='${S7_SHIM_BIN}':\"\${PATH}\"
+        source '${TMP_ROOT}/common_shims.sh'
+        SUPPORT_DIR='${S7_ROOT}'; BIN_DIR='${S7_ROOT}/bin'; DATA_DIR='${S7_ROOT}/data'
+        LOG_DIR='${S7_LOG}'; APP_PATH='${S7_APP}'
+        PLIST_PATH='${S7_PLIST_DIR}/com.claudeguard.service.plist'
+        LEGACY_PLIST_PATH='${S7_PLIST_DIR}/com.team.claude-guard.plist'
+        source '${POST_LIB}'
+        lockdown_app_bundle_and_settle_tx '${S7_APP}' '${S7_ROOT}/data'
+    "
+[ ! -e "${S7_ROOT}/data/.app-cleanup-tx" ]
+rm -rf "${S7_BASE}"
+echo "  PASS (R10 #7): Unreceipted .app cleanup refuses missing/unmarked support root, survives --service-only postinstall, and settles cleanly"
 
 # 7g. R9 P2 #4b: preinstall on unmarked LaunchDaemon-plist-only root solidifies .claude-guard-product-root
 # BEFORE deleting LEGACY_PLIST_PATH so interruption between preinstall and postinstall remains recoverable!
