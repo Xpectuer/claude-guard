@@ -712,7 +712,31 @@ verify_sip_system_tool() {
         gid="$(/usr/bin/stat -f '%g' "${walk}" 2>/dev/null || echo 99999)"
         mode_oct="$(/usr/bin/stat -f '%OLp' "${walk}" 2>/dev/null || echo 777)"
         mode_dec=$((8#${mode_oct}))
-        [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
+        [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] || return 1
+        if [ $((mode_dec & 0022)) -ne 0 ]; then
+            if [ "${walk}" = "/System/Volumes/Preboot/Cryptexes" ]; then
+                case "${resolved_tool}" in
+                    /System/Volumes/Preboot/Cryptexes/OS/System/*) ;;
+                    *) return 1 ;;
+                esac
+                [ ! -L "${walk}" ] && [ -d "${walk}" ] || return 1
+                local cryptex_os="/System/Volumes/Preboot/Cryptexes/OS"
+                [ ! -L "${cryptex_os}" ] && [ -d "${cryptex_os}" ] || return 1
+                local os_uid os_gid os_mode os_flags ssv_cx_flags ssv_cx_real
+                os_uid="$(/usr/bin/stat -f '%u' "${cryptex_os}" 2>/dev/null || echo 99999)"
+                os_gid="$(/usr/bin/stat -f '%g' "${cryptex_os}" 2>/dev/null || echo 99999)"
+                os_mode="$(/usr/bin/stat -f '%OLp' "${cryptex_os}" 2>/dev/null || echo 777)"
+                os_flags="$(/usr/bin/stat -f '%Xf' "${cryptex_os}" 2>/dev/null || echo 0)"
+                [ "${os_uid}" -eq 0 ] && [ "${os_gid}" -eq 0 ] && [ $((8#${os_mode} & 0022)) -eq 0 ] || return 1
+                [ $((16#${os_flags} & 0x100000)) -ne 0 ] || return 1
+                ssv_cx_flags="$(/usr/bin/stat -f '%Xf' "/System/Cryptexes/OS" 2>/dev/null || echo 0)"
+                [ $((16#${ssv_cx_flags} & 0x80000)) -ne 0 ] || return 1
+                ssv_cx_real="$(cd "/System/Cryptexes/OS" 2>/dev/null && pwd -P || true)"
+                [ "${ssv_cx_real}" = "${cryptex_os}" ] || return 1
+            else
+                return 1
+            fi
+        fi
         walk="$(/usr/bin/dirname "${walk}")"
     done
     local flags_hex parent_flags_hex
