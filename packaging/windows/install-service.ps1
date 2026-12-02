@@ -349,6 +349,60 @@ function Test-WindowsServiceScmBoundToRoot {
     }
 }
 
+function ConvertTo-CanonicalServiceExecutablePath {
+    # R14 P2: Canonical, drive-qualified local executable path for case-insensitive comparison. Strips one pair of
+    # surrounding quotes and trailing backslashes; returns "" (caller fails closed) for empty, relative, UNC, device
+    # (\\?\, \??\), embedded-quote, or `.`/`..` segment paths.
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+    $p = $Path.Trim()
+    if ($p.Length -ge 2 -and $p.StartsWith('"') -and $p.EndsWith('"')) {
+        $p = $p.Substring(1, $p.Length - 2).Trim()
+    }
+    if ($p.IndexOf('"') -ge 0 -or $p -notmatch '^[A-Za-z]:\\' -or $p -match '(^|[\\/])\.{1,2}([\\/]|$)') {
+        return ""
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($p)
+    } catch {
+        return ""
+    }
+    return $full.TrimEnd('\')
+}
+
+function Assert-ExistingServiceBoundToRequestedStateDir {
+    # R14 P2: Read-only cross-root guard. MUST run before ANY service stop, SCM mutation, or file/journal write. An
+    # already-registered service has to be bound (ImagePath executable) to THIS install's
+    # <StateDir>\bin\claude-guard-service.exe; a legitimate same-root path that only differs by case, quoting, or a
+    # trailing backslash still matches. Anything else (old service under root A, request for -StateDir B, or an
+    # unparseable ImagePath) fails closed WITHOUT stopping the old service or touching SCM, A, or B.
+    param(
+        [Parameter(Mandatory = $true)]$ScmSnapshot,
+        [Parameter(Mandatory = $true)][string]$RequestedServiceExePath,
+        [string]$Label = "ClaudeGuardService"
+    )
+    $exInfo = Get-SnapshotPropOrKey -Obj $ScmSnapshot -Names @("Exists", "existed")
+    if (-not $exInfo.Found -or -not ($exInfo.Value -is [bool])) {
+        throw "Security boundary violation: SCM snapshot for '$Label' lacks a boolean Exists field; refusing to stop or reconfigure the existing service"
+    }
+    if (-not [bool]$exInfo.Value) {
+        return
+    }
+    $requestedExe = ConvertTo-CanonicalServiceExecutablePath -Path $RequestedServiceExePath
+    if ([string]::IsNullOrWhiteSpace($requestedExe)) {
+        throw "Security boundary violation: requested service executable path '$RequestedServiceExePath' is not a canonical local absolute path"
+    }
+    $imgInfo = Get-SnapshotPropOrKey -Obj $ScmSnapshot -Names @("ImagePath", "BinaryPathName", "binary_path_name", "image_path")
+    $imgRaw = if ($imgInfo.Found -and $null -ne $imgInfo.Value) { [string]$imgInfo.Value } else { "" }
+    $boundExe = ConvertTo-CanonicalServiceExecutablePath -Path (Get-WindowsServiceExecutablePath -PathName $imgRaw)
+    if ([string]::IsNullOrWhiteSpace($boundExe)) {
+        throw "Security boundary violation: existing service '$Label' ImagePath '$imgRaw' does not name a canonical local service executable; refusing to stop or reconfigure it (uninstall the existing installation first)"
+    }
+    if (-not [string]::Equals($boundExe, $requestedExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Security boundary violation: existing service '$Label' is registered to '$boundExe' but this install targets '$requestedExe'. Refusing cross-root -StateDir change before stopping the service or touching SCM, files, or journals; uninstall the existing installation from its original StateDir first."
+    }
+}
+
 function Test-WindowsPinnedOfficialAssets {
     param([Parameter(Mandatory = $true)][string]$RootDir)
     $mihomoExe = Join-Path $RootDir "bin\mihomo.exe"
@@ -556,7 +610,7 @@ namespace ClaudeGuardNative {
         Add-Type -TypeDefinition $edSrc -ReferencedAssemblies @("System.Numerics") -ErrorAction Stop
     }
     try {
-        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        $tkEnvelope = Get-Content -LiteralPath $TeamkeyPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
         if ($null -eq $tkEnvelope.v -or ($tkEnvelope.v -is [bool]) -or ([int]$tkEnvelope.v -ne 1)) { return $false }
         $nonce = [Convert]::FromBase64String([string]$tkEnvelope.nonce)
         $ct = [Convert]::FromBase64String([string]$tkEnvelope.ciphertext)
@@ -1281,7 +1335,7 @@ function Get-TrustedRecordedBackupEntries {
     }
     try {
         Assert-PathDaclSafe -Path $journalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "install backup journal"
-        $doc = Get-Content -LiteralPath $journalPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        $doc = Get-Content -LiteralPath $journalPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
         if ($null -eq $doc) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() } }
         $vProp = $doc.PSObject.Properties['v']
         $bProp = $doc.PSObject.Properties['backups']
@@ -1477,6 +1531,37 @@ function Get-TrustedRecordedBackupEntries {
     } catch {
         return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; ScmSnapshot = $null; Entries = @() }
     }
+}
+
+function Get-InstallJournalRecoveryDisposition {
+    # R14 P1: Pure, read-only classification of an already-validated install backup journal (the result of
+    # Get-TrustedRecordedBackupEntries). Shared by the install entry and Recover-InterruptedInstallBackups so both agree:
+    #   "None"        - no journal on disk.
+    #   "CleanupOnly" - the prior transaction already reached a durable terminal state (`settled` with only
+    #                   committed/rolled_back entries, or legacy `none` with only committed entries). Destination files AND
+    #                   SCM are final; only leftover `.bak-*`/temp artifacts and the journal remain. Callers MUST NOT stop
+    #                   the service, touch SCM, or touch destination files for this disposition.
+    #   "Recover"     - uncommitted or interrupted rollback (`in_progress`, `rolling_back`, `incomplete`, pending
+    #                   prepared/applied entries, ...). Files and/or SCM must be rolled back, so callers stop the service first.
+    param([Parameter(Mandatory = $true)]$JournalCheck)
+    if ($null -eq $JournalCheck -or (-not [bool]$JournalCheck.Valid)) {
+        throw "Security boundary violation: refusing to classify an unreadable or untrusted install backup journal"
+    }
+    if (-not [bool]$JournalCheck.Exists) {
+        return "None"
+    }
+    $recState = ([string]$JournalCheck.RecoveryState).ToLowerInvariant()
+    [array]$entryStates = @(@($JournalCheck.Entries) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_.State).ToLowerInvariant() })
+    $pendingCount = @($entryStates | Where-Object { $_ -in @("prepared", "applied") }).Count
+    $committedCount = @($entryStates | Where-Object { $_ -eq "committed" }).Count
+    $terminalCount = @($entryStates | Where-Object { $_ -in @("committed", "rolled_back") }).Count
+    if ($recState -eq "settled" -and $pendingCount -eq 0 -and $terminalCount -eq $entryStates.Count) {
+        return "CleanupOnly"
+    }
+    if ($recState -eq "none" -and $entryStates.Count -gt 0 -and $committedCount -eq $entryStates.Count) {
+        return "CleanupOnly"
+    }
+    return "Recover"
 }
 
 function Test-WindowsKnownSupportTreeEntries {
@@ -1905,7 +1990,7 @@ function Assert-JournalScmSnapshotReadback {
         throw "$Label '$JournalPath' missing or not a regular file after write"
     }
     Assert-PathDaclSafe -Path $JournalPath -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label $Label
-    $onDisk = Get-Content -LiteralPath $JournalPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $onDisk = Get-Content -LiteralPath $JournalPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
     if ($null -eq $onDisk) {
         throw "$Label '$JournalPath' read back null JSON"
     }
@@ -2144,14 +2229,15 @@ function Recover-InterruptedInstallBackups {
     }
 
     $recStateIn = ([string]$backupRes.RecoveryState).ToLowerInvariant()
+    # R14 P1: `committed`/`settled` journals are cleanup-only: never stop the service, never run SCM recovery, never
+    # touch destination files; only prune leftover temps/backups and then the journal itself.
+    $journalCleanupOnly = ((Get-InstallJournalRecoveryDisposition -JournalCheck $backupRes) -eq "CleanupOnly")
     $hasRolledBack = $false
     $hasPending = $false
-    $allCommitted = ($journalStateList.Count -gt 0) -and ($recStateIn -notin @("in_progress", "rolling_back", "incomplete"))
     foreach ($je in @($journalStateList)) {
         $stCheck = ([string]$je['State']).ToLowerInvariant()
         if ($stCheck -eq "rolled_back") { $hasRolledBack = $true }
         if ($stCheck -in @("prepared", "applied")) { $hasPending = $true }
-        if ($stCheck -ne "committed") { $allCommitted = $false }
     }
     $priorRecoveryInFlight = ($recStateIn -in @("in_progress", "rolling_back", "incomplete")) -or ($hasRolledBack -and $hasPending)
     $script:RecoveryMutatedDestination = $priorRecoveryInFlight
@@ -2159,7 +2245,7 @@ function Recover-InterruptedInstallBackups {
     $scmRecoveryEntered = $false
 
     try {
-        if ((-not $allCommitted) -and ($null -ne $journalScmSnapshot) -and $hasPending) {
+        if ((-not $journalCleanupOnly) -and ($null -ne $journalScmSnapshot) -and $hasPending) {
             [void](Stop-ExistingServiceAndConfirmExit -Name $journalScmSnapshot.ServiceName)
         }
 
@@ -2310,7 +2396,7 @@ function Recover-InterruptedInstallBackups {
             $je['TempPaths'] = @()
         }
 
-        if ((-not $allCommitted) -and ($null -ne $journalScmSnapshot)) {
+        if ((-not $journalCleanupOnly) -and ($null -ne $journalScmSnapshot)) {
             $preScmRecState = if ($recStateIn -eq "rolling_back") { "rolling_back" } else { "in_progress" }
             Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState $preScmRecState -ScmSnapshot $journalScmSnapshot
             $scmRecoveryEntered = $true
@@ -2324,7 +2410,7 @@ function Recover-InterruptedInstallBackups {
                 -ExpectedServiceExePath $expectedSvcExe
         }
 
-        if ($hasAnyBak -and (-not $allCommitted)) {
+        if ($hasAnyBak -and (-not $journalCleanupOnly)) {
             # Persist post-restore state ONLY after both file restore and SCM recovery succeeded, before deleting `.bak-*`.
             Write-InstallBackupJournalPayloadAtomic -JournalPath $journalPath -Entries $journalStateList -RecoveryState "settled" -ScmSnapshot $journalScmSnapshot
         }
@@ -2588,7 +2674,7 @@ function Confirm-RollbackJournalNonTerminal {
         throw "Non-terminal rollback journal '$effectiveJournal' missing or not a regular file after write"
     }
     Assert-PathDaclSafe -Path $effectiveJournal -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "rollback non-terminal journal"
-    $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -ErrorAction Stop | ConvertFrom-Json
+    $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
     if ($null -eq $onDisk) {
         throw "Non-terminal rollback journal '$effectiveJournal' read back null JSON"
     }
@@ -2798,7 +2884,7 @@ function Save-PublishTerminalState {
                 throw "journal '$effectiveJournal' missing or not a regular file after terminal write"
             }
             Assert-PathDaclSafe -Path $effectiveJournal -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "terminal backup journal"
-            $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -ErrorAction Stop | ConvertFrom-Json
+            $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
             $diskBackups = @($onDisk.backups)
             if ([string]$onDisk.recovery_state -ne "settled" -or $diskBackups.Count -ne $snapshot.Count) {
                 throw "journal '$effectiveJournal' read-back mismatch (recovery_state='$($onDisk.recovery_state)', entries=$($diskBackups.Count)/$($snapshot.Count))"
@@ -3561,7 +3647,7 @@ foreach ($stagedFile in @($StagedManifest, $StagedServiceExe, $StagedMihomoExe, 
     }
 }
 
-$manifest = Get-Content -LiteralPath $StagedManifest -Raw -ErrorAction Stop | ConvertFrom-Json
+$manifest = Get-Content -LiteralPath $StagedManifest -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
 if ([string]::IsNullOrWhiteSpace($MihomoSha256)) { $MihomoSha256 = $manifest.mihomo.targets.'windows-amd64'.binary_sha256 }
 if ([string]::IsNullOrWhiteSpace($GeoipSha256)) { $GeoipSha256 = $manifest.geo_databases.assets.'geoip.metadb'.sha256 }
 if ([string]::IsNullOrWhiteSpace($GeositeSha256)) { $GeositeSha256 = $manifest.geo_databases.assets.'geosite.dat'.sha256 }
@@ -3656,6 +3742,11 @@ $script:RecoveryExpectedServiceExePath = ""
 $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
 $serviceAlreadyExists = [bool]$previousScmSnapshot.Exists
 
+# R14 P2: Read-only cross-root guard OUTSIDE (before) the transaction: an already-registered service must be bound to THIS
+# -StateDir's bin\claude-guard-service.exe. A cross-root -StateDir change (old service under root A, request for root B)
+# fails closed here, before ANY service stop, SCM mutation, or file/journal write under A or B.
+Assert-ExistingServiceBoundToRequestedStateDir -ScmSnapshot $previousScmSnapshot -RequestedServiceExePath $ServiceExe -Label $ServiceName
+
 $ServiceStopAttempted = $false
 $FilesPublished = $false
 $ScmReconfigured = $false
@@ -3667,13 +3758,21 @@ try {
     if ($null -eq $priorJournalCheck -or (-not $priorJournalCheck.Valid)) {
         throw "Security boundary violation: unreadable or untrusted install backup journal at '$($script:InstallBackupJournalPath)'"
     }
+    # R14 P1: Classify the on-disk journal read-only BEFORE any service stop.
+    $priorJournalDisposition = Get-InstallJournalRecoveryDisposition -JournalCheck $priorJournalCheck
 
     if ($priorJournalCheck.Exists) {
-        if ($serviceAlreadyExists) {
-            $ServiceStopAttempted = $true
-            [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+        if ($priorJournalDisposition -eq "Recover") {
+            # Uncommitted / interrupted-rollback journal: destination files and/or SCM must be rolled back, so stop the
+            # service and target processes BEFORE recovery touches them.
+            if ($serviceAlreadyExists) {
+                $ServiceStopAttempted = $true
+                [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+            }
+            Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
         }
-        Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
+        # R14 P1: A `committed`/`settled` (CleanupOnly) journal only prunes leftover backups/temps and the journal. The running
+        # service is NOT stopped before that cleanup, so the new transaction below samples its TRUE pre-stop WasRunning/SCM state.
 
         Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
         Write-ProductRootMarkerAtomic -StateDir $StateDir
@@ -3684,20 +3783,22 @@ try {
         Ensure-HardenedDirectory -Path $ScriptsDir -Mode "AdminOnly"
         Ensure-HardenedDirectory -Path $InstallDir -Mode "UsersRx"
 
-        # Reclaim/recover any interrupted prior transaction (both files and prior SCM state) before re-snapshotting.
+        # Reclaim/recover any interrupted prior transaction (files + prior SCM state), or only prune leftovers of a
+        # committed/settled one, before re-snapshotting.
         Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
 
         $previousScmSnapshot = Snapshot-ExistingScmServiceState -Name $ServiceName
         $serviceAlreadyExists = [bool]$previousScmSnapshot.Exists
         $ServiceStopAttempted = $false
+        Assert-ExistingServiceBoundToRequestedStateDir -ScmSnapshot $previousScmSnapshot -RequestedServiceExePath $ServiceExe -Label $ServiceName
         $script:InstallScmSnapshot = $previousScmSnapshot
         Save-InstallScmSnapshotAtomic -JournalPath $script:InstallBackupJournalPath -ScmSnapshot $previousScmSnapshot -RecoveryState "in_progress"
 
         if ($serviceAlreadyExists) {
             $ServiceStopAttempted = $true
             [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
-            Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
         }
+        Stop-ExactTargetProcesses -TargetExePaths @($ServiceExe, $MihomoExe, $PeerExePath)
     } else {
         Ensure-HardenedDirectory -Path $StateDir -Mode "StateRoot"
         Write-ProductRootMarkerAtomic -StateDir $StateDir
