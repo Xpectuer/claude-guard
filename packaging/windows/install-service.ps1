@@ -591,20 +591,363 @@ namespace ClaudeGuardNative {
     }
 }
 
+function Initialize-FileIdentityGuardType {
+    if (-not ([System.Management.Automation.PSTypeName]'ClaudeGuardNative.FileIdentityGuard').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+namespace ClaudeGuardNative {
+    public sealed class FileIdentitySnapshot {
+        public uint VolumeSerialNumber;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+        public uint FileAttributes;
+        public string Sha256Hex;
+    }
+
+    public static class FileIdentityGuard {
+        public const uint FILE_READ_DATA = 0x00000001;
+        public const uint FILE_READ_ATTRIBUTES = 0x00000080;
+        public const uint FILE_WRITE_ATTRIBUTES = 0x00000100;
+        public const uint DELETE = 0x00010000;
+
+        public const uint FILE_SHARE_READ = 0x00000001;
+        public const uint FILE_SHARE_WRITE = 0x00000002;
+        public const uint FILE_SHARE_DELETE = 0x00000004;
+
+        public const uint OPEN_EXISTING = 3;
+
+        public const uint FILE_ATTRIBUTE_READONLY = 0x00000001;
+        public const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+        public const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+        public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+
+        public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+
+        public const uint FILE_TYPE_DISK = 0x0001;
+        public const int ERROR_FILE_NOT_FOUND = 2;
+        public const int FileBasicInfoClass = 0;
+        public const int FileDispositionInfoClass = 4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BY_HANDLE_FILE_INFORMATION {
+            public uint dwFileAttributes;
+            public uint ftCreationTimeLow;
+            public uint ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow;
+            public uint ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow;
+            public uint ftLastWriteTimeHigh;
+            public uint dwVolumeSerialNumber;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint nNumberOfLinks;
+            public uint nFileIndexHigh;
+            public uint nFileIndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FILE_BASIC_INFO {
+            public long CreationTime;
+            public long LastAccessTime;
+            public long LastWriteTime;
+            public long ChangeTime;
+            public uint FileAttributes;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FILE_DISPOSITION_INFO {
+            public byte DeleteFile;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(
+            SafeFileHandle hFile,
+            out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint GetFileType(SafeFileHandle hFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ReadFile(
+            SafeFileHandle hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetFileInformationByHandle(
+            SafeFileHandle hFile,
+            int FileInformationClass,
+            ref FILE_BASIC_INFO lpFileInformation,
+            uint dwBufferSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetFileInformationByHandle(
+            SafeFileHandle hFile,
+            int FileInformationClass,
+            ref FILE_DISPOSITION_INFO lpFileInformation,
+            uint dwBufferSize);
+
+        private static string ComputeSha256FromHandle(SafeFileHandle hFile) {
+            byte[] buffer = new byte[65536];
+            using (SHA256 sha = SHA256.Create()) {
+                while (true) {
+                    uint bytesRead = 0;
+                    if (!ReadFile(hFile, buffer, (uint)buffer.Length, out bytesRead, IntPtr.Zero)) {
+                        int err = Marshal.GetLastWin32Error();
+                        throw new Win32Exception(err, "ReadFile failed while hashing file handle (win32 error " + err + ")");
+                    }
+                    if (bytesRead == 0) {
+                        break;
+                    }
+                    sha.TransformBlock(buffer, 0, (int)bytesRead, null, 0);
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
+
+        private static BY_HANDLE_FILE_INFORMATION InspectRegularDiskFileHandle(SafeFileHandle hFile, string pathLabel) {
+            uint fType = GetFileType(hFile);
+            if (fType != FILE_TYPE_DISK) {
+                throw new InvalidOperationException("Security boundary violation: '" + pathLabel + "' is not a regular disk file (FileType=" + fType + ")");
+            }
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(hFile, out info)) {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "GetFileInformationByHandle failed for '" + pathLabel + "' (win32 error " + err + ")");
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                throw new InvalidOperationException("Security boundary violation: refusing reparse point / symlink at '" + pathLabel + "'");
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                throw new InvalidOperationException("Security boundary violation: refusing directory where regular file expected at '" + pathLabel + "'");
+            }
+            return info;
+        }
+
+        public static uint GetDirectoryVolumeSerial(string dirPath) {
+            using (SafeFileHandle h = CreateFileW(
+                dirPath,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero)) {
+                if (h.IsInvalid) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "CreateFileW failed opening directory '" + dirPath + "' (win32 error " + err + ")");
+                }
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info)) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "GetFileInformationByHandle failed for directory '" + dirPath + "' (win32 error " + err + ")");
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    throw new InvalidOperationException("Security boundary violation: directory '" + dirPath + "' is a reparse point");
+                }
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    throw new InvalidOperationException("Security boundary violation: '" + dirPath + "' is not a directory");
+                }
+                return info.dwVolumeSerialNumber;
+            }
+        }
+
+        public static FileIdentitySnapshot GetFileIdentityAndSha256(string path, bool computeSha256) {
+            uint access = computeSha256 ? (FILE_READ_DATA | FILE_READ_ATTRIBUTES) : FILE_READ_ATTRIBUTES;
+            using (SafeFileHandle h = CreateFileW(
+                path,
+                access,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero)) {
+                if (h.IsInvalid) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "CreateFileW failed opening '" + path + "' (win32 error " + err + ")");
+                }
+                BY_HANDLE_FILE_INFORMATION info = InspectRegularDiskFileHandle(h, path);
+                string shaHex = computeSha256 ? ComputeSha256FromHandle(h) : "";
+                FileIdentitySnapshot snap = new FileIdentitySnapshot();
+                snap.VolumeSerialNumber = info.dwVolumeSerialNumber;
+                snap.FileIndexHigh = info.nFileIndexHigh;
+                snap.FileIndexLow = info.nFileIndexLow;
+                snap.FileAttributes = info.dwFileAttributes;
+                snap.Sha256Hex = shaHex;
+                return snap;
+            }
+        }
+
+        public static bool VerifyAndDeleteOwnedFile(
+            string path,
+            bool moveFailed,
+            string[] stagedTempPaths,
+            bool hasIdentityEvidence,
+            uint expectedVolumeSerial,
+            uint expectedFileIndexHigh,
+            uint expectedFileIndexLow,
+            string expectedSha256) {
+            uint access = FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE;
+            using (SafeFileHandle h = CreateFileW(
+                path,
+                access,
+                FILE_SHARE_READ,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero)) {
+                if (h.IsInvalid) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == ERROR_FILE_NOT_FOUND) {
+                        if (moveFailed) {
+                            throw new InvalidOperationException("New destination '" + path + "' atomic Move failed; transaction cannot verify destination");
+                        }
+                        return false;
+                    }
+                    throw new Win32Exception(err, "CreateFileW failed opening '" + path + "' for verified single-handle delete (win32 error " + err + ")");
+                }
+
+                BY_HANDLE_FILE_INFORMATION info = InspectRegularDiskFileHandle(h, path);
+
+                if (moveFailed) {
+                    throw new InvalidOperationException("New destination '" + path + "' was not created by this transaction (atomic Move failed); refusing to delete foreign destination file");
+                }
+                if (stagedTempPaths != null) {
+                    for (int i = 0; i < stagedTempPaths.Length; i++) {
+                        string tp = stagedTempPaths[i];
+                        if (string.IsNullOrWhiteSpace(tp)) {
+                            continue;
+                        }
+                        if (File.Exists(tp) || Directory.Exists(tp)) {
+                            throw new InvalidOperationException("New destination '" + path + "' ownership unproven: staged source '" + tp + "' still exists so the atomic Move never happened; refusing to delete foreign destination file");
+                        }
+                    }
+                }
+                if (!hasIdentityEvidence) {
+                    throw new InvalidOperationException("New destination '" + path + "' lacks staged_volume_serial/staged_file_index identity evidence in WAL; refusing to delete foreign destination file");
+                }
+                if (string.IsNullOrEmpty(expectedSha256)) {
+                    throw new InvalidOperationException("New destination '" + path + "' lacks staged_sha256 fingerprint; refusing unverified deletion");
+                }
+                if (info.dwVolumeSerialNumber != expectedVolumeSerial ||
+                    info.nFileIndexHigh != expectedFileIndexHigh ||
+                    info.nFileIndexLow != expectedFileIndexLow) {
+                    throw new InvalidOperationException(
+                        "New destination '" + path + "' volume/file-id mismatch (expected vol=0x" +
+                        expectedVolumeSerial.ToString("X8") + ", id=0x" + expectedFileIndexHigh.ToString("X8") +
+                        "_0x" + expectedFileIndexLow.ToString("X8") + "; actual vol=0x" +
+                        info.dwVolumeSerialNumber.ToString("X8") + ", id=0x" + info.nFileIndexHigh.ToString("X8") +
+                        "_0x" + info.nFileIndexLow.ToString("X8") + "); refusing to delete foreign destination file");
+                }
+
+                string actualSha = ComputeSha256FromHandle(h);
+                if (!string.Equals(actualSha, expectedSha256, StringComparison.OrdinalIgnoreCase)) {
+                    throw new InvalidOperationException(
+                        "New destination '" + path + "' SHA-256 (" + actualSha + ") does not match recorded staged_sha256 (" + expectedSha256 + "); refusing unverified deletion");
+                }
+
+                if ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+                    uint clearedAttrs = info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+                    if (clearedAttrs == 0) {
+                        clearedAttrs = FILE_ATTRIBUTE_NORMAL;
+                    }
+                    FILE_BASIC_INFO basicInfo = new FILE_BASIC_INFO();
+                    basicInfo.CreationTime = 0;
+                    basicInfo.LastAccessTime = 0;
+                    basicInfo.LastWriteTime = 0;
+                    basicInfo.ChangeTime = 0;
+                    basicInfo.FileAttributes = clearedAttrs;
+                    if (!SetFileInformationByHandle(h, FileBasicInfoClass, ref basicInfo, (uint)Marshal.SizeOf(typeof(FILE_BASIC_INFO)))) {
+                        int err = Marshal.GetLastWin32Error();
+                        throw new Win32Exception(err, "SetFileInformationByHandle(FileBasicInfo) failed clearing ReadOnly attribute on '" + path + "' (win32 error " + err + ")");
+                    }
+                }
+
+                FILE_DISPOSITION_INFO dispInfo = new FILE_DISPOSITION_INFO();
+                dispInfo.DeleteFile = 1;
+                if (!SetFileInformationByHandle(h, FileDispositionInfoClass, ref dispInfo, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)))) {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(err, "SetFileInformationByHandle(FileDispositionInfo) failed marking '" + path + "' for deletion (win32 error " + err + ")");
+                }
+                return true;
+            }
+        }
+    }
+}
+"@ -ErrorAction Stop
+    }
+}
+
+function Get-DirectoryVolumeSerial {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+    Initialize-FileIdentityGuardType
+    return [ClaudeGuardNative.FileIdentityGuard]::GetDirectoryVolumeSerial($DirPath)
+}
+
+function Get-FileIdentityAndSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$ComputeSha256
+    )
+    Initialize-FileIdentityGuardType
+    return [ClaudeGuardNative.FileIdentityGuard]::GetFileIdentityAndSha256($Path, [bool]$ComputeSha256)
+}
+
 function Get-FileSha256Hex {
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (Test-IsReparsePoint -Path $Path) {
-        throw "Security boundary violation: refusing SHA-256 hash on reparse point '$Path'"
+    return (Get-FileIdentityAndSha256 -Path $Path -ComputeSha256).Sha256Hex
+}
+
+function ConvertTo-OptionalUInt32 {
+    param(
+        $Value,
+        [Parameter(Mandatory = $true)][string]$FieldName
+    )
+    if ($null -eq $Value) {
+        return $null
     }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-    try {
-        $hashBytes = $sha.ComputeHash($fs)
-        return ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
-    } finally {
-        $fs.Dispose()
-        $sha.Dispose()
+    if (($Value -is [bool]) -or ($Value -is [string]) -or ($Value -is [double]) -or ($Value -is [float]) -or ($Value -is [decimal])) {
+        throw "Invalid non-integer value for journal field '$FieldName'"
     }
+    if ($Value -is [uint64]) {
+        $u64 = [uint64]$Value
+        if ($u64 -gt [uint64][uint32]::MaxValue) {
+            throw "Out-of-range uint32 value ($u64) for journal field '$FieldName'"
+        }
+        return [uint32]$u64
+    }
+    if (-not (($Value -is [byte]) -or ($Value -is [int16]) -or ($Value -is [int32]) -or ($Value -is [int64]) -or ($Value -is [uint16]) -or ($Value -is [uint32]))) {
+        throw "Unsupported type for journal field '$FieldName'"
+    }
+    $val64 = [int64]$Value
+    if ($val64 -lt 0 -or $val64 -gt [int64][uint32]::MaxValue) {
+        throw "Out-of-range uint32 value ($val64) for journal field '$FieldName'"
+    }
+    return [uint32]$val64
 }
 
 function Test-IsBakGuidName {
@@ -643,7 +986,7 @@ function Get-TrustedRecordedBackupEntries {
         $recProp = $doc.PSObject.Properties['recovery_state']
         if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
         $recStateVal = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "none" }
-        if ($recStateVal -notin @("none", "in_progress", "incomplete", "settled")) {
+        if ($recStateVal -notin @("none", "in_progress", "rolling_back", "incomplete", "settled")) {
             return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
         }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
@@ -665,6 +1008,9 @@ function Get-TrustedRecordedBackupEntries {
             $hadProp = $entry.PSObject.Properties['had_existing']
             $stateProp = $entry.PSObject.Properties['state']
             $shaProp = $entry.PSObject.Properties['staged_sha256']
+            $volProp = $entry.PSObject.Properties['staged_volume_serial']
+            $idxHighProp = $entry.PSObject.Properties['staged_file_index_high']
+            $idxLowProp = $entry.PSObject.Properties['staged_file_index_low']
             if ($null -eq $destProp -or [string]::IsNullOrWhiteSpace([string]$destProp.Value)) {
                 return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
             }
@@ -674,6 +1020,9 @@ function Get-TrustedRecordedBackupEntries {
             if ($stateVal -notin @("prepared", "applied", "committed", "rolled_back")) {
                 return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
             }
+            if ($stateVal -eq "committed" -and $recStateVal -in @("in_progress", "rolling_back", "incomplete")) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            }
             $stagedShaVal = ""
             if ($null -ne $shaProp -and -not [string]::IsNullOrWhiteSpace([string]$shaProp.Value)) {
                 $rawSha = ([string]$shaProp.Value).Trim()
@@ -681,6 +1030,16 @@ function Get-TrustedRecordedBackupEntries {
                     return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
                 }
                 $stagedShaVal = $rawSha.ToLowerInvariant()
+            }
+            $stagedVolSerial = if ($null -ne $volProp) { ConvertTo-OptionalUInt32 -Value $volProp.Value -FieldName "staged_volume_serial" } else { $null }
+            $stagedIdxHigh = if ($null -ne $idxHighProp) { ConvertTo-OptionalUInt32 -Value $idxHighProp.Value -FieldName "staged_file_index_high" } else { $null }
+            $stagedIdxLow = if ($null -ne $idxLowProp) { ConvertTo-OptionalUInt32 -Value $idxLowProp.Value -FieldName "staged_file_index_low" } else { $null }
+            $idNullCount = 0
+            foreach ($idPart in @($stagedVolSerial, $stagedIdxHigh, $stagedIdxLow)) {
+                if ($null -eq $idPart) { $idNullCount++ }
+            }
+            if ($idNullCount -ne 0 -and $idNullCount -ne 3) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
             if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }
@@ -790,15 +1149,18 @@ function Get-TrustedRecordedBackupEntries {
             }
 
             [void]$validated.Add([PSCustomObject]@{
-                Dest           = $destFull
-                Backup         = $bakFull
-                BackupLower    = $bakLower
-                TempPaths      = [string[]]@($tempPathsList.ToArray())
-                TempPathsLower = [string[]]@($tempPathsLowerList.ToArray())
-                Rx             = $rxVal
-                HadExisting    = $hadVal
-                State          = $stateVal
-                StagedSha256   = $stagedShaVal
+                Dest                = $destFull
+                Backup              = $bakFull
+                BackupLower         = $bakLower
+                TempPaths           = [string[]]@($tempPathsList.ToArray())
+                TempPathsLower      = [string[]]@($tempPathsLowerList.ToArray())
+                Rx                  = $rxVal
+                HadExisting         = $hadVal
+                State               = $stateVal
+                StagedSha256        = $stagedShaVal
+                StagedVolumeSerial  = $stagedVolSerial
+                StagedFileIndexHigh = $stagedIdxHigh
+                StagedFileIndexLow  = $stagedIdxLow
             })
         }
         return [PSCustomObject]@{ Valid = $true; Exists = $true; RecoveryState = $recStateVal; Entries = @($validated.ToArray()) }
@@ -1178,7 +1540,7 @@ function Write-InstallBackupJournalPayloadAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [AllowEmptyCollection()][array]$Entries = @(),
-        [ValidateSet("none", "in_progress", "incomplete", "settled")][string]$RecoveryState = "none",
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
         [switch]$MarkOwnedByCurrentRun
     )
     if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
@@ -1207,6 +1569,24 @@ function Write-InstallBackupJournalPayloadAtomic {
             $pSha = $item.PSObject.Properties['StagedSha256']
             if ($null -ne $pSha -and -not [string]::IsNullOrWhiteSpace([string]$pSha.Value)) { ([string]$pSha.Value).ToLowerInvariant() } else { "" }
         }
+        $rawVolSerial = if ($isDict) {
+            if ($item.Contains('StagedVolumeSerial')) { ConvertTo-OptionalUInt32 -Value $item['StagedVolumeSerial'] -FieldName "staged_volume_serial" } else { $null }
+        } else {
+            $pVol = $item.PSObject.Properties['StagedVolumeSerial']
+            if ($null -ne $pVol) { ConvertTo-OptionalUInt32 -Value $pVol.Value -FieldName "staged_volume_serial" } else { $null }
+        }
+        $rawIdxHigh = if ($isDict) {
+            if ($item.Contains('StagedFileIndexHigh')) { ConvertTo-OptionalUInt32 -Value $item['StagedFileIndexHigh'] -FieldName "staged_file_index_high" } else { $null }
+        } else {
+            $pIdxH = $item.PSObject.Properties['StagedFileIndexHigh']
+            if ($null -ne $pIdxH) { ConvertTo-OptionalUInt32 -Value $pIdxH.Value -FieldName "staged_file_index_high" } else { $null }
+        }
+        $rawIdxLow = if ($isDict) {
+            if ($item.Contains('StagedFileIndexLow')) { ConvertTo-OptionalUInt32 -Value $item['StagedFileIndexLow'] -FieldName "staged_file_index_low" } else { $null }
+        } else {
+            $pIdxL = $item.PSObject.Properties['StagedFileIndexLow']
+            if ($null -ne $pIdxL) { ConvertTo-OptionalUInt32 -Value $pIdxL.Value -FieldName "staged_file_index_low" } else { $null }
+        }
         $rawTemps = if ($isDict) {
             if ($item.Contains('TempPaths') -and $null -ne $item['TempPaths']) { $item['TempPaths'] } else { @() }
         } else {
@@ -1221,14 +1601,20 @@ function Write-InstallBackupJournalPayloadAtomic {
         [string[]]$tempArr = @($tempArrList.ToArray())
         $itemBakOut = if ($null -ne $itemBakRaw -and -not [string]::IsNullOrWhiteSpace([string]$itemBakRaw)) { [string]$itemBakRaw } else { $null }
         $itemShaOut = if (-not [string]::IsNullOrWhiteSpace($rawSha)) { $rawSha } else { $null }
+        $itemVolOut = if ($null -ne $rawVolSerial) { [int64][uint32]$rawVolSerial } else { $null }
+        $itemIdxHOut = if ($null -ne $rawIdxHigh) { [int64][uint32]$rawIdxHigh } else { $null }
+        $itemIdxLOut = if ($null -ne $rawIdxLow) { [int64][uint32]$rawIdxLow } else { $null }
         $entriesOut += [PSCustomObject]@{
-            dest          = $itemDest
-            backup        = $itemBakOut
-            temp_paths    = $tempArr
-            rx            = $itemRx
-            had_existing  = $itemHad
-            state         = $rawState
-            staged_sha256 = $itemShaOut
+            dest                   = $itemDest
+            backup                 = $itemBakOut
+            temp_paths             = $tempArr
+            rx                     = $itemRx
+            had_existing           = $itemHad
+            state                  = $rawState
+            staged_sha256          = $itemShaOut
+            staged_volume_serial   = $itemVolOut
+            staged_file_index_high = $itemIdxHOut
+            staged_file_index_low  = $itemIdxLOut
         }
     }
     $payloadObj = [PSCustomObject]@{
@@ -1260,7 +1646,7 @@ function Write-InstallBackupJournalPayloadAtomic {
 function Save-InstallBackupJournalAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
-        [ValidateSet("none", "in_progress", "incomplete", "settled")][string]$RecoveryState = "none"
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none"
     )
     if ([string]::IsNullOrWhiteSpace($JournalPath)) { return }
     $entriesToSave = if (Test-Path Variable:script:PublishedRollbackLog) { @($script:PublishedRollbackLog) } else { @() }
@@ -1285,27 +1671,30 @@ function Recover-InterruptedInstallBackups {
     $journalStateList = New-Object System.Collections.ArrayList
     foreach ($entry in @($backupRes.Entries)) {
         [void]$journalStateList.Add(@{
-            Dest         = $entry.Dest
-            Backup       = $entry.Backup
-            TempPaths    = [string[]]@($entry.TempPaths)
-            Rx           = $entry.Rx
-            HadExisting  = $entry.HadExisting
-            State        = $entry.State
-            StagedSha256 = $entry.StagedSha256
+            Dest                = $entry.Dest
+            Backup              = $entry.Backup
+            TempPaths           = [string[]]@($entry.TempPaths)
+            Rx                  = $entry.Rx
+            HadExisting         = $entry.HadExisting
+            State               = $entry.State
+            StagedSha256        = $entry.StagedSha256
+            StagedVolumeSerial  = $entry.StagedVolumeSerial
+            StagedFileIndexHigh = $entry.StagedFileIndexHigh
+            StagedFileIndexLow  = $entry.StagedFileIndexLow
         })
     }
 
     $recStateIn = ([string]$backupRes.RecoveryState).ToLowerInvariant()
     $hasRolledBack = $false
     $hasPending = $false
-    $allCommitted = ($journalStateList.Count -gt 0)
+    $allCommitted = ($journalStateList.Count -gt 0) -and ($recStateIn -notin @("in_progress", "rolling_back", "incomplete"))
     foreach ($je in @($journalStateList)) {
         $stCheck = ([string]$je['State']).ToLowerInvariant()
         if ($stCheck -eq "rolled_back") { $hasRolledBack = $true }
         if ($stCheck -in @("prepared", "applied")) { $hasPending = $true }
         if ($stCheck -ne "committed") { $allCommitted = $false }
     }
-    $priorRecoveryInFlight = ($recStateIn -in @("in_progress", "incomplete")) -or ($hasRolledBack -and $hasPending)
+    $priorRecoveryInFlight = ($recStateIn -in @("in_progress", "rolling_back", "incomplete")) -or ($hasRolledBack -and $hasPending)
     $script:RecoveryMutatedDestination = $priorRecoveryInFlight
     $script:RecoveryIncomplete = $priorRecoveryInFlight
 
@@ -1319,7 +1708,7 @@ function Recover-InterruptedInstallBackups {
             $hadExisting = [bool]$je['HadExisting']
             $stagedSha = if ($je.ContainsKey('StagedSha256') -and $null -ne $je['StagedSha256']) { ([string]$je['StagedSha256']).ToLowerInvariant() } else { "" }
 
-            if ($st -eq "committed" -or $st -eq "rolled_back") {
+            if (($st -eq "committed" -and $recStateIn -notin @("in_progress", "rolling_back", "incomplete")) -or $st -eq "rolled_back") {
                 # Terminal state already reached: NEVER touch destination files; only prune orphaned temp artifacts.
                 foreach ($tp in @($je['TempPaths'])) {
                     if (-not [string]::IsNullOrWhiteSpace([string]$tp)) {
@@ -1362,12 +1751,17 @@ function Recover-InterruptedInstallBackups {
                         }
                     }
                 } else {
-                    # Window 3 + R11 P2: For new files (HadExisting=false), delete ONLY when ownership is proven (staged `.tmp-<GUID>`
-                    # consumed by the Move AND exact staged_sha256 match); a foreign/competing destination keeps its bytes and recovery stops.
-                    if (Test-Path -LiteralPath $dst) {
-                        Assert-NewDestinationOwnedByPublish -DestinationPath $dst -StagedSha256 $stagedSha -TempPaths @($je['TempPaths'])
+                    # Window 3 + R12 P2: For new files (HadExisting=false), verify & delete on ONE Win32 handle only when
+                    # `.tmp-<GUID>` was consumed, WAL file-ID evidence matches, and SHA-256 matches `staged_sha256`.
+                    $deletedNew = Remove-VerifiedOwnedNewDestination `
+                        -DestinationPath $dst `
+                        -StagedSha256 $stagedSha `
+                        -TempPaths @($je['TempPaths']) `
+                        -StagedVolumeSerial $je['StagedVolumeSerial'] `
+                        -StagedFileIndexHigh $je['StagedFileIndexHigh'] `
+                        -StagedFileIndexLow $je['StagedFileIndexLow']
+                    if ($deletedNew) {
                         $script:RecoveryMutatedDestination = $true
-                        [System.IO.File]::Delete($dst)
                     }
                 }
                 foreach ($tp in @($je['TempPaths'])) {
@@ -1413,10 +1807,15 @@ function Recover-InterruptedInstallBackups {
                         }
                     }
                 } else {
-                    if (Test-Path -LiteralPath $dst) {
-                        Assert-NewDestinationOwnedByPublish -DestinationPath $dst -StagedSha256 $stagedSha -TempPaths @($je['TempPaths'])
+                    $deletedNew = Remove-VerifiedOwnedNewDestination `
+                        -DestinationPath $dst `
+                        -StagedSha256 $stagedSha `
+                        -TempPaths @($je['TempPaths']) `
+                        -StagedVolumeSerial $je['StagedVolumeSerial'] `
+                        -StagedFileIndexHigh $je['StagedFileIndexHigh'] `
+                        -StagedFileIndexLow $je['StagedFileIndexLow']
+                    if ($deletedNew) {
                         $script:RecoveryMutatedDestination = $true
-                        [System.IO.File]::Delete($dst)
                     }
                 }
                 foreach ($tp in @($je['TempPaths'])) {
@@ -1513,16 +1912,20 @@ function Publish-VerifiedFileAtomic {
     $hadExisting = (Test-Path -LiteralPath $DestinationPath)
     $stagedSha256 = Get-FileSha256Hex -Path $SourcePath
     # WAL phase 1 ("prepared"): persist journal entry + `.tmp-<GUID>` + staged SHA-256 BEFORE creating temp artifact or moving onto target.
+    # Intentionally leaves volume/file-ID fields null here so any crash prior to Copy holds ZERO file-ID ownership evidence.
     $entry = @{
-        Dest         = $DestinationPath
-        Backup       = if ($hadExisting) { $bakPath } else { $null }
-        TempPaths    = @($tmpPath)
-        HadExisting  = $hadExisting
-        State        = "prepared"
-        StagedSha256 = $stagedSha256
-        Rx           = [bool]$AllowUsersReadExecute
-        Restored     = $false
-        MoveFailed   = $false
+        Dest                = $DestinationPath
+        Backup              = if ($hadExisting) { $bakPath } else { $null }
+        TempPaths           = @($tmpPath)
+        HadExisting         = $hadExisting
+        State               = "prepared"
+        StagedSha256        = $stagedSha256
+        StagedVolumeSerial  = $null
+        StagedFileIndexHigh = $null
+        StagedFileIndexLow  = $null
+        Rx                  = [bool]$AllowUsersReadExecute
+        Restored            = $false
+        MoveFailed          = $false
     }
     $script:PublishTerminalStatePersisted = $null
     [void]$script:PublishedRollbackLog.Add($entry)
@@ -1530,16 +1933,30 @@ function Publish-VerifiedFileAtomic {
         Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
     }
     $moveFailed = $false
+    $moveOrReplaceSucceeded = $false
+    $preMoveWalAttempted = $false
     try {
         [System.IO.File]::Copy($SourcePath, $tmpPath, $true)
         Set-ExactProtectedFileAcl -Path $tmpPath -AllowUsersReadExecute:$AllowUsersReadExecute
-        $copiedSha = Get-FileSha256Hex -Path $tmpPath
-        if ($copiedSha -ne $stagedSha256) {
-            throw "Temp staged copy SHA-256 mismatch for '$DestinationPath': expected $stagedSha256, got $copiedSha"
+        $tmpIdentity = Get-FileIdentityAndSha256 -Path $tmpPath -ComputeSha256
+        if ($tmpIdentity.Sha256Hex -ne $stagedSha256) {
+            throw "Temp staged copy SHA-256 mismatch for '$DestinationPath': expected $stagedSha256, got $($tmpIdentity.Sha256Hex)"
+        }
+        $dstDirVolSerial = Get-DirectoryVolumeSerial -DirPath $dstDir
+        if ($tmpIdentity.VolumeSerialNumber -ne $dstDirVolSerial) {
+            throw "Security boundary violation: staged temp file '$tmpPath' (vol=0x$($tmpIdentity.VolumeSerialNumber.ToString('X8'))) is not on same volume as destination directory '$dstDir' (vol=0x$($dstDirVolSerial.ToString('X8')))"
+        }
+        $entry.StagedVolumeSerial = [uint32]$tmpIdentity.VolumeSerialNumber
+        $entry.StagedFileIndexHigh = [uint32]$tmpIdentity.FileIndexHigh
+        $entry.StagedFileIndexLow = [uint32]$tmpIdentity.FileIndexLow
+        $preMoveWalAttempted = $true
+        if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+            Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
         }
         if ($hadExisting) {
             try {
                 [System.IO.File]::Replace($tmpPath, $DestinationPath, $bakPath, $true)
+                $moveOrReplaceSucceeded = $true
             } catch {
                 if (Test-Path -LiteralPath $bakPath -PathType Leaf) {
                     $entry.State = "applied"
@@ -1557,6 +1974,7 @@ function Publish-VerifiedFileAtomic {
         } else {
             try {
                 [System.IO.File]::Move($tmpPath, $DestinationPath)
+                $moveOrReplaceSucceeded = $true
             } catch {
                 # R11 P2: A failed Move NEVER proves ownership of a same-named destination (e.g. a competing writer created
                 # it after the `$hadExisting` probe). Keep the entry `prepared`, keep the `.tmp-<GUID>` source as on-disk
@@ -1565,6 +1983,12 @@ function Publish-VerifiedFileAtomic {
                 $entry.MoveFailed = $true
                 throw "Atomic Move onto new destination '$DestinationPath' failed (entry kept 'prepared'; any same-named destination is foreign and will NOT be deleted): $_"
             }
+            $movedIdentity = Get-FileIdentityAndSha256 -Path $DestinationPath
+            if ($movedIdentity.VolumeSerialNumber -ne $entry.StagedVolumeSerial -or
+                $movedIdentity.FileIndexHigh -ne $entry.StagedFileIndexHigh -or
+                $movedIdentity.FileIndexLow -ne $entry.StagedFileIndexLow) {
+                throw "Security boundary violation: moved destination '$DestinationPath' did not preserve staged same-volume file ID (expected vol=0x$($entry.StagedVolumeSerial.ToString('X8')) id=0x$($entry.StagedFileIndexHigh.ToString('X8'))_0x$($entry.StagedFileIndexLow.ToString('X8')), got vol=0x$($movedIdentity.VolumeSerialNumber.ToString('X8')) id=0x$($movedIdentity.FileIndexHigh.ToString('X8'))_0x$($movedIdentity.FileIndexLow.ToString('X8')))"
+            }
             $entry.State = "applied"
             if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
                 Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal
@@ -1572,49 +1996,164 @@ function Publish-VerifiedFileAtomic {
         }
         Set-ExactProtectedFileAcl -Path $DestinationPath -AllowUsersReadExecute:$AllowUsersReadExecute
     } finally {
-        if ((-not $moveFailed) -and (Test-Path -LiteralPath $tmpPath)) {
+        if ((-not $moveFailed) -and (-not $preMoveWalAttempted -or $moveOrReplaceSucceeded) -and (Test-Path -LiteralPath $tmpPath)) {
             try { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction Stop } catch { Write-Warning "Temp publish file cleanup warning for '$tmpPath': $_" }
         }
     }
 }
 
-function Assert-NewDestinationOwnedByPublish {
-    # R11 P2: Gate EVERY deletion of a HadExisting=false destination (in-process rollback and cross-process recovery).
-    # Deletion is allowed only when this transaction provably moved the file there: the Move did not fail, the recorded
-    # `.tmp-<GUID>` source no longer exists (a successful rename consumes it), and the destination SHA-256 equals the
-    # recorded staged_sha256. Otherwise the destination is foreign/unknown and its bytes MUST be preserved.
+function Remove-VerifiedOwnedNewDestination {
+    # R12 P2: Single-handle Win32 ownership check + deletion for HadExisting=false targets (in-process rollback and cross-process recovery).
+    # Opens the target once via CreateFileW(FILE_READ_DATA|FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|DELETE, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)
+    # and on that SAME handle verifies regular disk file (non-dir/non-reparse), Move succeeded, staged `.tmp-<GUID>` consumed,
+    # VolumeSerialNumber + FileIndexHigh/Low match WAL, and streaming SHA-256 == staged_sha256 before clearing ReadOnly (if set)
+    # via FileBasicInfo and deleting via SetFileInformationByHandle(FileDispositionInfo) prior to closing the handle.
     param(
         [Parameter(Mandatory = $true)][string]$DestinationPath,
         [string]$StagedSha256 = "",
         [AllowEmptyCollection()][array]$TempPaths = @(),
-        [bool]$MoveFailed = $false
+        [bool]$MoveFailed = $false,
+        $StagedVolumeSerial = $null,
+        $StagedFileIndexHigh = $null,
+        $StagedFileIndexLow = $null
     )
-    if (Test-IsReparsePoint -Path $DestinationPath) {
-        throw "Security boundary violation: newly created file became reparse point '$DestinationPath'"
+    Initialize-FileIdentityGuardType
+    $parentDir = Split-Path -Parent $DestinationPath
+    if (-not [string]::IsNullOrWhiteSpace($parentDir) -and (Test-IsReparsePoint -Path $parentDir)) {
+        throw "Security boundary violation: parent directory of '$DestinationPath' is a reparse point ('$parentDir')"
     }
-    if ($MoveFailed) {
-        throw "New destination '$DestinationPath' was not created by this transaction (atomic Move failed); refusing to delete foreign destination file"
-    }
+    $stagedTempCandidates = New-Object System.Collections.ArrayList
     foreach ($tp in @($TempPaths)) {
         if ([string]::IsNullOrWhiteSpace([string]$tp)) { continue }
-        $tpLeaf = Split-Path -Leaf ([string]$tp)
-        if ($tpLeaf -cmatch '^\.tmp-[0-9a-f]{32}$' -and (Test-Path -LiteralPath ([string]$tp) -PathType Leaf)) {
-            throw "New destination '$DestinationPath' ownership unproven: staged source '$tp' still exists so the atomic Move never happened; refusing to delete foreign destination file"
+        $tpStr = [string]$tp
+        $tpLeaf = Split-Path -Leaf $tpStr
+        if ($tpLeaf -cmatch '^\.tmp-[0-9a-f]{32}$') {
+            if (Test-IsReparsePoint -Path $tpStr) {
+                throw "Security boundary violation: recorded staged temp '$tpStr' became a reparse point"
+            }
+            [void]$stagedTempCandidates.Add($tpStr)
         }
     }
-    if ([string]::IsNullOrWhiteSpace($StagedSha256)) {
-        throw "New destination '$DestinationPath' lacks staged_sha256 fingerprint; refusing unverified deletion"
+    $hasIdentity = ($null -ne $StagedVolumeSerial) -and ($null -ne $StagedFileIndexHigh) -and ($null -ne $StagedFileIndexLow)
+    $volVal = if ($hasIdentity) { ConvertTo-OptionalUInt32 -Value $StagedVolumeSerial -FieldName "staged_volume_serial" } else { [uint32]0 }
+    $idxHighVal = if ($hasIdentity) { ConvertTo-OptionalUInt32 -Value $StagedFileIndexHigh -FieldName "staged_file_index_high" } else { [uint32]0 }
+    $idxLowVal = if ($hasIdentity) { ConvertTo-OptionalUInt32 -Value $StagedFileIndexLow -FieldName "staged_file_index_low" } else { [uint32]0 }
+    $shaNormalized = if (-not [string]::IsNullOrWhiteSpace($StagedSha256)) { $StagedSha256.Trim().ToLowerInvariant() } else { "" }
+
+    return [ClaudeGuardNative.FileIdentityGuard]::VerifyAndDeleteOwnedFile(
+        $DestinationPath,
+        $MoveFailed,
+        [string[]]@($stagedTempCandidates.ToArray()),
+        $hasIdentity,
+        $volVal,
+        $idxHighVal,
+        $idxLowVal,
+        $shaNormalized
+    )
+}
+
+function Confirm-RollbackJournalNonTerminal {
+    # R12 P1: Atomically persists and reads back a verified non-terminal journal state (`rolling_back` with pre-commit
+    # entry states) BEFORE any target file, SCM, or backup is modified during rollback. Fail-closed on any write/ACL/readback failure.
+    param([string]$BackupJournalPath = "")
+    $hasEntries = (Test-Path Variable:script:PublishedRollbackLog) -and ($null -ne $script:PublishedRollbackLog) -and ($script:PublishedRollbackLog.Count -gt 0)
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
+    $effectiveJournal = if (-not [string]::IsNullOrWhiteSpace($BackupJournalPath)) {
+        $BackupJournalPath
+    } elseif (Test-Path Variable:script:InstallBackupJournalPath) {
+        [string]$script:InstallBackupJournalPath
+    } else {
+        ""
     }
-    $actualSha = Get-FileSha256Hex -Path $DestinationPath
-    if ($actualSha -ne $StagedSha256.ToLowerInvariant()) {
-        throw "New destination '$DestinationPath' SHA-256 ($actualSha) does not match recorded staged_sha256 ($StagedSha256); refusing unverified deletion"
+    if ([string]::IsNullOrWhiteSpace($effectiveJournal)) {
+        return
+    }
+    $journalExistsOnDisk = Test-Path -LiteralPath $effectiveJournal
+    if (-not $ownsJournal -and -not ($hasEntries -and $journalExistsOnDisk)) {
+        return
+    }
+
+    $snapshot = New-Object System.Collections.ArrayList
+    if ($hasEntries) {
+        foreach ($item in $script:PublishedRollbackLog) {
+            $clone = @{}
+            foreach ($k in @($item.Keys)) {
+                $clone[$k] = $item[$k]
+            }
+            $stVal = if ($clone.ContainsKey('State') -and -not [string]::IsNullOrWhiteSpace([string]$clone['State'])) {
+                ([string]$clone['State']).ToLowerInvariant()
+            } else {
+                "applied"
+            }
+            if ($stVal -eq "committed") {
+                throw "Refusing rollback: rollback log entry '$($clone['Dest'])' already transitioned in-memory state to 'committed'"
+            }
+            $clone['State'] = $stVal
+            [void]$snapshot.Add($clone)
+        }
+    }
+
+    $script:PublishTerminalStatePersisted = $null
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $effectiveJournal -Entries @($snapshot) -RecoveryState "rolling_back" -MarkOwnedByCurrentRun
+
+    if (-not (Test-Path -LiteralPath $effectiveJournal -PathType Leaf) -or (Test-IsReparsePoint -Path $effectiveJournal)) {
+        throw "Non-terminal rollback journal '$effectiveJournal' missing or not a regular file after write"
+    }
+    Assert-PathDaclSafe -Path $effectiveJournal -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "rollback non-terminal journal"
+    $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($null -eq $onDisk) {
+        throw "Non-terminal rollback journal '$effectiveJournal' read back null JSON"
+    }
+    $vProp = $onDisk.PSObject.Properties['v']
+    $recProp = $onDisk.PSObject.Properties['recovery_state']
+    $bProp = $onDisk.PSObject.Properties['backups']
+    if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) {
+        throw "Non-terminal rollback journal '$effectiveJournal' read back invalid schema version"
+    }
+    $diskRecState = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "" }
+    if ($diskRecState -ne "rolling_back") {
+        throw "Non-terminal rollback journal '$effectiveJournal' read-back mismatch: expected recovery_state='rolling_back', got '$diskRecState'"
+    }
+    if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
+        throw "Non-terminal rollback journal '$effectiveJournal' read back missing/invalid backups array"
+    }
+    $diskBackups = @($bProp.Value)
+    if ($diskBackups.Count -ne $snapshot.Count) {
+        throw "Non-terminal rollback journal '$effectiveJournal' entry count mismatch ($($diskBackups.Count)/$($snapshot.Count))"
+    }
+    for ($idx = 0; $idx -lt $snapshot.Count; $idx++) {
+        $expectedItem = $snapshot[$idx]
+        $db = $diskBackups[$idx]
+        $dbDestProp = $db.PSObject.Properties['dest']
+        $dbStateProp = $db.PSObject.Properties['state']
+        $dbHadProp = $db.PSObject.Properties['had_existing']
+        $dbDest = if ($null -ne $dbDestProp) { [string]$dbDestProp.Value } else { "" }
+        $dbState = if ($null -ne $dbStateProp -and -not [string]::IsNullOrWhiteSpace([string]$dbStateProp.Value)) { ([string]$dbStateProp.Value).ToLowerInvariant() } else { "" }
+        $dbHad = if ($null -ne $dbHadProp -and $null -ne $dbHadProp.Value) { [bool]$dbHadProp.Value } else { $true }
+        $expDest = [System.IO.Path]::GetFullPath([string]$expectedItem['Dest']).TrimEnd('\')
+        $actDest = if (-not [string]::IsNullOrWhiteSpace($dbDest)) { [System.IO.Path]::GetFullPath($dbDest).TrimEnd('\') } else { "" }
+        if (-not [string]::Equals($actDest, $expDest, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Non-terminal rollback journal '$effectiveJournal' entry #$idx dest mismatch (got '$actDest', expected '$expDest')"
+        }
+        if ($dbState -eq "committed" -or $dbState -ne ([string]$expectedItem['State']).ToLowerInvariant() -or $dbState -notin @("prepared", "applied", "rolled_back")) {
+            throw "Non-terminal rollback journal '$effectiveJournal' entry '$expDest' read back state '$dbState' instead of expected non-committed '$($expectedItem['State'])'"
+        }
+        if ($dbHad -ne [bool]$expectedItem['HadExisting']) {
+            throw "Non-terminal rollback journal '$effectiveJournal' entry '$expDest' had_existing mismatch"
+        }
     }
 }
 
 function Invoke-PublishRollback {
-    param([string]$BackupJournalPath = "")
+    param(
+        [string]$BackupJournalPath = "",
+        [switch]$NonTerminalStateConfirmed
+    )
     if (-not (Test-Path Variable:script:PublishedRollbackLog) -or $null -eq $script:PublishedRollbackLog) {
         return @()
+    }
+    if (-not $NonTerminalStateConfirmed) {
+        Confirm-RollbackJournalNonTerminal -BackupJournalPath $BackupJournalPath
     }
     $effectiveJournal = if (-not [string]::IsNullOrWhiteSpace($BackupJournalPath)) {
         $BackupJournalPath
@@ -1643,7 +2182,7 @@ function Invoke-PublishRollback {
                         $item.State = "rolled_back"
                         $item.Restored = $true
                         if ($ownsJournal -and -not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                            Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "in_progress"
+                            Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "rolling_back"
                         }
                         continue
                     }
@@ -1662,8 +2201,8 @@ function Invoke-PublishRollback {
                 $restoreTmp = Join-Path $dstDir (".rbk-" + [Guid]::NewGuid().ToString("N"))
                 $existingTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item.TempPaths) { @($item.TempPaths) } else { @() }
                 $item.TempPaths = @($existingTemps) + @($restoreTmp)
-                if (-not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "in_progress"
+                if ($ownsJournal -and -not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
+                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "rolling_back"
                 }
                 [System.IO.File]::Copy($item.Backup, $restoreTmp, $true)
                 Set-ExactProtectedFileAcl -Path $restoreTmp -AllowUsersReadExecute:($item.Rx)
@@ -1676,22 +2215,29 @@ function Invoke-PublishRollback {
                 $item.State = "rolled_back"
                 $item.Restored = $true
                 if ($ownsJournal -and -not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "in_progress"
+                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "rolling_back"
                 }
             } else {
-                # R11 P2: For BOTH `prepared` and `applied` new files, delete only when ownership is proven
-                # (Move did not fail, staged `.tmp-<GUID>` consumed, SHA-256 == staged_sha256); else preserve bytes & fail.
-                if (Test-Path -LiteralPath $item.Dest) {
-                    $expectedSha = if ($item.ContainsKey('StagedSha256') -and $null -ne $item['StagedSha256']) { ([string]$item['StagedSha256']).ToLowerInvariant() } else { "" }
-                    $itemTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item['TempPaths']) { @($item['TempPaths']) } else { @() }
-                    $itemMoveFailed = $item.ContainsKey('MoveFailed') -and [bool]$item['MoveFailed']
-                    Assert-NewDestinationOwnedByPublish -DestinationPath $item.Dest -StagedSha256 $expectedSha -TempPaths $itemTemps -MoveFailed $itemMoveFailed
-                    [System.IO.File]::Delete($item.Dest)
-                }
+                # R12 P2: For BOTH `prepared` and `applied` new files, verify & delete on ONE Win32 handle only when Move
+                # succeeded, `.tmp-<GUID>` was consumed, VolumeSerialNumber+FileIndex match WAL, and SHA-256 == staged_sha256.
+                $expectedSha = if ($item.ContainsKey('StagedSha256') -and $null -ne $item['StagedSha256']) { ([string]$item['StagedSha256']).ToLowerInvariant() } else { "" }
+                $itemTemps = if ($item.ContainsKey('TempPaths') -and $null -ne $item['TempPaths']) { @($item['TempPaths']) } else { @() }
+                $itemMoveFailed = $item.ContainsKey('MoveFailed') -and [bool]$item['MoveFailed']
+                $itemVolSerial = if ($item.ContainsKey('StagedVolumeSerial')) { $item['StagedVolumeSerial'] } else { $null }
+                $itemIdxHigh = if ($item.ContainsKey('StagedFileIndexHigh')) { $item['StagedFileIndexHigh'] } else { $null }
+                $itemIdxLow = if ($item.ContainsKey('StagedFileIndexLow')) { $item['StagedFileIndexLow'] } else { $null }
+                [void](Remove-VerifiedOwnedNewDestination `
+                    -DestinationPath $item.Dest `
+                    -StagedSha256 $expectedSha `
+                    -TempPaths $itemTemps `
+                    -MoveFailed $itemMoveFailed `
+                    -StagedVolumeSerial $itemVolSerial `
+                    -StagedFileIndexHigh $itemIdxHigh `
+                    -StagedFileIndexLow $itemIdxLow)
                 $item.State = "rolled_back"
                 $item.Restored = $true
                 if ($ownsJournal -and -not [string]::IsNullOrWhiteSpace($effectiveJournal)) {
-                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "in_progress"
+                    Save-InstallBackupJournalAtomic -JournalPath $effectiveJournal -RecoveryState "rolling_back"
                 }
             }
         } catch {
@@ -1742,6 +2288,7 @@ function Save-PublishTerminalState {
             if (-not (Test-Path -LiteralPath $effectiveJournal -PathType Leaf) -or (Test-IsReparsePoint -Path $effectiveJournal)) {
                 throw "journal '$effectiveJournal' missing or not a regular file after terminal write"
             }
+            Assert-PathDaclSafe -Path $effectiveJournal -TrustedOwners $AdminOwners -ForbiddenBitMask $LeafWriteMask64 -Label "terminal backup journal"
             $onDisk = Get-Content -LiteralPath $effectiveJournal -Raw -ErrorAction Stop | ConvertFrom-Json
             $diskBackups = @($onDisk.backups)
             if ([string]$onDisk.recovery_state -ne "settled" -or $diskBackups.Count -ne $snapshot.Count) {
@@ -1831,8 +2378,16 @@ function Invoke-InstallFailureRollback {
     $stopNewError = $null
     $scmRollbackError = $null
     $fileRollbackFailures = @()
-    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
     $isRecoveryIncomplete = $RecoveryIncomplete -or ((Test-Path Variable:script:RecoveryIncomplete) -and ([bool]$script:RecoveryIncomplete))
+
+    # R12 P1: Atomically persist and read back a verified non-terminal journal state (`rolling_back` with pre-commit
+    # entry states) BEFORE stopping/reconfiguring SCM or modifying/deleting ANY target file or backup. Fail closed on error.
+    try {
+        Confirm-RollbackJournalNonTerminal -BackupJournalPath $BackupJournalPath
+    } catch {
+        throw "Rollback aborted (fail-closed) before touching files, SCM, or backups because non-terminal journal state could not be confirmed on disk: $_ (original install error: $InstallError)"
+    }
+    $ownsJournal = (Test-Path Variable:script:CurrentRunModifiedBackupJournal) -and ([bool]$script:CurrentRunModifiedBackupJournal)
 
     if ($FilesPublished -or $ScmReconfigured) {
         try {
@@ -1843,7 +2398,7 @@ function Invoke-InstallFailureRollback {
         }
 
         if ($null -eq $stopNewError -and $FilesPublished) {
-            $fileRollbackFailures = @(Invoke-PublishRollback -BackupJournalPath $BackupJournalPath)
+            $fileRollbackFailures = @(Invoke-PublishRollback -BackupJournalPath $BackupJournalPath -NonTerminalStateConfirmed)
         } elseif ($null -ne $stopNewError -and $FilesPublished) {
             $fileRollbackFailures = @("Skipped file rollback because stopping newly started service/processes failed: $stopNewError")
         }

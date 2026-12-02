@@ -718,7 +718,7 @@ function Get-TrustedRecordedBackupEntries {
         $recProp = $doc.PSObject.Properties['recovery_state']
         if ($null -eq $vProp -or ($vProp.Value -is [bool]) -or ([int]$vProp.Value -ne 1)) { return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() } }
         $recStateVal = if ($null -ne $recProp -and -not [string]::IsNullOrWhiteSpace([string]$recProp.Value)) { ([string]$recProp.Value).ToLowerInvariant() } else { "none" }
-        if ($recStateVal -notin @("none", "in_progress", "incomplete", "settled")) {
+        if ($recStateVal -notin @("none", "in_progress", "rolling_back", "incomplete", "settled")) {
             return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
         }
         if ($null -eq $bProp -or $null -eq $bProp.Value -or ($bProp.Value -is [string]) -or (-not ($bProp.Value -is [System.Collections.IEnumerable]))) {
@@ -747,6 +747,9 @@ function Get-TrustedRecordedBackupEntries {
             if ($stateVal -notin @("prepared", "applied", "committed", "rolled_back")) {
                 return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
             }
+            if ($stateVal -eq "committed" -and $recStateVal -in @("in_progress", "rolling_back", "incomplete")) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+            }
             $stagedShaVal = ""
             if ($null -ne $shaProp -and -not [string]::IsNullOrWhiteSpace([string]$shaProp.Value)) {
                 $rawSha = ([string]$shaProp.Value).Trim()
@@ -754,6 +757,30 @@ function Get-TrustedRecordedBackupEntries {
                     return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
                 }
                 $stagedShaVal = $rawSha.ToLowerInvariant()
+            }
+            $idPresentCount = 0
+            foreach ($idField in @('staged_volume_serial', 'staged_file_index_high', 'staged_file_index_low')) {
+                $idProp = $entry.PSObject.Properties[$idField]
+                if ($null -ne $idProp -and $null -ne $idProp.Value) {
+                    $idVal = $idProp.Value
+                    if (($idVal -is [bool]) -or ($idVal -is [string]) -or ($idVal -is [double]) -or ($idVal -is [float]) -or ($idVal -is [decimal])) {
+                        return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                    }
+                    if ($idVal -is [uint64]) {
+                        if ([uint64]$idVal -gt [uint64][uint32]::MaxValue) {
+                            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                        }
+                    } else {
+                        $idVal64 = [int64]$idVal
+                        if ($idVal64 -lt 0 -or $idVal64 -gt [int64][uint32]::MaxValue) {
+                            return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
+                        }
+                    }
+                    $idPresentCount++
+                }
+            }
+            if ($idPresentCount -ne 0 -and $idPresentCount -ne 3) {
+                return [PSCustomObject]@{ Valid = $false; Exists = $true; RecoveryState = "invalid"; Entries = @() }
             }
             $destRaw = [string]$destProp.Value
             if ($destRaw.Contains('..')) { return [PSCustomObject]@{ Valid = $false; Exists = $true; Entries = @() } }

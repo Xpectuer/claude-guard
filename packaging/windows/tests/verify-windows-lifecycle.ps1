@@ -72,7 +72,11 @@ $ExpectedAdminPubkeyB64 = ""
     "Test-SignedTeamkeyEnvelopeFile",
     "Test-IsBakGuidName",
     "Test-IsPublishTempGuidName",
+    "Initialize-FileIdentityGuardType",
+    "Get-DirectoryVolumeSerial",
+    "Get-FileIdentityAndSha256",
     "Get-FileSha256Hex",
+    "ConvertTo-OptionalUInt32",
     "Get-TrustedRecordedBackupEntries",
     "Test-WindowsKnownSupportTreeEntries",
     "Test-WindowsLegacyRootLooksGenuine",
@@ -82,7 +86,8 @@ $ExpectedAdminPubkeyB64 = ""
     "Save-InstallBackupJournalAtomic",
     "Recover-InterruptedInstallBackups",
     "Publish-VerifiedFileAtomic",
-    "Assert-NewDestinationOwnedByPublish",
+    "Remove-VerifiedOwnedNewDestination",
+    "Confirm-RollbackJournalNonTerminal",
     "Invoke-PublishRollback",
     "Save-PublishTerminalState",
     "Clear-PublishBackups",
@@ -1313,14 +1318,15 @@ rules:
     [System.IO.File]::WriteAllText($r9Svc, "crashed-new-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Svc -AllowUsersReadExecute
     [System.IO.File]::WriteAllText($tmp0, "tmp0", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp0
     [System.IO.File]::WriteAllText($r9Geoip, "newly-created-geoip", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $r9Geoip
-    # R11 P2: An `applied` new file means its `.tmp-<GUID>` was consumed by the Move; ownership is proven by staged_sha256.
-    $r9GeoipSha = Get-FileSha256Hex -Path $r9Geoip
+    # R12 P2: An `applied` new file means its `.tmp-<GUID>` was consumed by the Move; ownership is proven by VolumeSerial+FileIndex+staged_sha256.
+    $r9GeoipId = Get-FileIdentityAndSha256 -Path $r9Geoip -ComputeSha256
+    $r9GeoipSha = $r9GeoipId.Sha256Hex
     [System.IO.File]::WriteAllText($tmp2, "tmp2", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $tmp2
     [System.IO.File]::WriteAllText($rbk2, "rbk2", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $rbk2
 
     $crashEntries = @(
         @{ Dest = $r9Svc; Backup = $bak0; TempPaths = @($tmp0); Rx = $true; HadExisting = $true; State = "applied" },
-        @{ Dest = $r9Geoip; Backup = $null; TempPaths = @($tmp1); Rx = $false; HadExisting = $false; State = "applied"; StagedSha256 = $r9GeoipSha },
+        @{ Dest = $r9Geoip; Backup = $null; TempPaths = @($tmp1); Rx = $false; HadExisting = $false; State = "applied"; StagedSha256 = $r9GeoipSha; StagedVolumeSerial = $r9GeoipId.VolumeSerialNumber; StagedFileIndexHigh = $r9GeoipId.FileIndexHigh; StagedFileIndexLow = $r9GeoipId.FileIndexLow },
         @{ Dest = $r9Ui; Backup = $bak2Unused; TempPaths = @($tmp2, $rbk2); Rx = $true; HadExisting = $true; State = "prepared" }
     )
     Write-InstallBackupJournalPayloadAtomic -JournalPath $r9Journal -Entries $crashEntries
@@ -1453,7 +1459,11 @@ function Initialize-InstallChildHelpers {
         "Test-SignedTeamkeyEnvelopeFile",
         "Test-IsBakGuidName",
         "Test-IsPublishTempGuidName",
+        "Initialize-FileIdentityGuardType",
+        "Get-DirectoryVolumeSerial",
+        "Get-FileIdentityAndSha256",
         "Get-FileSha256Hex",
+        "ConvertTo-OptionalUInt32",
         "Get-TrustedRecordedBackupEntries",
         "Test-WindowsKnownSupportTreeEntries",
         "Test-WindowsLegacyRootLooksGenuine",
@@ -1463,7 +1473,8 @@ function Initialize-InstallChildHelpers {
         "Save-InstallBackupJournalAtomic",
         "Recover-InterruptedInstallBackups",
         "Publish-VerifiedFileAtomic",
-        "Assert-NewDestinationOwnedByPublish",
+        "Remove-VerifiedOwnedNewDestination",
+        "Confirm-RollbackJournalNonTerminal",
         "Invoke-PublishRollback",
         "Save-PublishTerminalState",
         "Clear-PublishBackups",
@@ -1901,8 +1912,9 @@ try {
     $w3MisGeoip = Join-Path $W3MisState "data\geoip.metadb"
     $w3MisJournal = Join-Path (Join-Path $W3MisState "data") "install-backups.json"
     [System.IO.File]::WriteAllText($w3MisGeoip, "unrelated-existing-geoip-keep", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $w3MisGeoip
+    $w3MisId = Get-FileIdentityAndSha256 -Path $w3MisGeoip
     Write-InstallBackupJournalPayloadAtomic -JournalPath $w3MisJournal -RecoveryState "none" -Entries @(
-        @{ Dest = $w3MisGeoip; Backup = $null; TempPaths = @(); Rx = $false; HadExisting = $false; State = "prepared"; StagedSha256 = $w3GeoipSha }
+        @{ Dest = $w3MisGeoip; Backup = $null; TempPaths = @(); Rx = $false; HadExisting = $false; State = "prepared"; StagedSha256 = $w3GeoipSha; StagedVolumeSerial = $w3MisId.VolumeSerialNumber; StagedFileIndexHigh = $w3MisId.FileIndexHigh; StagedFileIndexLow = $w3MisId.FileIndexLow }
     )
     $w3MisRes = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
         "-BootstrapPath", $ChildBootstrapPath,
@@ -1940,7 +1952,7 @@ $script:TargetNewPath = $DstNew
 function Save-InstallBackupJournalAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
-        [ValidateSet("none", "in_progress", "incomplete", "settled")][string]$RecoveryState = "none"
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none"
     )
     foreach ($entry in @($script:PublishedRollbackLog)) {
         if ($entry.Dest -eq $script:TargetNewPath -and ([string]$entry.State).ToLowerInvariant() -eq "applied" -and (Test-Path -LiteralPath $script:TargetNewPath -PathType Leaf)) {
@@ -1971,8 +1983,8 @@ Publish-VerifiedFileAtomic -SourcePath $SrcNew -DestinationPath $DstNew
     }
     $w3Doc = Get-Content -LiteralPath $w3JournalPath -Raw | ConvertFrom-Json
     $w3Entries = @($w3Doc.backups)
-    if ($w3Entries.Count -ne 2 -or [string]$w3Entries[1].state -ne "prepared" -or [bool]$w3Entries[1].had_existing -or [string]$w3Entries[1].staged_sha256 -ne $w3GeoipSha) {
-        throw "FAIL (R10 #6 W3 step 1): Expected prepared HadExisting=false entry with staged_sha256 before applied write"
+    if ($w3Entries.Count -ne 2 -or [string]$w3Entries[1].state -ne "prepared" -or [bool]$w3Entries[1].had_existing -or [string]$w3Entries[1].staged_sha256 -ne $w3GeoipSha -or $null -eq $w3Entries[1].staged_volume_serial -or $null -eq $w3Entries[1].staged_file_index_high -or $null -eq $w3Entries[1].staged_file_index_low) {
+        throw "FAIL (R10 #6 W3 step 1): Expected prepared HadExisting=false entry with staged_sha256 + volume/file-id before applied write"
     }
 
     $w3Res2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
@@ -2157,7 +2169,7 @@ function Write-InstallBackupJournalPayloadAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [AllowEmptyCollection()][array]$Entries = @(),
-        [ValidateSet("none", "in_progress", "incomplete", "settled")][string]$RecoveryState = "none",
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
         [switch]$MarkOwnedByCurrentRun
     )
     $all = @($Entries)
@@ -2414,6 +2426,688 @@ try {
         Remove-R11Sandbox -Sb $sbR
         Write-Output "  PASS (R11 #2 $raceMode): failed Move kept 'prepared'; foreign destination bytes 100% preserved through rollback and fresh-process recovery"
     }
+
+    Write-Output "== 8. R12 #1/#2: Pre-rollback non-terminal journal fencing, fail-closed abort, same-content file-ID ownership, and single-handle deletion =="
+    # --- R12 static check: pre-rollback non-terminal journal fencing & zero path-based File.Delete on HadExisting=false ---
+    $r12ParseErrors = $null
+    $r12Ast = [System.Management.Automation.Language.Parser]::ParseFile($InstallScript, [ref]$null, [ref]$r12ParseErrors)
+    if ($r12ParseErrors -and @($r12ParseErrors).Count -gt 0) { throw "FAIL (R12 static): install-service.ps1 parse error: $($r12ParseErrors[0].Message)" }
+    $r12Funcs = @{}
+    foreach ($fn in $r12Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        $r12Funcs[$fn.Name] = $fn.Body.Extent.Text
+    }
+    if ($r12Funcs.ContainsKey("Assert-NewDestinationOwnedByPublish")) {
+        throw "FAIL (R12 #2 static): legacy check-then-close Assert-NewDestinationOwnedByPublish must be removed"
+    }
+    foreach ($reqFn in @("Confirm-RollbackJournalNonTerminal", "Remove-VerifiedOwnedNewDestination")) {
+        if (-not $r12Funcs.ContainsKey($reqFn)) {
+            throw "FAIL (R12 static): missing required function '$reqFn' in install-service.ps1"
+        }
+    }
+    $failRbBody = $r12Funcs["Invoke-InstallFailureRollback"]
+    if ($failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -lt 0 -or
+        $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Stop-ExistingServiceAndConfirmExit") -or
+        $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Invoke-PublishRollback") -or
+        $failRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $failRbBody.IndexOf("Restore-PreviousScmServiceState")) {
+        throw "FAIL (R12 #1 static): Invoke-InstallFailureRollback must confirm non-terminal journal state BEFORE SCM or file rollback"
+    }
+    $pubRbBody = $r12Funcs["Invoke-PublishRollback"]
+    if ($pubRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -lt 0 -or
+        $pubRbBody.IndexOf("Confirm-RollbackJournalNonTerminal") -gt $pubRbBody.IndexOf('for ($i =')) {
+        throw "FAIL (R12 #1 static): Invoke-PublishRollback must confirm non-terminal journal state before rolling back items"
+    }
+    foreach ($noDeleteFn in @("Invoke-PublishRollback", "Recover-InterruptedInstallBackups")) {
+        if ($r12Funcs[$noDeleteFn] -match '\[System\.IO\.File\]::Delete') {
+            throw "FAIL (R12 #2 static): $noDeleteFn must not perform separate path-based File::Delete"
+        }
+    }
+    Write-Output "  PASS (R12 static): pre-rollback non-terminal fencing and single-handle deletion verified in AST"
+
+    function New-R12Sandbox {
+        param(
+            [Parameter(Mandatory = $true)][string]$Tag,
+            [switch]$Fresh
+        )
+        $st = Join-Path (Join-Path $Sandbox "R12${Tag}State") "ClaudeGuard"
+        $ap = Join-Path (Join-Path $Sandbox "R12${Tag}App") "ClaudeGuard"
+        $sg = Join-Path $Sandbox "R12${Tag}Stage"
+        Ensure-HardenedDirectory -Path (Split-Path -Parent $st) -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path (Split-Path -Parent $ap) -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $sg -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $st -Mode "StateRoot"
+        Ensure-HardenedDirectory -Path (Join-Path $st "bin") -Mode "UsersRx"
+        Ensure-HardenedDirectory -Path (Join-Path $st "data") -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path (Join-Path $st "scripts") -Mode "AdminOnly"
+        Ensure-HardenedDirectory -Path $ap -Mode "UsersRx"
+        Write-ProductRootMarkerAtomic -StateDir $st
+        $o = [PSCustomObject]@{
+            State     = $st
+            App       = $ap
+            Stage     = $sg
+            Svc       = Join-Path $st "bin\claude-guard-service.exe"
+            Mihomo    = Join-Path $st "bin\mihomo.exe"
+            Ui        = Join-Path $ap "claude-guard-ui.exe"
+            Geo       = Join-Path $st "data\geoip.metadb"
+            Uninstall = Join-Path $st "scripts\uninstall-cleanup.ps1"
+            Journal   = Join-Path (Join-Path $st "data") "install-backups.json"
+            Scm       = Join-Path $Sandbox "r12-$Tag-mock-scm.json"
+        }
+        if (-not $Fresh) {
+            [System.IO.File]::WriteAllText($o.Svc, "r12-$Tag-v1-svc", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Svc -AllowUsersReadExecute
+            [System.IO.File]::WriteAllText($o.Mihomo, "r12-$Tag-v1-mihomo", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Mihomo -AllowUsersReadExecute
+            [System.IO.File]::WriteAllText($o.Ui, "r12-$Tag-v1-ui", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $o.Ui -AllowUsersReadExecute
+        }
+        foreach ($pair in @(
+            @("ui-v2.exe", "r12-$Tag-v2-ui"),
+            @("svc-v2.exe", "r12-$Tag-v2-svc"),
+            @("mihomo-v2.exe", "r12-$Tag-v2-mihomo"),
+            @("geoip-v2.metadb", "r12-$Tag-v2-geoip-shared-bytes"),
+            @("uninstall-v2.ps1", "# r12-$Tag-v2-uninstall-script`n")
+        )) {
+            $p = Join-Path $sg $pair[0]
+            [System.IO.File]::WriteAllText($p, $pair[1], [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $p
+        }
+        $scmObj = if ($Fresh) {
+            [PSCustomObject]@{ Exists = $false; WasRunning = $false; State = "Absent"; ConfigVersion = "none"; StopCalls = 0; RestartCalls = 0; StartCalls = 0 }
+        } else {
+            [PSCustomObject]@{ Exists = $true; WasRunning = $true; State = "Running"; ConfigVersion = "v1"; StopCalls = 0; RestartCalls = 0; StartCalls = 0 }
+        }
+        [System.IO.File]::WriteAllText($o.Scm, (($scmObj | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Set-ExactProtectedFileAcl -Path $o.Scm
+        return $o
+    }
+    function Remove-R12Sandbox {
+        param($Sb)
+        Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $Sb.State)
+        Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $Sb.App)
+        Remove-DirectoryTreeNoReparse -DirPath $Sb.Stage
+    }
+    function Get-R12Leftovers {
+        param([string]$StateRoot, [string]$AppRoot)
+        $found = @()
+        foreach ($d in @((Join-Path $StateRoot "bin"), (Join-Path $StateRoot "data"), (Join-Path $StateRoot "scripts"), $AppRoot)) {
+            $found += @(Get-ChildItem -LiteralPath $d -Force -File | Where-Object { $_.Name -like ".bak-*" -or $_.Name -like ".tmp-*" -or $_.Name -like ".rbk-*" -or $_.Name -eq "install-backups.json" } | ForEach-Object { $_.FullName })
+        }
+        return @($found)
+    }
+
+    # --- R12 #1 Test A & B: Post-commit ACL failure -> non-terminal persistence before rollback -> crash after 1st delete -> recovery; plus fail-closed when non-terminal write/readback fails ---
+    $R12P1Script = Join-Path $ChildScriptsDir "r12-p1-rollback-fencing.ps1"
+    $r12P1Code = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ScmFile,
+    [Parameter(Mandatory = $true)][string]$StageDir,
+    [Parameter(Mandatory = $true)][ValidateSet("crash-after-first-delete", "fail-nonterminal-write", "fail-nonterminal-readback", "direct-publish-rollback-fail")][string]$Mode
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+'@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
+$mihomoPath = Join-Path (Join-Path $StateDir "bin") "mihomo.exe"
+$uninstallPath = Join-Path (Join-Path $StateDir "scripts") "uninstall-cleanup.ps1"
+$script:R12Mode = $Mode
+$script:TargetUninstallPath = $uninstallPath
+$script:CommitAclFaultArmed = $false
+$script:CommitAclFaultFired = $false
+$script:OrigWriteJournal = ${function:Write-InstallBackupJournalPayloadAtomic}
+$script:OrigSetFileAcl = ${function:Set-ExactProtectedFileAcl}
+$script:OrigRemoveVerifiedOwned = ${function:Remove-VerifiedOwnedNewDestination}
+
+function Write-InstallBackupJournalPayloadAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [AllowEmptyCollection()][array]$Entries = @(),
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none",
+        [switch]$MarkOwnedByCurrentRun
+    )
+    $all = @($Entries)
+    $committedCount = 0
+    foreach ($e in $all) {
+        $st = if ($e -is [System.Collections.IDictionary]) { [string]$e['State'] } else { [string]$e.State }
+        if ($st -eq "committed") { $committedCount++ }
+    }
+    if ($RecoveryState -eq "settled" -and $all.Count -gt 0 -and $committedCount -eq $all.Count -and (-not $script:CommitAclFaultFired)) {
+        $script:CommitAclFaultArmed = $true
+    }
+    if ($RecoveryState -eq "rolling_back" -and $script:CommitAclFaultFired) {
+        if ($script:R12Mode -in @("fail-nonterminal-write", "direct-publish-rollback-fail")) {
+            throw "INJECTED_NONTERMINAL_WRITE_FAULT"
+        }
+        if ($script:R12Mode -eq "fail-nonterminal-readback") {
+            & $script:OrigWriteJournal @PSBoundParameters
+            $stalePayload = '{"v":1,"recovery_state":"settled","backups":[{"dest":"' + ($JournalPath.Replace('\', '\\')) + '","backup":null,"temp_paths":[],"rx":false,"had_existing":false,"state":"committed","staged_sha256":null}]}' + "`n"
+            [System.IO.File]::WriteAllText($JournalPath, $stalePayload, (New-Object System.Text.UTF8Encoding($false)))
+            return
+        }
+    }
+    & $script:OrigWriteJournal @PSBoundParameters
+}
+
+function Set-ExactProtectedFileAcl {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$AllowUsersReadExecute)
+    if ($script:CommitAclFaultArmed -and (-not $script:CommitAclFaultFired) -and ($Path -eq $script:InstallBackupJournalPath)) {
+        $script:CommitAclFaultFired = $true
+        $script:CommitAclFaultArmed = $false
+        $onDisk = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        [Console]::Out.WriteLine("DISK_STATE_AT_COMMIT_ACL_FAULT=" + [string]$onDisk.recovery_state)
+        throw "INJECTED_POST_COMMIT_ACL_FAILURE"
+    }
+    & $script:OrigSetFileAcl @PSBoundParameters
+}
+
+function Remove-VerifiedOwnedNewDestination {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [string]$StagedSha256 = "",
+        [AllowEmptyCollection()][array]$TempPaths = @(),
+        [bool]$MoveFailed = $false,
+        $StagedVolumeSerial = $null,
+        $StagedFileIndexHigh = $null,
+        $StagedFileIndexLow = $null
+    )
+    $delRes = & $script:OrigRemoveVerifiedOwned @PSBoundParameters
+    if (($script:R12Mode -eq "crash-after-first-delete") -and ($DestinationPath -eq $script:TargetUninstallPath)) {
+        $gone = -not (Test-Path -LiteralPath $script:TargetUninstallPath)
+        $jDoc = Get-Content -LiteralPath $script:InstallBackupJournalPath -Raw | ConvertFrom-Json
+        $hasComm = @($jDoc.backups | Where-Object { [string]$_.state -eq "committed" }).Count
+        [Console]::Out.WriteLine("CRASHED_AFTER_FIRST_ROLLBACK_DELETE uninst_gone=$gone rec_state=$($jDoc.recovery_state) committed_entries=$hasComm")
+        [Environment]::Exit(46)
+    }
+    return $delRes
+}
+
+$ServiceStopAttempted = $false
+$FilesPublished = $false
+$ScmReconfigured = $false
+try {
+    if ($previousScmSnapshot.Exists) {
+        $ServiceStopAttempted = $true
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    }
+    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+    $FilesPublished = $true
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "ui-v2.exe") -DestinationPath $uiPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "svc-v2.exe") -DestinationPath $svcPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "mihomo-v2.exe") -DestinationPath $mihomoPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "uninstall-v2.ps1") -DestinationPath $uninstallPath
+    $ScmReconfigured = $true
+    Set-MockScmConfiguredAndStarted -Version "v2"
+    Save-PublishTerminalState -TerminalState "committed"
+} catch {
+    $txErr = $_
+    if ($script:R12Mode -eq "direct-publish-rollback-fail") {
+        try {
+            [void](Invoke-PublishRollback -BackupJournalPath $script:InstallBackupJournalPath)
+            [Console]::Out.WriteLine("UNEXPECTED_DIRECT_ROLLBACK_PASS")
+            [Environment]::Exit(3)
+        } catch {
+            [Console]::Out.WriteLine("DIRECT_ROLLBACK_FAILED: $_")
+            [Environment]::Exit(1)
+        }
+    }
+    try {
+        Invoke-InstallFailureRollback `
+            -InstallError $txErr `
+            -SvcName $ServiceName `
+            -TargetExePaths @($svcPath, $uiPath, $mihomoPath) `
+            -PreviousScmSnapshot $previousScmSnapshot `
+            -ServiceStopAttempted $ServiceStopAttempted `
+            -FilesPublished $FilesPublished `
+            -ScmReconfigured $ScmReconfigured `
+            -RecoveryIncomplete ([bool]$script:RecoveryIncomplete) `
+            -BackupJournalPath $script:InstallBackupJournalPath
+    } catch {
+        [Console]::Out.WriteLine("INSTALL_FAILED: $_")
+        [Environment]::Exit(1)
+    }
+}
+[Console]::Out.WriteLine("UNEXPECTED_INSTALL_SUCCEEDED")
+[Environment]::Exit(0)
+'@
+    [System.IO.File]::WriteAllText($R12P1Script, $r12P1Code, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $R12P1Script
+
+    foreach ($p1Flavor in @("upgrade", "fresh")) {
+        $sbP1 = New-R12Sandbox -Tag ("P1Crash_" + $p1Flavor) -Fresh:($p1Flavor -eq "fresh")
+        $p1Res1 = Invoke-IsolatedChildScript -ScriptPath $R12P1Script -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $sbP1.State,
+            "-InstallDir", $sbP1.App,
+            "-ScmFile", $sbP1.Scm,
+            "-StageDir", $sbP1.Stage,
+            "-Mode", "crash-after-first-delete"
+        )
+        if ($p1Res1.ExitCode -ne 46 -or
+            ($p1Res1.Output -notmatch "DISK_STATE_AT_COMMIT_ACL_FAULT=settled") -or
+            ($p1Res1.Output -notmatch "CRASHED_AFTER_FIRST_ROLLBACK_DELETE uninst_gone=True rec_state=rolling_back committed_entries=0")) {
+            throw "FAIL (R12 #1 $p1Flavor step 1): expected rolling_back pre-rollback fencing + exit 46 after 1st delete (rc=$($p1Res1.ExitCode)): $($p1Res1.Output)"
+        }
+        if (Test-Path -LiteralPath $sbP1.Uninstall) {
+            throw "FAIL (R12 #1 $p1Flavor step 1): uninstall-cleanup.ps1 should have been deleted before crash"
+        }
+        $p1Doc = Get-Content -LiteralPath $sbP1.Journal -Raw | ConvertFrom-Json
+        if ([string]$p1Doc.recovery_state -ne "rolling_back" -or @($p1Doc.backups | Where-Object { [string]$_.state -eq "committed" }).Count -ne 0) {
+            throw "FAIL (R12 #1 $p1Flavor step 1): disk journal must stay non-terminal rolling_back with 0 committed entries: $($p1Doc | ConvertTo-Json -Compress -Depth 4)"
+        }
+
+        $p1Res2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $sbP1.State,
+            "-InstallDir", $sbP1.App
+        )
+        if ($p1Res2.ExitCode -ne 0) {
+            throw "FAIL (R12 #1 $p1Flavor step 2): fresh-process recovery failed (rc=$($p1Res2.ExitCode)): $($p1Res2.Output)"
+        }
+        if ($p1Flavor -eq "upgrade") {
+            if (([System.IO.File]::ReadAllText($sbP1.Ui) -ne "r12-P1Crash_upgrade-v1-ui") -or
+                ([System.IO.File]::ReadAllText($sbP1.Svc) -ne "r12-P1Crash_upgrade-v1-svc") -or
+                ([System.IO.File]::ReadAllText($sbP1.Mihomo) -ne "r12-P1Crash_upgrade-v1-mihomo") -or
+                (Test-Path -LiteralPath $sbP1.Uninstall)) {
+                throw "FAIL (R12 #1 upgrade step 2): recovery skipped rolling back or left inconsistent files after rolling_back crash!"
+            }
+        } else {
+            foreach ($freshF in @($sbP1.Ui, $sbP1.Svc, $sbP1.Mihomo, $sbP1.Uninstall)) {
+                if (Test-Path -LiteralPath $freshF) {
+                    throw "FAIL (R12 #1 fresh step 2): recovery skipped deleting fresh-install file '$freshF' after rolling_back crash!"
+                }
+            }
+        }
+        $p1Left = @(Get-R12Leftovers -StateRoot $sbP1.State -AppRoot $sbP1.App)
+        if ($p1Left.Count -ne 0) {
+            throw "FAIL (R12 #1 $p1Flavor step 2): leftover journal/backup artifacts after recovery: $($p1Left -join ', ')"
+        }
+        $p1Res3 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbP1.State, "-InstallDir", $sbP1.App)
+        if ($p1Res3.ExitCode -ne 0) {
+            throw "FAIL (R12 #1 $p1Flavor step 3): repeat recovery failed (rc=$($p1Res3.ExitCode))"
+        }
+        Remove-R12Sandbox -Sb $sbP1
+        Write-Output "  PASS (R12 #1 $p1Flavor crash): rolling_back fenced committed/settled before 1st rollback delete; cross-process recovery stayed 100% consistent"
+    }
+
+    foreach ($fcMode in @("fail-nonterminal-write", "fail-nonterminal-readback", "direct-publish-rollback-fail")) {
+        $sbFc = New-R12Sandbox -Tag ("P1FailClosed_" + $fcMode.Replace("-", ""))
+        $fcRes = Invoke-IsolatedChildScript -ScriptPath $R12P1Script -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-InstallScript", $InstallScript,
+            "-StateDir", $sbFc.State,
+            "-InstallDir", $sbFc.App,
+            "-ScmFile", $sbFc.Scm,
+            "-StageDir", $sbFc.Stage,
+            "-Mode", $fcMode
+        )
+        $fcNorm = ($fcRes.Output -replace "\s+", " ")
+        if ($fcRes.ExitCode -ne 1 -or ($fcNorm -notmatch "DISK_STATE_AT_COMMIT_ACL_FAULT=settled")) {
+            throw "FAIL (R12 #1 $fcMode): expected fail-closed abort exit=1 after commit ACL fault (rc=$($fcRes.ExitCode)): $($fcRes.Output)"
+        }
+        if ($fcMode -eq "direct-publish-rollback-fail") {
+            if ($fcNorm -notmatch "DIRECT_ROLLBACK_FAILED") {
+                throw "FAIL (R12 #1 $fcMode): expected DIRECT_ROLLBACK_FAILED: $($fcRes.Output)"
+            }
+        } else {
+            if ($fcNorm -notmatch "Rollback aborted \(fail-closed\) before touching files, SCM, or backups") {
+                throw "FAIL (R12 #1 $fcMode): expected explicit fail-closed rollback abort diagnostic: $($fcRes.Output)"
+            }
+        }
+        # Must NOT have deleted uninstall-cleanup.ps1, restored any v2 file, deleted any `.bak-*`, or touched SCM during rollback!
+        if (-not (Test-Path -LiteralPath $sbFc.Uninstall -PathType Leaf) -or
+            ([System.IO.File]::ReadAllText($sbFc.Ui) -notlike "*-v2-ui") -or
+            ([System.IO.File]::ReadAllText($sbFc.Svc) -notlike "*-v2-svc") -or
+            ([System.IO.File]::ReadAllText($sbFc.Mihomo) -notlike "*-v2-mihomo")) {
+            throw "FAIL (R12 #1 $fcMode): rollback modified/deleted target files despite non-terminal persistence failure!"
+        }
+        $fcBaks = @(@(Get-ChildItem -LiteralPath (Join-Path $sbFc.State "bin") -Filter ".bak-*" -Force) + @(Get-ChildItem -LiteralPath $sbFc.App -Filter ".bak-*" -Force))
+        if ($fcBaks.Count -ne 3 -or (-not (Test-Path -LiteralPath $sbFc.Journal -PathType Leaf))) {
+            throw "FAIL (R12 #1 $fcMode): rollback deleted backups or journal despite non-terminal persistence failure (baks=$($fcBaks.Count))"
+        }
+        $fcScm = Get-Content -LiteralPath $sbFc.Scm -Raw | ConvertFrom-Json
+        if ([int]$fcScm.StopCalls -ne 1 -or [int]$fcScm.RestartCalls -ne 0 -or [string]$fcScm.ConfigVersion -ne "v2" -or [string]$fcScm.State -ne "Running") {
+            throw "FAIL (R12 #1 $fcMode): rollback mutated SCM state despite non-terminal persistence failure: $($fcScm | ConvertTo-Json -Compress)"
+        }
+        Remove-R12Sandbox -Sb $sbFc
+        Write-Output "  PASS (R12 #1 $fcMode): fail-closed abort preserved all target files, backups, and SCM untouched"
+    }
+
+    # --- R12 #2 Test A: Crash between WAL pre-write and Copy (no file ID in WAL) + competing identical-SHA256 file ---
+    $R12PreCopyCrashScript = Join-Path $ChildScriptsDir "r12-p2-precopy-crash.ps1"
+    $r12PreCopyCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ScmFile,
+    [Parameter(Mandatory = $true)][string]$StageDir
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+'@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
+$script:TargetGeo = $geoPath
+function Save-InstallBackupJournalAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [ValidateSet("none", "in_progress", "rolling_back", "incomplete", "settled")][string]$RecoveryState = "none"
+    )
+    Write-InstallBackupJournalPayloadAtomic -JournalPath $JournalPath -Entries @($script:PublishedRollbackLog) -RecoveryState $RecoveryState -MarkOwnedByCurrentRun
+    foreach ($entry in @($script:PublishedRollbackLog)) {
+        if ($entry.Dest -eq $script:TargetGeo -and ([string]$entry.State).ToLowerInvariant() -eq "prepared" -and $null -eq $entry.StagedVolumeSerial) {
+            [Console]::Out.WriteLine("CRASHED_WAL_PREWRITE_BEFORE_COPY")
+            [Environment]::Exit(47)
+        }
+    }
+}
+Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "svc-v2.exe") -DestinationPath $svcPath -AllowUsersReadExecute
+Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "geoip-v2.metadb") -DestinationPath $geoPath
+'@
+    [System.IO.File]::WriteAllText($R12PreCopyCrashScript, $r12PreCopyCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $R12PreCopyCrashScript
+
+    $sbPreCopy = New-R12Sandbox -Tag "P2PreCopy"
+    $pcRes1 = Invoke-IsolatedChildScript -ScriptPath $R12PreCopyCrashScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-StateDir", $sbPreCopy.State,
+        "-InstallDir", $sbPreCopy.App,
+        "-ScmFile", $sbPreCopy.Scm,
+        "-StageDir", $sbPreCopy.Stage
+    )
+    if ($pcRes1.ExitCode -ne 47 -or ($pcRes1.Output -notmatch "CRASHED_WAL_PREWRITE_BEFORE_COPY")) {
+        throw "FAIL (R12 #2 Scenario A step 1): expected crash exit 47 between WAL pre-write and Copy (rc=$($pcRes1.ExitCode)): $($pcRes1.Output)"
+    }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $sbPreCopy.State "data") -Filter ".tmp-*" -Force).Count -ne 0) {
+        throw "FAIL (R12 #2 Scenario A step 1): unexpected .tmp-* file exists before Copy"
+    }
+    $pcDoc = Get-Content -LiteralPath $sbPreCopy.Journal -Raw | ConvertFrom-Json
+    $pcGeoEntry = @($pcDoc.backups | Where-Object { [string]$_.dest -eq $sbPreCopy.Geo })
+    if ($pcGeoEntry.Count -ne 1 -or $null -ne $pcGeoEntry[0].staged_volume_serial -or $null -ne $pcGeoEntry[0].staged_file_index_high -or $null -ne $pcGeoEntry[0].staged_file_index_low) {
+        throw "FAIL (R12 #2 Scenario A step 1): pre-Copy WAL must NOT hold file-ID identity evidence!"
+    }
+    # Competing legitimate writer publishes the EXACT SAME SHA-256 bytes at $sbPreCopy.Geo!
+    $geoV2Stage = Join-Path $sbPreCopy.Stage "geoip-v2.metadb"
+    $geoV2B64 = Read-R11Bytes -Path $geoV2Stage
+    [System.IO.File]::Copy($geoV2Stage, $sbPreCopy.Geo, $true)
+    Set-ExactProtectedFileAcl -Path $sbPreCopy.Geo
+
+    foreach ($attempt in 1..2) {
+        $pcRes2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbPreCopy.State, "-InstallDir", $sbPreCopy.App)
+        $pcOut2 = ($pcRes2.Output -replace "\s+", " ")
+        if ($pcRes2.ExitCode -eq 0 -or ($pcOut2 -notmatch "lacks staged_volume_serial/staged_file_index identity evidence.*refusing to delete foreign destination file")) {
+            throw "FAIL (R12 #2 Scenario A recovery #$attempt): recovery must refuse deleting same-SHA256 foreign file when WAL lacks file-ID (rc=$($pcRes2.ExitCode)): $($pcRes2.Output)"
+        }
+        if (-not (Test-Path -LiteralPath $sbPreCopy.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbPreCopy.Geo) -ne $geoV2B64) {
+            throw "FAIL (R12 #2 Scenario A recovery #$attempt): recovery deleted or modified external same-SHA256 destination!"
+        }
+    }
+    Remove-R12Sandbox -Sb $sbPreCopy
+    Write-Output "  PASS (R12 #2 Scenario A): pre-Copy crash with identical-SHA256 external file refused deletion (no WAL file-ID) and preserved bytes 100%"
+
+    # --- R12 #2 Test B: Same SHA-256 content but DIFFERENT File ID across cross-process recovery (prepared + applied) and in-process rollback ---
+    $R12PostMoveScript = Join-Path $ChildScriptsDir "r12-p2-postmove.ps1"
+    $r12PostMoveCode = @'
+param(
+    [Parameter(Mandatory = $true)][string]$BootstrapPath,
+    [Parameter(Mandatory = $true)][string]$InstallScript,
+    [Parameter(Mandatory = $true)][string]$StateDir,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ScmFile,
+    [Parameter(Mandatory = $true)][string]$StageDir,
+    [Parameter(Mandatory = $true)][ValidateSet("crash-applied", "inproc-replaced-same-sha", "inproc-readonly-ok", "crash-readonly-ok")][string]$Mode
+)
+. $BootstrapPath
+. ([scriptblock]::Create((Initialize-InstallChildHelpers -InstallScriptPath $InstallScript)))
+'@ + "`r`n" + $r11MockScmCode + "`r`n" + @'
+$ServiceStopAttempted = $false
+$FilesPublished = $false
+$ScmReconfigured = $false
+try {
+    if ($previousScmSnapshot.Exists) {
+        $ServiceStopAttempted = $true
+        [void](Stop-ExistingServiceAndConfirmExit -Name $ServiceName)
+    }
+    Recover-InterruptedInstallBackups -StateDirPath $StateDir -InstallDirPath $InstallDir
+    $FilesPublished = $true
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "svc-v2.exe") -DestinationPath $svcPath -AllowUsersReadExecute
+    Publish-VerifiedFileAtomic -SourcePath (Join-Path $StageDir "geoip-v2.metadb") -DestinationPath $geoPath
+
+    if ($Mode -eq "crash-applied") {
+        [Console]::Out.WriteLine("CRASHED_AFTER_APPLIED")
+        [Environment]::Exit(48)
+    }
+    if ($Mode -eq "crash-readonly-ok") {
+        [System.IO.File]::SetAttributes($geoPath, [System.IO.FileAttributes]::ReadOnly)
+        [Console]::Out.WriteLine("CRASHED_AFTER_READONLY_APPLIED")
+        [Environment]::Exit(49)
+    }
+    if ($Mode -eq "inproc-replaced-same-sha") {
+        $origId = Get-FileIdentityAndSha256 -Path $geoPath -ComputeSha256
+        $extTmp = Join-Path (Split-Path -Parent $geoPath) ("ext-same-sha-" + [Guid]::NewGuid().ToString("N"))
+        [System.IO.File]::Copy((Join-Path $StageDir "geoip-v2.metadb"), $extTmp, $true)
+        [System.IO.File]::Replace($extTmp, $geoPath, [System.Management.Automation.Language.NullString]::Value, $true)
+        Set-ExactProtectedFileAcl -Path $geoPath
+        $newId = Get-FileIdentityAndSha256 -Path $geoPath -ComputeSha256
+        if ($newId.Sha256Hex -ne $origId.Sha256Hex -or ($newId.VolumeSerialNumber -eq $origId.VolumeSerialNumber -and $newId.FileIndexHigh -eq $origId.FileIndexHigh -and $newId.FileIndexLow -eq $origId.FileIndexLow)) {
+            throw "Test setup failed to produce distinct FileIndex with identical SHA-256"
+        }
+        throw "INJECTED_LATE_ERROR_AFTER_EXT_REPLACE"
+    }
+    if ($Mode -eq "inproc-readonly-ok") {
+        [System.IO.File]::SetAttributes($geoPath, [System.IO.FileAttributes]::ReadOnly)
+        throw "INJECTED_LATE_ERROR_AFTER_READONLY"
+    }
+} catch {
+    $txErr = $_
+    try {
+        Invoke-InstallFailureRollback `
+            -InstallError $txErr `
+            -SvcName $ServiceName `
+            -TargetExePaths @($svcPath, $uiPath) `
+            -PreviousScmSnapshot $previousScmSnapshot `
+            -ServiceStopAttempted $ServiceStopAttempted `
+            -FilesPublished $FilesPublished `
+            -ScmReconfigured $ScmReconfigured `
+            -RecoveryIncomplete ([bool]$script:RecoveryIncomplete) `
+            -BackupJournalPath $script:InstallBackupJournalPath
+    } catch {
+        [Console]::Out.WriteLine("INSTALL_FAILED: $_")
+        [Environment]::Exit(1)
+    }
+}
+'@
+    [System.IO.File]::WriteAllText($R12PostMoveScript, $r12PostMoveCode, (New-Object System.Text.UTF8Encoding($false)))
+    Set-ExactProtectedFileAcl -Path $R12PostMoveScript
+
+    # Scenario B1a: Cross-process recovery in `prepared` state (crash between Move and applied write) with same SHA-256 but different FileIndex
+    $sbB1Prep = New-R12Sandbox -Tag "P2B1Prep"
+    $b1p1 = Invoke-IsolatedChildScript -ScriptPath $W3MoveCrashScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath,
+        "-InstallScript", $InstallScript,
+        "-JournalPath", $sbB1Prep.Journal,
+        "-SrcSvc", (Join-Path $sbB1Prep.Stage "svc-v2.exe"), "-DstSvc", $sbB1Prep.Svc,
+        "-SrcNew", (Join-Path $sbB1Prep.Stage "geoip-v2.metadb"), "-DstNew", $sbB1Prep.Geo
+    )
+    if ($b1p1.ExitCode -ne 43) { throw "FAIL (R12 #2 B1-prepared step 1): rc=$($b1p1.ExitCode): $($b1p1.Output)" }
+    $origB1PrepId = Get-FileIdentityAndSha256 -Path $sbB1Prep.Geo -ComputeSha256
+    $b1PrepExt = Join-Path $Sandbox ("b1prep-ext-" + [Guid]::NewGuid().ToString("N"))
+    [System.IO.File]::Copy((Join-Path $sbB1Prep.Stage "geoip-v2.metadb"), $b1PrepExt, $true)
+    # Create replacement inside same directory first so Move/Replace guarantees a brand-new FileIndex on NTFS.
+    $b1PrepSameDirTmp = Join-Path (Join-Path $sbB1Prep.State "data") ("ext-same-" + [Guid]::NewGuid().ToString("N"))
+    [System.IO.File]::Move($b1PrepExt, $b1PrepSameDirTmp)
+    [System.IO.File]::Replace($b1PrepSameDirTmp, $sbB1Prep.Geo, [System.Management.Automation.Language.NullString]::Value, $true)
+    Set-ExactProtectedFileAcl -Path $sbB1Prep.Geo
+    $newB1PrepId = Get-FileIdentityAndSha256 -Path $sbB1Prep.Geo -ComputeSha256
+    if ($newB1PrepId.Sha256Hex -ne $origB1PrepId.Sha256Hex -or ($newB1PrepId.VolumeSerialNumber -eq $origB1PrepId.VolumeSerialNumber -and $newB1PrepId.FileIndexHigh -eq $origB1PrepId.FileIndexHigh -and $newB1PrepId.FileIndexLow -eq $origB1PrepId.FileIndexLow)) {
+        throw "FAIL (R12 #2 B1-prepared setup): expected identical SHA-256 and distinct FileIndex"
+    }
+    $b1PrepExpectB64 = Read-R11Bytes -Path (Join-Path $sbB1Prep.Stage "geoip-v2.metadb")
+    $b1p2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbB1Prep.State, "-InstallDir", $sbB1Prep.App)
+    if ($b1p2.ExitCode -eq 0 -or (($b1p2.Output -replace "\s+", " ") -notmatch "volume/file-id mismatch.*refusing to delete foreign destination file")) {
+        throw "FAIL (R12 #2 B1-prepared recovery): expected file-ID mismatch refusal (rc=$($b1p2.ExitCode)): $($b1p2.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $sbB1Prep.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbB1Prep.Geo) -ne $b1PrepExpectB64) {
+        throw "FAIL (R12 #2 B1-prepared recovery): external same-SHA256 file was deleted or modified!"
+    }
+    Remove-R12Sandbox -Sb $sbB1Prep
+
+    # Scenario B1b: Cross-process recovery in `applied` state with same SHA-256 but different FileIndex
+    $sbB1App = New-R12Sandbox -Tag "P2B1App"
+    $b1a1 = Invoke-IsolatedChildScript -ScriptPath $R12PostMoveScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbB1App.State, "-InstallDir", $sbB1App.App, "-ScmFile", $sbB1App.Scm, "-StageDir", $sbB1App.Stage,
+        "-Mode", "crash-applied"
+    )
+    if ($b1a1.ExitCode -ne 48 -or ($b1a1.Output -notmatch "CRASHED_AFTER_APPLIED")) { throw "FAIL (R12 #2 B1-applied step 1): rc=$($b1a1.ExitCode): $($b1a1.Output)" }
+    $origB1AppId = Get-FileIdentityAndSha256 -Path $sbB1App.Geo -ComputeSha256
+    $b1AppTmp = Join-Path (Join-Path $sbB1App.State "data") ("ext-same-" + [Guid]::NewGuid().ToString("N"))
+    [System.IO.File]::Copy((Join-Path $sbB1App.Stage "geoip-v2.metadb"), $b1AppTmp, $true)
+    [System.IO.File]::Replace($b1AppTmp, $sbB1App.Geo, [System.Management.Automation.Language.NullString]::Value, $true)
+    Set-ExactProtectedFileAcl -Path $sbB1App.Geo
+    $newB1AppId = Get-FileIdentityAndSha256 -Path $sbB1App.Geo -ComputeSha256
+    if ($newB1AppId.Sha256Hex -ne $origB1AppId.Sha256Hex -or ($newB1AppId.VolumeSerialNumber -eq $origB1AppId.VolumeSerialNumber -and $newB1AppId.FileIndexHigh -eq $origB1AppId.FileIndexHigh -and $newB1AppId.FileIndexLow -eq $origB1AppId.FileIndexLow)) {
+        throw "FAIL (R12 #2 B1-applied setup): expected identical SHA-256 and distinct FileIndex"
+    }
+    $b1AppExpectB64 = Read-R11Bytes -Path (Join-Path $sbB1App.Stage "geoip-v2.metadb")
+    $b1a2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbB1App.State, "-InstallDir", $sbB1App.App)
+    if ($b1a2.ExitCode -eq 0 -or (($b1a2.Output -replace "\s+", " ") -notmatch "volume/file-id mismatch.*refusing to delete foreign destination file")) {
+        throw "FAIL (R12 #2 B1-applied recovery): expected file-ID mismatch refusal (rc=$($b1a2.ExitCode)): $($b1a2.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $sbB1App.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbB1App.Geo) -ne $b1AppExpectB64) {
+        throw "FAIL (R12 #2 B1-applied recovery): external same-SHA256 file was deleted or modified!"
+    }
+    Remove-R12Sandbox -Sb $sbB1App
+
+    # Scenario B2a: In-process rollback when Move-race destination has IDENTICAL SHA-256 bytes!
+    $sbB2Race = New-R11Sandbox -Tag "R12SameShaRace"
+    $sameShaB64 = Read-R11Bytes -Path (Join-Path $sbB2Race.Stage "geoip-v2.metadb")
+    $b2r1 = Invoke-IsolatedChildScript -ScriptPath $R11RaceScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbB2Race.State, "-InstallDir", $sbB2Race.App, "-ScmFile", $sbB2Race.Scm, "-StageDir", $sbB2Race.Stage,
+        "-ForeignB64", $sameShaB64, "-Mode", "rollback"
+    )
+    if ($b2r1.ExitCode -ne 1 -or (($b2r1.Output -replace "\s+", " ") -notmatch "refusing to delete foreign destination")) {
+        throw "FAIL (R12 #2 B2-race): expected refusal on same-SHA256 Move race (rc=$($b2r1.ExitCode)): $($b2r1.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $sbB2Race.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbB2Race.Geo) -ne $sameShaB64) {
+        throw "FAIL (R12 #2 B2-race): same-SHA256 raced destination was deleted or modified!"
+    }
+    $b2r2 = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbB2Race.State, "-InstallDir", $sbB2Race.App)
+    if ($b2r2.ExitCode -eq 0 -or -not (Test-Path -LiteralPath $sbB2Race.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbB2Race.Geo) -ne $sameShaB64) {
+        throw "FAIL (R12 #2 B2-race recovery): recovery deleted same-SHA256 raced destination!"
+    }
+    Remove-R11Sandbox -Sb $sbB2Race
+
+    # Scenario B2b: In-process rollback when post-Move target was externally replaced with IDENTICAL SHA-256 + new FileIndex
+    $sbB2Inproc = New-R12Sandbox -Tag "P2B2Inproc"
+    $b2iExpectB64 = Read-R11Bytes -Path (Join-Path $sbB2Inproc.Stage "geoip-v2.metadb")
+    $b2iRes = Invoke-IsolatedChildScript -ScriptPath $R12PostMoveScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbB2Inproc.State, "-InstallDir", $sbB2Inproc.App, "-ScmFile", $sbB2Inproc.Scm, "-StageDir", $sbB2Inproc.Stage,
+        "-Mode", "inproc-replaced-same-sha"
+    )
+    if ($b2iRes.ExitCode -ne 1 -or (($b2iRes.Output -replace "\s+", " ") -notmatch "volume/file-id mismatch.*refusing to delete foreign destination file")) {
+        throw "FAIL (R12 #2 B2-inproc): expected file-ID mismatch refusal during in-process rollback (rc=$($b2iRes.ExitCode)): $($b2iRes.Output)"
+    }
+    if (-not (Test-Path -LiteralPath $sbB2Inproc.Geo -PathType Leaf) -or (Read-R11Bytes -Path $sbB2Inproc.Geo) -ne $b2iExpectB64) {
+        throw "FAIL (R12 #2 B2-inproc): in-process rollback deleted or modified same-SHA256 foreign file!"
+    }
+    if ([System.IO.File]::ReadAllText($sbB2Inproc.Svc) -ne "r12-P2B2Inproc-v1-svc") {
+        throw "FAIL (R12 #2 B2-inproc): service binary was not restored to v1 during in-process rollback!"
+    }
+    $b2iScm = Get-Content -LiteralPath $sbB2Inproc.Scm -Raw | ConvertFrom-Json
+    if ([string]$b2iScm.State -ne "Stopped" -or [int]$b2iScm.RestartCalls -ne 0) {
+        throw "FAIL (R12 #2 B2-inproc): service restarted despite unresolved foreign file-ID refusal!"
+    }
+    Remove-R12Sandbox -Sb $sbB2Inproc
+    Write-Output "  PASS (R12 #2 Scenario B): same-SHA256 different-FileIndex preserved across prepared/applied recovery and in-process rollback"
+
+    # --- R12 #2 Test C: Positive single-handle FileDispositionInfo delete (with ReadOnly cleared via FileBasicInfo), zero handle leak, and directory rejection ---
+    $sbC1 = New-R12Sandbox -Tag "P2PosInprocRo"
+    $c1Res = Invoke-IsolatedChildScript -ScriptPath $R12PostMoveScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbC1.State, "-InstallDir", $sbC1.App, "-ScmFile", $sbC1.Scm, "-StageDir", $sbC1.Stage,
+        "-Mode", "inproc-readonly-ok"
+    )
+    if ($c1Res.ExitCode -ne 1 -or ($c1Res.Output -notmatch "INJECTED_LATE_ERROR_AFTER_READONLY") -or ($c1Res.Output -match "File rollback failures")) {
+        throw "FAIL (R12 #2 C1 in-process ReadOnly delete): expected clean rollback rethrowing original error (rc=$($c1Res.ExitCode)): $($c1Res.Output)"
+    }
+    if (Test-Path -LiteralPath $sbC1.Geo) {
+        throw "FAIL (R12 #2 C1): single-handle FileDispositionInfo failed deleting ReadOnly owned file!"
+    }
+    if ([System.IO.File]::ReadAllText($sbC1.Svc) -ne "r12-P2PosInprocRo-v1-svc") {
+        throw "FAIL (R12 #2 C1): svc was not restored to v1!"
+    }
+    $c1Scm = Get-Content -LiteralPath $sbC1.Scm -Raw | ConvertFrom-Json
+    if ([string]$c1Scm.State -ne "Running" -or [int]$c1Scm.RestartCalls -ne 1) {
+        throw "FAIL (R12 #2 C1): service did not restart after clean single-handle rollback!"
+    }
+    $c1Left = @(Get-R12Leftovers -StateRoot $sbC1.State -AppRoot $sbC1.App)
+    if ($c1Left.Count -ne 0) {
+        throw "FAIL (R12 #2 C1): leftover artifacts: $($c1Left -join ', ')"
+    }
+    # Immediate recreate at same path proves zero leaked Win32 handle / DELETE_PENDING residue!
+    [System.IO.File]::WriteAllText($sbC1.Geo, "recreated-after-delete", [System.Text.Encoding]::ASCII)
+    [System.IO.File]::Delete($sbC1.Geo)
+    Remove-R12Sandbox -Sb $sbC1
+
+    $sbC2 = New-R12Sandbox -Tag "P2PosRecovRo"
+    $c2Crash = Invoke-IsolatedChildScript -ScriptPath $R12PostMoveScript -Arguments @(
+        "-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript,
+        "-StateDir", $sbC2.State, "-InstallDir", $sbC2.App, "-ScmFile", $sbC2.Scm, "-StageDir", $sbC2.Stage,
+        "-Mode", "crash-readonly-ok"
+    )
+    if ($c2Crash.ExitCode -ne 49 -or ($c2Crash.Output -notmatch "CRASHED_AFTER_READONLY_APPLIED")) {
+        throw "FAIL (R12 #2 C2 step 1): rc=$($c2Crash.ExitCode): $($c2Crash.Output)"
+    }
+    $c2Rec = Invoke-IsolatedChildScript -ScriptPath $ChildRecoverScript -Arguments @("-BootstrapPath", $ChildBootstrapPath, "-InstallScript", $InstallScript, "-StateDir", $sbC2.State, "-InstallDir", $sbC2.App)
+    if ($c2Rec.ExitCode -ne 0) {
+        throw "FAIL (R12 #2 C2 step 2): cross-process ReadOnly single-handle delete failed (rc=$($c2Rec.ExitCode)): $($c2Rec.Output)"
+    }
+    if (Test-Path -LiteralPath $sbC2.Geo) {
+        throw "FAIL (R12 #2 C2): cross-process recovery left ReadOnly owned file behind!"
+    }
+    if ([System.IO.File]::ReadAllText($sbC2.Svc) -ne "r12-P2PosRecovRo-v1-svc") {
+        throw "FAIL (R12 #2 C2): cross-process recovery failed restoring svc to v1!"
+    }
+    $c2Left = @(Get-R12Leftovers -StateRoot $sbC2.State -AppRoot $sbC2.App)
+    if ($c2Left.Count -ne 0) {
+        throw "FAIL (R12 #2 C2): leftover artifacts after cross-process recovery: $($c2Left -join ', ')"
+    }
+    [System.IO.File]::WriteAllText($sbC2.Geo, "recreated-after-recov-delete", [System.Text.Encoding]::ASCII)
+    [System.IO.File]::Delete($sbC2.Geo)
+    Remove-R12Sandbox -Sb $sbC2
+
+    # Directory & reparse-point junction rejection inside single-handle Remove-VerifiedOwnedNewDestination
+    $sbC3 = New-R12Sandbox -Tag "P2DirGuard"
+    Ensure-HardenedDirectory -Path $sbC3.Geo -Mode "AdminOnly"
+    Assert-ThrowsContaining "R12 #2 C3a: single-handle delete rejects directory target without deleting it" {
+        Remove-VerifiedOwnedNewDestination -DestinationPath $sbC3.Geo -StagedSha256 ("a" * 64) -TempPaths @() -StagedVolumeSerial 1 -StagedFileIndexHigh 0 -StagedFileIndexLow 1
+    } "refusing directory"
+    if (-not (Test-Path -LiteralPath $sbC3.Geo -PathType Container)) {
+        throw "FAIL (R12 #2 C3a): directory target was deleted!"
+    }
+    [System.IO.Directory]::Delete($sbC3.Geo)
+    $jTargetDir = Join-Path $Sandbox "r12-junction-target"
+    Ensure-HardenedDirectory -Path $jTargetDir -Mode "AdminOnly"
+    $jTargetFile = Join-Path $jTargetDir "keep.txt"
+    [System.IO.File]::WriteAllText($jTargetFile, "junction-target-must-survive", [System.Text.Encoding]::ASCII)
+    & cmd.exe /c "mklink /J `"$($sbC3.Geo)`" `"$jTargetDir`"" | Out-Null
+    $mkRc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    if ($mkRc -ne 0) { throw "FAIL (R12 #2 C3b setup): mklink /J failed with exit $mkRc" }
+    Assert-ThrowsContaining "R12 #2 C3b: single-handle delete rejects NTFS junction reparse point without following or deleting target" {
+        Remove-VerifiedOwnedNewDestination -DestinationPath $sbC3.Geo -StagedSha256 ("a" * 64) -TempPaths @() -StagedVolumeSerial 1 -StagedFileIndexHigh 0 -StagedFileIndexLow 1
+    } "reparse point"
+    if (-not (Test-Path -LiteralPath $jTargetFile -PathType Leaf) -or ([System.IO.File]::ReadAllText($jTargetFile) -ne "junction-target-must-survive")) {
+        throw "FAIL (R12 #2 C3b): junction target file was deleted or modified!"
+    }
+    [System.IO.Directory]::Delete($sbC3.Geo)
+    Remove-DirectoryTreeNoReparse -DirPath $jTargetDir
+    Remove-R12Sandbox -Sb $sbC3
+    Write-Output "  PASS (R12 #2 Scenario C): single-handle FileBasicInfo + FileDispositionInfo deletion, 0 handle leaks, and directory/junction safety verified"
+    Write-Output "  PASS (R12 #1/#2): All Windows R12 transactional rollback fencing and file-ID single-handle ownership regressions passed"
 
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakStateRoot)
     Remove-DirectoryTreeNoReparse -DirPath (Split-Path -Parent $BakInstallRoot)
