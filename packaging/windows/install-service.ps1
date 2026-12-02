@@ -261,11 +261,11 @@ function Resolve-ValidatedLocalAbsolutePath {
     if ($drv.DosTarget -like "\??\*") {
         throw "Security boundary violation ($Label): '$full' resolves through a per-session subst drive mapping ($driveRoot -> $($drv.DosTarget)), invisible to LocalSystem"
     }
-    if ([string]::IsNullOrWhiteSpace($drv.DosTarget)) {
-        throw "Security boundary violation ($Label): failed resolving DOS device target for '$driveRoot' via QueryDosDeviceW (empty/unknown volume mapping), refusing to proceed"
-    }
     if (($drv.Win32DriveType -ne 3) -or ($drv.DriveType -ne "Fixed")) {
         throw "Security boundary violation ($Label): '$full' must reside on a local fixed drive (got $driveRoot DriveType=$($drv.DriveType), Win32=$($drv.Win32DriveType))"
+    }
+    if ([string]::IsNullOrWhiteSpace($drv.DosTarget)) {
+        throw "Security boundary violation ($Label): failed resolving DOS device target for '$driveRoot' via QueryDosDeviceW (empty/unknown volume mapping), refusing to proceed"
     }
     return $full
 }
