@@ -3655,6 +3655,10 @@ try {
     # --- R13 #1: Direct Save-InstallScmSnapshotAtomic readback & real Restore-PreviousScmServiceState Exists=$false 1060 idempotency ---
     $sbDirect = New-R12Sandbox -Tag "R13Direct"
     $directJournal = $sbDirect.Journal
+    $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
+    $script:InstallScmSnapshot = $null
+    $script:CurrentRunModifiedBackupJournal = $false
+    $script:PublishTerminalStatePersisted = $null
     $directSnapTrue = @{
         Exists            = $true
         ServiceName       = $ServiceName
@@ -3678,8 +3682,10 @@ try {
         $directSnapTest = ConvertTo-ValidJournalScmSnapshot -ScmSnapshotRaw $directDoc.scm_snapshot
         throw "FAIL (R13 #1 direct): Save-InstallScmSnapshotAtomic did not persist and read back valid scm_snapshot. Valid=$($directRead.Valid) Exists=$($directRead.Exists) Rec=$($directRead.RecoveryState) SnapNull=$($null -eq $directRead.ScmSnapshot) DirectSnapNull=$($null -eq $directSnapTest) ExpectedImg=$($sbDirect.V1ImagePath) Raw=$directRaw"
     }
+    $script:PublishedRollbackLog = [System.Collections.ArrayList]::new()
     $script:InstallScmSnapshot = $null
     $script:CurrentRunModifiedBackupJournal = $false
+    $script:PublishTerminalStatePersisted = $null
     Remove-Item -LiteralPath $directJournal -Force
     $nonExistentTestSvc = "ClaudeGuardNonExistentTestSvc_" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
     Restore-PreviousScmServiceState -Name $nonExistentTestSvc -Snapshot @{ Exists = $false; ServiceName = $nonExistentTestSvc }
@@ -3765,6 +3771,26 @@ if ($res.Valid) { [Environment]::Exit(0) } else { [Environment]::Exit(2) }
         )
         if ($uninstCheck.ExitCode -ne 2 -or ($uninstCheck.Output -notmatch "UNINST_VALID=False")) {
             throw "FAIL (R13 #2 uninstall validator): accepted invalid scm_snapshot case '$($neg.Name)': $($uninstCheck.Output)"
+        }
+    }
+    foreach ($pos in @(
+        @{ Name = "valid existed=false"; Json = '{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":false,"service_name":"ClaudeGuardService","was_running":false,"binary_path_name":null,"start_type":null,"start_value":null,"object_name":null,"display_name":null,"has_description":false,"description":null,"failure_actions_b64":null,"failure_flag":null,"sddl":null},"backups":[]}' },
+        @{ Name = "valid existed=true"; Json = ('{"v":1,"recovery_state":"in_progress","scm_snapshot":{"existed":true,"service_name":"ClaudeGuardService","was_running":false,"binary_path_name":"\"' + $validSvcExeEsc + '\" --service","start_type":"demand","start_value":3,"object_name":"LocalSystem","display_name":"Claude Guard","has_description":false,"description":null,"failure_actions_b64":null,"failure_flag":0,"sddl":null},"backups":[]}') }
+    )) {
+        [System.IO.File]::WriteAllText($sbVal.Journal, ($pos.Json + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        Set-ExactProtectedFileAcl -Path $sbVal.Journal
+        $instPos = Get-TrustedRecordedBackupEntries -RootDir $sbVal.State -InstallDirPath $sbVal.App
+        if (-not $instPos.Valid -or $null -eq $instPos.ScmSnapshot) {
+            throw "FAIL (R13 #2 install validator): rejected valid scm_snapshot case '$($pos.Name)'!"
+        }
+        $uninstPos = Invoke-IsolatedChildScript -ScriptPath $R13UninstProbeScript -Arguments @(
+            "-BootstrapPath", $ChildBootstrapPath,
+            "-UninstallScript", $UninstallScript,
+            "-StateDir", $sbVal.State,
+            "-InstallDir", $sbVal.App
+        )
+        if ($uninstPos.ExitCode -ne 0 -or ($uninstPos.Output -notmatch "UNINST_VALID=True")) {
+            throw "FAIL (R13 #2 uninstall validator): rejected valid scm_snapshot case '$($pos.Name)': $($uninstPos.Output)"
         }
     }
     Remove-R12Sandbox -Sb $sbVal
