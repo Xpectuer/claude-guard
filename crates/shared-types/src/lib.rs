@@ -11,6 +11,7 @@ pub use crypto::{
     seal_teamkey_to_json, seal_teamkey_to_json_with_policy, seal_teamkey_with_policy,
     TeamKeyEnvelope,
 };
+pub use ed25519_dalek::VerifyingKey;
 pub use error::TeamKeyError;
 pub use ipc::DetectionState;
 pub use teamkey::{

@@ -12,7 +12,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
 PINNED_KERNEL = {"darwin-arm64": 734505029, "windows-amd64": 734504977}
-PINNED_GEO = {"geoip.metadb": 817033293, "geosite.dat": 817033351}
+PINNED_GEO = {"geoip.metadb": 823364450, "geosite.dat": 823364532}
 STAGE = Path(os.environ["RUNNER_TEMP"]) / "cg-pinned-assets"
 
 

@@ -286,7 +286,7 @@ pub fn evaluate_exit_plan(
 
     let mut parts = Vec::new();
     if status_unknown {
-        parts.push("无法确认守护服务状态，为防止残留孤儿进程与断网路由，禁止跳过停止检查直接退出".to_string());
+        parts.push("无法确认守护服务状态，为防止残留孤儿进程与断网路由，禁止跳过停止检查直接退出；请确认后台守护服务已运行或使用「一键诊断并复制报告」排查后重试".to_string());
     } else if tunnel_active {
         if stop_unconfirmed {
             parts.push("检测到后台专线内核停止尚未确认，退出前必须停止并确认内核退出".to_string());

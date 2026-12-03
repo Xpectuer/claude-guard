@@ -63,6 +63,129 @@ pub enum ProcInspectStatus<T> {
     Alive(T),
 }
 
+/// Cross-platform helper matching ONLY `ESRCH (3)` ("no such process") for `PROC_PIDTBSDINFO` /
+/// `proc_pidpath` / `KERN_PROCARGS2` direct missing-process confirmation. Note `ENOENT (2)` is
+/// NOT treated directly as missing — callers MUST recheck `PROC_PIDTBSDINFO` instance identity so a
+/// live process whose on-disk executable was unlinked is never silently skipped as exited.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn is_macos_proc_esrch_errno(errno: Option<i32>) -> bool {
+    #[cfg(unix)]
+    {
+        errno == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        errno == Some(3)
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn is_macos_proc_enoent_errno(errno: Option<i32>) -> bool {
+    #[cfg(unix)]
+    {
+        errno == Some(libc::ENOENT)
+    }
+    #[cfg(not(unix))]
+    {
+        errno == Some(2)
+    }
+}
+
+/// Pure helper classifying failed macOS `proc_pidinfo(PROC_PIDTBSDINFO)` errno results.
+/// ONLY confirmed `ESRCH (3)` maps to `Gone`; `ENOENT`, `EPERM`, `EACCES`, and unknown errors
+/// MUST fail closed.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn classify_macos_proc_bsd_errno<T>(
+    pid: u32,
+    errno: Option<i32>,
+) -> Result<ProcInspectStatus<T>, String> {
+    if is_macos_proc_esrch_errno(errno) {
+        return Ok(ProcInspectStatus::Gone);
+    }
+    Err(format!(
+        "proc_pidinfo(PROC_PIDTBSDINFO) failed for pid {pid} (errno={errno:?})"
+    ))
+}
+
+/// Pure helper classifying macOS `proc_pidpath` results with instance recheck callback on
+/// `ENOENT (2)`: skips `ESRCH (3)` directly as `Gone`, delegates `ENOENT (2)` to `on_enoent`
+/// (`PROC_PIDTBSDINFO` instance verification), and fails closed on `EPERM`, `EACCES`, truncation,
+/// invalid UTF-8, or unknown errors.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn classify_macos_proc_path_result_with<E>(
+    pid: u32,
+    plen: isize,
+    buf_len: usize,
+    errno: Option<i32>,
+    raw_bytes: &[u8],
+    mut on_enoent: E,
+) -> Result<ProcInspectStatus<String>, String>
+where
+    E: FnMut() -> Result<ProcInspectStatus<String>, String>,
+{
+    if plen <= 0 {
+        if is_macos_proc_esrch_errno(errno) {
+            return Ok(ProcInspectStatus::Gone);
+        }
+        if is_macos_proc_enoent_errno(errno) {
+            return on_enoent();
+        }
+        return Err(format!("proc_pidpath failed for pid {pid} (errno={errno:?})"));
+    }
+    let len = plen as usize;
+    if len >= buf_len || len > raw_bytes.len() {
+        return Err(format!("proc_pidpath truncated output for pid {pid}"));
+    }
+    let exe = std::str::from_utf8(&raw_bytes[..len])
+        .map_err(|_| format!("proc_pidpath returned non-UTF-8 path for pid {pid}"))?;
+    Ok(ProcInspectStatus::Alive(exe.to_string()))
+}
+
+/// Strictly parse a raw macOS `KERN_PROCARGS2` buffer, failing explicitly on truncation,
+/// out-of-range `argc`, unterminated arguments, or invalid UTF-8 (R2 P1-A).
+pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
+    if abuf.len() < 8 {
+        return Err("KERN_PROCARGS2 buffer shorter than 8 bytes".into());
+    }
+    let argc = i32::from_ne_bytes(
+        abuf[..4]
+            .try_into()
+            .map_err(|_| "KERN_PROCARGS2 header read failed".to_string())?,
+    );
+    if !(1..=65_536).contains(&argc) {
+        return Err(format!("KERN_PROCARGS2 invalid argc ({argc})"));
+    }
+
+    let mut pos = 4usize;
+    let Some(exec_rel_end) = abuf[pos..].iter().position(|&b| b == 0) else {
+        return Err("KERN_PROCARGS2 exec_path truncated without NUL terminator".into());
+    };
+    pos += exec_rel_end + 1;
+    while pos < abuf.len() && abuf[pos] == 0 {
+        pos += 1;
+    }
+
+    let mut argv = Vec::with_capacity(argc as usize);
+    for idx in 0..(argc as usize) {
+        if pos >= abuf.len() {
+            return Err(format!(
+                "KERN_PROCARGS2 buffer truncated before argv[{idx}] of {argc}"
+            ));
+        }
+        let Some(rel_end) = abuf[pos..].iter().position(|&b| b == 0) else {
+            return Err(format!(
+                "KERN_PROCARGS2 argv[{idx}] missing NUL terminator (truncated)"
+            ));
+        };
+        let arg = std::str::from_utf8(&abuf[pos..pos + rel_end]).map_err(|_| {
+            format!("KERN_PROCARGS2 argv[{idx}] contains invalid UTF-8 bytes")
+        })?;
+        argv.push(arg.to_string());
+        pos += rel_end + 1;
+    }
+    Ok(argv)
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacOsProcBsd {
@@ -136,17 +259,17 @@ pub fn query_macos_proc_bsd_checked(
     };
     if rc <= 0 {
         let errno = std::io::Error::last_os_error().raw_os_error();
-        if errno == Some(libc::ESRCH) {
-            return Ok(ProcInspectStatus::Gone);
-        }
-        return Err(format!(
-            "proc_pidinfo(PROC_PIDTBSDINFO) failed for pid {pid} (errno={errno:?})"
-        ));
+        return classify_macos_proc_bsd_errno(pid, errno);
     }
     if rc != expected_sz || info.pbi_pid != pid {
         return Err(format!(
             "proc_pidinfo(PROC_PIDTBSDINFO) returned mismatched size/pid for {pid}"
         ));
+    }
+    // Darwin <sys/proc.h>: `SZOMB = 5` (terminated process awaiting parent waitpid).
+    const SZOMB: u32 = 5;
+    if info.pbi_status == SZOMB {
+        return Ok(ProcInspectStatus::Gone);
     }
     if info.pbi_uid != expected_uid {
         return Ok(ProcInspectStatus::ForeignOrNonTarget);
@@ -159,7 +282,11 @@ pub fn query_macos_proc_bsd_checked(
 }
 
 #[cfg(target_os = "macos")]
-pub fn query_macos_proc_path_checked(pid: u32) -> Result<ProcInspectStatus<String>, String> {
+pub fn query_macos_proc_path_checked(
+    pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
+) -> Result<ProcInspectStatus<String>, String> {
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
     extern "C" {
@@ -178,29 +305,14 @@ pub fn query_macos_proc_path_checked(pid: u32) -> Result<ProcInspectStatus<Strin
             pbuf.len() as u32,
         )
     };
-    if plen <= 0 {
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if errno == Some(libc::ESRCH) {
-            return Ok(ProcInspectStatus::Gone);
-        }
-        return Err(format!(
-            "proc_pidpath failed for pid {pid} (errno={errno:?})"
-        ));
-    }
-    if (plen as usize) >= pbuf.len() {
-        return Err(format!("proc_pidpath truncated output for pid {pid}"));
-    }
-    let exe = std::str::from_utf8(&pbuf[..(plen as usize)])
-        .map_err(|_| format!("proc_pidpath returned non-UTF-8 path for pid {pid}"))?;
-    Ok(ProcInspectStatus::Alive(exe.to_string()))
-}
-
-#[cfg(target_os = "macos")]
-pub fn query_macos_proc_path(pid: u32) -> Option<String> {
-    match query_macos_proc_path_checked(pid) {
-        Ok(ProcInspectStatus::Alive(p)) => Some(p),
-        _ => None,
-    }
+    let errno = if plen <= 0 {
+        std::io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    classify_macos_proc_path_result_with(pid, plen as isize, pbuf.len(), errno, &pbuf, || {
+        recheck_macos_proc_instance("proc_pidpath", "ENOENT", pid, expected_uid, prior_stamp)
+    })
 }
 
 /// Verify that a pre-read and post-read instance stamp match identically.
@@ -218,11 +330,16 @@ pub fn verify_before_after_stamp_match(
     Ok(())
 }
 
-/// Pure helper classifying `sysctl KERN_PROCARGS2` returning `EINVAL` after checking live BSD info:
-/// only confirmed `Gone` (`ESRCH`) or a changed `start_stamp` (old process already exited) maps to
-/// `Gone`; if the same instance is still `Alive` (or recheck fails), fail closed with `Err`.
+/// Pure helper classifying unreadable macOS `proc_pidpath` / `KERN_PROCARGS2` (`ENOENT`/`EINVAL`)
+/// results AFTER rechecking live BSD process identity (`PROC_PIDTBSDINFO`): ONLY confirmed `Gone`
+/// (`ESRCH`/`SZOMB`), `ForeignOrNonTarget` (UID changed), or a changed `start_stamp` (old instance
+/// already exited) maps to `Gone`/`ForeignOrNonTarget`. If the exact original instance is still
+/// `Alive` (e.g. executable was unlinked on disk while process kept running) or recheck fails,
+/// fails closed with `Err` so unknown live processes never get silently skipped or allow TUN stop!
 #[cfg_attr(not(unix), allow(dead_code))]
-pub fn classify_macos_einval_recheck_result<T>(
+pub fn classify_macos_recheck_result<T>(
+    op: &str,
+    reason: &str,
     pid: u32,
     bsd_recheck: Result<ProcInspectStatus<String>, String>,
     prior_stamp: &str,
@@ -237,14 +354,40 @@ pub fn classify_macos_einval_recheck_result<T>(
                 Ok(ProcInspectStatus::Gone)
             } else {
                 Err(format!(
-                    "KERN_PROCARGS2 returned EINVAL for live process pid {pid} (stamp={prior_stamp})"
+                    "{op} returned {reason} for live process pid {pid} (stamp={prior_stamp})"
                 ))
             }
         }
         Err(err) => Err(format!(
-            "KERN_PROCARGS2 returned EINVAL for pid {pid} and BSD recheck failed: {err}"
+            "{op} returned {reason} for pid {pid} and BSD recheck failed: {err}"
         )),
     }
+}
+
+/// Pure helper classifying `sysctl KERN_PROCARGS2` returning `EINVAL` after checking live BSD info.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn classify_macos_einval_recheck_result<T>(
+    pid: u32,
+    bsd_recheck: Result<ProcInspectStatus<String>, String>,
+    prior_stamp: &str,
+) -> Result<ProcInspectStatus<T>, String> {
+    classify_macos_recheck_result("KERN_PROCARGS2", "EINVAL", pid, bsd_recheck, prior_stamp)
+}
+
+#[cfg(target_os = "macos")]
+pub fn recheck_macos_proc_instance<T>(
+    op: &str,
+    reason: &str,
+    pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
+) -> Result<ProcInspectStatus<T>, String> {
+    let recheck = query_macos_proc_bsd_checked(pid, expected_uid).map(|st| match st {
+        ProcInspectStatus::Gone => ProcInspectStatus::Gone,
+        ProcInspectStatus::ForeignOrNonTarget => ProcInspectStatus::ForeignOrNonTarget,
+        ProcInspectStatus::Alive(b) => ProcInspectStatus::Alive(b.start_stamp_string()),
+    });
+    classify_macos_recheck_result(op, reason, pid, recheck, prior_stamp)
 }
 
 #[cfg(target_os = "macos")]
@@ -253,13 +396,7 @@ pub fn recheck_macos_einval_after_sysctl<T>(
     expected_uid: u32,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<T>, String> {
-    let recheck = query_macos_proc_bsd_checked(pid, expected_uid)
-        .map(|st| match st {
-            ProcInspectStatus::Gone => ProcInspectStatus::Gone,
-            ProcInspectStatus::ForeignOrNonTarget => ProcInspectStatus::ForeignOrNonTarget,
-            ProcInspectStatus::Alive(b) => ProcInspectStatus::Alive(b.start_stamp_string()),
-        });
-    classify_macos_einval_recheck_result(pid, recheck, prior_stamp)
+    recheck_macos_proc_instance("KERN_PROCARGS2", "EINVAL", pid, expected_uid, prior_stamp)
 }
 
 /// Inspect a macOS process under `before_stamp -> read_fn(pid) -> after_stamp` instance binding
@@ -311,8 +448,71 @@ where
     Ok(ProcInspectStatus::Alive((before_stamp, payload)))
 }
 
-/// Enumerate all PIDs owned by `uid` on macOS, growing capacity until output fits strictly below
-/// buffer capacity so no live UID processes are ever truncated (R2 P1-B).
+/// Pure testable buffer-growth loop for `proc_listpids(PROC_UID_ONLY, uid)` (current user session
+/// UID scope, R2 P1-B). Rejects 0-byte returns, empty snapshots, and incomplete snapshots missing
+/// `required_self_pid` so enumeration failures never collapse into an empty process list.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn collect_macos_uid_pids_with<F>(
+    uid: u32,
+    required_self_pid: Option<u32>,
+    bytes_hint: usize,
+    initial_min_elems: usize,
+    mut fill_buf: F,
+) -> Result<Vec<u32>, String>
+where
+    F: FnMut(&mut [i32]) -> Result<usize, String>,
+{
+    let pid_sz = std::mem::size_of::<i32>();
+    let mut cap_elems = (bytes_hint / pid_sz)
+        .saturating_add(128)
+        .max(initial_min_elems.max(1));
+
+    for _ in 0..8 {
+        let mut pids = vec![0i32; cap_elems];
+        let cap_bytes = cap_elems.saturating_mul(pid_sz);
+        if i32::try_from(cap_bytes).is_err() {
+            return Err("proc_listpids buffer size overflow".into());
+        }
+        let filled_bytes = fill_buf(&mut pids)?;
+        if filled_bytes == 0 {
+            return Err(format!(
+                "proc_listpids(PROC_UID_ONLY, {uid}) returned 0 bytes (enumeration failed)"
+            ));
+        }
+        if filled_bytes >= cap_bytes {
+            cap_elems = cap_elems.saturating_mul(2);
+            continue;
+        }
+        let count = filled_bytes / pid_sz;
+        let out: Vec<u32> = pids
+            .into_iter()
+            .take(count)
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .collect();
+        if out.is_empty() {
+            return Err(format!(
+                "proc_listpids(PROC_UID_ONLY, {uid}) returned empty PID snapshot"
+            ));
+        }
+        if let Some(self_pid) = required_self_pid {
+            if !out.contains(&self_pid) {
+                return Err(format!(
+                    "proc_listpids(PROC_UID_ONLY, {uid}) returned incomplete snapshot missing current process pid {self_pid}"
+                ));
+            }
+        }
+        return Ok(out);
+    }
+
+    Err(format!(
+        "proc_listpids(PROC_UID_ONLY, {uid}) buffer repeatedly filled without fitting current user session UID processes"
+    ))
+}
+
+/// Enumerate PIDs owned by `uid` within the current user session scope on macOS (`PROC_UID_ONLY`),
+/// growing capacity until output fits strictly below buffer capacity (R2 P1-B). Fails closed on
+/// any `<= 0` return (including `0`, which Apple XNU returns on error) or snapshot missing self PID.
 #[cfg(target_os = "macos")]
 pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
     const PROC_UID_ONLY: u32 = 4;
@@ -327,20 +527,18 @@ pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
     }
 
     let bytes_hint = unsafe { proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
-    if bytes_hint < 0 {
+    if bytes_hint <= 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
         return Err(format!(
-            "proc_listpids(PROC_UID_ONLY, {uid}) size query failed"
+            "proc_listpids(PROC_UID_ONLY, {uid}) size query failed (rc={bytes_hint}, errno={errno:?})"
         ));
     }
 
-    let pid_sz = std::mem::size_of::<libc::pid_t>();
-    let mut cap_elems = ((bytes_hint as usize) / pid_sz)
-        .saturating_add(128)
-        .max(512);
+    let euid = unsafe { libc::geteuid() };
+    let required_self_pid = (uid == euid).then_some(std::process::id());
 
-    for _ in 0..8 {
-        let mut pids = vec![0 as libc::pid_t; cap_elems];
-        let cap_bytes = cap_elems.saturating_mul(pid_sz);
+    collect_macos_uid_pids_with(uid, required_self_pid, bytes_hint as usize, 512, |pids| {
+        let cap_bytes = pids.len().saturating_mul(std::mem::size_of::<i32>());
         let cap_bytes_i32 = libc::c_int::try_from(cap_bytes)
             .map_err(|_| "proc_listpids buffer size overflow".to_string())?;
         let bytes_filled = unsafe {
@@ -351,24 +549,180 @@ pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
                 cap_bytes_i32,
             )
         };
-        if bytes_filled < 0 {
-            return Err(format!("proc_listpids(PROC_UID_ONLY, {uid}) failed"));
+        if bytes_filled <= 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            return Err(format!(
+                "proc_listpids(PROC_UID_ONLY, {uid}) failed (rc={bytes_filled}, errno={errno:?})"
+            ));
         }
-        let filled_bytes = bytes_filled as usize;
-        if filled_bytes >= cap_bytes {
-            cap_elems = cap_elems.saturating_mul(2);
-            continue;
+        Ok(bytes_filled as usize)
+    })
+}
+
+/// Pure testable retry loop for `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` handling `ESRCH` gone,
+/// `ENOENT`/`EINVAL` live-instance `PROC_PIDTBSDINFO` recheck, and `ENOMEM` / full-buffer growth.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn read_macos_kern_procargs2_with<R, E>(
+    pid: u32,
+    initial_cap: usize,
+    max_cap: usize,
+    mut read_fn: R,
+    mut on_unreadable_recheck: E,
+) -> Result<ProcInspectStatus<Vec<String>>, String>
+where
+    R: FnMut(&mut [u8]) -> Result<usize, Option<i32>>,
+    E: FnMut(&str) -> Result<ProcInspectStatus<Vec<String>>, String>,
+{
+    const EINVAL_ERRNO: i32 = 22;
+    const ENOMEM_ERRNO: i32 = 12;
+
+    let mut cap = initial_cap.max(8).min(max_cap);
+    for _ in 0..4 {
+        let mut abuf = vec![0u8; cap];
+        match read_fn(&mut abuf) {
+            Ok(actual_size) => {
+                if actual_size > cap {
+                    if cap < max_cap {
+                        cap = actual_size.min(max_cap);
+                        continue;
+                    }
+                    return Err(format!(
+                        "KERN_PROCARGS2 truncated output for pid {pid} (needed {actual_size}, cap {cap})"
+                    ));
+                }
+                if actual_size >= cap && cap < max_cap {
+                    cap = cap.saturating_mul(2).min(max_cap);
+                    continue;
+                }
+                if actual_size == 0 {
+                    return Err(format!("empty KERN_PROCARGS2 buffer for pid {pid}"));
+                }
+                let argv = parse_kern_procargs2_buffer(&abuf[..actual_size])
+                    .map_err(|e| format!("pid {pid}: {e}"))?;
+                return Ok(ProcInspectStatus::Alive(argv));
+            }
+            Err(errno) => {
+                if is_macos_proc_esrch_errno(errno) {
+                    return Ok(ProcInspectStatus::Gone);
+                }
+                if is_macos_proc_enoent_errno(errno) {
+                    return on_unreadable_recheck("ENOENT");
+                }
+                if errno == Some(EINVAL_ERRNO) {
+                    return on_unreadable_recheck("EINVAL");
+                }
+                if errno == Some(ENOMEM_ERRNO) && cap < max_cap {
+                    cap = cap.saturating_mul(2).min(max_cap);
+                    continue;
+                }
+                return Err(format!(
+                    "KERN_PROCARGS2 read failed for pid {pid} (errno={errno:?})"
+                ));
+            }
         }
-        let count = filled_bytes / pid_sz;
-        return Ok(pids
-            .into_iter()
-            .take(count)
-            .filter(|&p| p > 0)
-            .map(|p| p as u32)
-            .collect());
     }
 
-    Err("proc_listpids buffer repeatedly filled without fitting all UID processes".into())
+    Err(format!(
+        "KERN_PROCARGS2 buffer exceeded limit or truncated for pid {pid}"
+    ))
+}
+
+/// Shared macOS `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` command-line reader used by both
+/// `chrome_launcher` and `claude_launcher` with fail-closed `ENOENT`/`EINVAL` BSD recheck and
+/// buffer-growth handling.
+#[cfg(target_os = "macos")]
+pub fn query_macos_kern_procargs2_argv_checked(
+    pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
+) -> Result<ProcInspectStatus<Vec<String>>, String> {
+    const KERN_PROCARGS2: libc::c_int = 49;
+    const MAX_CAP: usize = 4 * 1024 * 1024;
+
+    let mut argmax: libc::c_int = 0;
+    let mut argmax_len = std::mem::size_of::<libc::c_int>();
+    let mut mib_max = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let rc_max = unsafe {
+        libc::sysctl(
+            mib_max.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut argmax_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let effective_max = if rc_max == 0 && argmax > 0 {
+        (argmax as usize).clamp(64 * 1024, MAX_CAP)
+    } else {
+        256 * 1024
+    };
+
+    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid as libc::c_int];
+    let mut hint_size: libc::size_t = 0;
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut hint_size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if is_macos_proc_esrch_errno(errno) {
+            return Ok(ProcInspectStatus::Gone);
+        }
+        if is_macos_proc_enoent_errno(errno) {
+            return recheck_macos_proc_instance(
+                "KERN_PROCARGS2",
+                "ENOENT",
+                pid,
+                expected_uid,
+                prior_stamp,
+            );
+        }
+        if errno == Some(libc::EINVAL) {
+            return recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp);
+        }
+        return Err(format!(
+            "KERN_PROCARGS2 size query failed for pid {pid} (errno={errno:?})"
+        ));
+    }
+    if !(8..=MAX_CAP).contains(&hint_size) {
+        return Err(format!(
+            "KERN_PROCARGS2 invalid size {hint_size} for pid {pid}"
+        ));
+    }
+
+    let initial_cap = hint_size.saturating_add(256).min(effective_max);
+    read_macos_kern_procargs2_with(
+        pid,
+        initial_cap,
+        effective_max,
+        |abuf| {
+            let mut actual_size: libc::size_t = abuf.len();
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    abuf.as_mut_ptr().cast::<libc::c_void>(),
+                    &mut actual_size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error());
+            }
+            Ok(actual_size as usize)
+        },
+        |reason| {
+            recheck_macos_proc_instance("KERN_PROCARGS2", reason, pid, expected_uid, prior_stamp)
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -387,10 +741,90 @@ pub fn query_linux_proc_starttime(pid: u32) -> Result<ProcInspectStatus<String>,
         return Err(format!("malformed /proc/{pid}/stat"));
     };
     let rest = raw[rparen + 1..].trim_start();
-    let Some(start) = rest.split_whitespace().nth(19) else {
+    let mut fields = rest.split_whitespace();
+    let state = fields.next().unwrap_or("");
+    if state == "Z" || state == "X" {
+        return Ok(ProcInspectStatus::Gone);
+    }
+    let Some(start) = fields.nth(18) else {
         return Err(format!("missing start time field in /proc/{pid}/stat"));
     };
     Ok(ProcInspectStatus::Alive(start.to_string()))
+}
+
+/// Evaluate whether a single post-signal poll (`kill(pid, 0)` + OS live identity recheck) proves
+/// the original process instance has exited/zombified (`Gone`, `ForeignOrNonTarget`, `ESRCH`,
+/// or changed creation stamp). Cross-platform and unit-testable.
+#[cfg(any(unix, test))]
+pub(crate) fn evaluate_post_signal_exit_status<T>(
+    kill_zero_errno: Option<i32>,
+    inspect_res: Result<ProcInspectStatus<T>, String>,
+    is_same_stamp: impl FnOnce(&T) -> bool,
+) -> bool {
+    if kill_zero_errno == Some(3) {
+        // ESRCH
+        return true;
+    }
+    match inspect_res {
+        Ok(ProcInspectStatus::Gone) | Ok(ProcInspectStatus::ForeignOrNonTarget) => true,
+        Ok(ProcInspectStatus::Alive(info)) => !is_same_stamp(&info),
+        Err(_) => false,
+    }
+}
+
+/// Poll with bounded sleep up to `attempts` returning `true` immediately once `check_gone` proves
+/// the original process instance has exited (handles both `SIGTERM` and `SIGKILL` waits uniformly).
+#[cfg(any(unix, test))]
+pub(crate) fn poll_until_proc_gone_with(
+    attempts: usize,
+    interval: std::time::Duration,
+    mut check_gone: impl FnMut() -> bool,
+) -> bool {
+    for _ in 0..attempts {
+        if !interval.is_zero() {
+            std::thread::sleep(interval);
+        }
+        if check_gone() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn unix_pid_is_gone_after_signal(
+    pid: u32,
+    pid_t: libc::pid_t,
+    expected_uid: u32,
+    start_before: &str,
+) -> bool {
+    let alive = unsafe { libc::kill(pid_t, 0) } == 0;
+    let kill_errno = if alive {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        evaluate_post_signal_exit_status(
+            kill_errno,
+            query_macos_proc_bsd_checked(pid, expected_uid),
+            |now| now.start_stamp_string() == start_before,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = expected_uid;
+        evaluate_post_signal_exit_status(kill_errno, query_linux_proc_starttime(pid), |now| {
+            now == start_before
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, expected_uid, start_before);
+        kill_errno == Some(libc::ESRCH)
+    }
 }
 
 #[cfg(unix)]
@@ -486,39 +920,9 @@ pub fn terminate_verified_unix_pid(
         return Err(format!("SIGTERM pid {pid} failed (errno={errno:?})"));
     }
 
-    let mut gone = false;
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-        if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            gone = true;
-            break;
-        }
-        #[cfg(target_os = "macos")]
-        match query_macos_proc_bsd_checked(pid, my_uid) {
-            Ok(ProcInspectStatus::Gone) | Ok(ProcInspectStatus::ForeignOrNonTarget) => {
-                gone = true;
-                break;
-            }
-            Ok(ProcInspectStatus::Alive(now)) if now.start_stamp_string() != start_before => {
-                gone = true;
-                break;
-            }
-            _ => {}
-        }
-        #[cfg(target_os = "linux")]
-        match query_linux_proc_starttime(pid) {
-            Ok(ProcInspectStatus::Gone) => {
-                gone = true;
-                break;
-            }
-            Ok(ProcInspectStatus::Alive(now)) if now != start_before => {
-                gone = true;
-                break;
-            }
-            _ => {}
-        }
-    }
+    let mut gone = poll_until_proc_gone_with(30, std::time::Duration::from_millis(50), || {
+        unix_pid_is_gone_after_signal(pid, pid_t, my_uid, &start_before)
+    });
 
     if !gone {
         #[cfg(target_os = "macos")]
@@ -535,30 +939,20 @@ pub fn terminate_verified_unix_pid(
         let still_same = true;
 
         if still_same {
-            let _ = unsafe { libc::kill(pid_t, libc::SIGKILL) };
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                let alive = unsafe { libc::kill(pid_t, 0) } == 0;
-                if !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let kill_rc = unsafe { libc::kill(pid_t, libc::SIGKILL) };
+            if kill_rc != 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::ESRCH) {
                     gone = true;
-                    break;
+                } else {
+                    return Err(format!("SIGKILL pid {pid} failed (errno={errno:?})"));
                 }
-                #[cfg(target_os = "macos")]
-                if let Ok(ProcInspectStatus::Alive(now)) =
-                    query_macos_proc_bsd_checked(pid, my_uid)
-                {
-                    if now.start_stamp_string() != start_before {
-                        gone = true;
-                        break;
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                if let Ok(ProcInspectStatus::Alive(now)) = query_linux_proc_starttime(pid) {
-                    if now != start_before {
-                        gone = true;
-                        break;
-                    }
-                }
+            } else {
+                // Re-check with the SAME helper as SIGTERM so BSD SZOMB zombies (`kill(0) == 0`,
+                // `PROC_PIDTBSDINFO == Gone`), ESRCH, UID drift, and PID reuse exit cleanly without timeout!
+                gone = poll_until_proc_gone_with(20, std::time::Duration::from_millis(30), || {
+                    unix_pid_is_gone_after_signal(pid, pid_t, my_uid, &start_before)
+                });
             }
         } else {
             gone = true;
@@ -982,6 +1376,10 @@ pub fn terminate_verified_windows_process(
     res
 }
 
+#[cfg(all(target_os = "macos", test))]
+pub(crate) static MACOS_LIVE_PROC_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,5 +1435,492 @@ mod tests {
             "100:1"
         )
         .is_err());
+    }
+
+    #[test]
+    fn macos_proc_errno_skips_esrch_rechecks_enoent_and_rejects_eperm_eacces_and_unknown() {
+        // 1. Only ESRCH (3) directly skips as Gone in proc_pidpath & PROC_PIDTBSDINFO.
+        assert_eq!(
+            classify_macos_proc_path_result_with(17441, 0, 4096, Some(3), &[], || {
+                Err("should not recheck on ESRCH".into())
+            }),
+            Ok(ProcInspectStatus::Gone)
+        );
+        assert_eq!(
+            classify_macos_proc_bsd_errno::<()>(17441, Some(3)),
+            Ok(ProcInspectStatus::Gone)
+        );
+        // ENOENT (2) in PROC_PIDTBSDINFO itself MUST NOT silently map to Gone.
+        assert!(classify_macos_proc_bsd_errno::<()>(17441, Some(2)).is_err());
+
+        // 2. ENOENT (2) in proc_pidpath MUST trigger instance recheck via PROC_PIDTBSDINFO:
+        //    - same live stamp -> Err (fail-closed)
+        //    - BSD ESRCH/SZOMB -> Gone
+        //    - changed stamp (PID reused after exit) -> Gone
+        //    - foreign UID -> ForeignOrNonTarget
+        let err_live = classify_macos_proc_path_result_with(17441, 0, 4096, Some(2), &[], || {
+            classify_macos_recheck_result(
+                "proc_pidpath",
+                "ENOENT",
+                17441,
+                Ok(ProcInspectStatus::Alive("100:1".into())),
+                "100:1",
+            )
+        })
+        .unwrap_err();
+        assert!(err_live.contains("ENOENT") && err_live.contains("live process"));
+
+        assert_eq!(
+            classify_macos_proc_path_result_with(17441, 0, 4096, Some(2), &[], || {
+                classify_macos_recheck_result(
+                    "proc_pidpath",
+                    "ENOENT",
+                    17441,
+                    Ok(ProcInspectStatus::Gone),
+                    "100:1",
+                )
+            }),
+            Ok(ProcInspectStatus::Gone)
+        );
+        assert_eq!(
+            classify_macos_proc_path_result_with(17441, 0, 4096, Some(2), &[], || {
+                classify_macos_recheck_result(
+                    "proc_pidpath",
+                    "ENOENT",
+                    17441,
+                    Ok(ProcInspectStatus::Alive("100:2".into())),
+                    "100:1",
+                )
+            }),
+            Ok(ProcInspectStatus::Gone)
+        );
+        assert_eq!(
+            classify_macos_proc_path_result_with(17441, 0, 4096, Some(2), &[], || {
+                classify_macos_recheck_result(
+                    "proc_pidpath",
+                    "ENOENT",
+                    17441,
+                    Ok(ProcInspectStatus::ForeignOrNonTarget),
+                    "100:1",
+                )
+            }),
+            Ok(ProcInspectStatus::ForeignOrNonTarget)
+        );
+
+        // 3. EPERM (1), EACCES (13), unknown errnos, and None MUST fail closed without skipping.
+        for err_errno in [Some(1), Some(13), Some(99), None] {
+            let err_path =
+                classify_macos_proc_path_result_with(17441, -1, 4096, err_errno, &[], || {
+                    Ok(ProcInspectStatus::Gone)
+                })
+                .unwrap_err();
+            assert!(err_path.contains("17441"));
+            let err_bsd = classify_macos_proc_bsd_errno::<()>(17441, err_errno).unwrap_err();
+            assert!(err_bsd.contains("17441"));
+        }
+
+        // 4. Valid path succeeds; truncated output or invalid UTF-8 fails closed.
+        let valid = b"/Applications/Claude.app/Contents/MacOS/Claude";
+        assert_eq!(
+            classify_macos_proc_path_result_with(
+                42,
+                valid.len() as isize,
+                4096,
+                None,
+                valid,
+                || unreachable!()
+            ),
+            Ok(ProcInspectStatus::Alive(
+                "/Applications/Claude.app/Contents/MacOS/Claude".into()
+            ))
+        );
+        assert!(classify_macos_proc_path_result_with(
+            42,
+            4096,
+            4096,
+            None,
+            &[b'a'; 4096],
+            || unreachable!()
+        )
+        .is_err());
+        assert!(classify_macos_proc_path_result_with(
+            42,
+            2,
+            4096,
+            None,
+            &[0xff, 0xfe],
+            || unreachable!()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn macos_buffer_growth_and_proc_listpids_zero_or_missing_self_fail_closed() {
+        // 1. `proc_listpids` retries and grows buffer when output fills current capacity,
+        //    and succeeds when `required_self_pid` is present.
+        let mut calls = 0usize;
+        let pids = collect_macos_uid_pids_with(501, Some(101), 0, 1, |buf| {
+            calls += 1;
+            if calls == 1 {
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = (i + 10) as i32;
+                }
+                return Ok(std::mem::size_of_val(buf));
+            }
+            buf[0] = 101;
+            buf[1] = 202;
+            Ok(2 * std::mem::size_of::<i32>())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(pids, vec![101, 202]);
+
+        // 2. `proc_listpids` returning 0 bytes (Apple XNU error convention) MUST fail closed!
+        let err_zero =
+            collect_macos_uid_pids_with(501, Some(101), 64, 4, |_| Ok(0)).unwrap_err();
+        assert!(err_zero.contains("0 bytes"));
+
+        // 3. `proc_listpids` snapshot missing current process self PID MUST fail closed!
+        let err_missing_self = collect_macos_uid_pids_with(501, Some(999), 64, 4, |buf| {
+            buf[0] = 101;
+            buf[1] = 202;
+            Ok(2 * std::mem::size_of::<i32>())
+        })
+        .unwrap_err();
+        assert!(err_missing_self.contains("999"));
+
+        // 4. `KERN_PROCARGS2` retries on ENOMEM (12) and full buffer, and rechecks ENOENT (2) / EINVAL (22).
+        let mut raw_args = Vec::new();
+        raw_args.extend_from_slice(&2i32.to_ne_bytes());
+        raw_args.extend_from_slice(b"/usr/bin/node\0\0node\0claude\0");
+        let mut argv_attempts = 0usize;
+        let parsed = read_macos_kern_procargs2_with(
+            88,
+            16,
+            4096,
+            |buf| {
+                argv_attempts += 1;
+                if argv_attempts == 1 {
+                    return Err(Some(12)); // ENOMEM -> grow and retry
+                }
+                if argv_attempts == 2 {
+                    return Ok(buf.len()); // exactly full -> grow and retry
+                }
+                buf[..raw_args.len()].copy_from_slice(&raw_args);
+                Ok(raw_args.len())
+            },
+            |_| Err("unexpected recheck".into()),
+        )
+        .unwrap();
+        assert_eq!(argv_attempts, 3);
+        assert_eq!(
+            parsed,
+            ProcInspectStatus::Alive(vec!["node".into(), "claude".into()])
+        );
+
+        // `ESRCH (3)` maps directly to `Gone`; `ENOENT (2)` with live same-stamp recheck fails closed!
+        assert_eq!(
+            read_macos_kern_procargs2_with(
+                89,
+                64,
+                4096,
+                |_| Err(Some(3)),
+                |_| Err("unexpected recheck on ESRCH".into()),
+            )
+            .unwrap(),
+            ProcInspectStatus::Gone
+        );
+        let err_enoent_live = read_macos_kern_procargs2_with(
+            89,
+            64,
+            4096,
+            |_| Err(Some(2)),
+            |reason| {
+                classify_macos_recheck_result(
+                    "KERN_PROCARGS2",
+                    reason,
+                    89,
+                    Ok(ProcInspectStatus::Alive("100:1".into())),
+                    "100:1",
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(err_enoent_live.contains("ENOENT") && err_enoent_live.contains("live process"));
+
+        // Confirmed Gone via BSD recheck on ENOENT maps cleanly to Gone.
+        assert_eq!(
+            read_macos_kern_procargs2_with(
+                89,
+                64,
+                4096,
+                |_| Err(Some(2)),
+                |reason| {
+                    classify_macos_recheck_result(
+                        "KERN_PROCARGS2",
+                        reason,
+                        89,
+                        Ok(ProcInspectStatus::Gone),
+                        "100:1",
+                    )
+                },
+            )
+            .unwrap(),
+            ProcInspectStatus::Gone
+        );
+
+        assert!(read_macos_kern_procargs2_with(
+            90,
+            64,
+            4096,
+            |_| Err(Some(1)), // EPERM
+            |_| Err("unexpected recheck".into()),
+        )
+        .is_err());
+        assert!(read_macos_kern_procargs2_with(
+            91,
+            64,
+            64,
+            |_| Err(Some(12)), // ENOMEM at max_cap
+            |_| Err("unexpected recheck".into()),
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_real_proc_queries_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb() {
+        use std::process::{Command, Stdio};
+        use tempfile::TempDir;
+
+        let _lock = MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+
+        // Live self process resolves cleanly via list_macos_uid_pids, proc_pidpath, and KERN_PROCARGS2.
+        let self_pid = std::process::id();
+        let my_uid = unsafe { libc::geteuid() };
+        let uid_pids = list_macos_uid_pids(my_uid).unwrap();
+        assert!(uid_pids.contains(&self_pid));
+        let bsd = match query_macos_proc_bsd_checked(self_pid, my_uid).unwrap() {
+            ProcInspectStatus::Alive(b) => b,
+            other => panic!("expected self BSD info Alive, got {other:?}"),
+        };
+        let self_stamp = bsd.start_stamp_string();
+        assert!(matches!(
+            query_macos_proc_path_checked(self_pid, my_uid, &self_stamp),
+            Ok(ProcInspectStatus::Alive(_))
+        ));
+        assert!(matches!(
+            query_macos_kern_procargs2_argv_checked(self_pid, my_uid, &self_stamp),
+            Ok(ProcInspectStatus::Alive(ref args)) if !args.is_empty()
+        ));
+
+        // 1. Live child whose copied binary is unlinked causes XNU proc_pidpath to return ENOENT (2)
+        //    while PROC_PIDTBSDINFO confirms the exact same instance is STILL ALIVE:
+        //    query_macos_proc_path_checked MUST fail closed with Err (NEVER Gone)!
+        let dir = TempDir::new().unwrap();
+        let ephemeral_bin = dir.path().join("ephemeral-helper");
+        std::fs::copy("/bin/sleep", &ephemeral_bin).unwrap();
+        let mut child = Command::new(&ephemeral_bin)
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let child_bsd = match query_macos_proc_bsd_checked(child_pid, my_uid).unwrap() {
+            ProcInspectStatus::Alive(b) => b,
+            other => panic!("expected child BSD info Alive, got {other:?}"),
+        };
+        let child_stamp = child_bsd.start_stamp_string();
+        std::fs::remove_file(&ephemeral_bin).unwrap();
+
+        let err_live_unlinked =
+            query_macos_proc_path_checked(child_pid, my_uid, &child_stamp).unwrap_err();
+        assert!(
+            err_live_unlinked.contains("ENOENT") && err_live_unlinked.contains("live process"),
+            "live process with unlinked executable must fail closed, got: {err_live_unlinked}"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // 2. Exited child (ESRCH) MUST return Gone cleanly without blocking.
+        assert_eq!(
+            query_macos_proc_path_checked(child_pid, my_uid, &child_stamp).unwrap(),
+            ProcInspectStatus::Gone
+        );
+
+        // 3. Real exited-but-unreaped zombie (SZOMB) child MUST return Gone cleanly!
+        let mut zombie = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let zombie_pid = zombie.id();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let z_bsd = query_macos_proc_bsd_checked(zombie_pid, my_uid).unwrap();
+        let z_path = query_macos_proc_path_checked(zombie_pid, my_uid, "0:0").unwrap();
+        let _ = zombie.wait();
+        assert_eq!(z_bsd, ProcInspectStatus::Gone);
+        assert_eq!(z_path, ProcInspectStatus::Gone);
+    }
+
+    #[test]
+    fn post_signal_exit_status_recognizes_zombie_gone_after_sigkill_and_blocks_persistent_alive() {
+        // Simulates XNU `kill(pid, 0) == 0` on an unreaped `SZOMB` zombie where
+        // `PROC_PIDTBSDINFO` returns `Gone`: poll MUST report exited cleanly immediately.
+        let mut polls = 0usize;
+        let gone_zombie = poll_until_proc_gone_with(5, std::time::Duration::ZERO, || {
+            polls += 1;
+            evaluate_post_signal_exit_status::<String>(
+                None, // kill(pid, 0) still succeeds on unreaped macOS SZOMB!
+                Ok(ProcInspectStatus::Gone),
+                |s| s == "100:1",
+            )
+        });
+        assert!(gone_zombie);
+        assert_eq!(polls, 1);
+
+        // UID change (`ForeignOrNonTarget`) or stamp reuse (`Alive(different)`) also proves original gone.
+        assert!(evaluate_post_signal_exit_status(
+            None,
+            Ok(ProcInspectStatus::<String>::ForeignOrNonTarget),
+            |s| s == "100:1",
+        ));
+        assert!(evaluate_post_signal_exit_status(
+            None,
+            Ok(ProcInspectStatus::Alive("200:9".to_string())),
+            |s| s == "100:1",
+        ));
+
+        // Same live instance (`Alive` with matching stamp and no ESRCH) or error MUST fail closed.
+        let still_alive = poll_until_proc_gone_with(3, std::time::Duration::ZERO, || {
+            evaluate_post_signal_exit_status(
+                None,
+                Ok(ProcInspectStatus::Alive("100:1".to_string())),
+                |s| s == "100:1",
+            )
+        });
+        assert!(!still_alive);
+        assert!(!evaluate_post_signal_exit_status::<String>(
+            Some(1), // EPERM
+            Err("EPERM".into()),
+            |_| true,
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sigkill_escalation_accepts_unreaped_szomb_zombie_without_timeout() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct BoundedChildGuard {
+            child: Option<Child>,
+        }
+
+        impl BoundedChildGuard {
+            fn new(child: Child) -> Self {
+                Self { child: Some(child) }
+            }
+
+            fn pid(&self) -> u32 {
+                self.child.as_ref().expect("child still owned").id()
+            }
+
+            fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+                self.child.as_mut().expect("child still owned").try_wait()
+            }
+
+            fn wait_bounded(mut self, timeout: Duration) -> ExitStatus {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let status = {
+                        let child = self.child.as_mut().expect("child still owned");
+                        child
+                            .try_wait()
+                            .unwrap_or_else(|e| panic!("try_wait failed: {e}"))
+                    };
+                    if let Some(status) = status {
+                        // Release ownership ONLY AFTER `try_wait()` reaped the child so any
+                        // panic during `try_wait()` or timeout still triggers `Drop`.
+                        let _ = self.child.take();
+                        return status;
+                    }
+                    if Instant::now() >= deadline {
+                        panic!("child failed to terminate within bounded wait ({timeout:?})");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        impl Drop for BoundedChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        let _ = child.kill();
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+
+        let _lock = MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let my_uid = unsafe { libc::geteuid() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ready_file = tmp.path().join("sigterm-trap-armed");
+
+        // Child arms `trap '' TERM` first, then creates `ready_file` to signal readiness so
+        // `terminate_verified_unix_pid` is guaranteed to hit the trap and escalate to SIGKILL.
+        // `BoundedChildGuard` guarantees bounded kill+reap on any assertion/BSD query panic, while
+        // NOT reaping beforehand so on XNU the killed child remains an unreaped `SZOMB` zombie.
+        let mut child_guard = BoundedChildGuard::new(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; : > \"$1\"; while :; do /bin/sleep 1; done", "sh"])
+                .arg(&ready_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child_guard.pid();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while !ready_file.exists() {
+            if let Ok(Some(early)) = child_guard.try_wait() {
+                panic!("SIGTERM-trapping test child exited prematurely with {early:?}");
+            }
+            if Instant::now() >= ready_deadline {
+                panic!("child failed to signal SIGTERM trap readiness within 2s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let stamp = match query_macos_proc_bsd_checked(pid, my_uid).unwrap() {
+            ProcInspectStatus::Alive(b) => b.start_stamp_string(),
+            other => panic!("expected Alive SIGTERM-trapping child, got {other:?}"),
+        };
+
+        let term_res = terminate_verified_unix_pid(pid, Some(&stamp), |_| {
+            Ok(VerifyTargetResult::Confirmed)
+        });
+        let status = child_guard.wait_bounded(Duration::from_secs(3));
+        assert!(
+            term_res.is_ok(),
+            "SIGKILL escalation on unreaped zombie must succeed without timeout: {term_res:?}"
+        );
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "expected SIGTERM-ignoring child to terminate via SIGKILL (9), got {status:?}"
+        );
     }
 }

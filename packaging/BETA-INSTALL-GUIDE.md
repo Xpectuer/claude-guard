@@ -30,8 +30,13 @@
    ls -la /var/run/claude-guard.sock
    ```
 4. **卸载（如需彻底清理）**
+   请运行随 `.pkg` 安装到受控目录的**同版本已渲染卸载脚本**（已由 `build-pkg.sh` 注入与安装包一致的正式 Ed25519 公钥与离线资产 SHA-256 摘要）：
    ```bash
-   sudo bash packaging/macos/uninstall.sh
+   sudo /bin/bash "/Library/Application Support/ClaudeGuard/scripts/uninstall.sh"
+   ```
+   若受控目录已被部分清理，请改用与安装包同一构建产物目录输出的随包卸载脚本（切勿直接运行源码模板 `packaging/macos/uninstall.sh`，未注入正式公钥的模板会报错退出）：
+   ```bash
+   sudo /bin/bash "./ClaudeGuard-<version>-macos-<arch>-uninstall.sh"
    ```
    > 卸载脚本会先通过精确路径与启动时间确认 `com.claudeguard.service` 与受管 `mihomo` 退出后再清理文件；仅当 `/Library/Application Support/ClaudeGuard/data/managed-network-state.json` 存在经完整 schema 校验的代理归属记录（含稳定 `network_service_id`、`hardware_port`、`written_state` 与 `previous_state`）且当前代理配置仍与 `written_state` 一致时才会恢复对应前值，任一步查询或写入失败都会非零退出并保留记录供重试。注：当前非提权版本尚未在守护进程/UI 运行时自动写入该 `managed-network-state.json`，因此未检测到记录时会安全跳过并保留第三方系统代理配置。
 

@@ -50,9 +50,9 @@
   "geo_databases": {
     "source_repo": "MetaCubeX/meta-rules-dat",
     "release_tag": "latest",
-    "release_id": 464646261,
-    "release_name": "Release 2026-12-01 19:00",
-    "published_at": "2026-12-01T11:03:55Z",
+    "release_id": 466670362,
+    "release_name": "Release 2026-12-03 01:39",
+    "published_at": "2026-12-02T17:42:28Z",
     "commit": "4178770badec",
     "assets": {
       "geoip.metadb": {
@@ -60,14 +60,14 @@
         "url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
         "checksum_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb.sha256sum",
         "size": 8505514,
-        "sha256": "5285c75515d034b561dd42561ae8256fe0ed0f2b3f3575eb1f34e17143022df0"
+        "sha256": "fd85e0deff7bd11d984a95062f13a02552c0349a1f3a9b245e71160ab3598367"
       },
       "geosite.dat": {
         "filename": "geosite.dat",
         "url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
         "checksum_url": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat.sha256sum",
-        "size": 4354462,
-        "sha256": "914d35ee8b753bf9d752219b158fa0e5938826a109cbf7f17c52d5e7a716d1a4"
+        "size": 4370347,
+        "sha256": "b17bad0a2b2a46d9cab7de45327a73e81aca9e362faf7c44c1430704acba86e3"
       }
     }
   }

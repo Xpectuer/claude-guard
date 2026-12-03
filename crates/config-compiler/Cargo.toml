@@ -11,6 +11,7 @@ rand.workspace = true
 saphyr-parser.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
 shared-types = { path = "../shared-types" }
 tempfile.workspace = true
 thiserror.workspace = true

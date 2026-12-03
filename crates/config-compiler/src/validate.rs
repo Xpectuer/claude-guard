@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::compiler::MAX_RUNTIME_YAML_BYTES;
 use crate::error::CompileError;
-use crate::fs_trust::{
-    apply_protected_dir_acl, verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile,
-};
+use crate::fs_trust::{verify_protected_dir_chain, ProtectedFileAclPolicy, ProtectedTempFile};
 
 const DEFAULT_MIHOMO_VALIDATE_TIMEOUT_SECS: u64 = 30;
 const MAX_DIAGNOSTIC_LINES: usize = 12;
@@ -529,13 +527,20 @@ fn ensure_secure_runtime_dir_and_target(
         verify_directory_trust_boundary(existing, "runtime.yaml parent directory")?;
     }
 
-    let parent_existed = fs::symlink_metadata(parent).is_ok();
-    if !parent_existed {
-        fs::create_dir_all(parent).map_err(|source| CompileError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        apply_protected_dir_acl(parent)?;
+    match fs::symlink_metadata(parent) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            crate::fs_trust::create_private_dir_all_0700(
+                parent,
+                "runtime.yaml parent directory",
+            )?;
+        }
+        Err(source) => {
+            return Err(CompileError::Io {
+                path: parent.to_path_buf(),
+                source,
+            });
+        }
+        Ok(_) => {}
     }
 
     verify_directory_trust_boundary(parent, "runtime.yaml parent directory")?;
@@ -1273,6 +1278,72 @@ mod tests {
         assert_eq!(
             fs::read(dst_existing.join("geosite.dat")).unwrap(),
             b"keep-me"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_dir_creation_sets_0700_under_umask_0002_and_never_relaxes_existing_0775() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        if let Some(target_raw) = std::env::var_os("CG_UMASK_0002_VALIDATE_RUNTIME") {
+            unsafe { libc::umask(0o002) };
+            let runtime_yaml = PathBuf::from(target_raw);
+            let parent = runtime_yaml.parent().unwrap();
+            ensure_secure_runtime_dir_and_target(parent, parent, &runtime_yaml).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(parent.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::symlink_metadata(parent).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let runtime_yaml = dir
+            .path()
+            .join("fresh_wrap")
+            .join("data")
+            .join("runtime.yaml");
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(&exe)
+            .args([
+                "--exact",
+                "validate::tests::runtime_dir_creation_sets_0700_under_umask_0002_and_never_relaxes_existing_0775",
+                "--nocapture",
+            ])
+            .env("CG_UMASK_0002_VALIDATE_RUNTIME", &runtime_yaml)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child runtime dir umask check failed: {status}");
+
+        // Existing 0o775 parent directory MUST still be rejected without touching its mode.
+        let bad_parent = dir.path().join("existing_0775_data");
+        fs::create_dir_all(&bad_parent).unwrap();
+        fs::set_permissions(&bad_parent, fs::Permissions::from_mode(0o775)).unwrap();
+        let err = ensure_secure_runtime_dir_and_target(
+            &bad_parent,
+            &bad_parent,
+            &bad_parent.join("runtime.yaml"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CompileError::SecurityBoundary { .. }));
+        assert_eq!(
+            fs::symlink_metadata(&bad_parent)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o775
         );
     }
 }

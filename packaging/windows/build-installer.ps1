@@ -89,6 +89,7 @@ try {
     }
 
     $allowFlag = if ($AllowDevService) { "1" } else { "0" }
+    $builtinPubB64 = ([string]$buildInfo.builtin_pubkey_b64).Trim()
     $nsisArgs = @(
         "/DVERSION=$Version",
         "/DSTAGE_DIR=$StageDir",
@@ -98,6 +99,7 @@ try {
         "/DALLOW_DEV_SERVICE=$allowFlag",
         "/DEXPECTED_SERVICE_SHA256=$serviceSha256",
         "/DEXPECTED_PUBKEY_SHA256=$ExpectedPubkeySha256",
+        "/DEXPECTED_ADMIN_PUBKEY_B64=$builtinPubB64",
         $NsiPath
     )
     & $MakeNsisExe @nsisArgs

@@ -820,6 +820,24 @@ fn check_unix_dir_stat(
 }
 
 #[cfg(unix)]
+fn unix_dir_open_flags(nofollow: bool) -> libc::c_int {
+    // On macOS, `O_SEARCH | O_DIRECTORY` opens a directory descriptor solely for search/traversal
+    // (`openat`/`fstatat`/`fstat`), allowing verified traversal through both `0755` and execute-only
+    // (`0711`) directories without requesting directory-listing (`O_RDONLY`) capability while still
+    // enforcing `O_NOFOLLOW` and `O_DIRECTORY`.
+    #[cfg(target_os = "macos")]
+    let base = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "macos"))]
+    let base = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
+    if nofollow {
+        base | libc::O_NOFOLLOW
+    } else {
+        base
+    }
+}
+
+#[cfg(unix)]
 fn walk_or_create_dir_unix(
     dir: &Path,
     policy: &TrustChainPolicy,
@@ -838,12 +856,7 @@ fn walk_or_create_dir_unix(
         .collect();
 
     let root_c = CString::new("/").unwrap();
-    let root_raw = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
+    let root_raw = unsafe { libc::open(root_c.as_ptr(), unix_dir_open_flags(true)) };
     if root_raw < 0 {
         return Err("failed opening root directory `/`".into());
     }
@@ -921,7 +934,7 @@ fn walk_or_create_dir_unix(
                 libc::openat(
                     cur_fd.as_raw_fd(),
                     comp_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    unix_dir_open_flags(false),
                 )
             };
             if raw < 0 {
@@ -948,7 +961,7 @@ fn walk_or_create_dir_unix(
                 libc::openat(
                     cur_fd.as_raw_fd(),
                     comp_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    unix_dir_open_flags(true),
                 )
             };
             if raw < 0 {
@@ -2014,5 +2027,95 @@ mod tests {
         drop(opened);
         remove_verified_regular_file(&long_path, &policy).unwrap();
         assert!(!long_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_verified_regular_file_supports_0755_and_macos_traverse_only_while_rejecting_writable_or_symlink(
+    ) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let support_dir = dir.path().join("ClaudeGuard");
+        let bin_dir = support_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let token_path = support_dir.join("ipc-handshake.token");
+        let service_bin = bin_dir.join("claude-guard-service");
+        fs::write(&token_path, "0123456789abcdef0123456789abcdef").unwrap();
+        fs::write(&service_bin, b"synthetic-service-binary").unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&service_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let my_uid = unsafe { libc::geteuid() };
+        let mut policy = TrustChainPolicy::daemon_asset(my_uid, true);
+        // Unit test fixtures run under `TempDir` (which lives under sticky `/tmp` / `/private/tmp`).
+        policy.allow_sticky_tmp_ancestors = true;
+
+        // 1. Standard 0755 SUPPORT_DIR allows reading both handshake token and bin/claude-guard-service.
+        assert!(open_verified_regular_file(&token_path, &policy).is_ok());
+        assert!(open_verified_regular_file(&service_bin, &policy).is_ok());
+
+        // 2. macOS O_SEARCH allows traversing execute-only directory (0111 for owner, equivalent to
+        //    non-root traversing 0711), while rejecting 0000 (no traverse bit) with permission denied!
+        #[cfg(target_os = "macos")]
+        {
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o111)).unwrap();
+            let res_token = open_verified_regular_file(&token_path, &policy);
+            let res_bin = open_verified_regular_file(&service_bin, &policy);
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            if let Err(err) = res_token {
+                panic!("O_SEARCH must traverse execute-only parent directory for token: {err}");
+            }
+            if let Err(err) = res_bin {
+                panic!(
+                    "O_SEARCH must traverse execute-only parent directory for service bin: {err}"
+                );
+            }
+
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let err_no_x = open_verified_regular_file(&token_path, &policy)
+                .err()
+                .expect("0000 directory without traverse bit must fail");
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                err_no_x.contains("permission denied"),
+                "expected permission denied for 0000 dir, got: {err_no_x}"
+            );
+        }
+
+        // 3. Group/world-writable directories (0775 / 0777) MUST still be rejected fail-closed.
+        for bad_mode in [0o775, 0o777] {
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = open_verified_regular_file(&token_path, &policy)
+                .err()
+                .expect("group/world-writable leaf dir must fail");
+            fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                err.contains("insecure group/world write bits") || err.contains("world-writable"),
+                "unexpected error for mode {bad_mode:04o}: {err}"
+            );
+        }
+
+        // 4. Symlink ancestor and symlink leaf MUST still be rejected fail-closed.
+        let sym_support = dir.path().join("sym-ClaudeGuard");
+        symlink(&support_dir, &sym_support).unwrap();
+        let err_sym_dir = open_verified_regular_file(&sym_support.join("ipc-handshake.token"), &policy)
+            .err()
+            .expect("symlink ancestor must fail");
+        assert!(err_sym_dir.contains("untrusted symlink"));
+
+        let sym_tok = support_dir.join("sym.token");
+        symlink(&token_path, &sym_tok).unwrap();
+        let err_sym_leaf = open_verified_regular_file(&sym_tok, &policy)
+            .err()
+            .expect("symlink leaf must fail");
+        assert!(err_sym_leaf.contains("must be a regular file"));
+
+        // Restore writable mode so TempDir cleanup removes read-only 0400 files cleanly.
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

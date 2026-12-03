@@ -32,6 +32,9 @@ Unicode True
 !ifndef EXPECTED_PUBKEY_SHA256
   !define EXPECTED_PUBKEY_SHA256 ""
 !endif
+!ifndef EXPECTED_ADMIN_PUBKEY_B64
+  !define EXPECTED_ADMIN_PUBKEY_B64 ""
+!endif
 
 !if "${ALLOW_DEV_SERVICE}" != "1"
   !ifndef EXPECTED_SERVICE_SHA256
@@ -196,9 +199,9 @@ Section "Install" SecMain
   ; 2. Run PowerShell installer strictly from locked $AdminStageRoot passing compile-time hashes.
   ; Note: With `SetShellVarContext all`, NSIS `$APPDATA` resolves to `%ProgramData%` (Common AppData).
   !if "${ALLOW_DEV_SERVICE}" == "1"
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$APPDATA\ClaudeGuard" -AllowDevService -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$APPDATA\ClaudeGuard" -AllowDevService -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}" -ExpectedAdminPubkeyB64 "${EXPECTED_ADMIN_PUBKEY_B64}"'
   !else
-    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$APPDATA\ClaudeGuard" -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}"'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\scripts\install-service.ps1" -StageDir "$AdminStageRoot" -InstallDir "$INSTDIR" -StateDir "$APPDATA\ClaudeGuard" -ExpectedServiceSha256 "${EXPECTED_SERVICE_SHA256}" -ExpectedPubkeySha256 "${EXPECTED_PUBKEY_SHA256}" -ExpectedAdminPubkeyB64 "${EXPECTED_ADMIN_PUBKEY_B64}"'
   !endif
   Pop $0
 
@@ -248,7 +251,7 @@ Section "Uninstall"
   SetOutPath "$AdminStageRoot"
   File "uninstall-cleanup.ps1"
 
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\uninstall-cleanup.ps1" -StateDir "$APPDATA\ClaudeGuard" -InstallDir "$INSTDIR"'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$AdminStageRoot\uninstall-cleanup.ps1" -StateDir "$APPDATA\ClaudeGuard" -InstallDir "$INSTDIR" -ExpectedAdminPubkeyB64 "${EXPECTED_ADMIN_PUBKEY_B64}"'
   Pop $0
 
   SetOutPath "$WINDIR\Temp"

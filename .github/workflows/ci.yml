@@ -96,14 +96,15 @@ jobs:
           "$PY" packaging/scripts/verify-assets-manifest.py --target "$ASSET_TARGET" --stage-dir "$RUNNER_TEMP/cg-pinned-assets"
 
       - name: Lint macOS package scripts
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
         run: |
           plutil -lint packaging/macos/com.claudeguard.service.plist
-          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh})
+          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-acl-and-lifecycle.sh)
           for f in "${files[@]}"; do bash -n "$f"; echo "bash -n $f exit=0"; done
           if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
           shellcheck -s bash "${files[@]}"
           echo 'shellcheck exit=0'
+          bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets"
 
       - name: Validate macOS package payload
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
@@ -115,6 +116,12 @@ jobs:
         shell: pwsh
         run: |
           ./.github/scripts/windows-package.ps1 -Mode Parse
+
+      - name: Test Windows packaging lifecycle
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          ./packaging/windows/tests/verify-windows-lifecycle.ps1
 
       - name: Run pinned kernel configuration check
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' }}

@@ -542,7 +542,7 @@ function showExitModal(prompt) {
 
   const bullets = [];
   if (prompt.status_unknown) {
-    bullets.push("无法读取守护服务实时状态，禁止静默退出以免残留断网隔离规则");
+    bullets.push("未确认后台守护服务实时状态：可先点击主界面「一键诊断并复制报告」核查服务是否运行或权限是否异常，再点击重试安全退出");
   } else if (prompt.tunnel_active) {
     bullets.push("将停止新加坡固定出口专线并确认虚拟网卡释放");
   }
@@ -567,8 +567,11 @@ function showExitModal(prompt) {
     el.exitModalList.appendChild(li);
   }
 
+  const hasErrors = Array.isArray(prompt.process_scan_errors) && prompt.process_scan_errors.length > 0;
   el.exitConfirmBtn.textContent = prompt.blocked_by_cli
     ? "我已关闭 CLI，重试安全退出"
+    : prompt.status_unknown || hasErrors
+    ? "重新检查并安全退出"
     : "关闭关联应用并停止专线";
   el.exitModal.hidden = false;
 }

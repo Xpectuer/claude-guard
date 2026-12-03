@@ -15,6 +15,9 @@ pub enum ClaudeLaunchError {
 
     #[error("启动或重启 Claude Desktop 失败：{0}")]
     Process(String),
+
+    #[error("{0}")]
+    Scan(String),
 }
 
 /// Discovered Claude Desktop installation target.
@@ -1253,7 +1256,7 @@ pub fn evaluate_windows_cli_candidate(
         "node.exe" | "nodejs.exe" | "bun.exe" | "bunx.exe" | "deno.exe"
     ) {
         let Some(cmd) = cmdline.filter(|c| !c.trim().is_empty()) else {
-            return Err(ClaudeLaunchError::Process(format!(
+            return Err(ClaudeLaunchError::Scan(format!(
                 "active Windows runtime `{exe_path}` omitted or returned blank CommandLine metadata (fail-closed)"
             )));
         };
@@ -1280,12 +1283,12 @@ pub fn evaluate_windows_cli_row_details(
         return Ok(false);
     }
     let Some(cim_ft) = row_creation_filetime else {
-        return Err(ClaudeLaunchError::Process(format!(
+        return Err(ClaudeLaunchError::Scan(format!(
             "active Windows CLI/runtime candidate `{exe_path}` omitted CreationDate metadata (fail-closed)"
         )));
     };
     if !os_proc::windows_cim_filetime_matches_handle(handle_creation_filetime, cim_ft) {
-        return Err(ClaudeLaunchError::Process(format!(
+        return Err(ClaudeLaunchError::Scan(format!(
             "Windows CLI/runtime candidate `{exe_path}` CIM creation timestamp `{cim_ft}` diverged from handle `{handle_creation_filetime}` (fail-closed)"
         )));
     }
@@ -1409,76 +1412,7 @@ fn query_macos_proc_argv_checked(
     expected_uid: u32,
     prior_stamp: &str,
 ) -> Result<os_proc::ProcInspectStatus<Vec<String>>, String> {
-    const KERN_PROCARGS2: libc::c_int = 49;
-
-    let mut argmax: libc::c_int = 0;
-    let mut argmax_len = std::mem::size_of::<libc::c_int>();
-    let mut mib_max = [libc::CTL_KERN, libc::KERN_ARGMAX];
-    let rc_max = unsafe {
-        libc::sysctl(
-            mib_max.as_mut_ptr(),
-            2,
-            &mut argmax as *mut libc::c_int as *mut libc::c_void,
-            &mut argmax_len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    let max_cap = if rc_max == 0 && argmax > 0 {
-        (argmax as usize).max(64 * 1024)
-    } else {
-        256 * 1024
-    };
-
-    let mut mib = [libc::CTL_KERN, KERN_PROCARGS2, pid as libc::c_int];
-    let mut cap = 16 * 1024usize.min(max_cap);
-    for _attempt in 0..4 {
-        let mut abuf = vec![0u8; cap];
-        let mut asize = abuf.len();
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                abuf.as_mut_ptr() as *mut libc::c_void,
-                &mut asize,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 {
-            if asize == 0 {
-                return Err(format!("empty KERN_PROCARGS2 buffer for pid {pid}"));
-            }
-            if asize >= abuf.len() && cap < max_cap {
-                cap = (cap * 2).min(max_cap);
-                continue;
-            }
-            abuf.truncate(asize);
-            let argv = crate::chrome_launcher::parse_kern_procargs2_buffer(&abuf)
-                .map_err(|e| format!("pid {pid}: {e}"))?;
-            return Ok(os_proc::ProcInspectStatus::Alive(argv));
-        }
-
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::ESRCH) => return Ok(os_proc::ProcInspectStatus::Gone),
-            Some(libc::EINVAL) => {
-                // Only treat EINVAL as Gone if BSD proves the process exited or PID reused!
-                return os_proc::recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp);
-            }
-            Some(libc::ENOMEM) if cap < max_cap => {
-                cap = (cap * 2).min(max_cap);
-                continue;
-            }
-            _ => {
-                return Err(format!("sysctl KERN_PROCARGS2 failed for pid {pid}: {err}"));
-            }
-        }
-    }
-
-    Err(format!(
-        "KERN_PROCARGS2 exceeded buffer capacity for pid {pid}"
-    ))
+    os_proc::query_macos_kern_procargs2_argv_checked(pid, expected_uid, prior_stamp)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1489,36 +1423,45 @@ fn parse_linux_proc_cmdline(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn scan_macos_claude_desktop_instances_in_pids(
+    my_uid: u32,
+    pids: &[u32],
+) -> Result<Vec<os_proc::ProcInstanceId>, ClaudeLaunchError> {
+    let self_pid = std::process::id();
+    let mut matched = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let (start_stamp, exe_path) = match os_proc::inspect_macos_same_instance(
+            pid,
+            my_uid,
+            None,
+            |p, stamp| os_proc::query_macos_proc_path_checked(p, my_uid, stamp),
+        )
+        .map_err(ClaudeLaunchError::Scan)?
+        {
+            os_proc::ProcInspectStatus::Alive(v) => v,
+            os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                continue;
+            }
+        };
+        if is_trusted_macos_claude_exe(&exe_path) {
+            matched.push(os_proc::ProcInstanceId { pid, start_stamp });
+        }
+    }
+    Ok(matched)
+}
+
 /// Detect running Claude Desktop `(pid, start_stamp)` instances on the host OS. Fails closed!
 pub fn detect_running_claude_desktop_instances(
 ) -> Result<Vec<os_proc::ProcInstanceId>, ClaudeLaunchError> {
     #[cfg(target_os = "macos")]
     {
         let my_uid = unsafe { libc::geteuid() };
-        let self_pid = std::process::id();
-        let all_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ClaudeLaunchError::Process)?;
-        let mut matched = Vec::new();
-        for pid in all_pids {
-            if pid == 0 || pid == self_pid {
-                continue;
-            }
-            let (start_stamp, exe_path) = match os_proc::inspect_macos_same_instance(
-                pid,
-                my_uid,
-                None,
-                |p, _| os_proc::query_macos_proc_path_checked(p),
-            )
-            .map_err(ClaudeLaunchError::Process)?
-            {
-                os_proc::ProcInspectStatus::Alive(v) => v,
-                os_proc::ProcInspectStatus::Gone
-                | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
-            };
-            if is_trusted_macos_claude_exe(&exe_path) {
-                matched.push(os_proc::ProcInstanceId { pid, start_stamp });
-            }
-        }
-        Ok(matched)
+        let all_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ClaudeLaunchError::Scan)?;
+        scan_macos_claude_desktop_instances_in_pids(my_uid, &all_pids)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1527,7 +1470,7 @@ pub fn detect_running_claude_desktop_instances(
         let my_uid = unsafe { libc::geteuid() };
         let self_pid = std::process::id();
         let entries = fs::read_dir("/proc").map_err(|e| {
-            ClaudeLaunchError::Process(format!("failed reading /proc for Claude Desktop scan: {e}"))
+            ClaudeLaunchError::Scan(format!("failed reading /proc for Claude Desktop scan: {e}"))
         })?;
         let mut matched = Vec::new();
         for entry_res in entries {
@@ -1548,7 +1491,7 @@ pub fn detect_running_claude_desktop_instances(
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    return Err(ClaudeLaunchError::Process(format!(
+                    return Err(ClaudeLaunchError::Scan(format!(
                         "stat /proc/{pid} failed: {e}"
                     )));
                 }
@@ -1557,7 +1500,7 @@ pub fn detect_running_claude_desktop_instances(
                 continue;
             }
             let stamp = match os_proc::query_linux_proc_starttime(pid)
-                .map_err(ClaudeLaunchError::Process)?
+                .map_err(ClaudeLaunchError::Scan)?
             {
                 os_proc::ProcInspectStatus::Alive(s) => s,
                 os_proc::ProcInspectStatus::Gone
@@ -1572,7 +1515,7 @@ pub fn detect_running_claude_desktop_instances(
                     continue;
                 }
                 Err(e) => {
-                    return Err(ClaudeLaunchError::Process(format!(
+                    return Err(ClaudeLaunchError::Scan(format!(
                         "readlink /proc/{pid}/exe failed: {e}"
                     )));
                 }
@@ -1590,7 +1533,7 @@ pub fn detect_running_claude_desktop_instances(
     #[cfg(windows)]
     {
         let (my_sid, my_session) =
-            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Process)?;
+            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Scan)?;
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
         let msix_target = query_verified_windows_msix_target();
@@ -1618,17 +1561,17 @@ pub fn detect_running_claude_desktop_instances(
             .stdin(Stdio::null())
             .output()
             .map_err(|e| {
-                ClaudeLaunchError::Process(format!("failed running Windows Claude Desktop scan: {e}"))
+                ClaudeLaunchError::Scan(format!("failed running Windows Claude Desktop scan: {e}"))
             })?;
         if !out.status.success() {
-            return Err(ClaudeLaunchError::Process(format!(
+            return Err(ClaudeLaunchError::Scan(format!(
                 "Windows Claude Desktop scan failed with status {}",
                 out.status
             )));
         }
         let rows = parse_json_list::<WinClaudeRow>(&String::from_utf8_lossy(&out.stdout))
             .map_err(|e| {
-                ClaudeLaunchError::Process(format!("malformed Windows Claude Desktop scan JSON: {e}"))
+                ClaudeLaunchError::Scan(format!("malformed Windows Claude Desktop scan JSON: {e}"))
             })?;
         let mut matched = Vec::new();
         for row in rows {
@@ -1643,7 +1586,7 @@ pub fn detect_running_claude_desktop_instances(
                 row.session_id,
                 row.creation_file_time,
             )
-            .map_err(ClaudeLaunchError::Process)?
+            .map_err(ClaudeLaunchError::Scan)?
             {
                 os_proc::ProcInspectStatus::Alive(d) => d,
                 os_proc::ProcInspectStatus::Gone
@@ -1651,7 +1594,7 @@ pub fn detect_running_claude_desktop_instances(
             };
             if is_trusted_windows_claude_exe_path(&details.image_path, &layout) {
                 if row.creation_file_time.is_none() {
-                    return Err(ClaudeLaunchError::Process(format!(
+                    return Err(ClaudeLaunchError::Scan(format!(
                         "Windows Claude Desktop pid {pid} omitted CreationDate"
                     )));
                 }
@@ -1670,72 +1613,81 @@ pub fn detect_running_claude_desktop_pids() -> Result<Vec<u32>, ClaudeLaunchErro
     detect_running_claude_desktop_instances().map(|v| v.into_iter().map(|i| i.pid).collect())
 }
 
-/// Detect running terminal `claude` CLI PIDs for exit safety gating & reminder. Fails closed on error!
-pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
-    #[cfg(target_os = "macos")]
-    {
-        let my_uid = unsafe { libc::geteuid() };
-        let self_pid = std::process::id();
-        let all_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ClaudeLaunchError::Process)?;
-        let mut matched = Vec::new();
-        for pid in all_pids {
-            if pid == 0 || pid == self_pid {
-                continue;
-            }
-            let (_, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
-                pid,
-                my_uid,
-                None,
-                |p, stamp| {
-                    let exe = match os_proc::query_macos_proc_path_checked(p)? {
-                        os_proc::ProcInspectStatus::Alive(path) => path,
+#[cfg(target_os = "macos")]
+pub(crate) fn scan_macos_claude_cli_pids_in_pids(
+    my_uid: u32,
+    pids: &[u32],
+) -> Result<Vec<u32>, ClaudeLaunchError> {
+    let self_pid = std::process::id();
+    let mut matched = Vec::new();
+    for &pid in pids {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let (_, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
+            pid,
+            my_uid,
+            None,
+            |p, stamp| {
+                let exe = match os_proc::query_macos_proc_path_checked(p, my_uid, stamp)? {
+                    os_proc::ProcInspectStatus::Alive(path) => path,
+                    os_proc::ProcInspectStatus::Gone => {
+                        return Ok(os_proc::ProcInspectStatus::Gone)
+                    }
+                    os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                        return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
+                    }
+                };
+                if is_trusted_macos_claude_exe(&exe)
+                    || exe.to_ascii_lowercase().contains("claude-guard")
+                {
+                    return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
+                }
+                let exe_base = Path::new(&exe)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if exe_base == "claude" {
+                    return Ok(os_proc::ProcInspectStatus::Alive((exe, Vec::new())));
+                }
+                if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "bunx" | "deno") {
+                    match query_macos_proc_argv_checked(p, my_uid, stamp)? {
+                        os_proc::ProcInspectStatus::Alive(args) => {
+                            return Ok(os_proc::ProcInspectStatus::Alive((exe, args)))
+                        }
                         os_proc::ProcInspectStatus::Gone => {
                             return Ok(os_proc::ProcInspectStatus::Gone)
                         }
                         os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                             return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
                         }
-                    };
-                    if is_trusted_macos_claude_exe(&exe)
-                        || exe.to_ascii_lowercase().contains("claude-guard")
-                    {
-                        return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
                     }
-                    let exe_base = Path::new(&exe)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if exe_base == "claude" {
-                        return Ok(os_proc::ProcInspectStatus::Alive((exe, Vec::new())));
-                    }
-                    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "bunx" | "deno") {
-                        match query_macos_proc_argv_checked(p, my_uid, stamp)? {
-                            os_proc::ProcInspectStatus::Alive(args) => {
-                                return Ok(os_proc::ProcInspectStatus::Alive((exe, args)))
-                            }
-                            os_proc::ProcInspectStatus::Gone => {
-                                return Ok(os_proc::ProcInspectStatus::Gone)
-                            }
-                            os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                                return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
-                            }
-                        }
-                    }
-                    Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
-                },
-            )
-            .map_err(ClaudeLaunchError::Process)?
-            {
-                os_proc::ProcInspectStatus::Alive(v) => v,
-                os_proc::ProcInspectStatus::Gone
-                | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
-            };
-            if classify_unix_claude_cli_exe_and_argv(&exe_path, &argv) {
-                matched.push(pid);
+                }
+                Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
+            },
+        )
+        .map_err(ClaudeLaunchError::Scan)?
+        {
+            os_proc::ProcInspectStatus::Alive(v) => v,
+            os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                continue;
             }
+        };
+        if classify_unix_claude_cli_exe_and_argv(&exe_path, &argv) {
+            matched.push(pid);
         }
-        Ok(matched)
+    }
+    Ok(matched)
+}
+
+/// Detect running terminal `claude` CLI PIDs for exit safety gating & reminder. Fails closed on error!
+pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
+    #[cfg(target_os = "macos")]
+    {
+        let my_uid = unsafe { libc::geteuid() };
+        let all_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ClaudeLaunchError::Scan)?;
+        scan_macos_claude_cli_pids_in_pids(my_uid, &all_pids)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1744,7 +1696,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
         let my_uid = unsafe { libc::geteuid() };
         let self_pid = std::process::id();
         let entries = fs::read_dir("/proc").map_err(|e| {
-            ClaudeLaunchError::Process(format!("failed reading /proc for Claude CLI scan: {e}"))
+            ClaudeLaunchError::Scan(format!("failed reading /proc for Claude CLI scan: {e}"))
         })?;
         let mut matched = Vec::new();
         for entry_res in entries {
@@ -1765,7 +1717,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    return Err(ClaudeLaunchError::Process(format!(
+                    return Err(ClaudeLaunchError::Scan(format!(
                         "stat /proc/{pid} failed: {e}"
                     )));
                 }
@@ -1782,7 +1734,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                     continue;
                 }
                 Err(e) => {
-                    return Err(ClaudeLaunchError::Process(format!(
+                    return Err(ClaudeLaunchError::Scan(format!(
                         "readlink /proc/{pid}/exe failed: {e}"
                     )));
                 }
@@ -1796,7 +1748,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                     continue;
                 }
                 Err(e) => {
-                    return Err(ClaudeLaunchError::Process(format!(
+                    return Err(ClaudeLaunchError::Scan(format!(
                         "read /proc/{pid}/cmdline failed: {e}"
                     )));
                 }
@@ -1824,7 +1776,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
         }
 
         let (my_sid, my_session) =
-            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Process)?;
+            os_proc::current_windows_sid_and_session().map_err(ClaudeLaunchError::Scan)?;
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
         let msix_target = query_verified_windows_msix_target();
@@ -1842,17 +1794,17 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
             .stdin(Stdio::null())
             .output()
             .map_err(|e| {
-                ClaudeLaunchError::Process(format!("failed running Windows Claude CLI scan: {e}"))
+                ClaudeLaunchError::Scan(format!("failed running Windows Claude CLI scan: {e}"))
             })?;
         if !out.status.success() {
-            return Err(ClaudeLaunchError::Process(format!(
+            return Err(ClaudeLaunchError::Scan(format!(
                 "Windows Claude CLI scan failed with status {}",
                 out.status
             )));
         }
         let rows = parse_json_list::<WinCliRow>(&String::from_utf8_lossy(&out.stdout))
             .map_err(|e| {
-                ClaudeLaunchError::Process(format!("malformed Windows Claude CLI scan JSON: {e}"))
+                ClaudeLaunchError::Scan(format!("malformed Windows Claude CLI scan JSON: {e}"))
             })?;
 
         let mut matched = Vec::new();
@@ -1868,7 +1820,7 @@ pub fn detect_running_claude_cli_pids() -> Result<Vec<u32>, ClaudeLaunchError> {
                 row.session_id,
                 row.creation_file_time,
             )
-            .map_err(ClaudeLaunchError::Process)?
+            .map_err(ClaudeLaunchError::Scan)?
             {
                 os_proc::ProcInspectStatus::Alive(d) => d,
                 os_proc::ProcInspectStatus::Gone
@@ -1904,7 +1856,8 @@ pub fn terminate_claude_desktop_instances() -> Result<Vec<u32>, ClaudeLaunchErro
             os_proc::terminate_verified_unix_pid(pid, Some(&inst.start_stamp), |p| {
                 #[cfg(target_os = "macos")]
                 {
-                    match os_proc::query_macos_proc_path_checked(p)? {
+                    let my_uid = unsafe { libc::geteuid() };
+                    match os_proc::query_macos_proc_path_checked(p, my_uid, &inst.start_stamp)? {
                         os_proc::ProcInspectStatus::Gone => {
                             Ok(os_proc::VerifyTargetResult::AlreadyExited)
                         }
@@ -2914,5 +2867,69 @@ mod tests {
                 "unexpected Windows Deno classification for {cmdline}"
             );
         }
+
+        // Scan error variant formats cleanly without misleading launch prefix.
+        let scan_err = ClaudeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
+        assert_eq!(scan_err.to_string(), "proc_pidpath failed for pid 42 (errno=Some(1))");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_claude_scans_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb() {
+        let _lock = crate::os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let my_uid = unsafe { libc::geteuid() };
+        let dir = TempDir::new().unwrap();
+        let ephemeral = dir.path().join("ephemeral-cli-helper");
+        fs::copy("/bin/sleep", &ephemeral).unwrap();
+        let mut child = Command::new(&ephemeral)
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        fs::remove_file(&ephemeral).unwrap();
+
+        let desktop_err = scan_macos_claude_desktop_instances_in_pids(my_uid, &[child_pid])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            desktop_err.contains("ENOENT") && desktop_err.contains(&child_pid.to_string()),
+            "Claude Desktop scan must fail closed on live unlinked child, got: {desktop_err}"
+        );
+        let cli_err = scan_macos_claude_cli_pids_in_pids(my_uid, &[child_pid])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            cli_err.contains("ENOENT") && cli_err.contains(&child_pid.to_string()),
+            "Claude CLI scan must fail closed on live unlinked child, got: {cli_err}"
+        );
+        assert!(matches!(child.try_wait(), Ok(None)));
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Real zombie (SZOMB) controlled child MUST NOT block either scan (independent of host user apps!).
+        let mut zombie = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let zombie_pid = zombie.id();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let desktop_ok = scan_macos_claude_desktop_instances_in_pids(my_uid, &[zombie_pid]);
+        let cli_ok = scan_macos_claude_cli_pids_in_pids(my_uid, &[zombie_pid]);
+        let _ = zombie.wait();
+
+        assert!(
+            desktop_ok.is_ok(),
+            "Claude Desktop scan must skip controlled zombie/exited child, got: {desktop_ok:?}"
+        );
+        assert!(
+            cli_ok.is_ok(),
+            "Claude CLI scan must skip controlled zombie/exited child, got: {cli_ok:?}"
+        );
     }
 }

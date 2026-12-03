@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,6 +110,12 @@ struct Cli {
     /// Expected lowercase SHA-256 hex digest of `mihomo`.
     #[arg(long, required_unless_present = "print_build_info")]
     mihomo_sha256: Option<String>,
+
+    /// Absolute path to the installer-confirmed Claude Guard product root directory
+    /// (defaults to `handshake_token_file.parent()` and must carry a verified product marker or
+    /// match an official OS product root).
+    #[arg(long)]
+    product_root: Option<PathBuf>,
 
     /// Absolute path to the `mihomo` data directory containing offline `geoip.metadb`.
     #[arg(long, required_unless_present = "print_build_info")]
@@ -255,6 +261,69 @@ fn check_release_trust_root_overrides(
     Ok(())
 }
 
+fn prepare_validated_service_storage_dirs(
+    data_dir: &Path,
+    handshake_token_path: &Path,
+    teamkey_path: &Path,
+    explicit_product_root: Option<&Path>,
+    #[allow(unused_variables)] current_euid: u32,
+) -> Result<(), String> {
+    config_compiler::ensure_distinct_service_dirs(data_dir, handshake_token_path, teamkey_path)
+        .map_err(|e| format!("service directory separation check failed (fail-closed): {e}"))?;
+
+    #[cfg(unix)]
+    let allowed_modes = Some(config_compiler::ALLOWED_EXISTING_PRODUCT_DIR_UNIX_MODES);
+    #[cfg(not(unix))]
+    let allowed_modes: Option<&[u32]> = None;
+
+    let token_parent = handshake_token_path.parent().ok_or_else(|| {
+        format!(
+            "handshake_token_file `{}` has no parent directory",
+            handshake_token_path.display()
+        )
+    })?;
+    let confirmed_product_root = explicit_product_root.unwrap_or(token_parent);
+
+    config_compiler::validate_dedicated_product_dir_identity(
+        confirmed_product_root,
+        config_compiler::ProductDirRole::StateRoot,
+        allowed_modes,
+        explicit_product_root,
+        "Claude Guard product root",
+    )
+    .map_err(|e| format!("product_root failed Claude Guard ownership verification: {e}"))?;
+
+    config_compiler::validate_dedicated_product_dir_identity(
+        token_parent,
+        config_compiler::ProductDirRole::StateRoot,
+        allowed_modes,
+        Some(confirmed_product_root),
+        "IPC handshake token parent directory",
+    )
+    .map_err(|e| {
+        format!("handshake_token_file parent failed dedicated product directory verification: {e}")
+    })?;
+
+    config_compiler::validate_dedicated_product_dir_identity(
+        data_dir,
+        config_compiler::ProductDirRole::DataDir,
+        allowed_modes,
+        Some(confirmed_product_root),
+        "mihomo data_dir",
+    )
+    .map_err(|e| format!("data_dir failed dedicated product directory verification: {e}"))?;
+
+    // Apply strict `0700` ServiceOnly mode via verified `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` fchmod
+    // ONLY AFTER separation + confirmed product-root ownership + role + mode checks pass.
+    #[cfg(unix)]
+    if current_euid == 0 && fs::symlink_metadata(data_dir).is_ok() {
+        config_compiler::apply_protected_dir_acl(data_dir)
+            .map_err(|e| format!("failed enforcing ServiceOnly ACL on data_dir: {e}"))?;
+    }
+
+    Ok(())
+}
+
 fn build_service_config(
     cli: Cli,
     initial_session: &SessionEpochState,
@@ -321,8 +390,8 @@ fn build_service_config(
         }
     });
 
-    // Review P1-#4: Default `runtime.yaml` inside `data_dir` so `mihomo v1.19.34` `IsSafePath`
-    // accepts `PUT /configs?force=true` hot-reloads without external `SAFE_PATHS` workarounds.
+    // Compute all critical directory paths BEFORE any creation or permission repair so separation
+    // and dedicated product-directory identity checks run fail-closed without mutating anything.
     let runtime_yaml_path = cli
         .runtime_yaml
         .unwrap_or_else(|| data_dir.join("runtime.yaml"));
@@ -339,6 +408,21 @@ fn build_service_config(
             .map(|p| p.join("ipc-handshake.token"))
             .unwrap_or_else(default_protected_handshake_token_path)
     });
+
+    #[cfg(unix)]
+    let current_euid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let current_euid = 0;
+
+    prepare_validated_service_storage_dirs(
+        &data_dir,
+        &handshake_token_path,
+        &teamkey_path,
+        cli.product_root.as_deref(),
+        current_euid,
+    )
+    .map_err(|e| (2, e))?;
+
     let token_acl_policy =
         handshake_token_acl_policy_for_session(cli.socket_group.as_deref(), initial_session);
     let handshake_token = rotate_handshake_token_file(&handshake_token_path, &token_acl_policy)
@@ -750,5 +834,171 @@ mod tests {
             assert!(check_release_trust_root_overrides(&cli_file, None).is_ok());
             assert!(check_release_trust_root_overrides(&cli_plain, Some("deadbeef")).is_ok());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_storage_dir_validation_rejects_collisions_and_non_product_dirs_before_repair() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let support = dir.path().join("ClaudeGuard");
+        config_compiler::init_verified_product_root(&support).unwrap();
+        let data_dir = support.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::set_permissions(&support, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let token_in_support = support.join("ipc-handshake.token");
+        let teamkey_in_support = support.join("teamkey.bin");
+
+        // Valid verified product layout (`<SUPPORT>/data` vs `<SUPPORT>/ipc-handshake.token`): succeeds.
+        assert!(prepare_validated_service_storage_dirs(
+            &data_dir,
+            &token_in_support,
+            &teamkey_in_support,
+            Some(&support),
+            1000,
+        )
+        .is_ok());
+
+        // Mismatched explicit `--product-root` MUST fail without altering `data_dir` permissions.
+        let other_root = dir.path().join("other_wrap").join("ClaudeGuard");
+        config_compiler::init_verified_product_root(&other_root).unwrap();
+        assert!(prepare_validated_service_storage_dirs(
+            &data_dir,
+            &token_in_support,
+            &teamkey_in_support,
+            Some(&other_root),
+            0,
+        )
+        .is_err());
+        assert_eq!(
+            fs::symlink_metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Coinciding `--data-dir` and `--handshake-token-file.parent()` MUST fail BEFORE repair
+        // (leaving `data_dir`'s existing `0o755` permissions untouched!).
+        let err = prepare_validated_service_storage_dirs(
+            &data_dir,
+            &data_dir.join("ipc-handshake.token"),
+            &teamkey_in_support,
+            Some(&support),
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("separation") || err.contains("distinct"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "coinciding dirs must fail before altering data_dir mode"
+        );
+
+        // Symlinked alias mapping token parent onto `data_dir` MUST fail before touching `data_dir`.
+        let sym_state = dir.path().join("state");
+        symlink(&data_dir, &sym_state).unwrap();
+        assert!(prepare_validated_service_storage_dirs(
+            &data_dir,
+            &sym_state.join("ipc-handshake.token"),
+            &teamkey_in_support,
+            None,
+            0,
+        )
+        .is_err());
+
+        // Nested `state/` inside `data_dir` MUST fail before touching `data_dir`.
+        let nested_state = data_dir.join("state");
+        fs::create_dir_all(&nested_state).unwrap();
+        assert!(prepare_validated_service_storage_dirs(
+            &data_dir,
+            &nested_state.join("ipc-handshake.token"),
+            &teamkey_in_support,
+            None,
+            0,
+        )
+        .is_err());
+
+        // External pre-existing `data` dir outside verified product root MUST fail without altering
+        // its `0o755` permissions!
+        let foreign_data = dir.path().join("third_party_svc").join("data");
+        fs::create_dir_all(&foreign_data).unwrap();
+        fs::set_permissions(&foreign_data, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_validated_service_storage_dirs(
+            &foreign_data,
+            &token_in_support,
+            &teamkey_in_support,
+            Some(&support),
+            0,
+        )
+        .is_err());
+        assert_eq!(
+            fs::symlink_metadata(&foreign_data)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // External pre-existing `state` dir (`0700`) and unmarked `ClaudeGuard` dir (`0700`) MUST be
+        // rejected before any permission repair, keeping their original modes untouched!
+        for (leaf, mode) in [("state", 0o700), ("ClaudeGuard", 0o700), ("other-external-dir", 0o755)] {
+            let wrap = dir.path().join(format!("ext_{leaf}_{mode:o}"));
+            let ext_dir = wrap.join(leaf);
+            let ext_data = ext_dir.join("data");
+            fs::create_dir_all(&ext_data).unwrap();
+            fs::set_permissions(&ext_dir, fs::Permissions::from_mode(mode)).unwrap();
+            fs::set_permissions(&ext_data, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(prepare_validated_service_storage_dirs(
+                &ext_data,
+                &ext_dir.join("ipc-handshake.token"),
+                &ext_dir.join("teamkey.bin"),
+                None,
+                0,
+            )
+            .is_err());
+            assert_eq!(
+                fs::symlink_metadata(&ext_dir).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            assert_eq!(
+                fs::symlink_metadata(&ext_data).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+
+        let ro_support_parent = dir.path().join("ro_wrap");
+        let ro_support = ro_support_parent.join("ClaudeGuard");
+        config_compiler::init_verified_product_root(&ro_support).unwrap();
+        let ro_data = ro_support.join("data");
+        fs::create_dir_all(&ro_data).unwrap();
+        fs::set_permissions(&ro_data, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_support, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(prepare_validated_service_storage_dirs(
+            &ro_data,
+            &ro_support.join("ipc-handshake.token"),
+            &ro_support.join("teamkey.bin"),
+            Some(&ro_support),
+            0,
+        )
+        .is_err());
+        assert_eq!(
+            fs::symlink_metadata(&ro_support)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(&ro_data).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::set_permissions(&ro_support, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
