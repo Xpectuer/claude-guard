@@ -3,7 +3,7 @@ run-name: Fast CI · ${{ github.event.action || github.event_name }} · ${{ gith
 
 on:
   push:
-    branches: ['**']
+    branches-ignore: [main]
   # Fork pushes do not trigger push workflows in the base repository.
   pull_request:
     types: [opened, reopened, synchronize]
