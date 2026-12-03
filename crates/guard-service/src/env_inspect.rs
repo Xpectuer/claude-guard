@@ -2460,9 +2460,9 @@ fn read_tun_evidence(
             )
             .map_err(|(_, kind)| (label, kind))
         };
-        let adapters = query("Get-NetAdapter", &adapter_ps)?;
-        let ips = query("Get-NetIPAddress", &ip_ps)?;
-        let routes = query("Get-NetRoute", &route_ps)?;
+        let adapters = query("Get-NetAdapter", adapter_ps)?;
+        let ips = query("Get-NetIPAddress", ip_ps)?;
+        let routes = query("Get-NetRoute", route_ps)?;
         Ok(windows_tun_evidence(
             &adapters,
             &ips,
