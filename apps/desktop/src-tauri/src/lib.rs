@@ -3121,6 +3121,8 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::AsyncReadExt;
 
+        const DIAGNOSTIC: &str =
+            "proc_pidpath_audittoken(PROC_PIDPATHINFO) failed for IPC server pid 42 (rc=0, errno=1 (Operation not permitted))";
         let (client_stream, mut server_stream) = tokio::io::duplex(4096);
         let bytes_received = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&bytes_received);
@@ -3144,11 +3146,7 @@ mod tests {
             "in-memory-ui-t7",
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
             &req,
-            |_| {
-                Err(IpcClientError::ServerIdentityRejected(
-                    "rogue peer rejected before handshake".into(),
-                ))
-            },
+            |_| Err(IpcClientError::ServerIdentityRejected(DIAGNOSTIC.into())),
         )
         .await
         .unwrap_err();
@@ -3200,7 +3198,10 @@ mod tests {
         assert!(!snap.ipc_connected);
         assert!(commit_state.last_status.is_none());
         assert!(commit_state.proxy_token_map.is_empty());
-        assert!(snap.alerts.iter().any(|a| a.code == "ipc_identity_rejected"));
+        assert_eq!(snap.ipc_identity_error.as_deref(), Some(DIAGNOSTIC));
+        assert!(snap.alerts.iter().any(|alert| {
+            alert.code == "ipc_identity_rejected" && alert.detail.contains(DIAGNOSTIC)
+        }));
     }
 
     #[tokio::test]

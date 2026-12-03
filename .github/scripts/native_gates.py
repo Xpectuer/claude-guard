@@ -49,6 +49,12 @@ REQUIRED_REGRESSIONS = (
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
 )
 if sys.platform == "darwin":
+    REQUIRED_UI += (
+        "ipc_client::tests::macos_nonroot_client_verifies_real_root_socket_identity",
+        "ipc_client::tests::macos_socket_and_live_uid_mismatches_reject_before_writing",
+        "ipc_client::tests::macos_peer_pid_or_version_drift_rejects_before_writing",
+        "ipc_client::tests::macos_peer_query_errors_and_truncation_reject_with_diagnostics",
+    )
     REQUIRED_REGRESSIONS += (
         "chrome_launcher::tests::macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb",
         "os_proc::tests::macos_proc_path_rechecks_live_zombie_and_reaped_child",
