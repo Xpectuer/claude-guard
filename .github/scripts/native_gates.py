@@ -55,6 +55,12 @@ if sys.platform == "darwin":
         "ipc_client::tests::macos_socket_and_live_uid_mismatches_reject_before_writing",
         "ipc_client::tests::macos_peer_pid_or_version_drift_rejects_before_writing",
         "ipc_client::tests::macos_peer_query_errors_and_truncation_reject_with_diagnostics",
+        "claude_launcher::tests::macos_claude_system_app_is_detected_and_requires_restart_before_ready",
+        "claude_launcher::tests::macos_claude_user_app_is_detected",
+        "claude_launcher::tests::macos_claude_executable_and_electron_helpers_require_the_bundle",
+        "claude_launcher::tests::macos_claude_scan_is_empty_with_real_foreign_pid_and_unlinked_non_candidate",
+        "claude_launcher::tests::macos_claude_scans_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb",
+        "tests::macos_claude_scan_failure_keeps_restart_and_surfaces_safe_diagnostics",
     )
     REQUIRED_REGRESSIONS += (
         "chrome_launcher::tests::macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb",

@@ -151,10 +151,10 @@ where
     }
     let len = plen as usize;
     if len >= buf_len || len > raw_bytes.len() {
-        return Err(format!("proc_pidpath truncated output for pid {pid}"));
+        return Err(format!("proc_pidpath(PROC_PIDPATHINFO) truncated output for pid {pid}"));
     }
     let exe = std::str::from_utf8(&raw_bytes[..len])
-        .map_err(|_| format!("proc_pidpath returned non-UTF-8 path for pid {pid}"))?;
+        .map_err(|_| format!("proc_pidpath(PROC_PIDPATHINFO) returned non-UTF-8 path for pid {pid}"))?;
     Ok(ProcInspectStatus::Alive(exe.to_string()))
 }
 
@@ -209,6 +209,7 @@ pub struct MacOsProcBsd {
     pub uid: u32,
     pub start_tvsec: u64,
     pub start_tvusec: u64,
+    exec_name: [u8; 32],
 }
 
 #[cfg(target_os = "macos")]
@@ -216,12 +217,30 @@ impl MacOsProcBsd {
     pub fn start_stamp_string(&self) -> String {
         format!("{}:{}", self.start_tvsec, self.start_tvusec)
     }
+
+    fn complete_exec_name(&self) -> Option<&str> {
+        let end = self.exec_name.iter().position(|&byte| byte == 0)?;
+        if end == 0 || end == self.exec_name.len() - 1 {
+            return None;
+        }
+        std::str::from_utf8(&self.exec_name[..end]).ok()
+    }
 }
 
 /// Read the live effective UID across user boundaries. The caller must also bind the PID to an
 /// instance, since this flavor only returns basic attributes and can observe a reused PID.
 #[cfg(target_os = "macos")]
 pub(crate) fn query_macos_live_effective_uid(pid: libc::pid_t) -> Result<u32, String> {
+    match query_macos_short_uid(pid)? {
+        ProcInspectStatus::Alive(uid) => Ok(uid),
+        _ => Err(format!(
+            "proc_pidinfo(PROC_PIDT_SHORTBSDINFO) found no live pid {pid}"
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_short_uid(pid: libc::pid_t) -> Result<ProcInspectStatus<u32>, String> {
     const OP: &str = "proc_pidinfo(PROC_PIDT_SHORTBSDINFO)";
     const SZOMB: u32 = 5;
     let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdshortinfo>() };
@@ -237,6 +256,9 @@ pub(crate) fn query_macos_live_effective_uid(pid: libc::pid_t) -> Result<u32, St
     };
     if rc <= 0 {
         let errno = std::io::Error::last_os_error().raw_os_error();
+        if is_macos_proc_esrch_errno(errno) {
+            return Ok(ProcInspectStatus::Gone);
+        }
         return Err(format!(
             "{OP} failed for pid {pid} (rc={rc}, {})",
             macos_errno_detail(errno)
@@ -254,9 +276,9 @@ pub(crate) fn query_macos_live_effective_uid(pid: libc::pid_t) -> Result<u32, St
         ));
     }
     if info.pbsi_status == SZOMB {
-        return Err(format!("{OP} reported a zombie for pid {pid}"));
+        return Ok(ProcInspectStatus::Gone);
     }
-    Ok(info.pbsi_uid)
+    Ok(ProcInspectStatus::Alive(info.pbsi_uid))
 }
 
 #[cfg(target_os = "macos")]
@@ -317,6 +339,21 @@ pub fn query_macos_proc_bsd_checked(
     };
     if rc <= 0 {
         let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::EPERM) {
+            match query_macos_short_uid(pid as libc::pid_t) {
+                Ok(ProcInspectStatus::Alive(uid)) if uid != expected_uid => {
+                    return Ok(ProcInspectStatus::ForeignOrNonTarget);
+                }
+                Ok(ProcInspectStatus::Gone) => return Ok(ProcInspectStatus::Gone),
+                Err(error) => {
+                    return Err(format!(
+                        "proc_pidinfo(PROC_PIDTBSDINFO) failed for pid {pid} ({}); {error}",
+                        macos_errno_detail(errno)
+                    ));
+                }
+                _ => {}
+            }
+        }
         return classify_macos_proc_bsd_errno(pid, errno);
     }
     if rc != expected_sz || info.pbi_pid != pid {
@@ -336,6 +373,7 @@ pub fn query_macos_proc_bsd_checked(
         uid: info.pbi_uid,
         start_tvsec: info.pbi_start_tvsec,
         start_tvusec: info.pbi_start_tvusec,
+        exec_name: info.pbi_name,
     }))
 }
 
@@ -344,6 +382,22 @@ pub fn query_macos_proc_path_checked(
     pid: u32,
     expected_uid: u32,
     prior_stamp: &str,
+) -> Result<ProcInspectStatus<String>, String> {
+    read_macos_proc_path(pid, || {
+        recheck_macos_proc_instance(
+            "proc_pidpath(PROC_PIDPATHINFO)",
+            "ENOENT",
+            pid,
+            expected_uid,
+            prior_stamp,
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_proc_path(
+    pid: u32,
+    on_enoent: impl FnMut() -> Result<ProcInspectStatus<String>, String>,
 ) -> Result<ProcInspectStatus<String>, String> {
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
@@ -368,9 +422,7 @@ pub fn query_macos_proc_path_checked(
     } else {
         None
     };
-    classify_macos_proc_path_result_with(pid, plen as isize, pbuf.len(), errno, &pbuf, || {
-        recheck_macos_proc_instance("proc_pidpath(PROC_PIDPATHINFO)", "ENOENT", pid, expected_uid, prior_stamp)
-    })
+    classify_macos_proc_path_result_with(pid, plen as isize, pbuf.len(), errno, &pbuf, on_enoent)
 }
 
 /// Verify that a pre-read and post-read instance stamp match identically.
@@ -474,13 +526,66 @@ pub fn inspect_macos_same_instance<T, F>(
 where
     F: FnOnce(u32, &str) -> Result<ProcInspectStatus<T>, String>,
 {
-    let before_stamp = match query_macos_proc_bsd_checked(pid, expected_uid)? {
+    inspect_macos_instance_with_bsd(pid, expected_uid, expected_stamp, |_, stamp| {
+        read_fn(pid, stamp)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn inspect_macos_named_instance<T>(
+    pid: u32,
+    expected_uid: u32,
+    is_candidate_name: impl Fn(&str) -> bool,
+    read: impl FnOnce(String, &str) -> Result<ProcInspectStatus<T>, String>,
+) -> Result<ProcInspectStatus<(String, T)>, String> {
+    inspect_macos_instance_with_bsd(pid, expected_uid, None, |before, stamp| {
+        let path = read_macos_proc_path(pid, || {
+            let recheck = query_macos_proc_bsd_checked(pid, expected_uid).map(|status| match status {
+                ProcInspectStatus::Alive(after)
+                    if before == after
+                        && before
+                            .complete_exec_name()
+                            .is_some_and(|name| !is_candidate_name(name)) =>
+                {
+                    ProcInspectStatus::ForeignOrNonTarget
+                }
+                ProcInspectStatus::Alive(after) => {
+                    ProcInspectStatus::Alive(after.start_stamp_string())
+                }
+                ProcInspectStatus::Gone => ProcInspectStatus::Gone,
+                ProcInspectStatus::ForeignOrNonTarget => ProcInspectStatus::ForeignOrNonTarget,
+            });
+            classify_macos_recheck_result(
+                "proc_pidpath(PROC_PIDPATHINFO)",
+                "ENOENT",
+                pid,
+                recheck,
+                stamp,
+            )
+        })?;
+        match path {
+            ProcInspectStatus::Alive(path) => read(path, stamp),
+            ProcInspectStatus::Gone => Ok(ProcInspectStatus::Gone),
+            ProcInspectStatus::ForeignOrNonTarget => Ok(ProcInspectStatus::ForeignOrNonTarget),
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_instance_with_bsd<T>(
+    pid: u32,
+    expected_uid: u32,
+    expected_stamp: Option<&str>,
+    read: impl FnOnce(MacOsProcBsd, &str) -> Result<ProcInspectStatus<T>, String>,
+) -> Result<ProcInspectStatus<(String, T)>, String> {
+    let before = match query_macos_proc_bsd_checked(pid, expected_uid)? {
         ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
         ProcInspectStatus::ForeignOrNonTarget => {
             return Ok(ProcInspectStatus::ForeignOrNonTarget);
         }
-        ProcInspectStatus::Alive(b) => b.start_stamp_string(),
+        ProcInspectStatus::Alive(info) => info,
     };
+    let before_stamp = before.start_stamp_string();
     if let Some(exp) = expected_stamp {
         if before_stamp != exp {
             return Err(format!(
@@ -489,7 +594,7 @@ where
         }
     }
 
-    let payload = match read_fn(pid, &before_stamp)? {
+    let payload = match read(before, &before_stamp)? {
         ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
         ProcInspectStatus::ForeignOrNonTarget => {
             return Ok(ProcInspectStatus::ForeignOrNonTarget);
@@ -497,16 +602,21 @@ where
         ProcInspectStatus::Alive(v) => v,
     };
 
-    let after_stamp = match query_macos_proc_bsd_checked(pid, expected_uid)? {
+    let after = match query_macos_proc_bsd_checked(pid, expected_uid)? {
         ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
         ProcInspectStatus::ForeignOrNonTarget => {
             return Err(format!(
                 "pid {pid} UID changed during inspection (before_stamp={before_stamp})"
             ));
         }
-        ProcInspectStatus::Alive(b) => b.start_stamp_string(),
+        ProcInspectStatus::Alive(info) => info,
     };
-    verify_before_after_stamp_match(pid, &before_stamp, &after_stamp)?;
+    verify_before_after_stamp_match(pid, &before_stamp, &after.start_stamp_string())?;
+    if before.exec_name != after.exec_name {
+        return Err(format!(
+            "proc_pidinfo(PROC_PIDTBSDINFO): executable identity changed during inspection of pid {pid}"
+        ));
+    }
 
     Ok(ProcInspectStatus::Alive((before_stamp, payload)))
 }

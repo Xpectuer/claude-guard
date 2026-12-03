@@ -801,6 +801,16 @@ fn query_macos_chrome_path_and_argv(
         os_proc::ProcInspectStatus::Alive(p) => p,
     };
 
+    query_macos_chrome_argv_for_path(pid, expected_uid, prior_stamp, exe_path)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_chrome_argv_for_path(
+    pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
+    exe_path: String,
+) -> Result<os_proc::ProcInspectStatus<(String, Vec<String>)>, String> {
     if !is_trusted_chrome_executable_name(&exe_path, false) {
         return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
     }
@@ -937,11 +947,11 @@ fn scan_macos_isolated_chrome_instances_in_pids(
         if pid == 0 || pid == self_pid {
             continue;
         }
-        let (start_stamp, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
+        let (start_stamp, (exe_path, argv)) = match os_proc::inspect_macos_named_instance(
             pid,
             my_uid,
-            None,
-            |p, stamp| query_macos_chrome_path_and_argv(p, my_uid, stamp),
+            |name| is_trusted_chrome_executable_name(name, false),
+            |path, stamp| query_macos_chrome_argv_for_path(pid, my_uid, stamp, path),
         )
         .map_err(ChromeLaunchError::Scan)?
         {
@@ -1587,7 +1597,7 @@ mod tests {
 
         // 1. Controlled live child with unlinked executable -> PROC_PIDTBSDINFO confirms still alive
         //    even though proc_pidpath returns ENOENT -> scan MUST fail closed (`Err`), never skip!
-        let ephemeral = dir.path().join("ephemeral-helper");
+        let ephemeral = dir.path().join("Google Chrome");
         fs::copy("/bin/cat", &ephemeral).unwrap();
         let mut child = Command::new(&ephemeral)
             .stdin(Stdio::piped())
@@ -1629,6 +1639,21 @@ mod tests {
             msg.contains("ENOENT") && msg.contains(&child_pid.to_string()),
             "isolated Chrome scan must fail closed on live unlinked pid, got: {msg}"
         );
+        let unrelated = dir.path().join("unrelated-updater");
+        fs::copy("/bin/cat", &unrelated).unwrap();
+        let mut updater = Command::new(&unrelated)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::remove_file(unrelated).unwrap();
+        let scan = scan_macos_isolated_chrome_instances_in_pids(&profile, my_uid, &[updater.id()]);
+        let running = updater.try_wait();
+        drop(updater.stdin.take());
+        assert!(updater.wait().unwrap().success());
+        assert!(matches!(running, Ok(None)));
+        assert!(scan.unwrap().is_empty());
         // 2. Real zombie (SZOMB, exited before wait) controlled child MUST NOT block scan!
         let mut zombie = Command::new("/usr/bin/true")
             .stdin(Stdio::null())

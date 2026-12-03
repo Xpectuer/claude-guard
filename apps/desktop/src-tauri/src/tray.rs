@@ -71,8 +71,7 @@ pub struct LaunchReadiness {
 ///   (`ready_for_launch = false`), enabling ONLY explicit `ready_for_restart = true` when core
 ///   tunnel & environment checks are otherwise clean.
 /// - `claude_scan_failed == true` fails closed by preventing `Green` and blocking ordinary launch
-///   (`ready_for_launch = false`) while preserving explicit `ready_for_restart` if an earlier scan
-///   had already flagged a pre-Ready Claude Desktop instance (`early_needs_restart = true`).
+///   (`ready_for_launch = false`) while allowing explicit restart to retry process verification.
 pub fn evaluate_launch_readiness(
     status: Option<&ServiceStatusResult>,
     ipc_identity_or_auth_error: bool,
@@ -160,7 +159,7 @@ pub fn evaluate_launch_readiness(
     let ready_for_restart = !ipc_identity_or_auth_error
         && base_ready
         && env_state == EnvCheckState::Clean
-        && early_needs_restart;
+        && (early_needs_restart || claude_scan_failed);
 
     LaunchReadiness {
         traffic_light,
@@ -708,7 +707,7 @@ mod tests {
             evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false, true);
         assert_eq!(scan_err_no_early.traffic_light, TrafficLight::Yellow);
         assert!(!scan_err_no_early.ready_for_launch);
-        assert!(!scan_err_no_early.ready_for_restart);
+        assert!(scan_err_no_early.ready_for_restart);
 
         let scan_err_with_early =
             evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true, true);

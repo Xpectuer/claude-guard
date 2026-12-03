@@ -26,7 +26,7 @@ use shared_types::ipc::{
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
 
-use crate::claude_launcher::{ClaudeEarlyLaunchStatus, EarlyLaunchTracker};
+use crate::claude_launcher::{ClaudeEarlyLaunchStatus, DesktopScanFailure, EarlyLaunchTracker};
 use crate::ipc_client::{IpcClient, IpcClientError};
 use crate::tray::{
     evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState, ExitPromptPayload,
@@ -118,7 +118,7 @@ pub struct SnapshotRawInputs {
     pub ipc_error: Option<String>,
     pub env_res: Option<Result<EnvInspectResult, String>>,
     pub win_proxy: WinProxyStatus,
-    pub scanned_claude_desktop: Option<Vec<os_proc::ProcInstanceId>>,
+    pub scanned_claude_desktop: Result<Vec<os_proc::ProcInstanceId>, DesktopScanFailure>,
     pub has_personal_yaml: bool,
     pub personal_yaml_bytes: usize,
     pub proxy_groups: Vec<ProxyGroupInfo>,
@@ -318,6 +318,9 @@ fn sanitize_early_launch_for_ui(mut early: ClaudeEarlyLaunchStatus) -> ClaudeEar
     if let Some(ref mut msg) = early.message {
         *msg = sanitize_display_text(msg);
     }
+    if let Some(ref mut diagnostic) = early.scan_diagnostic {
+        *diagnostic = sanitize_display_text(diagnostic);
+    }
     early
 }
 
@@ -507,15 +510,12 @@ pub fn build_alert_items(
     }
 
     if early_launch.scan_error {
+        let diagnostic = early_launch.scan_diagnostic.as_deref().unwrap_or("未提供诊断");
         alerts.push(AlertItem {
             code: "claude_scan_failed".into(),
             title: "Claude 桌面端进程状态未确认（已暂停普通启动）".into(),
-            detail: "本机 Claude 桌面端运行态扫描失败，为防止专线就绪前已启动的应用保留直连，已禁止绿灯与普通启动；若确认存在旧实例，仍可执行「重启 Claude 桌面端」。".into(),
-            action: if early_launch.needs_restart {
-                Some("restart_claude".into())
-            } else {
-                None
-            },
+            detail: format!("本机 Claude 桌面端运行态扫描失败，已禁止绿灯与普通启动。请刷新状态，或在专线与环境检查通过后执行「重启 Claude 桌面端」重新核验。诊断：{diagnostic}"),
+            action: Some("restart_claude".into()),
         });
     }
 
@@ -692,8 +692,8 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
     let scanned_claude_desktop =
         tokio::task::spawn_blocking(claude_launcher::detect_running_claude_desktop_instances)
             .await
-            .ok()
-            .and_then(|r| r.ok());
+            .map_err(|_| DesktopScanFailure::Task)
+            .and_then(|result| result.map_err(DesktopScanFailure::from));
 
     let (proxy_groups, proxy_map) = if status
         .as_ref()
@@ -755,7 +755,7 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
                         auto_config_url_set: false,
                         detail: String::new(),
                     },
-                    guard.early_tracker.observe(true, None),
+                    guard.early_tracker.observe(true, Err(&DesktopScanFailure::Task)),
                     has_personal_yaml,
                     personal_yaml_bytes,
                     Vec::new(),
@@ -2115,6 +2115,7 @@ mod tests {
             running_before_ready: true,
             pre_ready_pids: vec![888],
             scan_error: false,
+            scan_diagnostic: None,
             message: Some("建议重启".into()),
         };
 
@@ -2221,6 +2222,7 @@ mod tests {
             running_before_ready: false,
             pre_ready_pids: vec![],
             scan_error: false,
+            scan_diagnostic: None,
             message: None,
         };
 
@@ -2464,6 +2466,120 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_claude_scan_failure_keeps_restart_and_surfaces_safe_diagnostics() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let mut tracker = EarlyLaunchTracker::new();
+        let uid = unsafe { libc::geteuid() };
+        let enumeration_error = claude_launcher::scan_macos_claude_desktop_with(uid, |_| {
+            Err(format!(
+                "proc_listpids(PROC_UID_ONLY) failed ({})",
+                os_proc::macos_errno_detail(Some(libc::EACCES)),
+            ))
+        })
+        .map_err(DesktopScanFailure::from);
+        let pid = std::process::id();
+        let inspection_error =
+            os_proc::classify_macos_proc_bsd_errno::<()>(pid, Some(libc::EPERM)).unwrap_err();
+        let diagnostic = DesktopScanFailure::Inspect {
+            pid,
+            diagnostic: inspection_error,
+        };
+
+        for (failure, operation, errno) in [
+            (
+                enumeration_error.as_deref().unwrap_err(),
+                "proc_listpids(PROC_UID_ONLY)",
+                libc::EACCES,
+            ),
+            (&diagnostic, "proc_pidinfo(PROC_PIDTBSDINFO)", libc::EPERM),
+        ] {
+            let early =
+                tracing::dispatcher::with_default(&dispatch, || tracker.observe(true, Err(failure)));
+            let snapshot = assemble_ui_snapshot(
+                1,
+                Some(ServiceStatusResult {
+                    state: ServiceState::Ready,
+                    tun_up: true,
+                    mihomo_pid: Some(42),
+                    active_member: None,
+                    expected_exit_ip: None,
+                    dns_profile: None,
+                    probe_urls: vec![],
+                    last_error: None,
+                    process_alive: true,
+                    tun_interface_confirmed: true,
+                    exit_probe_generation: 1,
+                    killswitch_active: false,
+                    stop_unconfirmed: false,
+                }),
+                None,
+                None,
+                Some(Ok(EnvInspectResult {
+                    system_proxy_enabled: false,
+                    conflict_processes: vec![],
+                    tun_interfaces: vec![],
+                    legacy_rollout_findings: vec![],
+                    system_proxy_state: DetectionState::Disabled,
+                    conflict_detection_state: DetectionState::Disabled,
+                })),
+                WinProxyStatus {
+                    applicable: false,
+                    state: DetectionState::Disabled,
+                    proxy_enable: None,
+                    proxy_server_set: false,
+                    auto_config_url_set: false,
+                    detail: String::new(),
+                },
+                early,
+                false,
+                0,
+                vec![],
+                None,
+            );
+            assert_eq!(snapshot.traffic_light, TrafficLight::Yellow);
+            assert!(!snapshot.ready_for_launch);
+            assert!(snapshot.ready_for_restart);
+            assert!(!snapshot.early_launch.running_before_ready);
+            let alert = snapshot
+                .alerts
+                .iter()
+                .find(|item| item.code == "claude_scan_failed")
+                .unwrap();
+            assert_eq!(alert.action.as_deref(), Some("restart_claude"));
+            let output = log.0.lock().unwrap();
+            for diagnostic in [&alert.detail, std::str::from_utf8(&output).unwrap()] {
+                assert!(diagnostic.contains(operation), "{diagnostic}");
+                assert!(diagnostic.contains(&format!("errno={errno}")), "{diagnostic}");
+                assert!(diagnostic.contains(&std::io::Error::from_raw_os_error(errno).to_string()));
+                if errno == libc::EPERM {
+                    assert!(diagnostic.contains(&pid.to_string()), "{diagnostic}");
+                }
+                assert!(!diagnostic.contains("/Users/"));
+            }
+        }
+    }
+
+    #[test]
     fn r2_p1_c_stale_snapshot_commit_performs_zero_mutations_and_scan_failure_preserves_yellow() {
         let mut commit_state = SnapshotCommitState::default();
         let ready_status = ServiceStatusResult {
@@ -2515,7 +2631,7 @@ mod tests {
                 ipc_error: None,
                 env_res: Some(Ok(clean_env.clone())),
                 win_proxy: clean_win.clone(),
-                scanned_claude_desktop: Some(vec![os_proc::ProcInstanceId {
+                scanned_claude_desktop: Ok(vec![os_proc::ProcInstanceId {
                     pid: 501,
                     start_stamp: "100:1".into(),
                 }]),
@@ -2529,7 +2645,7 @@ mod tests {
         .unwrap();
         assert!(s1.early_launch.running_before_ready);
 
-        // 2. Poll #10 arrives Ready + scan FAILED (`None`) -> preserves Yellow + needs_restart = true!
+        // 2. Poll #10 arrives Ready + scan failed -> preserves Yellow + needs_restart = true!
         let mut pmap_new = HashMap::new();
         pmap_new.insert(("A".into(), "B".into()), ("rawA".into(), "rawB".into()));
         let s2 = commit_snapshot_if_latest(
@@ -2541,7 +2657,7 @@ mod tests {
                 ipc_error: None,
                 env_res: Some(Ok(clean_env.clone())),
                 win_proxy: clean_win.clone(),
-                scanned_claude_desktop: None,
+                scanned_claude_desktop: Err(DesktopScanFailure::Task),
                 has_personal_yaml: false,
                 personal_yaml_bytes: 0,
                 proxy_groups: vec![],
@@ -2577,7 +2693,7 @@ mod tests {
                 ipc_error: None,
                 env_res: Some(Ok(clean_env)),
                 win_proxy: clean_win,
-                scanned_claude_desktop: Some(vec![]),
+                scanned_claude_desktop: Ok(vec![]),
                 has_personal_yaml: false,
                 personal_yaml_bytes: 0,
                 proxy_groups: vec![],
@@ -3185,7 +3301,7 @@ mod tests {
                     auto_config_url_set: false,
                     detail: String::new(),
                 },
-                scanned_claude_desktop: None,
+                scanned_claude_desktop: Err(DesktopScanFailure::Task),
                 has_personal_yaml: false,
                 personal_yaml_bytes: 0,
                 proxy_groups: vec![],
