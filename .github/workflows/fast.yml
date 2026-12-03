@@ -1,0 +1,57 @@
+name: Fast CI
+run-name: Fast CI · ${{ github.event.action || github.event_name }} · ${{ github.event.pull_request.head.sha || github.sha }}
+
+on:
+  push:
+    branches: ['**']
+  # Fork pushes do not trigger push workflows in the base repository.
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    name: ci-fast
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    concurrency:
+      group: fast-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.94.0-aarch64-apple-darwin
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checkout and install pinned tooling
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git show -s --format='checkout=%H tree=%T'
+          git ls-files --error-unmatch Cargo.lock
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-bin: false
+          cache-on-failure: true
+      - name: Check workspace formatting
+        id: fmt
+        continue-on-error: true
+        run: cargo fmt --all --check
+      - name: Clippy without warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace unit targets
+        if: ${{ !cancelled() && steps.fmt.outcome != 'skipped' }}
+        run: python3 .github/scripts/native_gates.py unit
+      - name: Report formatting result
+        if: ${{ !cancelled() && steps.fmt.outcome == 'failure' }}
+        run: exit 1
