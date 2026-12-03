@@ -38,10 +38,9 @@ jobs:
   paths:
     needs: request
     if: needs.request.outputs.full == 'true'
-    name: Select packaging checks
+    name: Select Windows packaging check
     runs-on: ubuntu-latest
     outputs:
-      macos: ${{ steps.select.outputs.macos }}
       windows: ${{ steps.select.outputs.windows }}
     steps:
       - &checkout
@@ -237,8 +236,8 @@ jobs:
 
   package_macos:
     name: Packaging / macos-15
-    needs: paths
-    if: needs.paths.outputs.macos == 'true'
+    # Keep the installer gate active on draft PRs as well as full CI events.
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:full'
     runs-on: macos-15
     timeout-minutes: 90
     strategy: *macos
@@ -259,7 +258,7 @@ jobs:
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
         run: |
           plutil -lint packaging/macos/com.claudeguard.service.plist
-          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-acl-and-lifecycle.sh)
+          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-{acl-and-lifecycle,desktop-pkg}.sh)
           for f in "${files[@]}"; do bash -n "$f"; echo "bash -n $f exit=0"; done
           if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
           shellcheck -s bash "${files[@]}"
@@ -272,6 +271,10 @@ jobs:
           echo 'macOS lifecycle: non-root process, synthetic root ownership records, native file modes and ACLs'
           lifecycle_log="$RUNNER_TEMP/macos-lifecycle.log"
           bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets" | tee "$lifecycle_log"
+          grep -Fxq 'PASS pkgutil --expand: zero <relocate> elements and verified payload' "$lifecycle_log"
+          grep -Fxq 'PASS pkgutil --expand negative: rejected relocation and incorrect install-location' "$lifecycle_log"
+          grep -Fxq 'PASS half-installed same-version upgrade: UI restored, service reloaded, data and old app preserved' "$lifecycle_log"
+          grep -Fxq 'PASS half-installed uninstall: service unloaded, receipt forgotten, old app preserved' "$lifecycle_log"
           grep -Fxq 'PASS uid_guard_observer_control unexpected_lookups=1' "$lifecycle_log"
           for entry in preinstall postinstall uninstall.sh; do
             grep -Fxq "PASS uid_guard_$entry exit=1 diagnostic=matched trusted_id=1 unexpected_lookups=0" "$lifecycle_log"
@@ -337,7 +340,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PATHS_RESULT: ${{ needs.paths.result }}
-      SELECTED: ${{ needs.paths.outputs.macos }}
+      SELECTED: 'true'
       NATIVE_RESULT: ${{ needs.native_macos.result }}
       PACKAGE_RESULT: ${{ needs.package_macos.result }}
     steps: &required_steps

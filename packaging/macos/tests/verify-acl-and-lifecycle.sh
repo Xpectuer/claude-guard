@@ -227,6 +227,16 @@ fake_ls() {
 }
 
 fake_pkgutil() {
+    if [ -n "\${FAKE_PKGUTIL_RECEIPT_FILE:-}" ]; then
+        [ "\${2:-}" = com.claudeguard.pkg.core ] && [ -f "\${FAKE_PKGUTIL_RECEIPT_FILE}" ] || return 1
+        case "\${1:-}" in
+            --pkg-info-plist) cat "\${FAKE_PKGUTIL_RECEIPT_FILE}"; return ;;
+            --pkg-info) return 0 ;;
+            --files) printf '%s\n' "\${FAKE_PKGUTIL_FILES}"; return ;;
+            --forget) rm "\${FAKE_PKGUTIL_RECEIPT_FILE}"; return ;;
+            *) return 1 ;;
+        esac
+    fi
     if [ -z "\${FAKE_PKGUTIL_PLIST:-}" ]; then
         return 1
     fi
@@ -1312,6 +1322,11 @@ assert_pass "build-pkg.sh --validate-only renders & verifies non-default pubkey 
 # and REJECT wrong-key JSON (proving double-substitution fallback to dev placeholder never occurs!).
 printf '%s\n' "${VALID_TEAMKEY_JSON}" > "${TMP_ROOT}/tk_valid.json"
 printf '%s\n' "${WRONG_TEAMKEY_JSON}" > "${TMP_ROOT}/tk_wrong.json"
+
+# Build and validate a real desktop .pkg, then test its scripts and mutated packages.
+bash "${SCRIPT_DIR}/verify-desktop-pkg.sh" "${TMP_ROOT}" "${PKG_ARCH}" "${PINNED_STAGE_DIR}" \
+    "${SERVICE_BIN}" "${TRUSTED_PK_SHA256}" "${CANARY_SVC_BIN}"
+
 for rendered_s in "${RENDERED_SCRIPTS_OUT}/preinstall" "${RENDERED_SCRIPTS_OUT}/postinstall" "${RENDERED_SCRIPTS_OUT}/uninstall.sh"; do
     R_LIB="${TMP_ROOT}/r_lib_$(basename "${rendered_s}").sh"
     {
@@ -1746,75 +1761,8 @@ assert_fail "R10 #7 Case 2 setup: interrupt unreceipted .app removal right after
 
 # Build sandboxed runner around the ACTUAL rendered postinstall (--service-only install leaves S7_APP untouched!)
 S7_POST_SANDBOX="${TMP_ROOT}/s7_postinstall_service_only.sh"
-python3 - "${RENDERED_SCRIPTS_OUT}/postinstall" "${S7_POST_SANDBOX}" "${S7_BASE}" "${TMP_ROOT}/common_shims.sh" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-src, out, base, shims = sys.argv[1:]
-text = Path(src).read_text(encoding="utf-8")
-replacements = [
-    ('verify_root_dir_component "/Applications"', f'verify_root_dir_component "{base}/Applications"'),
-    ('verify_root_dir_component "/Library"', f'verify_root_dir_component "{base}/Library"'),
-    ('verify_root_dir_component "/private/var"', f'verify_root_dir_component "{base}/private/var"'),
-    ('verify_root_dir_component "/private"', f'verify_root_dir_component "{base}/private"'),
-    ("/Library/Application Support/ClaudeGuard", f"{base}/Library/Application Support/ClaudeGuard"),
-    ("/Library/Application Support", f"{base}/Library/Application Support"),
-    ("/Library/Logs/ClaudeGuard", f"{base}/Library/Logs/ClaudeGuard"),
-    ("/Library/Logs", f"{base}/Library/Logs"),
-    ("/Library/LaunchDaemons", f"{base}/Library/LaunchDaemons"),
-    ("/Applications/Claude Guard.app", f"{base}/Applications/Claude Guard.app"),
-    ("/private/var/run", f"{base}/private/var/run"),
-    ("/usr/bin/id", "fake_id"),
-    ("/usr/bin/stat", "fake_stat"),
-    ("/bin/ls", "fake_ls"),
-    ("/usr/sbin/pkgutil", "fake_pkgutil"),
-    ("/usr/sbin/lsof", "/usr/bin/false"),
-    ("-exec chown", "-exec /usr/bin/true"),
-]
-rep_map = dict(replacements)
-pattern = re.compile("|".join(re.escape(k) for k in sorted(rep_map, key=len, reverse=True)))
-text = pattern.sub(lambda m: rep_map[m.group(0)], text)
-
-preamble = f"""
-source '{shims}'
-fake_id() {{
-    if [ "${{1:-}}" = "-u" ]; then printf '0\\n'; return 0; fi
-    /usr/bin/id "$@"
-}}
-chown() {{ :; }}
-install() {{
-    local -a args=()
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            -o|-g) shift 2 ;;
-            *) args+=("$1"); shift ;;
-        esac
-    done
-    command install "${{args[@]}}"
-}}
-launchctl() {{
-    case "${{1:-}}" in
-        print)
-            if [ -e '{base}/Library/LaunchDaemons/.bootstrapped' ]; then return 0; fi
-            return 1
-            ;;
-        bootstrap)
-            touch '{base}/Library/LaunchDaemons/.bootstrapped'
-            return 0
-            ;;
-        bootout)
-            rm -f '{base}/Library/LaunchDaemons/.bootstrapped'
-            return 0
-            ;;
-        enable) return 0 ;;
-    esac
-    return 0
-}}
-"""
-text = text.replace("set -euo pipefail\n", "set -euo pipefail\n" + preamble, 1)
-Path(out).write_text(text, encoding="utf-8")
-PY
+python3 "${SCRIPT_DIR}/sandbox-lifecycle.py" "${RENDERED_SCRIPTS_OUT}/postinstall" \
+    "${S7_POST_SANDBOX}" "${S7_BASE}" "${TMP_ROOT}/common_shims.sh"
 
 assert_pass "R10 #7 Case 2: ACTUAL rendered postinstall (--service-only, no App payload) succeeds AND preserves .app-cleanup-tx" \
     bash "${S7_POST_SANDBOX}"

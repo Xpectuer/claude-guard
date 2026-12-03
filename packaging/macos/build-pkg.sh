@@ -16,6 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGING_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MANIFEST_PATH="${PACKAGING_DIR}/assets-manifest.json"
 VERIFY_SCRIPT="${PACKAGING_DIR}/scripts/verify-assets-manifest.py"
+PKG_METADATA="${SCRIPT_DIR}/verify-pkg.py"
 PLIST_TEMPLATE="${SCRIPT_DIR}/com.claudeguard.service.plist"
 TEMPLATE_SCRIPTS_DIR="${SCRIPT_DIR}"
 
@@ -59,7 +60,7 @@ Options:
   --output-dir <dir>             Output directory for built .pkg (default: packaging/dist/macos)
   --version <ver>                Package version string (default: 0.1.0)
   --validate-only                Verify manifest, render plist & scripts, lint with plutil, and
-                                 verify payload layout without invoking pkgbuild/productbuild
+                                 verify staged payload layout without building a .pkg
   -h, --help                     Show help
 EOF
 }
@@ -235,6 +236,13 @@ trap cleanup EXIT
 PAYLOAD_ROOT="${WORK_DIR}/payload"
 SCRIPTS_DIR="${WORK_DIR}/scripts"
 COMPONENT_DIR="${WORK_DIR}/components"
+COMPONENT_PLIST="${WORK_DIR}/component.plist"
+APP_RELATIVE_PATH="Applications/Claude Guard.app"
+INSTALL_LOCATION="/"
+PACKAGE_MODE=()
+if [ "${SERVICE_ONLY}" -eq 1 ]; then
+    PACKAGE_MODE+=(--service-only)
+fi
 
 mkdir -p \
     "${PAYLOAD_ROOT}/Library/Application Support/ClaudeGuard/bin" \
@@ -334,7 +342,13 @@ fi
 
 if [ -n "${APP_BUNDLE}" ]; then
     mkdir -p "${PAYLOAD_ROOT}/Applications"
-    ditto "${APP_BUNDLE}" "${PAYLOAD_ROOT}/Applications/Claude Guard.app"
+    ditto "${APP_BUNDLE}" "${PAYLOAD_ROOT}/${APP_RELATIVE_PATH}"
+fi
+
+if [ "${VALIDATE_ONLY}" -eq 0 ] || [ -n "${APP_BUNDLE}" ]; then
+    pkgbuild --analyze --root "${PAYLOAD_ROOT}" "${COMPONENT_PLIST}"
+    python3 "${PKG_METADATA}" prepare-components "${COMPONENT_PLIST}" ${PACKAGE_MODE[@]+"${PACKAGE_MODE[@]}"}
+    plutil -lint "${COMPONENT_PLIST}"
 fi
 
 RENDERED_PLIST="${PAYLOAD_ROOT}/Library/LaunchDaemons/com.claudeguard.service.plist"
@@ -446,12 +460,12 @@ PY
 cp "${PREINSTALL_SRC}" "${SCRIPTS_DIR}/preinstall"
 cp "${POSTINSTALL_SRC}" "${SCRIPTS_DIR}/postinstall"
 cp "${UNINSTALL_SRC}" "${RENDERED_UNINSTALL}"
-python3 - "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${RENDERED_UNINSTALL}" "${EFFECTIVE_ADMIN_PUBKEY_B64}" "${MIHOMO_SHA256}" "${GEOIP_SHA256}" "${GEOSITE_SHA256}" <<'PY'
+python3 - "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall" "${RENDERED_UNINSTALL}" "${EFFECTIVE_ADMIN_PUBKEY_B64}" "${MIHOMO_SHA256}" "${GEOIP_SHA256}" "${GEOSITE_SHA256}" "${SERVICE_ONLY}" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-pre_p, post_p, uninst_p, pub_b64, mihomo_sha, geoip_sha, geosite_sha = sys.argv[1:8]
+pre_p, post_p, uninst_p, pub_b64, mihomo_sha, geoip_sha, geosite_sha, service_only = sys.argv[1:]
 for digest_name, digest_val in (("mihomo", mihomo_sha), ("geoip", geoip_sha), ("geosite", geosite_sha)):
     if not re.fullmatch(r"[0-9a-f]{64}", digest_val.lower()):
         raise SystemExit(f"ERROR: invalid 64-hex pinned {digest_name} digest: {digest_val!r}")
@@ -471,7 +485,10 @@ residual_markers = (
 for p_str in (pre_p, post_p, uninst_p):
     p = Path(p_str)
     text = p.read_text(encoding="utf-8")
-    for token, replacement in placeholders:
+    script_placeholders = placeholders
+    if p_str == post_p:
+        script_placeholders += (("__CLAUDE_GUARD_SERVICE_ONLY__", service_only),)
+    for token, replacement in script_placeholders:
         cnt = text.count(token)
         if cnt != 1:
             raise SystemExit(
@@ -579,19 +596,25 @@ if [ "${ALLOW_DEV_SERVICE}" -eq 1 ]; then
 fi
 
 COMPONENT_PKG="${COMPONENT_DIR}/ClaudeGuardCore-${ARCH}.pkg"
+RAW_COMPONENT="${WORK_DIR}/core.pkg"
+EXPANDED_COMPONENT="${WORK_DIR}/expanded-core"
 DIST_XML="${WORK_DIR}/distribution.xml"
 FINAL_PKG="${OUTPUT_DIR}/${PKG_PREFIX}-${VERSION}-macos-${ARCH}${PKG_SUFFIX}.pkg"
 FINAL_UNINSTALL="${OUTPUT_DIR}/${PKG_PREFIX}-${VERSION}-macos-${ARCH}${PKG_SUFFIX}-uninstall.sh"
-cp "${RENDERED_UNINSTALL}" "${FINAL_UNINSTALL}"
-chmod 0755 "${FINAL_UNINSTALL}"
+STAGED_PKG="${WORK_DIR}/product.pkg"
 
 pkgbuild \
     --root "${PAYLOAD_ROOT}" \
+    --component-plist "${COMPONENT_PLIST}" \
     --scripts "${SCRIPTS_DIR}" \
     --identifier "com.claudeguard.pkg.core" \
     --version "${VERSION}" \
-    --install-location "/" \
-    "${COMPONENT_PKG}"
+    --install-location "${INSTALL_LOCATION}" \
+    "${RAW_COMPONENT}"
+
+pkgutil --expand "${RAW_COMPONENT}" "${EXPANDED_COMPONENT}"
+python3 "${PKG_METADATA}" normalize-component "${EXPANDED_COMPONENT}/PackageInfo"
+pkgutil --flatten "${EXPANDED_COMPONENT}" "${COMPONENT_PKG}"
 
 cat > "${DIST_XML}" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
@@ -614,7 +637,12 @@ EOF
 productbuild \
     --distribution "${DIST_XML}" \
     --package-path "${COMPONENT_DIR}" \
-    "${FINAL_PKG}"
+    "${STAGED_PKG}"
+
+python3 "${PKG_METADATA}" verify "${STAGED_PKG}" ${PACKAGE_MODE[@]+"${PACKAGE_MODE[@]}"}
+cp "${RENDERED_UNINSTALL}" "${FINAL_UNINSTALL}"
+chmod 0755 "${FINAL_UNINSTALL}"
+mv -f "${STAGED_PKG}" "${FINAL_PKG}"
 
 echo "Built unsigned beta macOS installer: ${FINAL_PKG}"
 echo "Rendered companion uninstall script: ${FINAL_UNINSTALL}"
