@@ -792,7 +792,7 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
 }
 
 fn is_macos_claude_executable_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.trim_end().to_ascii_lowercase();
     name == "claude"
         || name == "claude helper"
         || (name.starts_with("claude helper (") && name.ends_with(')'))
@@ -3036,6 +3036,8 @@ mod tests {
     #[test]
     fn macos_claude_executable_and_electron_helpers_require_the_bundle() {
         let (_, same_name) = scan_macos_fixture("Applications/Other.app/Contents/MacOS/Claude");
+        let (_, trailing_space) =
+            scan_macos_fixture("Applications/Claude.app/Contents/MacOS/Claude ");
         let (helper_pid, helper) = scan_macos_fixture(
             "Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)",
         );
@@ -3049,6 +3051,7 @@ mod tests {
         let (_, unrelated) =
             scan_macos_fixture("Applications/Claude.app/Contents/Frameworks/unrelated-updater");
         assert!(same_name.is_empty());
+        assert_eq!(trailing_space.len(), 1);
         assert_eq!(helper.len(), 1);
         assert_eq!(helper[0].pid, helper_pid);
         assert!(unrelated.is_empty());
@@ -3082,6 +3085,14 @@ mod tests {
         assert!(matches!(child.try_wait(), Ok(None)));
 
         finish_macos_fixture(child);
+
+        let trailing_path = dir.path().join("Claude.app/Contents/MacOS/Claude ");
+        let trailing_child = spawn_macos_fixture(&trailing_path);
+        let trailing_pid = trailing_child.id();
+        fs::remove_file(trailing_path).unwrap();
+        let trailing_result = scan_macos_claude_desktop_instances_in_pids(my_uid, &[trailing_pid]);
+        finish_macos_fixture(trailing_child);
+        assert!(trailing_result.unwrap_err().to_string().contains("ENOENT"));
 
         // Real zombie (SZOMB) controlled child MUST NOT block either scan (independent of host user apps!).
         let mut zombie = Command::new("/usr/bin/true")
