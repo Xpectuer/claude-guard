@@ -1657,3 +1657,5 @@ mod tests {
         }
     }
 }
+
+// Isolated CI enforcement observation A.
