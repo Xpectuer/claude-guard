@@ -4809,63 +4809,47 @@ mod tests {
                 & 0o777,
             0o755
         );
+    }
 
-        // 5. Separation between `data_dir` and `handshake_token_file.parent()` / `teamkey_path`.
-        let support = dir.path().join("ClaudeGuard");
-        let separate_data = support.join("data");
-        let sibling_state = dir.path().join("state");
-        fs::create_dir_all(&separate_data).unwrap();
-        fs::create_dir_all(&sibling_state).unwrap();
+    #[test]
+    fn service_storage_paths_keep_token_and_teamkey_outside_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ClaudeGuard");
+        let data = root.join("data");
+        let sibling = dir.path().join("state");
+        fs::create_dir_all(data.join("nested")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
 
-        // Standard layout: `<SUPPORT_DIR>/data` (`0700`) inside `<SUPPORT_DIR>` (`0755`) is VALID.
-        assert!(ensure_distinct_service_dirs(
-            &separate_data,
-            &support.join("ipc-handshake.token"),
-            &support.join("teamkey.bin"),
-        )
-        .is_ok());
-
-        // Separate sibling dirs are VALID.
-        assert!(ensure_distinct_service_dirs(
-            &separate_data,
-            &sibling_state.join("ipc-handshake.token"),
-            &sibling_state.join("teamkey.bin"),
-        )
-        .is_ok());
-
-        // Coinciding `token_parent == data_dir` MUST be rejected!
-        assert!(matches!(
-            ensure_distinct_service_dirs(
-                &separate_data,
-                &separate_data.join("ipc-handshake.token"),
-                &support.join("teamkey.bin"),
-            ),
-            Err(CompileError::SecurityBoundary { .. })
-        ));
-
-        // Nested `token_parent` inside `data_dir` MUST be rejected!
-        let nested_state = separate_data.join("state");
-        fs::create_dir_all(&nested_state).unwrap();
-        assert!(matches!(
-            ensure_distinct_service_dirs(
-                &separate_data,
-                &nested_state.join("ipc-handshake.token"),
-                &support.join("teamkey.bin"),
-            ),
-            Err(CompileError::SecurityBoundary { .. })
-        ));
-
-        // Symlinked alias resolving `token_parent` to `data_dir` MUST also be rejected!
-        let sym_state = dir.path().join("state_alias");
-        symlink(&separate_data, &sym_state).unwrap();
-        assert!(matches!(
-            ensure_distinct_service_dirs(
-                &separate_data,
-                &sym_state.join("ipc-handshake.token"),
-                &support.join("teamkey.bin"),
-            ),
-            Err(CompileError::SecurityBoundary { .. })
-        ));
+        for state in [&root, &sibling] {
+            assert!(ensure_distinct_service_dirs(
+                &data,
+                &state.join("ipc-handshake.token"),
+                &state.join("teamkey.bin"),
+            )
+            .is_ok());
+        }
+        let token = root.join("ipc-handshake.token");
+        let teamkey = root.join("teamkey.bin");
+        for (token_path, teamkey_path) in [
+            (data.join("ipc-handshake.token"), teamkey.clone()),
+            (data.join("nested/ipc-handshake.token"), teamkey.clone()),
+            (token.clone(), data.join("teamkey.bin")),
+            (token.clone(), token.clone()),
+        ] {
+            assert!(matches!(
+                ensure_distinct_service_dirs(&data, &token_path, &teamkey_path),
+                Err(CompileError::SecurityBoundary { .. })
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("state_alias");
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            assert!(matches!(
+                ensure_distinct_service_dirs(&data, &alias.join("ipc-handshake.token"), &teamkey),
+                Err(CompileError::SecurityBoundary { .. })
+            ));
+        }
     }
 
     #[cfg(unix)]

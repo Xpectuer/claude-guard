@@ -36,6 +36,10 @@ if [ -L "${ASSETS_DIR}" ] || [ ! -d "${ASSETS_DIR}" ]; then
     exit 1
 fi
 MY_UID="$(id -u)"
+if [ "${MY_UID}" -eq 0 ]; then
+    echo "ERROR: run lifecycle tests as an ordinary user" >&2
+    exit 1
+fi
 ASSETS_UID="$(/usr/bin/stat -f '%u' "${ASSETS_DIR}")"
 ASSETS_MODE_OCT="$(/usr/bin/stat -f '%OLp' "${ASSETS_DIR}")"
 ASSETS_MODE_DEC=$((8#${ASSETS_MODE_OCT}))
@@ -348,12 +352,18 @@ chmod 0644 "${SUPPORT_DIR}/.claude-guard-product-root"
 assert_fail "preinstall rejects 0644 product root marker" run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 chmod 0600 "${SUPPORT_DIR}/.claude-guard-product-root"
 
-touch "${SUPPORT_DIR}/teamkey.bin"
+printf 'legacy-file-content\n' > "${SUPPORT_DIR}/teamkey.bin"
 chmod 0644 "${SUPPORT_DIR}/teamkey.bin"
 assert_fail "preinstall rejects 0644 teamkey.bin" run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 
+assert_pass "uninstall accepts a legacy 0644 teamkey in a verified root" \
+    run_uninst_fn "" "0" verify_protected_subtree_if_exists "${SUPPORT_DIR}"
 chmod +a "user:$(id -un) allow read,readattr" "${SUPPORT_DIR}/teamkey.bin"
-run_post_fn "0" harden_regular_file "${SUPPORT_DIR}/teamkey.bin" 0600
+for pass in first repeat; do
+    assert_pass "postinstall hardens existing teamkey (${pass})" run_post_fn "0" harden_regular_file "${SUPPORT_DIR}/teamkey.bin" 0600
+    printf 'legacy-file-content\n' | cmp -s - "${SUPPORT_DIR}/teamkey.bin"
+    [ "$(/usr/bin/stat -f '%OLp' "${SUPPORT_DIR}/teamkey.bin")" = 600 ]
+done
 [ "$(/usr/bin/stat -f '%OLp' "${SUPPORT_DIR}/teamkey.bin")" = "600" ]
 assert_pass "postinstall tightened 0644+ACL teamkey.bin -> 0600 accepted by preinstall" run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 
@@ -615,30 +625,19 @@ assert_fail "remove_known_claude_guard_support_tree refuses to delete mixed dir 
 [ -f "${BIN_DIR}/claude-guard-service" ]
 echo "  PASS: mixed unmarked tree rejected across all 3 scripts with unrelated file & dir 100% intact"
 
-# Compile a Mach-O canary binary embedding `release_trust_root` + `builtin_pubkey_b64` strings and
-# valid-looking `--print-build-info` output that writes `${CANARY_EXECUTED_FLAG}` if EVER spawned.
-# Proves install/upgrade/uninstall NEVER execute unverified candidate binaries!
+# This executable only records unexpected execution. It implements no service
+# interface and has no access to the host's installation or credentials.
 CANARY_EXECUTED_FLAG="${TMP_ROOT}/canary-executed.flag"
-CANARY_SVC_BIN="${TMP_ROOT}/canary-cg-service"
-cat > "${TMP_ROOT}/canary_svc.c" <<EOF
+CANARY_SVC_BIN="${TMP_ROOT}/execution-probe"
+cat > "${TMP_ROOT}/execution_probe.c" <<EOF
 #include <stdio.h>
-#include <string.h>
-const char *m1 = "release_trust_root";
-const char *m2 = "builtin_pubkey_b64";
-int main(int argc, char **argv) {
+int main(void) {
     FILE *f = fopen("${CANARY_EXECUTED_FLAG}", "w");
-    if (f) {
-        fputs("EXECUTED\\n", f);
-        fclose(f);
-    }
-    if (argc > 1 && strcmp(argv[1], "--print-build-info") == 0) {
-        printf("{\\"target_os\\":\\"macos\\",\\"trust_root_mode\\":\\"dev\\",\\"release_trust_root\\":false,\\"pubkey_sha256\\":\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\",\\"builtin_pubkey_b64\\":\\"WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=\\"}\\n");
-    }
-    return 0;
+    if (f) fclose(f);
+    return 1;
 }
 EOF
-cc -O2 -o "${CANARY_SVC_BIN}" "${TMP_ROOT}/canary_svc.c"
-chmod 0755 "${CANARY_SVC_BIN}"
+cc -O2 -o "${CANARY_SVC_BIN}" "${TMP_ROOT}/execution_probe.c"
 
 # Generate real RFC 8032 Ed25519 keypair + valid TeamKeyEnvelope signatures (trusted vs foreign key).
 HEX24_A="0123456789abcdef01234567"
@@ -822,7 +821,7 @@ chmod 0600 "${SUPPORT_DIR}/teamkey.bin"
 FAKE_TRUSTED_PUBKEY_B64="${TRUSTED_PK_B64}" assert_fail "preinstall rejects text script stub at bin/claude-guard-service without pkg receipt" \
     run_pre_fn "" "0" verify_dir_files_if_exists "${SUPPORT_DIR}"
 
-# 5c. Canary candidate binary + WRONG-key teamkey.bin OR self-reported key or fake geoip MUST FAIL and NEVER execute canary!
+# 5c. A wrong-key envelope or unpinned geo database cannot prove ownership.
 cp "${CANARY_SVC_BIN}" "${BIN_DIR}/claude-guard-service"
 chmod 0755 "${BIN_DIR}/claude-guard-service"
 mkdir -p "${DATA_DIR}"
@@ -1134,6 +1133,25 @@ printf 'claude-guard-product-root-v1\n' > "${SUPPORT_DIR}/.claude-guard-product-
 chmod 0600 "${SUPPORT_DIR}/.claude-guard-product-root"
 assert_pass "repeated uninstall succeeds after foreign files removed (Info.plist preserved until clean)" \
     run_uninst_fn "" "0" verify_app_bundle_if_exists "${APP_PATH}"
+cp -R "${APP_PATH}" "${TMP_ROOT}/before-proof"
+for proof_step in persist_app_cleanup_transaction_for_path verify_app_cleanup_transaction_for_path; do
+    assert_fail "unreceipted removal stops on failed ${proof_step}" /bin/bash -c "
+        source '${TMP_ROOT}/common_shims.sh'
+        source '${UNINST_LIB}'
+        SUPPORT_DIR='${SUPPORT_DIR}'; DATA_DIR='${DATA_DIR}'
+        ${proof_step}() { echo proof-failure >&2; return 1; }
+        remove_verified_app_bundle \"\$1\"
+    " -- "${APP_PATH}"
+    if ! grep -Fqx proof-failure "${TMP_ROOT}/err.log"; then
+        echo "FAIL: uninstall did not reach ${proof_step}" >&2
+        cat "${TMP_ROOT}/err.log" >&2
+        exit 1
+    fi
+    diff -r "${TMP_ROOT}/before-proof" "${APP_PATH}"
+    if [ "${proof_step}" = verify_app_cleanup_transaction_for_path ]; then
+        [ -f "${DATA_DIR}/.app-cleanup-tx" ]
+    fi
+done
 assert_pass "uninstall removes pure unreceipted Tauri bundle completely via rmdir" \
     run_uninst_fn "" "0" remove_verified_app_bundle "${APP_PATH}"
 [ ! -e "${APP_PATH}" ]
@@ -1145,22 +1163,22 @@ echo "== 7. Clean-Mac python3-free marker/plutil, build-pkg single-placeholder i
 # 7a. Fresh-install marker creation & uninstall progress persistence run with ZERO python3 usage!
 NO_PY_DIR="${TMP_ROOT}/NoPySupport/ClaudeGuard"
 NO_PY_DATA="${NO_PY_DIR}/data"
-mkdir -p "${NO_PY_DATA}" "${TMP_ROOT}/trap_bin"
+mkdir -p "${NO_PY_DATA}"
 chmod 0755 "${NO_PY_DIR}"
 chmod 0700 "${NO_PY_DATA}"
-PY_TRAP_FLAG="${TMP_ROOT}/trap-python3-executed.flag"
-cat > "${TMP_ROOT}/trap_bin/python3" <<SH
-#!/bin/sh
-printf 'TRAPPED\n' > "${PY_TRAP_FLAG}"
-exit 99
-SH
-chmod 0755 "${TMP_ROOT}/trap_bin/python3"
+# A minimal PATH contains only genuine system utilities. Missing tools have
+# no executable in this directory, even if a future helper tries to use them.
+SYSTEM_TOOLS="${TMP_ROOT}/system-tools"
+mkdir "${SYSTEM_TOOLS}"
+for utility in /bin/{cat,chmod,cp,mv,rm} /usr/bin/{awk,cmp,grep,sed}; do
+    ln -s "${utility}" "${SYSTEM_TOOLS}/${utility##*/}"
+done
 OWNERSHIP_TEST_JSON="${NO_PY_DATA}/managed-network-state.json"
 printf '{"owned_system_proxies":[{"service":"Wi-Fi","in_progress":false,"restored":false}]}\n' > "${OWNERSHIP_TEST_JSON}"
 chmod 0600 "${OWNERSHIP_TEST_JSON}"
 assert_pass "postinstall create_product_root_marker_atomic succeeds cleanly with zero python3 calls" \
     bash -c "
-        export PATH='${TMP_ROOT}/trap_bin:/bin:/usr/bin:/usr/sbin'
+        export PATH='${SYSTEM_TOOLS}'
         source '${TMP_ROOT}/common_shims.sh'
         SUPPORT_DIR='${NO_PY_DIR}'
         BIN_DIR='${NO_PY_DIR}/bin'
@@ -1171,19 +1189,17 @@ assert_pass "postinstall create_product_root_marker_atomic succeeds cleanly with
         source '${POST_LIB}'
         create_product_root_marker_atomic '${NO_PY_DIR}'
     "
-[ ! -e "${PY_TRAP_FLAG}" ]
 [ -f "${NO_PY_DIR}/.claude-guard-product-root" ]
 [ "$(/usr/bin/stat -f '%Mp%OLp' "${NO_PY_DIR}/.claude-guard-product-root")" = "0600" ]
 printf 'claude-guard-product-root-v1\n' | cmp -s - "${NO_PY_DIR}/.claude-guard-product-root"
 assert_pass "uninstall persist_entry_progress updates JSON via plutil with zero python3 calls" \
     bash -c "
-        export PATH='${TMP_ROOT}/trap_bin:/bin:/usr/bin:/usr/sbin'
+        export PATH='${SYSTEM_TOOLS}'
         source '${TMP_ROOT}/common_shims.sh'
         OWNERSHIP_MARKER='${OWNERSHIP_TEST_JSON}'
         source '${UNINST_LIB}'
         persist_entry_progress 'owned_system_proxies.0' 'YES' 'NO'
     "
-[ ! -e "${PY_TRAP_FLAG}" ]
 [ "$(/usr/bin/plutil -extract owned_system_proxies.0.in_progress raw -o - "${OWNERSHIP_TEST_JSON}")" = "true" ]
 
 # 7a-sip: SIP-only jsc Ed25519 verification runs with ZERO python3/Homebrew fallback and rejects non-SIP tools!
@@ -1196,7 +1212,7 @@ for s_file in "${MACOS_PKG_DIR}/preinstall" "${MACOS_PKG_DIR}/postinstall" "${MA
     fi
 done
 assert_fail "verify_sip_system_tool rejects non-SIP executable outside /System" \
-    run_pre_fn "" "0" verify_sip_system_tool "${TMP_ROOT}/trap_bin/python3"
+    run_pre_fn "" "0" verify_sip_system_tool "${SYSTEM_TOOLS}/cat"
 assert_fail "verify_sip_system_tool rejects non-SIP native executable in temp dir" \
     run_pre_fn "" "0" verify_sip_system_tool "${CANARY_SVC_BIN}"
 if [ -e "/System/Volumes/Data/tmp" ]; then
@@ -1255,8 +1271,7 @@ assert_fail "verify_sip_system_tool rejects 0777 /System/Volumes/Preboot parent 
         verify_sip_system_tool '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc' >/dev/null
     "
 assert_pass "preinstall verifies signed teamkey via SIP-protected jsc with zero python3 calls" \
-    bash -c "export PATH='${TMP_ROOT}/trap_bin:/bin:/usr/bin:/usr/sbin'; source '${TMP_ROOT}/common_shims.sh'; source '${PRE_LIB}'; verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_valid.json' '${TRUSTED_PK_B64}' && ! verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_wrong.json' '${TRUSTED_PK_B64}'"
-[ ! -e "${PY_TRAP_FLAG}" ]
+    bash -c "export PATH='${SYSTEM_TOOLS}'; source '${TMP_ROOT}/common_shims.sh'; source '${PRE_LIB}'; verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_valid.json' '${TRUSTED_PK_B64}' && ! verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_sip_wrong.json' '${TRUSTED_PK_B64}'"
 
 # 7a-unrendered: Running unrendered packaging scripts (especially uninstall.sh!) NEVER falls back to dev placeholder!
 assert_fail "unrendered source uninstall.sh fails immediately instead of falling back to dev placeholder key" \
@@ -1268,30 +1283,25 @@ assert_fail "unrendered postinstall resolve_trusted_admin_pubkey_b64 fails close
 assert_fail "unrendered uninstall.sh resolve_trusted_admin_pubkey_b64 fails closed" \
     run_uninst_fn "" "0" resolve_trusted_admin_pubkey_b64
 echo "  PASS: SIP-only Ed25519 verification passed with zero python3/Homebrew fallback and unrendered templates refused placeholder keys"
-rm -rf "${TMP_ROOT}/NoPySupport" "${TMP_ROOT}/trap_bin"
+rm -rf "${TMP_ROOT}/NoPySupport"
 
 # 7b. build-pkg.sh single-placeholder injection + positive/negative verification across ALL 3 rendered scripts!
-MOCK_REL_BIN="${TMP_ROOT}/mock-release-cg-service"
+# Ask the actual guard-service for build-info using this run's public test key.
 TRUSTED_PK_SHA256="$(python3 -c 'import base64,hashlib,sys; print(hashlib.sha256(base64.b64decode(sys.argv[1])).hexdigest())' "${TRUSTED_PK_B64}")"
-cat > "${TMP_ROOT}/mock_rel_svc.c" <<EOF
-#include <stdio.h>
-#include <string.h>
-int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "--print-build-info") == 0) {
-        printf("{\\"target_os\\":\\"macos\\",\\"target_arch\\":\\"${HOST_ARCH/arm64/aarch64}\\",\\"trust_root_mode\\":\\"release\\",\\"release_trust_root\\":true,\\"is_placeholder_pubkey\\":false,\\"pubkey_sha256\\":\\"${TRUSTED_PK_SHA256}\\",\\"builtin_pubkey_b64\\":\\"${TRUSTED_PK_B64}\\"}\\n");
-        return 0;
-    }
-    return 0;
-}
-EOF
-cc -O2 -o "${MOCK_REL_BIN}" "${TMP_ROOT}/mock_rel_svc.c"
-chmod 0755 "${MOCK_REL_BIN}"
+SERVICE_BIN="$(CLAUDE_GUARD_ADMIN_PUBKEY_B64="${TRUSTED_PK_B64}" cargo build --locked \
+    --manifest-path "${MACOS_PKG_DIR}/../../Cargo.toml" -p guard-service --bin claude-guard-service \
+    --features release-trust-root --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+records = (json.loads(line) for line in sys.stdin)
+[service] = [r["executable"] for r in records if r.get("executable") and r["target"]["name"] == "claude-guard-service"]
+print(service)
+')"
 RENDERED_SCRIPTS_OUT="${TMP_ROOT}/rendered_scripts"
 assert_pass "build-pkg.sh --validate-only renders & verifies non-default pubkey and Geo hashes across all 3 scripts" \
     bash "${MACOS_PKG_DIR}/build-pkg.sh" \
         --arch "${PKG_ARCH}" \
         --stage-dir "${PINNED_STAGE_DIR}" \
-        --service-bin "${MOCK_REL_BIN}" \
+        --service-bin "${SERVICE_BIN}" \
         --service-only \
         --expected-pubkey-sha256 "${TRUSTED_PK_SHA256}" \
         --skip-archives \
@@ -1369,17 +1379,17 @@ mkdir -p "${BAD_TMPL_DIR}"
 cp "${MACOS_PKG_DIR}/preinstall" "${MACOS_PKG_DIR}/postinstall" "${MACOS_PKG_DIR}/uninstall.sh" "${BAD_TMPL_DIR}/"
 python3 -c 'from pathlib import Path; p = Path("'"${BAD_TMPL_DIR}/uninstall.sh"'"); p.write_text(p.read_text().replace("__CLAUDE_GUARD_ADMIN_PUBKEY_B64__", "MISSING"))'
 assert_fail "build-pkg.sh fails when uninstall.sh is missing __CLAUDE_GUARD_ADMIN_PUBKEY_B64__ placeholder" \
-    bash "${MACOS_PKG_DIR}/build-pkg.sh" --arch "${PKG_ARCH}" --stage-dir "${PINNED_STAGE_DIR}" --service-bin "${MOCK_REL_BIN}" --service-only --skip-archives --template-scripts-dir "${BAD_TMPL_DIR}" --validate-only
+    bash "${MACOS_PKG_DIR}/build-pkg.sh" --arch "${PKG_ARCH}" --stage-dir "${PINNED_STAGE_DIR}" --service-bin "${SERVICE_BIN}" --service-only --skip-archives --template-scripts-dir "${BAD_TMPL_DIR}" --validate-only
 
 cp "${MACOS_PKG_DIR}/uninstall.sh" "${BAD_TMPL_DIR}/uninstall.sh"
 python3 -c 'from pathlib import Path; p = Path("'"${BAD_TMPL_DIR}/preinstall"'"); t = p.read_text(); p.write_text(t + "\n# duplicate: __CLAUDE_GUARD_ADMIN_PUBKEY_B64__\n")'
 assert_fail "build-pkg.sh fails when preinstall contains duplicate __CLAUDE_GUARD_ADMIN_PUBKEY_B64__ placeholder" \
-    bash "${MACOS_PKG_DIR}/build-pkg.sh" --arch "${PKG_ARCH}" --stage-dir "${PINNED_STAGE_DIR}" --service-bin "${MOCK_REL_BIN}" --service-only --skip-archives --template-scripts-dir "${BAD_TMPL_DIR}" --validate-only
+    bash "${MACOS_PKG_DIR}/build-pkg.sh" --arch "${PKG_ARCH}" --stage-dir "${PINNED_STAGE_DIR}" --service-bin "${SERVICE_BIN}" --service-only --skip-archives --template-scripts-dir "${BAD_TMPL_DIR}" --validate-only
 
 cp "${MACOS_PKG_DIR}/preinstall" "${BAD_TMPL_DIR}/preinstall"
 python3 -c 'from pathlib import Path; p = Path("'"${BAD_TMPL_DIR}/postinstall"'"); p.write_text(p.read_text() + "\n# __PINNED_RESIDUAL__\n")'
 assert_fail "build-pkg.sh fails when residual __PINNED_ marker remains in postinstall" \
-    bash "${MACOS_PKG_DIR}/build-pkg.sh" --arch "${PKG_ARCH}" --stage-dir "${PINNED_STAGE_DIR}" --service-bin "${MOCK_REL_BIN}" --service-only --skip-archives --template-scripts-dir "${BAD_TMPL_DIR}" --validate-only
+    bash "${MACOS_PKG_DIR}/build-pkg.sh" --arch "${PKG_ARCH}" --stage-dir "${PINNED_STAGE_DIR}" --service-bin "${SERVICE_BIN}" --service-only --skip-archives --template-scripts-dir "${BAD_TMPL_DIR}" --validate-only
 
 # 7c. macOS uninstall preserves .claude-guard-product-root, teamkey.bin, service binary, & LaunchDaemon plist
 # across peripheral/APP_PATH failure so retry after fixing the failure completes cleanly!
@@ -1527,79 +1537,31 @@ assert_pass "retry uninstall transaction after late rmdir fault clears finishes 
 [ ! -e "${CANARY_EXECUTED_FLAG}" ]
 echo "  PASS: Unmarked LaunchDaemon-plist-only root solidified durable marker & survived late final-phase failure"
 
-# 7e. R9 P1 #1: Lock system PATH & prefer absolute /usr/bin tools (immune to poisoned PATH entries).
-POISON_BIN="${TMP_ROOT}/poison_bin"
-POISON_HIT_FLAG="${TMP_ROOT}/poison_path_hit.flag"
-mkdir -p "${POISON_BIN}"
-for poison_tool in id dirname basename jsc; do
-    cat > "${POISON_BIN}/${poison_tool}" <<EOF
-#!/bin/sh
-printf '%s\n' "${poison_tool}" >> "${POISON_HIT_FLAG}"
-exit 99
-EOF
-    chmod 0755 "${POISON_BIN}/${poison_tool}"
+# A restricted PATH with no id/dirname/basename/jsc exercises the helpers'
+# explicit system tool paths. The default cross-platform prologue test checks
+# the source entrypoints before any command can run.
+for entry in preinstall postinstall uninstall.sh; do
+    # Run only the verified script's startup through its UID guard. The
+    # function bodies and the host installation operations stay out of this shell.
+    guard="${TMP_ROOT}/uid-guard"
+    awk '/^if \[ "\$\(\/usr\/bin\/id -u\)"/ {found=1} {print} found && /^fi$/ {exit} END {if (!found) exit 1}' \
+        "${RENDERED_SCRIPTS_OUT}/${entry}" > "${guard}"
+    assert_fail "${entry} rejects an ordinary user with an empty inherited PATH" \
+        /usr/bin/env -i PATH= /bin/bash "${guard}"
+    grep -Eq 'must (run as root|be run with root privileges)' "${TMP_ROOT}/err.log"
 done
-
-# R10 #4: Hard-refuse UID == 0 BEFORE launching whole-script PATH poisoning test so root can NEVER touch real /Library!
-if [ "$(/usr/bin/id -u)" -eq 0 ]; then
-    echo "ERROR: refusing to run whole-script PATH poisoning test as UID 0 (would touch real /Library paths)" >&2
-    exit 1
-fi
-
-check_poison_entrypoint_denial() {
-    local script_path="$1"
-    local expected_err="$2"
-    local out_msg out_rc
-    set +e
-    out_msg="$(env -i PATH="${POISON_BIN}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" bash "${script_path}" 2>&1)"
-    out_rc=$?
-    set -e
-    if [ "${out_rc}" -ne 1 ] || [ -e "${POISON_HIT_FLAG}" ]; then
-        echo "FAIL: ${script_path} invoked poisoned PATH binary or returned unexpected exit code (rc=${out_rc}): ${out_msg}" >&2
-        exit 1
-    fi
-    case "${out_msg}" in
-        *"${expected_err}"*) ;;
-        *)
-            echo "FAIL: ${script_path} did not emit expected permission-denial error '${expected_err}' (got: ${out_msg})" >&2
-            exit 1
-            ;;
-    esac
-}
-
-check_poison_entrypoint_denial "${RENDERED_SCRIPTS_OUT}/preinstall" "ERROR: preinstall must run as root"
-check_poison_entrypoint_denial "${RENDERED_SCRIPTS_OUT}/postinstall" "ERROR: postinstall must run as root"
-check_poison_entrypoint_denial "${RENDERED_SCRIPTS_OUT}/uninstall.sh" "ERROR: uninstall.sh must be run with root privileges"
-# Extracted helpers inside PRE_LIB / POST_LIB / UNINST_LIB must ALSO ignore poisoned PATH for dirname/basename/jsc!
-JSC_SYS_BIN="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
-assert_pass "extracted preinstall verify_sip_system_tool & verify_signed_teamkey_for_trust_root ignore poisoned dirname/basename/jsc on PATH" \
-    bash -c "
-        export PATH='${POISON_BIN}:${PATH}'
-        source '${TMP_ROOT}/common_shims.sh'
-        SUPPORT_DIR='${TMP_ROOT}/PathTestRoot'; BIN_DIR='${TMP_ROOT}/PathTestRoot/bin'; DATA_DIR='${TMP_ROOT}/PathTestRoot/data'
-        source '${PRE_LIB}'
-        verify_sip_system_tool '${JSC_SYS_BIN}' >/dev/null
-        verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' '${TRUSTED_PK_B64}'
-    "
-assert_pass "postinstall verify_sip_system_tool ignores poisoned dirname/basename/jsc on PATH" \
-    bash -c "
-        export PATH='${POISON_BIN}:${PATH}'
-        source '${TMP_ROOT}/common_shims.sh'
-        SUPPORT_DIR='${TMP_ROOT}/PathTestRoot'; BIN_DIR='${TMP_ROOT}/PathTestRoot/bin'; DATA_DIR='${TMP_ROOT}/PathTestRoot/data'
-        source '${POST_LIB}'
-        verify_sip_system_tool '${JSC_SYS_BIN}' >/dev/null
-    "
-assert_pass "uninstall verify_sip_system_tool & verify_signed_teamkey_for_trust_root ignore poisoned dirname/basename/jsc on PATH" \
-    bash -c "
-        export PATH='${POISON_BIN}:${PATH}'
-        source '${TMP_ROOT}/common_shims.sh'
-        SUPPORT_DIR='${TMP_ROOT}/PathTestRoot'; BIN_DIR='${TMP_ROOT}/PathTestRoot/bin'; DATA_DIR='${TMP_ROOT}/PathTestRoot/data'
-        source '${UNINST_LIB}'
-        verify_sip_system_tool '${JSC_SYS_BIN}' >/dev/null
-        verify_signed_teamkey_for_trust_root '${TMP_ROOT}/tk_valid.json' '${TRUSTED_PK_B64}'
-    "
-[ ! -e "${POISON_HIT_FLAG}" ]
-echo "  PASS (R9 #1): macOS root entrypoints and helpers locked PATH and ignored poisoned id/dirname/basename/jsc"
+for lib in "${PRE_LIB}" "${POST_LIB}" "${UNINST_LIB}"; do
+    # The child shell receives the selected paths as positional arguments.
+    # shellcheck disable=SC2016
+    assert_pass "SIP tool and signature helpers work with only system utilities in PATH (${lib##*/})" \
+        /bin/bash -c '
+            export PATH="$1"
+            source "$2"
+            source "$3"
+            verify_sip_system_tool "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc" >/dev/null
+            verify_signed_teamkey_for_trust_root "$4" "$5"
+        ' -- "${SYSTEM_TOOLS}" "${TMP_ROOT}/common_shims.sh" "${lib}" "${TMP_ROOT}/tk_valid.json" "${TRUSTED_PK_B64}"
+done
 
 # 7f. R9 P2 #4a: Unreceipted .app cleanup interrupted right after deleting Contents/Info.plist
 # must persist data/.app-cleanup-tx so retry uninstall AND pkg upgrade preinstall/postinstall recover cleanly,
@@ -1792,22 +1754,15 @@ assert_fail "R10 #7 Case 2 setup: interrupt unreceipted .app removal right after
 [ -f "${S7_ROOT}/data/.app-cleanup-tx" ]
 
 # Build sandboxed runner around the ACTUAL rendered postinstall (--service-only install leaves S7_APP untouched!)
-S7_SHIM_BIN="${TMP_ROOT}/s7_shim_bin"
-mkdir -p "${S7_SHIM_BIN}"
-printf '#!/bin/sh\nexit 0\n' > "${S7_SHIM_BIN}/chown"
-printf '#!/bin/sh\nexit 1\n' > "${S7_SHIM_BIN}/lsof"
-chmod 0755 "${S7_SHIM_BIN}/chown" "${S7_SHIM_BIN}/lsof"
-
 S7_POST_SANDBOX="${TMP_ROOT}/s7_postinstall_service_only.sh"
-python3 - "${RENDERED_SCRIPTS_OUT}/postinstall" "${S7_POST_SANDBOX}" "${S7_BASE}" "${TMP_ROOT}/common_shims.sh" "${S7_SHIM_BIN}" <<'PY'
+python3 - "${RENDERED_SCRIPTS_OUT}/postinstall" "${S7_POST_SANDBOX}" "${S7_BASE}" "${TMP_ROOT}/common_shims.sh" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-src, out, base, shims, shim_bin = sys.argv[1:6]
+src, out, base, shims = sys.argv[1:]
 text = Path(src).read_text(encoding="utf-8")
 replacements = [
-    ('PATH="/usr/bin:/bin:/usr/sbin:/sbin"', f'PATH="{shim_bin}:/usr/bin:/bin:/usr/sbin:/sbin"'),
     ('verify_root_dir_component "/Applications"', f'verify_root_dir_component "{base}/Applications"'),
     ('verify_root_dir_component "/Library"', f'verify_root_dir_component "{base}/Library"'),
     ('verify_root_dir_component "/private/var"', f'verify_root_dir_component "{base}/private/var"'),
@@ -1823,7 +1778,8 @@ replacements = [
     ("/usr/bin/stat", "fake_stat"),
     ("/bin/ls", "fake_ls"),
     ("/usr/sbin/pkgutil", "fake_pkgutil"),
-    ("/usr/sbin/lsof", f"{shim_bin}/lsof"),
+    ("/usr/sbin/lsof", "/usr/bin/false"),
+    ("-exec chown", "-exec /usr/bin/true"),
 ]
 rep_map = dict(replacements)
 pattern = re.compile("|".join(re.escape(k) for k in sorted(rep_map, key=len, reverse=True)))
@@ -1906,13 +1862,14 @@ cp "${CANARY_SVC_BIN}" "${S7_APP}/Contents/MacOS/claude-guard-ui"
 chmod 0755 "${S7_APP}/Contents/MacOS/claude-guard-ui"
 assert_pass "postinstall clears .app-cleanup-tx when full package restores independently verified App bundle" \
     bash -c "
-        export PATH='${S7_SHIM_BIN}':\"\${PATH}\"
         source '${TMP_ROOT}/common_shims.sh'
         SUPPORT_DIR='${S7_ROOT}'; BIN_DIR='${S7_ROOT}/bin'; DATA_DIR='${S7_ROOT}/data'
         LOG_DIR='${S7_LOG}'; APP_PATH='${S7_APP}'
         PLIST_PATH='${S7_PLIST_DIR}/com.claudeguard.service.plist'
         LEGACY_PLIST_PATH='${S7_PLIST_DIR}/com.team.claude-guard.plist'
         source '${POST_LIB}'
+        # find -exec starts a separate command, outside the chown function.
+        find() { if [ \"\${2:-}\" = -exec ] && [ \"\${3:-}\" = chown ]; then return 0; fi; command find \"\$@\"; }
         lockdown_app_bundle_and_settle_tx '${S7_APP}' '${S7_ROOT}/data'
     "
 [ ! -e "${S7_ROOT}/data/.app-cleanup-tx" ]

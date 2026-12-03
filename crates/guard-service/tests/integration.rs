@@ -1695,7 +1695,7 @@ async fn unix_socket_trust_boundaries_conflict_precheck_and_teamkey_reload() {
 #[tokio::test]
 async fn f2_unix_socket_mode_and_group_permissions_contract() {
     use std::ffi::CStr;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let dir = TempDir::new().unwrap();
     let sock_dir = dir.path().join("sock_dir");
@@ -1712,6 +1712,8 @@ async fn f2_unix_socket_mode_and_group_permissions_contract() {
     // 2. Explicit current primary group + 0660 mode succeeds without root.
     let current_gid = unsafe { libc::getegid() };
     let grp_ptr = unsafe { libc::getgrgid(current_gid) };
+    #[cfg(target_os = "macos")]
+    assert!(!grp_ptr.is_null(), "macOS socket-group fixture needs a named primary group");
     if !grp_ptr.is_null() {
         let grp_name = unsafe { CStr::from_ptr((*grp_ptr).gr_name) }
             .to_string_lossy()
@@ -1719,8 +1721,9 @@ async fn f2_unix_socket_mode_and_group_permissions_contract() {
         let sock_660 = sock_dir.join("mode660.sock");
         let listener_660 =
             bind_unix_listener_with_options(&sock_660, 0o660, None, Some(&grp_name)).unwrap();
-        let mode_660 = fs::metadata(&sock_660).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode_660, 0o660);
+        let metadata = fs::metadata(&sock_660).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), current_gid);
         drop(listener_660);
     }
 

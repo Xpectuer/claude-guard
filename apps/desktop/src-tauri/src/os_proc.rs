@@ -1469,6 +1469,19 @@ mod tests {
         })
         .unwrap_err();
         assert!(err_live.contains("ENOENT") && err_live.contains("live process"));
+        // A second lookup can itself fail. It supplies no evidence of exit.
+        for errno in [Some(1), Some(2), Some(13), None] {
+            let result = classify_macos_proc_path_result_with(42, 0, 4096, Some(2), &[], || {
+                classify_macos_recheck_result(
+                    "proc_pidpath",
+                    "ENOENT",
+                    42,
+                    classify_macos_proc_bsd_errno(42, errno),
+                    "100:1",
+                )
+            });
+            assert!(result.is_err(), "BSD recheck errno={errno:?}: {result:?}");
+        }
 
         assert_eq!(
             classify_macos_proc_path_result_with(17441, 0, 4096, Some(2), &[], || {
@@ -1689,9 +1702,8 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_real_proc_queries_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb() {
+    fn macos_proc_path_rechecks_live_zombie_and_reaped_child() {
         use std::process::{Command, Stdio};
-        use tempfile::TempDir;
 
         let _lock = MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
 
@@ -1714,15 +1726,10 @@ mod tests {
             Ok(ProcInspectStatus::Alive(ref args)) if !args.is_empty()
         ));
 
-        // 1. Live child whose copied binary is unlinked causes XNU proc_pidpath to return ENOENT (2)
-        //    while PROC_PIDTBSDINFO confirms the exact same instance is STILL ALIVE:
-        //    query_macos_proc_path_checked MUST fail closed with Err (NEVER Gone)!
-        let dir = TempDir::new().unwrap();
-        let ephemeral_bin = dir.path().join("ephemeral-helper");
-        std::fs::copy("/bin/sleep", &ephemeral_bin).unwrap();
-        let mut child = Command::new(&ephemeral_bin)
-            .arg("5")
-            .stdin(Stdio::null())
+        // Stdin controls the lifetime. Inject only the proc_pidpath return value;
+        // the instance recheck observes the same real child on each side of exit.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1733,38 +1740,40 @@ mod tests {
             other => panic!("expected child BSD info Alive, got {other:?}"),
         };
         let child_stamp = child_bsd.start_stamp_string();
-        std::fs::remove_file(&ephemeral_bin).unwrap();
+        let recheck_enoent = || {
+            classify_macos_proc_path_result_with(child_pid, 0, 4096, Some(libc::ENOENT), &[], || {
+                recheck_macos_proc_instance("proc_pidpath", "ENOENT", child_pid, my_uid, &child_stamp)
+            })
+        };
+        let live_error = recheck_enoent().unwrap_err();
+        assert!(live_error.contains("live process"), "{live_error}");
 
-        let err_live_unlinked =
-            query_macos_proc_path_checked(child_pid, my_uid, &child_stamp).unwrap_err();
-        assert!(
-            err_live_unlinked.contains("ENOENT") && err_live_unlinked.contains("live process"),
-            "live process with unlinked executable must fail closed, got: {err_live_unlinked}"
-        );
-
-        let _ = child.kill();
-        let _ = child.wait();
-
-        // 2. Exited child (ESRCH) MUST return Gone cleanly without blocking.
+        drop(child.stdin.take());
+        // WNOWAIT leaves the exited child available for both libproc queries.
+        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        let observed = loop {
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child_pid,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break rc;
+            }
+        };
+        let z_bsd = query_macos_proc_bsd_checked(child_pid, my_uid);
+        let z_path = recheck_enoent();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(observed, 0, "waitid must observe the unreaped child");
+        assert_eq!(z_bsd.unwrap(), ProcInspectStatus::Gone);
+        assert_eq!(z_path.unwrap(), ProcInspectStatus::Gone);
         assert_eq!(
             query_macos_proc_path_checked(child_pid, my_uid, &child_stamp).unwrap(),
             ProcInspectStatus::Gone
         );
-
-        // 3. Real exited-but-unreaped zombie (SZOMB) child MUST return Gone cleanly!
-        let mut zombie = Command::new("/usr/bin/true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let zombie_pid = zombie.id();
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let z_bsd = query_macos_proc_bsd_checked(zombie_pid, my_uid).unwrap();
-        let z_path = query_macos_proc_path_checked(zombie_pid, my_uid, "0:0").unwrap();
-        let _ = zombie.wait();
-        assert_eq!(z_bsd, ProcInspectStatus::Gone);
-        assert_eq!(z_path, ProcInspectStatus::Gone);
     }
 
     #[test]
