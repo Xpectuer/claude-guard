@@ -42,6 +42,9 @@ const MAX_TEAMKEY_RAW_BYTES: usize = 48 * 1024;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(4);
 const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const SUBSCRIPTION_SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+// Use the Mihomo version pinned in packaging/assets-manifest.json to request Clash Meta YAML.
+// Some providers select the format by User-Agent or reject a missing header with a WAF 403.
+const SUBSCRIPTION_USER_AGENT: &str = "clash.meta/1.19.34";
 
 const FORBIDDEN_UI_PROXY_NAMES: &[&str] = &[
     "TEAM-CLAUDE-EXIT",
@@ -1015,6 +1018,35 @@ fn subscription_client_builder(host_for_tls: &str, addrs: &[SocketAddr]) -> reqw
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host_for_tls, addrs)
+        .user_agent(SUBSCRIPTION_USER_AGENT)
+}
+
+async fn request_subscription_hop(
+    client: &reqwest::Client,
+    url: &url::Url,
+    redacted_label: &str,
+) -> Result<reqwest::Response, String> {
+    let resp = client.get(url.clone()).send().await.map_err(|e| {
+        let reason = if e.is_timeout() {
+            "请求超时"
+        } else if e.is_connect() {
+            "无法连接服务器"
+        } else if e.is_redirect() {
+            "重定向次数过多或异常"
+        } else {
+            "网络请求失败"
+        };
+        format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
+    })?;
+
+    let status = resp.status();
+    if !status.is_redirection() && !status.is_success() {
+        return Err(format!(
+            "拉取个人订阅失败（来源：{redacted_label}，HTTP 状态 {}）",
+            status.as_u16()
+        ));
+    }
+    Ok(resp)
 }
 
 /// Enforce a single overall deadline across DNS resolution, redirect hops, and body streaming
@@ -1128,22 +1160,7 @@ async fn sync_subscription_url(
                     .build()
                     .map_err(|_| format!("初始化订阅同步客户端失败（来源：{label_for_fetch}）"))?;
 
-                let resp = client
-                    .get(current_url.clone())
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        let reason = if e.is_timeout() {
-                            "请求超时"
-                        } else if e.is_connect() {
-                            "无法连接服务器"
-                        } else if e.is_redirect() {
-                            "重定向次数过多或异常"
-                        } else {
-                            "网络请求失败"
-                        };
-                        format!("拉取个人订阅失败（来源：{label_for_fetch}，原因：{reason}）")
-                    })?;
+                let resp = request_subscription_hop(&client, &current_url, &label_for_fetch).await?;
 
                 if resp.status().is_redirection() {
                     if hop == MAX_SUBSCRIPTION_REDIRECTS {
@@ -1175,13 +1192,6 @@ async fn sync_subscription_url(
             let mut resp = final_resp.ok_or_else(|| {
                 format!("拉取个人订阅失败（来源：{label_for_fetch}，原因：未获得有效响应）")
             })?;
-
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "拉取个人订阅失败（来源：{label_for_fetch}，HTTP 状态 {}）",
-                    resp.status().as_u16()
-                ));
-            }
 
             if let Some(cl) = resp.content_length() {
                 if cl > user_storage::MAX_PERSONAL_YAML_BYTES as u64 {
@@ -2405,6 +2415,152 @@ mod tests {
         )
         .build();
         assert!(built.is_ok());
+    }
+
+    const SUBSCRIPTION_TEST_URL: &str =
+        "https://subscription.test/api/sub?token=synthetic-source-token";
+
+    async fn subscription_http_fixture(
+        respond: impl FnOnce(&str) -> Option<&'static str> + Send + 'static,
+    ) -> (
+        reqwest::ClientBuilder,
+        url::Url,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut url, label) = validate_and_redact_subscription_url(SUBSCRIPTION_TEST_URL).unwrap();
+        let builder = subscription_client_builder(url.host_str().unwrap(), &[addr]);
+
+        // Exercise the real HTTP client on the wire. The production URL and DNS checks are
+        // exercised separately, since they deliberately prevent dialing this loopback fixture.
+        url.set_scheme("http").unwrap();
+        url.set_port(Some(addr.port())).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+            }
+            let mut stream = reader.into_inner();
+            if let Some(response) = respond(&request) {
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            stream.shutdown().await.unwrap();
+        });
+        (builder, url, label, server)
+    }
+
+    fn request_user_agent(request: &str) -> Option<&str> {
+        request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("user-agent")
+                .then_some(value.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn subscription_http_sends_nonempty_clash_meta_user_agent() {
+        let (builder, url, label, server) = subscription_http_fixture(|request| {
+            let agent = request_user_agent(request).unwrap();
+            assert!(!agent.is_empty());
+            assert_eq!(agent, SUBSCRIPTION_USER_AGENT);
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        })
+        .await;
+        let client = builder.build().unwrap();
+        let response = request_subscription_hop(&client, &url, &label)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn subscription_http_empty_user_agent_reports_redacted_403() {
+        let (builder, url, label, server) = subscription_http_fixture(|request| {
+            assert!(request_user_agent(request).unwrap_or_default().is_empty());
+            Some("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        })
+        .await;
+        let client = builder.user_agent("").build().unwrap();
+        let error = request_subscription_hop(&client, &url, &label)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(
+            error,
+            "拉取个人订阅失败（来源：https://subscription.test/***，HTTP 状态 403）"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscription_http_does_not_auto_follow_and_rejects_cross_site_and_ssrf() {
+        let (builder, url, label, server) = subscription_http_fixture(|request| {
+            assert_eq!(request_user_agent(request), Some(SUBSCRIPTION_USER_AGENT));
+            Some(concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: /next?token=synthetic-redirect-token\r\n",
+                "Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+        })
+        .await;
+        let client = builder.build().unwrap();
+        let response = request_subscription_hop(&client, &url, &label)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+
+        let (source, _) = validate_and_redact_subscription_url(SUBSCRIPTION_TEST_URL).unwrap();
+        let location = response.headers()[reqwest::header::LOCATION]
+            .to_str()
+            .unwrap();
+        let next = validate_subscription_redirect_target(&source, location, &label).unwrap();
+        assert_eq!(next.origin(), source.origin());
+
+        let cross_site = format!("https://other.test{location}");
+        let error =
+            validate_subscription_redirect_target(&source, &cross_site, &label).unwrap_err();
+        assert_eq!(
+            error,
+            "拉取个人订阅失败（来源：https://subscription.test/***，原因：禁止跨站重定向）"
+        );
+
+        for target in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "[::1]"] {
+            let redirect = format!("https://{target}{location}");
+            let error =
+                validate_subscription_redirect_target(&source, &redirect, &label).unwrap_err();
+            assert_eq!(error, "拉取个人订阅失败（来源：https://subscription.test/***，原因：个人订阅 URL 不允许指向内网、回环或保留 IP 地址）");
+        }
+
+        let resolved_loopback = url::Url::parse("https://127.0.0.1/unused").unwrap();
+        let error = resolve_and_validate_public_addrs(&resolved_loopback, &label)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "拉取个人订阅失败（来源：https://subscription.test/***，原因：目标解析至内网或保留地址，已拦截）");
+    }
+
+    #[tokio::test]
+    async fn subscription_http_transport_failure_does_not_echo_query() {
+        let (builder, url, label, server) = subscription_http_fixture(|request| {
+            assert_eq!(request_user_agent(request), Some(SUBSCRIPTION_USER_AGENT));
+            None
+        })
+        .await;
+        let client = builder.build().unwrap();
+        let error = request_subscription_hop(&client, &url, &label)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(
+            error,
+            "拉取个人订阅失败（来源：https://subscription.test/***，原因：网络请求失败）"
+        );
     }
 
     #[tokio::test]
