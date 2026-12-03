@@ -73,6 +73,16 @@ jobs:
           test "$host" = "$CARGO_BUILD_TARGET"
           if [ "$RUNNER_OS" = macOS ]; then test "$(uname -m)" = arm64; fi
 
+      # The action hashes rustc -vV and the Rust environment before its restore
+      # prefix. Include the root lock in that prefix so fallback cannot cross it.
+      - name: Cache Cargo registry and external build dependencies
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          cache-bin: false
+          cache-workspace-crates: false
+
       - name: Build desktop assets
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         working-directory: apps/desktop
