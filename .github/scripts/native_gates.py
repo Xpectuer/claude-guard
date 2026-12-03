@@ -86,16 +86,20 @@ CASE7 = "tests::case7_validation_atomic_write_permissions_redaction_drain_and_re
 JOB_OBJECT = "mihomo::tests::windows_job_object_kill_on_close_terminates_child_within_3s"
 
 
-def run(argv, env=None):
-    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    log = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+def run(argv, env=None, *, separate_stderr=False):
+    stderr = subprocess.PIPE if separate_stderr else subprocess.STDOUT
+    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=stderr)
+    output = result.stdout + (b"\n" + result.stderr if result.stderr else b"")
+    log = output.decode("utf-8", errors="replace").replace("\r\n", "\n")
     return result.returncode, log
 
 
 def tests(label, options, filters=(), env=None, expected=()):
     argv = ["cargo", "test", *options, "--", "--test-threads=1", *filters]
     print("Running", " ".join(argv), flush=True)
-    code, log = run(argv, env)
+    # The service writes TUN failure evidence directly to stderr. Keep it
+    # separate while capturing so it cannot split libtest's named stdout marker.
+    code, log = run(argv, env, separate_stderr=True)
     # Arbitrary panic values may contain a user SID, proxy setting, or RPC data.
     # Keep libtest outcomes, compiler diagnostics and panic source locations.
     for line in log.splitlines():
