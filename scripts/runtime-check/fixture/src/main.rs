@@ -73,6 +73,7 @@ fn options() -> CompileOptions {
         controller_port: 39124,
         controller_secret: "fixture-controller-secret".into(),
         log_level: None,
+        macos_uplink: None,
         allow_documentation_ips: true,
     }
 }

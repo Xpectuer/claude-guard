@@ -46,6 +46,14 @@ REQUIRED_REGRESSIONS = (
     "os_proc::tests::macos_buffer_growth_and_proc_listpids_zero_or_missing_self_fail_closed",
     "os_proc::tests::post_signal_exit_status_recognizes_zombie_gone_after_sigkill_and_blocks_persistent_alive",
     "ipc::tests::invalid_challenge_proof_writes_only_hello",
+    "tests::item80_compiler_owns_routes_exceptions_and_physical_binding",
+    "mihomo::tests::item80_whitelisted_stdout_events_drop_secrets_and_bound_input",
+    "tun_routes::tests::item80_darwin_eight_routes_cover_full_routable_ipv4_and_each_missing_prefix_fails",
+    "tun_routes::tests::item80_tailscale_and_pinned_excluded_prefixes_coexist_without_vpn_uplink",
+    "tun_routes::tests::item80_missing_small_public_prefix_and_ipv6_half_fail_closed",
+    "tun_routes::tests::item80_baseline_bad_flags_and_gateway_cannot_attest_routes",
+    "service::tests::item80_convergence_waits_for_delayed_routes_and_reports_exact_timeout",
+    "service::tests::item80_convergence_interrupts_pending_snapshot_on_exit_or_stop",
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
 )
 if sys.platform == "darwin":
@@ -63,6 +71,8 @@ if sys.platform == "darwin":
         "fs_trust::tests::service_dir_0755_upgrade_preserves_data_dir_0700_and_validates_macos_var_run",
         "tests::service_storage_dir_validation_rejects_collisions_and_non_product_dirs_before_repair",
         "f2_unix_socket_mode_and_group_permissions_contract",
+        "tun_routes::tests::item80_darwin_route_event_wakes_the_observer",
+        "item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit",
     )
 if os.name == "nt":
     REQUIRED_UI += (
@@ -160,7 +170,17 @@ def config_test():
         for name in ("geoip.metadb", "geosite.dat"):
             shutil.copyfile(STAGE / name, data / name)
         cfg = data / "smoke.yaml"
-        cfg.write_text("mode: rule\nrules:\n  - GEOIP,CN,DIRECT\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n")
+        cfg.write_text(
+            "mode: rule\nipv6: true\ninterface-name: en7\n"
+            "tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n"
+            "  auto-detect-interface: false\n  strict-route: true\n"
+            "  inet4-route-address: [0.0.0.0/1, 128.0.0.0/1]\n"
+            "  inet6-address: ['fdfe:dcba:9876::1/126']\n"
+            "  inet6-route-address: ['::/1', '8000::/1']\n"
+            "  route-exclude-address: [100.64.0.0/10, 100.100.100.100/32, 'fd7a:115c:a1e0::/48']\n"
+            "rules:\n  - GEOIP,CN,DIRECT\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n",
+            encoding="utf-8",
+        )
         code, log = run([str(BINARY), "-t", "-d", str(data), "-f", str(cfg)])
         success = re.search(r"test is successful", log, re.I)
         offline = "start download" not in log.lower()

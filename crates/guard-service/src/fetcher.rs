@@ -2567,6 +2567,7 @@ rules:
             controller_port: 41234,
             controller_secret: "synthetic-secret".into(),
             log_level: None,
+            macos_uplink: None,
             allow_documentation_ips: true,
         };
         let report = compile_runtime_config(&tk, Some(&expanded.yaml), &opts).unwrap();
@@ -2944,6 +2945,7 @@ rules:
             controller_port: 41235,
             controller_secret: "synthetic-secret".into(),
             log_level: None,
+            macos_uplink: None,
             allow_documentation_ips: true,
         };
         let report = compile_runtime_config(&tk, Some(&expanded.yaml), &opts).unwrap();

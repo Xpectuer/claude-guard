@@ -5,8 +5,8 @@ pub mod validate;
 pub mod yaml_guard;
 
 pub use compiler::{
-    compile_killswitch_config, compile_runtime_config, CompileOptions, CompileReport,
-    MAX_RUNTIME_YAML_BYTES,
+    compile_killswitch_config, compile_runtime_config, is_macos_physical_interface_name,
+    CompileOptions, CompileReport, MAX_RUNTIME_YAML_BYTES, TAILSCALE_ROUTE_EXCLUSIONS,
 };
 pub use error::CompileError;
 pub use fs_trust::{
@@ -88,11 +88,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn item80_compiler_owns_routes_exceptions_and_physical_binding() {
+        let mut opts = sample_options();
+        opts.macos_uplink = Some("en7".into());
+        let tk = sample_teamkey(DnsProfile::Global);
+        let personal =
+            "interface-name: utun10\ntun:\n  route-exclude-address: [0.0.0.0/0, '::/0']\n";
+        let runtime = compile_runtime_config(&tk, Some(personal), &opts).unwrap();
+        let killswitch = compile_killswitch_config(&tk, &opts).unwrap();
+        for yaml in [&runtime.runtime_yaml, &killswitch.runtime_yaml] {
+            let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(doc["interface-name"].as_str(), Some("en7"));
+            assert_eq!(doc["tun"]["auto-detect-interface"].as_bool(), Some(false));
+            let list = |key: &str| {
+                doc["tun"][key]
+                    .as_sequence()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(list("inet4-route-address"), ["0.0.0.0/1", "128.0.0.0/1"]);
+            assert_eq!(list("inet6-route-address"), ["::/1", "8000::/1"]);
+            assert_eq!(list("route-exclude-address"), TAILSCALE_ROUTE_EXCLUSIONS);
+            assert_eq!(doc["ipv6"].as_bool(), Some(true));
+            assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
+            assert_eq!(doc["dns"]["fake-ip-range"].as_str(), Some("198.18.0.1/16"));
+        }
+        opts.macos_uplink = Some("utun10".into());
+        assert!(compile_runtime_config(&tk, None, &opts).is_err());
+    }
+
     fn sample_options() -> CompileOptions {
         CompileOptions {
             controller_port: 39123,
             controller_secret: "synthetic-session-secret-01".into(),
             log_level: None,
+            macos_uplink: None,
             allow_documentation_ips: true,
         }
     }
@@ -823,8 +856,10 @@ rules:
 {geo_rules}  - 'MATCH,Daily'
 "#
             );
+            let mut options = sample_options();
+            options.macos_uplink = Some("en7".into());
             let complex_report =
-                compile_runtime_config(&tk_cn, Some(&complex_personal), &sample_options()).unwrap();
+                compile_runtime_config(&tk_cn, Some(&complex_personal), &options).unwrap();
             let target2 = data_dir.join("runtime-complex.yaml");
             let res2 = validate_and_atomic_write(
                 &mihomo_bin,
@@ -835,7 +870,7 @@ rules:
             .expect("real mihomo -t validation failed on complex sanitized subscription");
             assert_no_online_download("complex subscription + Geo", &res2);
 
-            let ks_report = compile_killswitch_config(&tk_cn, &sample_options()).unwrap();
+            let ks_report = compile_killswitch_config(&tk_cn, &options).unwrap();
             let target_ks = data_dir.join("runtime-killswitch.yaml");
             let res_ks = validate_and_atomic_write(
                 &mihomo_bin,

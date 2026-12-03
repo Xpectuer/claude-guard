@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -27,7 +28,7 @@ use crate::config::ServiceConfig;
 use crate::controller::MihomoControllerClient;
 use crate::env_inspect::{
     EnvOperations, ManagedProcessTerminator, NoopProcessTerminator, SystemEnvOperations,
-    SystemProcessTerminator,
+    SystemProcessTerminator, TunEvidence,
 };
 use crate::error::ServiceError;
 use crate::fetcher::ConstrainedFetcher;
@@ -42,6 +43,8 @@ use crate::peer_auth::RpcSessionContext;
 use crate::probe::{
     ExitProbeRunner, HttpExitProbeRunner, ProbeDecision, ProbeRoundOutcome, ProbeTracker,
 };
+
+use crate::tun_routes::{RouteEvents, TunCancellation};
 
 const MAX_TEAMKEY_IMPORT_B64_BYTES: usize = 64 * 1024;
 /// Maximum persisted `.teamkey` file size read at startup (R-03: prevents unbounded `fs::read`).
@@ -89,6 +92,8 @@ struct RuntimeState {
     /// Bounded, redacted stderr snapshot preserved from the most recent crashed `mihomo` process (F-23).
     last_mihomo_stderr: Vec<String>,
     patrol_cancel: Option<watch::Sender<bool>>,
+    tun_cancel: watch::Receiver<TunCancellation>,
+    macos_uplink: Option<String>,
 }
 
 /// Core privileged Claude Guard daemon service implementing all SPEC Section 3.2 IPC methods.
@@ -102,7 +107,7 @@ pub struct GuardService {
     handshake_suspended: AtomicBool,
     /// Shutdown latch set immediately on `SIGTERM`/`SIGINT` to block all new mutating RPCs
     /// before draining active connections and running final `tunnel.stop` (R-05).
-    shutting_down: AtomicBool,
+    tun_cancel: watch::Sender<TunCancellation>,
     /// Global serial lock protecting ALL mutating lifecycle & Kill-Switch operations (`teamkey.import`,
     /// `tunnel.start`, `tunnel.stop`, `subscription.apply`, and `engage_killswitch_inner`, P0-B)
     /// from concurrent compilation/write/reload races.
@@ -190,11 +195,12 @@ impl GuardService {
 
         let initial_token = config.peer_auth.handshake_token.clone();
 
+        let (tun_cancel, tun_cancel_rx) = watch::channel(TunCancellation::default());
         Ok(Self {
             config,
             handshake_token: std::sync::RwLock::new(initial_token),
             handshake_suspended: AtomicBool::new(false),
-            shutting_down: AtomicBool::new(false),
+            tun_cancel,
             operation_lock: Arc::new(Mutex::new(())),
             runtime: Arc::new(Mutex::new(RuntimeState {
                 state: initial_state,
@@ -214,6 +220,8 @@ impl GuardService {
                 last_error: initial_error,
                 last_mihomo_stderr: Vec::new(),
                 patrol_cancel: None,
+                tun_cancel: tun_cancel_rx,
+                macos_uplink: None,
             })),
             fetcher,
             probe_runner,
@@ -330,11 +338,12 @@ impl GuardService {
     /// Latch shutdown mode so no in-flight connection task can start or mutate the tunnel
     /// while the daemon is stopping (R-05).
     pub fn begin_shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        self.tun_cancel
+            .send_modify(|cancel| cancel.shutting_down = true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        self.tun_cancel.borrow().shutting_down
     }
 
     fn reject_if_shutting_down(&self) -> Result<(), ServiceError> {
@@ -701,6 +710,9 @@ impl GuardService {
             rt.crash_fallback_dispatched = false;
         }
 
+        let cancellation = self.tun_cancel.subscribe();
+        let cancellation_revision = cancellation.borrow().revision;
+
         // 1. Precheck conflicts & system proxy (F-14 + Review P1-#2: tri-state fail-closed).
         if self.config.enforce_precheck_conflicts {
             let env_ops = Arc::clone(&self.env_ops);
@@ -824,10 +836,28 @@ impl GuardService {
         let controller_port = allocate_random_loopback_port()?;
         let controller_secret = generate_controller_secret()?;
 
+        let env_ops = Arc::clone(&self.env_ops);
+        let macos_uplink =
+            match tokio::task::spawn_blocking(move || env_ops.macos_physical_uplink())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ServiceError::Internal("macOS 物理上联检测任务异常".into()))
+                }) {
+                Ok(interface) => interface,
+                Err(err) => {
+                    let mut rt = self.runtime.lock().await;
+                    rt.state = ServiceState::Alert;
+                    rt.killswitch_active = true;
+                    rt.last_error = Some(err.to_string());
+                    return Err(err);
+                }
+            };
+
         let compile_opts = CompileOptions {
             controller_port,
             controller_secret: controller_secret.as_str().to_string(),
             log_level: None,
+            macos_uplink: macos_uplink.clone(),
             allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
         };
 
@@ -913,7 +943,8 @@ impl GuardService {
         };
 
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
-        let running = match spawn_mihomo(
+        let mut route_events = RouteEvents::open();
+        let mut running = match spawn_mihomo(
             &self.config.mihomo_bin,
             &self.config.data_dir,
             &self.config.runtime_yaml_path,
@@ -951,34 +982,20 @@ impl GuardService {
             ));
         }
 
-        // DEF-NP-01 + P1-A: Verify REAL OS managed TUN interface (excluding all pre-spawn interfaces)
-        // AND strict dual-stack IPv4+IPv6 route takeover evidence after `mihomo` responds on `/version`.
-        let mut tun_confirmed = false;
-        for attempt in 0..5 {
-            let env_ops_tun = Arc::clone(&self.env_ops);
-            let legacy_port = self.config.legacy_singbox_port;
-            let baseline = pre_existing_interfaces.clone();
-            let ok = tokio::task::spawn_blocking(move || {
-                env_ops_tun.verify_tun_and_route_evidence_with_baseline(
-                    Some(spawned_pid),
-                    legacy_port,
-                    &baseline,
-                )
-            })
-            .await
-            .unwrap_or(false);
-            if ok {
-                tun_confirmed = true;
-                break;
-            }
-            if attempt < 4 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        }
-
-        if !tun_confirmed {
-            let missing_tun_msg = "mihomo 控制器虽已应答 /version，但未检测到活跃 TUN 虚拟网卡与路由接管证据（tun_interface_confirmed=false），拒绝进入 READY 状态".to_string();
+        let confirmation = confirm_tun(
+            &mut running,
+            Arc::clone(&self.env_ops),
+            self.config.legacy_singbox_port,
+            pre_existing_interfaces,
+            &mut route_events,
+            (cancellation, cancellation_revision),
+            session.cloned(),
+        )
+        .await;
+        if let Err(failure) = confirmation {
+            let missing_tun_msg = log_tun_confirmation_failure("启动", &running, &failure);
             let mut rt = self.runtime.lock().await;
+            rt.last_error = Some(missing_tun_msg.clone());
             rt.running = Some(running);
             let stop_res = stop_running_locked(
                 &mut rt,
@@ -999,6 +1016,7 @@ impl GuardService {
                     format!("{missing_tun_msg}；且停止未确认受管内核失败：{e}")
                 }
             });
+            Self::check_session_revocation(session)?;
             warnings.push(missing_tun_msg);
             return Ok(TunnelStartResult {
                 ok: false,
@@ -1015,6 +1033,7 @@ impl GuardService {
             rt.config_desync_locked = false;
             rt.killswitch_active = false;
             rt.running = Some(running);
+            rt.macos_uplink = macos_uplink;
             rt.tun_up = true;
             rt.tun_interface_confirmed = true;
             rt.state = ServiceState::Verifying;
@@ -1222,6 +1241,9 @@ impl GuardService {
         session: Option<&RpcSessionContext>,
     ) -> Result<TunnelStopResult, ServiceError> {
         Self::check_session_revocation(session)?;
+        // Signal in-progress TUN confirmation before waiting for its operation lock.
+        self.tun_cancel
+            .send_modify(|signal| signal.revision = signal.revision.wrapping_add(1));
         let _op_guard = self.operation_lock.lock().await;
         Self::check_session_revocation(session)?;
         let state_path = mihomo_state_file_path(&self.config.data_dir);
@@ -1484,6 +1506,7 @@ impl GuardService {
             controller_port: port,
             controller_secret: secret.as_str().to_string(),
             log_level: None,
+            macos_uplink: self.runtime.lock().await.macos_uplink.clone(),
             allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
         };
 
@@ -1824,6 +1847,7 @@ impl GuardService {
                         controller_port: *old_port,
                         controller_secret: old_secret.as_str().to_string(),
                         log_level: None,
+                        macos_uplink: self.runtime.lock().await.macos_uplink.clone(),
                         allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
                     };
                     match compile_killswitch_config(tk, &opts)
@@ -2763,7 +2787,7 @@ async fn engage_killswitch_inner(
         None => None,
     };
 
-    let (active_tk, had_running) = {
+    let (active_tk, had_running, macos_uplink, cancellation, cancellation_revision) = {
         let mut rt = runtime.lock().await;
         if let Some(gen) = expected_gen {
             if rt.session_generation != gen {
@@ -2774,7 +2798,14 @@ async fn engage_killswitch_inner(
         rt.killswitch_active = true;
         rt.state = ServiceState::Alert;
         rt.last_error = Some(reason.clone());
-        (rt.active_teamkey.clone(), rt.running.is_some())
+        let revision = rt.tun_cancel.borrow().revision;
+        (
+            rt.active_teamkey.clone(),
+            rt.running.is_some(),
+            rt.macos_uplink.clone(),
+            rt.tun_cancel.clone(),
+            revision,
+        )
     };
 
     // P0-C Step 3 (Continuous handover protection): Terminate managed Claude Desktop / isolated
@@ -2859,6 +2890,7 @@ async fn engage_killswitch_inner(
                     controller_port: old_port,
                     controller_secret: old_secret.as_str().to_string(),
                     log_level: None,
+                    macos_uplink: macos_uplink.clone(),
                     allow_documentation_ips: config.allow_documentation_ips_in_compiler,
                 };
                 match compile_killswitch_config(tk, &opts)
@@ -2962,6 +2994,7 @@ async fn engage_killswitch_inner(
                     controller_port: port,
                     controller_secret: secret.as_str().to_string(),
                     log_level: None,
+                    macos_uplink: macos_uplink.clone(),
                     allow_documentation_ips: config.allow_documentation_ips_in_compiler,
                 };
                 match compile_killswitch_config(tk, &opts) {
@@ -3027,6 +3060,7 @@ async fn engage_killswitch_inner(
             };
             match baseline_res {
                 Ok(Ok(pre_spawn_baseline)) => {
+                    let mut route_events = RouteEvents::open();
                     match spawn_mihomo(
                         &config.mihomo_bin,
                         &config.data_dir,
@@ -3037,7 +3071,7 @@ async fn engage_killswitch_inner(
                     )
                     .await
                     {
-                        Ok(ks_running) => {
+                        Ok(mut ks_running) => {
                             let ks_pid = ks_running.pid();
                             let persisted = PersistedMihomoState {
                                 schema_version: MIHOMO_STATE_SCHEMA_VERSION,
@@ -3050,32 +3084,44 @@ async fn engage_killswitch_inner(
                             };
                             let _ = save_mihomo_state(&state_path, &persisted);
 
-                            // P0-C #2: Confirm REAL OS dual-stack TUN + route takeover evidence on
-                            // the replacement Kill-Switch kernel BEFORE declaring TUN blocking active!
-                            let mut ks_tun_confirmed = false;
-                            for attempt in 0..5 {
-                                let env_ops_tun = Arc::clone(&env_ops);
-                                let legacy_port = config.legacy_singbox_port;
-                                let baseline = pre_spawn_baseline.clone();
-                                let ok = tokio::task::spawn_blocking(move || {
-                                    env_ops_tun.verify_tun_and_route_evidence_with_baseline(
-                                        Some(ks_pid),
-                                        legacy_port,
-                                        &baseline,
-                                    )
-                                })
-                                .await
-                                .unwrap_or(false);
-                                if ok {
-                                    ks_tun_confirmed = true;
-                                    break;
-                                }
-                                if attempt < 4 {
-                                    tokio::time::sleep(Duration::from_millis(40)).await;
-                                }
-                            }
-
-                            if ks_tun_confirmed {
+                            let confirmation = confirm_tun(
+                                &mut ks_running,
+                                Arc::clone(&env_ops),
+                                config.legacy_singbox_port,
+                                pre_spawn_baseline,
+                                &mut route_events,
+                                (cancellation, cancellation_revision),
+                                None,
+                            )
+                            .await;
+                            if let Err(failure) = confirmation {
+                                let summary = log_tun_confirmation_failure(
+                                    "Kill-Switch 换核",
+                                    &ks_running,
+                                    &failure,
+                                );
+                                let mut rt = runtime.lock().await;
+                                rt.last_error = Some(summary.clone());
+                                rt.running = Some(ks_running);
+                                let cleanup = stop_running_locked(
+                                    &mut rt,
+                                    true,
+                                    config.mihomo_stop_grace_period,
+                                    &state_path,
+                                )
+                                .await;
+                                rt.tun_up = false;
+                                rt.tun_interface_confirmed = false;
+                                rt.killswitch_active = true;
+                                rt.state = ServiceState::Alert;
+                                failure_note = Some(match cleanup {
+                                    Ok(_) => summary,
+                                    Err(stop_err) => {
+                                        format!("{summary}；强停新内核未确认：{stop_err}")
+                                    }
+                                });
+                                rt.last_error = failure_note.clone();
+                            } else {
                                 let ks_gen = {
                                     let mut rt = runtime.lock().await;
                                     rt.session_generation = rt.session_generation.wrapping_add(1);
@@ -3102,29 +3148,6 @@ async fn engage_killswitch_inner(
                                 )
                                 .await;
                                 return;
-                            } else {
-                                // Replacement kernel responded on /version BUT failed real OS TUN/route
-                                // confirmation -> force-stop immediately and fall through to fallback!
-                                let mut rt = runtime.lock().await;
-                                rt.running = Some(ks_running);
-                                let cleanup_res = stop_running_locked(
-                                    &mut rt,
-                                    true,
-                                    config.mihomo_stop_grace_period,
-                                    &state_path,
-                                )
-                                .await;
-                                rt.tun_up = false;
-                                rt.tun_interface_confirmed = false;
-                                rt.killswitch_active = true;
-                                rt.state = ServiceState::Alert;
-                                failure_note = Some(match cleanup_res {
-                                    Ok(_) => "替换 Kill-Switch 新内核虽应答 /version，但未确认双栈 TUN 路由接管证据（已强停新内核）".into(),
-                                    Err(stop_err) => {
-                                        rt.stop_unconfirmed = true;
-                                        format!("替换 Kill-Switch 新内核未确认双栈 TUN 路由接管证据，且强停新内核未确认：{stop_err}")
-                                    }
-                                });
                             }
                         }
                         Err(err) => {
@@ -3550,9 +3573,227 @@ async fn stop_running_locked(
     Ok(outcome)
 }
 
+#[derive(Debug)]
+struct TunConfirmationFailure {
+    reason: &'static str,
+    attempts: u32,
+    elapsed: Duration,
+    last_snapshot: TunEvidence,
+    last_command_error: Option<(&'static str, &'static str)>,
+}
+
+async fn wait_for_tun_cancellation(
+    signal: &mut watch::Receiver<TunCancellation>,
+    revision: u64,
+    session: &mut Option<RpcSessionContext>,
+) -> &'static str {
+    tokio::select! {
+        _ = signal.wait_for(|c| c.shutting_down || c.revision != revision) => "收到取消或关闭信号",
+        _ = async {
+            if let Some(session) = session {
+                let _ = session.session_rx.wait_for(|s| s.epoch != session.conn_epoch).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => "启动会话已吊销",
+    }
+}
+
+async fn confirm_tun(
+    running: &mut RunningMihomo,
+    env_ops: Arc<dyn EnvOperations>,
+    legacy_port: u16,
+    baseline: BTreeSet<String>,
+    events: &mut RouteEvents,
+    (mut signal, revision): (watch::Receiver<TunCancellation>, u64),
+    mut session: Option<RpcSessionContext>,
+) -> Result<(), TunConfirmationFailure> {
+    let pid = running.pid();
+    let baseline = Arc::new(baseline);
+    converge_tun(
+        || {
+            let env = Arc::clone(&env_ops);
+            let baseline = Arc::clone(&baseline);
+            async move {
+                tokio::task::spawn_blocking(move || env.tun_evidence(pid, legacy_port, &baseline))
+                    .await
+                    .unwrap_or_else(|_| TunEvidence::error("TUN inspection", "worker failed"))
+            }
+        },
+        running.wait_for_exit(),
+        wait_for_tun_cancellation(&mut signal, revision, &mut session),
+        events,
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn converge_tun<S, F>(
+    mut snapshot: S,
+    exited: impl std::future::Future<Output = &'static str>,
+    cancelled: impl std::future::Future<Output = &'static str>,
+    events: &mut RouteEvents,
+    timeout: Duration,
+) -> Result<(), TunConfirmationFailure>
+where
+    S: FnMut() -> F,
+    F: std::future::Future<Output = TunEvidence>,
+{
+    let start = tokio::time::Instant::now();
+    let deadline = tokio::time::sleep_until(start + timeout);
+    tokio::pin!(deadline, exited, cancelled);
+    let mut attempts = 0;
+    let mut last_snapshot = TunEvidence::default();
+    let mut last_command_error = None;
+    let mut delay = Duration::from_millis(200);
+    let reason = loop {
+        attempts += 1;
+        let sample = tokio::select! {
+            biased;
+            reason = &mut cancelled => break reason,
+            reason = &mut exited => break reason,
+            _ = &mut deadline => break "双栈 TUN 证据收敛超时",
+            sample = snapshot() => sample,
+        };
+        if sample.confirmed() {
+            return Ok(());
+        }
+        last_command_error = sample.command_error;
+        if last_command_error.is_none() {
+            last_snapshot = sample;
+        }
+
+        tokio::select! {
+            biased;
+            reason = &mut cancelled => break reason,
+            reason = &mut exited => break reason,
+            _ = &mut deadline => break "双栈 TUN 证据收敛超时",
+            _ = events.changed() => {},
+            _ = tokio::time::sleep(delay) => {
+                delay = (delay * 2).min(Duration::from_millis(800));
+            },
+        }
+    };
+    Err(TunConfirmationFailure {
+        reason,
+        attempts,
+        elapsed: start.elapsed(),
+        last_snapshot,
+        last_command_error,
+    })
+}
+
+fn log_tun_confirmation_failure(
+    operation: &str,
+    running: &RunningMihomo,
+    failure: &TunConfirmationFailure,
+) -> String {
+    let errors = failure
+        .last_command_error
+        .map_or_else(String::new, |(command, error)| {
+            format!("；{command}={error}")
+        });
+    let diagnostic = format!(
+        "{operation}未检测到活跃 TUN 虚拟网卡与路由接管证据（tun_interface_confirmed=false）：{}，pid={}，尝试={}，耗时={}ms；{}{}；mihomo 事件=[{}]",
+        failure.reason, running.pid(), failure.attempts, failure.elapsed.as_millis(), failure.last_snapshot.diagnostic(),
+        errors, running.startup_events().join(", "),
+    );
+    // A missing log sink must not prevent fail-closed teardown.
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+    diagnostic
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn item80_convergence_waits_for_delayed_routes_and_reports_exact_timeout() {
+        use std::future::{pending, ready};
+        let mut observer = RouteEvents::disabled();
+        let mut attempts = 0;
+        converge_tun(
+            || {
+                attempts += 1;
+                ready(TunEvidence {
+                    legacy_confirmed: attempts > 1,
+                    ..TunEvidence::default()
+                })
+            },
+            pending(),
+            pending(),
+            &mut observer,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        let failure = converge_tun(
+            || {
+                ready(TunEvidence {
+                    interfaces: vec![crate::env_inspect::TunCandidate {
+                        interface: "utun11".into(),
+                        in_baseline: false,
+                        active: true,
+                        flags: "UP,RUNNING".into(),
+                        has_ipv4: true,
+                        has_ipv6: true,
+                        missing_ipv4: vec!["1.1.1.0/24".into()],
+                        missing_ipv6: Vec::new(),
+                    }],
+                    ..TunEvidence::default()
+                })
+            },
+            pending(),
+            pending(),
+            &mut observer,
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap_err();
+        assert!(failure.reason.contains("超时"));
+        assert_eq!(failure.attempts, 1);
+        assert!(failure.last_snapshot.diagnostic().contains("1.1.1.0/24"));
+    }
+
+    #[tokio::test]
+    async fn item80_convergence_interrupts_pending_snapshot_on_exit_or_stop() {
+        use std::future::pending;
+        let mut observer = RouteEvents::disabled();
+        let started = tokio::time::Instant::now();
+        let failure = converge_tun(
+            pending,
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                "exited"
+            },
+            pending(),
+            &mut observer,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.reason, "exited");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (tx, mut rx) = watch::channel(TunCancellation::default());
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_modify(|s| s.revision += 1);
+        });
+        let failure = converge_tun(
+            pending,
+            pending(),
+            wait_for_tun_cancellation(&mut rx, 0, &mut None),
+            &mut observer,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        sender.await.unwrap();
+        assert!(failure.reason.contains("取消"));
+        assert!(failure.elapsed < Duration::from_secs(2));
+    }
 
     #[test]
     fn f15_windows_system_proxy_diagnostic_is_not_misleading_ok_true() {

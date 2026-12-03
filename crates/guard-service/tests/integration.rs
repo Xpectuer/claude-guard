@@ -168,6 +168,8 @@ struct MockEnvOps {
     tun_route_confirmed_override: AtomicBool,
     fail_pre_spawn_snapshot: AtomicBool,
     dns_flush_calls: AtomicUsize,
+    item80_structured: bool,
+    item80_observed_pid: AtomicUsize,
 }
 
 #[cfg(unix)]
@@ -184,6 +186,8 @@ impl MockEnvOps {
             tun_route_confirmed_override: AtomicBool::new(true),
             fail_pre_spawn_snapshot: AtomicBool::new(false),
             dns_flush_calls: AtomicUsize::new(0),
+            item80_structured: false,
+            item80_observed_pid: AtomicUsize::new(0),
         }
     }
 
@@ -273,6 +277,42 @@ impl EnvOperations for MockEnvOps {
             ));
         }
         Ok(std::collections::BTreeSet::new())
+    }
+
+    fn tun_evidence(
+        &self,
+        pid: u32,
+        legacy_port: u16,
+        baseline: &std::collections::BTreeSet<String>,
+    ) -> guard_service::env_inspect::TunEvidence {
+        use guard_service::env_inspect::{TunCandidate, TunEvidence};
+        let confirmed =
+            self.verify_tun_and_route_evidence_with_baseline(Some(pid), legacy_port, baseline);
+        if !self.item80_structured {
+            return TunEvidence {
+                legacy_confirmed: confirmed,
+                ..TunEvidence::default()
+            };
+        }
+        self.item80_observed_pid
+            .store(pid as usize, Ordering::SeqCst);
+        TunEvidence {
+            interfaces: vec![TunCandidate {
+                interface: "utun11".into(),
+                in_baseline: false,
+                active: true,
+                flags: "UP,RUNNING".into(),
+                has_ipv4: true,
+                has_ipv6: true,
+                missing_ipv4: if confirmed {
+                    Vec::new()
+                } else {
+                    vec!["1.1.1.0/24".into()]
+                },
+                missing_ipv6: Vec::new(),
+            }],
+            ..TunEvidence::default()
+        }
     }
 
     fn verify_tun_and_route_evidence(
@@ -4441,6 +4481,112 @@ rules:
     svc.tunnel_stop(TunnelStopParams { force: false })
         .await
         .unwrap();
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit() {
+    let dir = TempDir::new().unwrap();
+    let (sk, vk) = generate_keypair().unwrap();
+    let tk = sample_teamkey();
+    let sealed =
+        seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
+            .unwrap();
+    let env = Arc::new(MockEnvOps {
+        item80_structured: true,
+        ..MockEnvOps::clean()
+    });
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]),
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            env.clone(),
+        )
+        .unwrap(),
+    );
+    svc.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    })
+    .await
+    .unwrap();
+
+    let start = || {
+        let svc = Arc::clone(&svc);
+        tokio::spawn(async move {
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap()
+        })
+    };
+    let wait_for_pid = || async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let pid = env.item80_observed_pid.load(Ordering::SeqCst);
+                if pid > 0 {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+
+    env.tun_route_confirmed_override
+        .store(false, Ordering::SeqCst);
+    let delayed = start();
+    wait_for_pid().await;
+    assert_ne!(svc.service_status().await.state, ServiceState::Ready);
+    env.tun_route_confirmed_override
+        .store(true, Ordering::SeqCst);
+    assert_eq!(delayed.await.unwrap().state, ServiceState::Ready);
+    svc.tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+
+    env.tun_route_confirmed_override
+        .store(false, Ordering::SeqCst);
+    env.item80_observed_pid.store(0, Ordering::SeqCst);
+    let cancelled = start();
+    wait_for_pid().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        svc.tunnel_stop(TunnelStopParams { force: false }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(cancelled
+        .await
+        .unwrap()
+        .warnings
+        .iter()
+        .any(|w| w.contains("取消")));
+
+    env.item80_observed_pid.store(0, Ordering::SeqCst);
+    let exited = start();
+    let pid = wait_for_pid().await;
+    // PID belongs to this test's pinned mock child and was observed by its verifier.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+    let exited = tokio::time::timeout(Duration::from_secs(2), exited)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exited.state, ServiceState::Alert);
+    assert!(exited.warnings.iter().any(|w| w.contains("提前退出")));
+
+    let timeout = start().await.unwrap();
+    assert_eq!(timeout.state, ServiceState::Alert);
+    let status = svc.service_status().await;
+    assert!(!status.tun_interface_confirmed && status.killswitch_active && !status.process_alive);
+    let failure = status.last_error.unwrap();
+    assert!(failure.contains("收敛超时") && failure.contains("IPv4 缺失 CIDR=[1.1.1.0/24]"));
+    assert!(failure.contains("expected_ipv6=true") && failure.contains("耗时="));
+    assert!(timeout.warnings.contains(&failure));
 }
 
 /// DEF-NP-01: When mihomo controller `/version` returns HTTP 200 AND even if exit probe returns
