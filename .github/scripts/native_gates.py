@@ -37,6 +37,8 @@ for excluded in EXCLUDED_TESTS:
 REQUIRED_UI = (
     "ipc_client::tests::t7_in_memory_untrusted_peer_verifier_rejects_with_zero_bytes_written",
     "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
+    "tests::claude_scan_recovery_across_ready_blocks_live_instances_until_exit",
+    "tests::claude_scan_recovery_across_ready_clears_uncertainty_on_empty",
 )
 # Require named libtest passes from the normal workspace run. A cfg change,
 # ignored test or empty test binary cannot satisfy a platform's contract.

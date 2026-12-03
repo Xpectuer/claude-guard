@@ -2579,6 +2579,149 @@ mod tests {
         }
     }
 
+    fn commit_claude_scan_snapshot(
+        state: &mut SnapshotCommitState,
+        service_ready: bool,
+        scan: Result<Vec<os_proc::ProcInstanceId>, DesktopScanFailure>,
+    ) -> UiSnapshot {
+        commit_snapshot_if_latest(
+            state,
+            SnapshotRawInputs {
+                capture_seq: state.committed_seq + 1,
+                status: Some(ServiceStatusResult {
+                    state: if service_ready {
+                        ServiceState::Ready
+                    } else {
+                        ServiceState::Stopped
+                    },
+                    tun_up: service_ready,
+                    mihomo_pid: service_ready.then_some(12),
+                    active_member: None,
+                    expected_exit_ip: None,
+                    dns_profile: None,
+                    probe_urls: vec![],
+                    last_error: None,
+                    process_alive: service_ready,
+                    tun_interface_confirmed: service_ready,
+                    exit_probe_generation: 1,
+                    killswitch_active: false,
+                    stop_unconfirmed: false,
+                }),
+                ipc_identity_error: None,
+                ipc_error: None,
+                env_res: Some(Ok(EnvInspectResult {
+                    system_proxy_enabled: false,
+                    conflict_processes: vec![],
+                    tun_interfaces: vec![],
+                    legacy_rollout_findings: vec![],
+                    system_proxy_state: DetectionState::Disabled,
+                    conflict_detection_state: DetectionState::Disabled,
+                })),
+                win_proxy: WinProxyStatus {
+                    applicable: cfg!(windows),
+                    state: DetectionState::Disabled,
+                    proxy_enable: None,
+                    proxy_server_set: false,
+                    auto_config_url_set: false,
+                    detail: String::new(),
+                },
+                scanned_claude_desktop: scan,
+                has_personal_yaml: false,
+                personal_yaml_bytes: 0,
+                proxy_groups: vec![],
+                proxy_map: HashMap::new(),
+                claude_install_path: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn claude_scan_recovery_across_ready_blocks_live_instances_until_exit() {
+        let instance = os_proc::ProcInstanceId {
+            pid: 501,
+            start_stamp: "100:1".into(),
+        };
+        for ready_failures in [0, 1, 2] {
+            let mut state = SnapshotCommitState::default();
+            let stopped =
+                commit_claude_scan_snapshot(&mut state, false, Err(DesktopScanFailure::Task));
+            assert!(stopped.early_launch.scan_error);
+            assert!(!stopped.early_launch.running_before_ready);
+            assert!(!stopped.ready_for_launch);
+            for _ in 0..ready_failures {
+                let failed =
+                    commit_claude_scan_snapshot(&mut state, true, Err(DesktopScanFailure::Task));
+                assert!(failed.early_launch.scan_error);
+                assert_eq!(failed.traffic_light, TrafficLight::Yellow);
+                assert!(!failed.ready_for_launch);
+                assert!(failed.ready_for_restart);
+            }
+
+            let mut tray = TrayHolder::<tauri::Wry>::default();
+            for _ in 0..2 {
+                let recovered =
+                    commit_claude_scan_snapshot(&mut state, true, Ok(vec![instance.clone()]));
+                assert!(!recovered.early_launch.scan_error);
+                assert_eq!(recovered.traffic_light, TrafficLight::Yellow);
+                assert!(recovered.early_launch.needs_restart);
+                assert_eq!(recovered.early_launch.pre_ready_pids, vec![instance.pid]);
+                assert!(!recovered.ready_for_launch);
+                assert!(recovered.ready_for_restart);
+                assert!(recovered.alerts.iter().any(|alert| {
+                    alert.code == "early_claude_restart"
+                        && alert.action.as_deref() == Some("restart_claude")
+                }));
+                assert!(tray.apply_snapshot(
+                    recovered.snapshot_seq,
+                    recovered.traffic_light,
+                    recovered.ready_for_launch
+                ));
+                assert_eq!(tray.sync_state.last_light, Some(TrafficLight::Yellow));
+                assert!(!tray.sync_state.ready_for_launch);
+            }
+
+            let exited = commit_claude_scan_snapshot(&mut state, true, Ok(vec![]));
+            assert!(!exited.early_launch.needs_restart);
+            assert_eq!(exited.traffic_light, TrafficLight::Green);
+            assert!(exited.ready_for_launch);
+            assert!(!exited.ready_for_restart);
+        }
+    }
+
+    #[test]
+    fn claude_scan_recovery_across_ready_clears_uncertainty_on_empty() {
+        for ready_on_recovery in [false, true] {
+            let mut state = SnapshotCommitState::default();
+            let stopped =
+                commit_claude_scan_snapshot(&mut state, false, Err(DesktopScanFailure::Task));
+            assert!(stopped.early_launch.scan_error);
+            assert!(!stopped.ready_for_launch);
+
+            let empty = commit_claude_scan_snapshot(&mut state, ready_on_recovery, Ok(vec![]));
+            assert!(!empty.early_launch.scan_error);
+            assert!(!empty.early_launch.needs_restart);
+            if ready_on_recovery {
+                assert_eq!(empty.traffic_light, TrafficLight::Green);
+                assert!(empty.ready_for_launch);
+                assert!(!empty.ready_for_restart);
+            }
+
+            let later = commit_claude_scan_snapshot(
+                &mut state,
+                true,
+                Ok(vec![os_proc::ProcInstanceId {
+                    pid: 502,
+                    start_stamp: "200:1".into(),
+                }]),
+            );
+            assert!(!later.early_launch.needs_restart);
+            assert_eq!(later.traffic_light, TrafficLight::Green);
+            assert!(later.ready_for_launch);
+            assert!(!later.ready_for_restart);
+        }
+    }
+
     #[test]
     fn r2_p1_c_stale_snapshot_commit_performs_zero_mutations_and_scan_failure_preserves_yellow() {
         let mut commit_state = SnapshotCommitState::default();

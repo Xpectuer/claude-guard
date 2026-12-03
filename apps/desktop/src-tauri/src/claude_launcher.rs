@@ -92,9 +92,9 @@ impl ClaudeInstall {
 /// Public summary of Claude Desktop early-launch detection for the desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClaudeEarlyLaunchStatus {
-    /// `true` once the tunnel reaches `Ready` while a pre-Ready Claude Desktop PID is still running.
+    /// `true` when `Ready` and a running Claude Desktop instance may predate readiness.
     pub needs_restart: bool,
-    /// `true` whenever a pre-Ready Claude Desktop process has been observed and has not exited/restarted yet.
+    /// `true` while a running instance is tracked as known or potentially pre-Ready.
     pub running_before_ready: bool,
     pub pre_ready_pids: Vec<u32>,
     /// `true` when the latest process scan failed; previously tracked pre-Ready state is preserved.
@@ -111,7 +111,7 @@ pub struct ClaudeEarlyLaunchStatus {
 #[derive(Debug, Default)]
 pub struct EarlyLaunchTracker {
     pre_ready_instances: BTreeSet<os_proc::ProcInstanceId>,
-    ready_active: bool,
+    had_unconfirmed_pre_ready_scan: bool,
     last_scan_failure: Option<DesktopScanFailure>,
 }
 
@@ -144,32 +144,26 @@ impl EarlyLaunchTracker {
             // different start_stamp is NOT contained in `live` and is safely dropped.
             self.pre_ready_instances.retain(|inst| live.contains(inst));
 
-            if !service_ready {
-                self.ready_active = false;
-                for inst in live {
-                    self.pre_ready_instances.insert(inst);
-                }
-            } else {
-                self.ready_active = true;
+            if !service_ready || self.had_unconfirmed_pre_ready_scan {
+                self.pre_ready_instances.extend(live);
             }
-        } else {
-            // Scan failure MUST fail closed: retain existing `pre_ready_instances` untouched and
-            // preserve prior `needs_restart` / allow transitioning to `needs_restart` if Ready.
-            self.ready_active = service_ready;
+            self.had_unconfirmed_pre_ready_scan = false;
+        } else if !service_ready {
+            self.had_unconfirmed_pre_ready_scan = true;
         }
 
         let unique_pids: BTreeSet<u32> = self.pre_ready_instances.iter().map(|i| i.pid).collect();
         let pre_ready_pids: Vec<u32> = unique_pids.into_iter().collect();
         let running_before_ready = !self.pre_ready_instances.is_empty();
-        let needs_restart = self.ready_active && running_before_ready;
+        let needs_restart = service_ready && running_before_ready;
         let message = if needs_restart {
             Some(
-                "检测到 Claude 桌面端在新加坡固定出口就绪前已启动，可能仍保留直连长连接，建议立即重启 Claude 桌面端"
+                "检测到 Claude 桌面端仍在运行，可能在新加坡固定出口就绪前已启动并保留直连长连接，请立即重启 Claude 桌面端"
                     .to_string(),
             )
         } else if running_before_ready {
             Some(
-                "检测到 Claude 桌面端已在专线未就绪时运行，专线就绪后请重启 Claude 桌面端"
+                "检测到可能在专线就绪前已启动的 Claude 桌面端实例，专线就绪后请重启 Claude 桌面端"
                     .to_string(),
             )
         } else if scan_error {
@@ -190,6 +184,7 @@ impl EarlyLaunchTracker {
 
     pub fn mark_restarted(&mut self) {
         self.pre_ready_instances.clear();
+        self.had_unconfirmed_pre_ready_scan = false;
     }
 }
 
@@ -2171,6 +2166,7 @@ mod tests {
 
         // Re-record a pre-ready instance and clear via mark_restarted, leaving 5002 clean.
         let _ = tracker.observe(false, Ok(&[inst_4201_a]));
+        let _ = tracker.observe(false, Err(&DesktopScanFailure::Task));
         tracker.mark_restarted();
         let s3 = tracker.observe(true, Ok(&[inst_5002]));
         assert!(!s3.needs_restart);
