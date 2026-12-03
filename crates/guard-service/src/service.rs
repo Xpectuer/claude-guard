@@ -1585,24 +1585,19 @@ impl GuardService {
         Ok(())
     }
 
-    async fn begin_hot_reload_verification(
+    fn begin_hot_reload_verification_locked(
         &self,
+        rt: &mut RuntimeState,
         expected_gen: u64,
         reason: &str,
     ) -> Result<u64, ServiceError> {
-        let generation = {
-            let mut rt = self.runtime.lock().await;
-            Self::check_apply_state(&rt, expected_gen)?;
-            revoke_tun_proof(&mut rt, reason);
-            // Retire in-flight probes from the previous config even though
-            // the child process has the same PID.
-            rt.session_generation = rt.session_generation.wrapping_add(1);
-            rt.session_generation
-        };
-        // Keep crash supervision during handover. Patrol probes skip any
-        // generation whose TUN proof is still pending.
-        self.spawn_patrol_task(generation).await;
-        Ok(generation)
+        Self::check_apply_state(rt, expected_gen)?;
+        revoke_tun_proof(rt, reason);
+        // Retire probes from the previous config even though the PID is
+        // unchanged. Install the new crash watcher before releasing the lock.
+        rt.session_generation = rt.session_generation.wrapping_add(1);
+        self.spawn_patrol_task_locked(rt, rt.session_generation);
+        Ok(rt.session_generation)
     }
 
     async fn verify_hot_reload(
@@ -1750,12 +1745,19 @@ impl GuardService {
         } else {
             None
         };
-        let uplink_changed = hot_reload && macos_uplink != self.runtime.lock().await.macos_uplink;
-        if uplink_changed {
-            expected_gen = self.begin_hot_reload_verification(
-                expected_gen, "订阅热重载发现物理上联变化，正在重新确认双栈路由和出口",
-            ).await?;
-        }
+        let uplink_changed = if hot_reload {
+            let mut rt = self.runtime.lock().await;
+            let changed = macos_uplink != rt.macos_uplink;
+            if changed {
+                expected_gen = self.begin_hot_reload_verification_locked(
+                    &mut rt, expected_gen,
+                    "订阅热重载发现物理上联变化，正在重新确认双栈路由和出口",
+                )?;
+            }
+            changed
+        } else {
+            false
+        };
         let compile_opts = CompileOptions {
             controller_port: port,
             controller_secret: secret.as_str().to_string(),
@@ -2003,9 +2005,10 @@ impl GuardService {
                 return Err(rev_err);
             }
             if !uplink_changed {
-                expected_gen = self.begin_hot_reload_verification(
-                    expected_gen, "订阅已重载，正在重新确认双栈路由和出口",
-                ).await?;
+                let mut rt = self.runtime.lock().await;
+                expected_gen = self.begin_hot_reload_verification_locked(
+                    &mut rt, expected_gen, "订阅已重载，正在重新确认双栈路由和出口",
+                )?;
             }
             fresh_probe = match self.verify_hot_reload(
                 &teamkey, macos_uplink.as_deref(), session.cloned(), cancellation_revision,
@@ -2871,13 +2874,16 @@ impl GuardService {
     }
 
     async fn spawn_patrol_task(&self, expected_gen: u64) {
+        let mut rt = self.runtime.lock().await;
+        if rt.session_generation == expected_gen && rt.running.is_some() {
+            self.spawn_patrol_task_locked(&mut rt, expected_gen);
+        }
+    }
+
+    fn spawn_patrol_task_locked(&self, rt: &mut RuntimeState, expected_gen: u64) {
         let (tx, mut rx) = watch::channel(false);
-        {
-            let mut rt = self.runtime.lock().await;
-            if let Some(prev) = rt.patrol_cancel.take() {
-                let _ = prev.send(true);
-            }
-            rt.patrol_cancel = Some(tx);
+        if let Some(prev) = rt.patrol_cancel.replace(tx) {
+            let _ = prev.send(true);
         }
 
         let runtime = Arc::clone(&self.runtime);
