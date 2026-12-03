@@ -547,7 +547,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&S) -> Result<VerifiedServerIdentity, IpcClientError>,
 {
-    let _verified = verify_peer(&stream)?;
+    let _verified = verify_peer(&stream).inspect_err(|error| {
+        tracing::warn!(%error, "IPC server identity verification blocked the connection");
+    })?;
     exchange_over_stream(
         stream,
         endpoint,
@@ -671,9 +673,8 @@ fn compute_sha256_of_open_file(file: &mut File, path_hint: &Path) -> Result<Stri
     loop {
         let n = file.read(&mut buf).map_err(|e| {
             IpcClientError::ServerIdentityRejected(format!(
-                "failed hashing server executable `{}`: {}",
-                path_hint.display(),
-                e.kind()
+                "read failed while hashing server executable `{}`: {e}",
+                path_hint.display()
             ))
         })?;
         if n == 0 {
@@ -746,6 +747,7 @@ fn verify_server_executable_policy(
 
     let mut matched_allowed_path: Option<PathBuf> = None;
     let mut matched_allowed_identity: Option<OpenFileIdentity> = None;
+    let mut matching_path_error = None;
     for allowed in &policy.allowed_executables {
         let Ok(norm_allowed) = normalize_os_alias_path(allowed) else {
             continue;
@@ -759,13 +761,16 @@ fn verify_server_executable_policy(
                 matched_allowed_identity = Some(opened_allowed.identity);
                 break;
             }
-            Err(_) => continue,
+            Err(error) => matching_path_error = Some(error),
         }
     }
 
     let (matched_allowed, allowed_id) = match (matched_allowed_path, matched_allowed_identity) {
         (Some(p), Some(id)) => (p, id),
         _ => {
+            if let Some(error) = matching_path_error {
+                return Err(IpcClientError::ServerIdentityRejected(error));
+            }
             return Err(IpcClientError::ServerIdentityRejected(format!(
                 "connected server executable `{}` does not match any verified trusted service path",
                 normalized_exe.display()
@@ -819,76 +824,258 @@ fn verify_server_executable_policy(
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MacOsProcInstance {
-    uid: u32,
-    start_tvsec: u64,
-    start_tvusec: u64,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MacOsAuditToken {
+    words: [u32; 8],
 }
 
 #[cfg(target_os = "macos")]
-fn capture_macos_proc_instance(pid: u32) -> Result<MacOsProcInstance, IpcClientError> {
-    const PROC_PIDTBSDINFO: libc::c_int = 3;
-    const MAXCOMLEN: usize = 16;
+#[link(name = "bsm")]
+extern "C" {
+    fn audit_token_to_pid(token: MacOsAuditToken) -> libc::pid_t;
+    fn audit_token_to_euid(token: MacOsAuditToken) -> libc::uid_t;
+    fn audit_token_to_pidversion(token: MacOsAuditToken) -> libc::c_int;
+}
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ProcBsdInfo {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: libc::uid_t,
-        pbi_gid: libc::gid_t,
-        pbi_ruid: libc::uid_t,
-        pbi_rgid: libc::gid_t,
-        pbi_svuid: libc::uid_t,
-        pbi_svgid: libc::gid_t,
-        rfu_1: u32,
-        pbi_comm: [u8; MAXCOMLEN],
-        pbi_name: [u8; 2 * MAXCOMLEN],
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
-    }
+#[cfg(target_os = "macos")]
+type ProcPidPathAuditToken =
+    unsafe extern "C" fn(*mut MacOsAuditToken, *mut libc::c_void, u32) -> libc::c_int;
 
-    extern "C" {
-        fn proc_pidinfo(
-            pid: libc::c_int,
-            flavor: libc::c_int,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-    }
+#[cfg(target_os = "macos")]
+fn resolve_proc_pidpath_audittoken() -> Option<ProcPidPathAuditToken> {
+    static PATH_API: std::sync::OnceLock<Option<ProcPidPathAuditToken>> =
+        std::sync::OnceLock::new();
 
-    let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
-    let expected_sz = std::mem::size_of::<ProcBsdInfo>() as libc::c_int;
-    let rc = unsafe {
-        proc_pidinfo(
-            pid as libc::c_int,
-            PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut ProcBsdInfo).cast::<libc::c_void>(),
-            expected_sz,
-        )
-    };
-    if rc != expected_sz || info.pbi_pid != pid {
+    *PATH_API.get_or_init(|| {
+        // SAFETY: Clear the thread's previous loader error before resolving this fixed C symbol.
+        // Copy any new error before another loader call can invalidate it.
+        let address = unsafe {
+            libc::dlerror();
+            libc::dlsym(libc::RTLD_DEFAULT, c"proc_pidpath_audittoken".as_ptr())
+        };
+        let error = unsafe { libc::dlerror() };
+        if !error.is_null() {
+            let detail = unsafe { std::ffi::CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned();
+            tracing::debug!(%detail, "dlsym failed for proc_pidpath_audittoken");
+            return None;
+        }
+        if address.is_null() {
+            return None;
+        }
+        // SAFETY: Darwin dlsym returns a callable address for this libSystem function. The
+        // signature matches libproc.h and libSystem stays loaded for the process lifetime.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, ProcPidPathAuditToken>(address) })
+    })
+}
+
+#[cfg(target_os = "macos")]
+struct MacOsPeerSnapshot {
+    pid: u32,
+    uid: u32,
+    pid_version: libc::c_int,
+    exe_path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_peer_uid(
+    pid: libc::pid_t,
+    socket_uid: u32,
+    observed_uid: u32,
+    source: &str,
+) -> Result<(), IpcClientError> {
+    if socket_uid != observed_uid {
         return Err(IpcClientError::ServerIdentityRejected(format!(
-            "proc_pidinfo(PROC_PIDTBSDINFO) failed or PID reused for server pid {pid}"
+            "IPC server pid {pid} UID mismatch between socket ({socket_uid}) and {source} ({observed_uid})"
         )));
     }
-    Ok(MacOsProcInstance {
-        uid: info.pbi_uid,
-        start_tvsec: info.pbi_start_tvsec,
-        start_tvusec: info.pbi_start_tvusec,
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_peer_path_from_result(
+    pid: libc::pid_t,
+    buf: &[u8],
+    len: libc::c_int,
+    errno: Option<i32>,
+) -> Result<PathBuf, IpcClientError> {
+    const OP: &str = "proc_pidpath_audittoken(PROC_PIDPATHINFO)";
+    if len <= 0 {
+        let context = if errno == Some(libc::ESRCH) {
+            " (peer exited or possible PID reuse)"
+        } else {
+            ""
+        };
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "{OP} failed for IPC server pid {pid} (rc={len}, {}){context}",
+            crate::os_proc::macos_errno_detail(errno)
+        )));
+    }
+    let len = len as usize;
+    let path = buf
+        .get(..=len)
+        .and_then(|bytes| std::ffi::CStr::from_bytes_with_nul(bytes).ok())
+        .ok_or_else(|| {
+            IpcClientError::ServerIdentityRejected(format!(
+                "{OP} returned truncated or malformed path for IPC server pid {pid} (rc={len}, buffer length={})",
+                buf.len()
+            ))
+        })?;
+    let path = path.to_str().map_err(|_| {
+        IpcClientError::ServerIdentityRejected(format!(
+            "{OP} returned a non-UTF-8 path for IPC server pid {pid}"
+        ))
+    })?;
+    Ok(PathBuf::from(path))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_peer(
+    fd: std::os::fd::RawFd,
+    expected_uid: u32,
+    audited_path: ProcPidPathAuditToken,
+) -> Result<MacOsPeerSnapshot, IpcClientError> {
+    const TOKEN_OP: &str = "getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)";
+    let mut token = MacOsAuditToken { words: [0; 8] };
+    let size = size_of::<MacOsAuditToken>() as libc::socklen_t;
+    let mut len = size;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERTOKEN,
+            (&mut token as *mut MacOsAuditToken).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "{TOKEN_OP} failed for IPC fd {fd} (rc={rc}, {})",
+            crate::os_proc::macos_errno_detail(errno)
+        )));
+    }
+    if len != size {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "{TOKEN_OP} returned {len} bytes for IPC fd {fd}, expected {size}"
+        )));
+    }
+    let pid = unsafe { audit_token_to_pid(token) };
+    if pid <= 0 {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "{TOKEN_OP} returned invalid peer pid {pid} for IPC fd {fd}"
+        )));
+    }
+    let token_uid = unsafe { audit_token_to_euid(token) };
+    let pid_version = unsafe { audit_token_to_pidversion(token) };
+
+    let mut uid = 0;
+    let mut gid = 0;
+    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+    if rc != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "getpeereid failed for IPC server pid {pid} (rc={rc}, {})",
+            crate::os_proc::macos_errno_detail(errno)
+        )));
+    }
+    if uid != expected_uid {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "connected IPC server pid {pid} runs as uid {uid}, expected uid {expected_uid}"
+        )));
+    }
+    verify_macos_peer_uid(pid, uid, token_uid, TOKEN_OP)?;
+    let live_uid = crate::os_proc::query_macos_live_effective_uid(pid)
+        .map_err(IpcClientError::ServerIdentityRejected)?;
+    verify_macos_peer_uid(pid, uid, live_uid, "proc_pidinfo(PROC_PIDT_SHORTBSDINFO)")?;
+
+    // The kernel checks the token's PID and PID version in the same lookup as it reads the
+    // executable path. A PID recycled before the UID query or between the two calls cannot pass.
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { audited_path(&mut token, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let errno = (len <= 0)
+        .then(|| std::io::Error::last_os_error().raw_os_error())
+        .flatten();
+    let exe_path = macos_peer_path_from_result(pid, &buf, len, errno)?;
+    Ok(MacOsPeerSnapshot {
+        pid: pid as u32,
+        uid,
+        pid_version,
+        exe_path,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_server_identity(
+    policy: &ServiceIdentityPolicy,
+    mut capture_peer: impl FnMut() -> Result<MacOsPeerSnapshot, IpcClientError>,
+) -> Result<VerifiedServerIdentity, IpcClientError> {
+    policy.validate_policy_configuration()?;
+
+    let before = capture_peer()?;
+    let (norm_exe, sha256, verified_id, matched_allowed) =
+        verify_server_executable_policy(&before.exe_path, Some(policy.expected_uid), policy)?;
+
+    let trust_policy =
+        TrustChainPolicy::daemon_asset(policy.expected_uid, policy.enforce_binary_permissions);
+    let recheck_allowed = open_verified_regular_file(&matched_allowed, &trust_policy)
+        .map_err(IpcClientError::ServerIdentityRejected)?;
+    if recheck_allowed.identity != verified_id {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "server executable {} was modified or replaced during verification",
+            matched_allowed.display()
+        )));
+    }
+
+    let after = capture_peer()?;
+    if (before.pid, before.pid_version) != (after.pid, after.pid_version) {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "IPC server process instance changed during verification (possible PID reuse): pid {} version {} -> pid {} version {}",
+            before.pid, before.pid_version, after.pid, after.pid_version
+        )));
+    }
+    let norm_after =
+        normalize_os_alias_path(&after.exe_path).map_err(IpcClientError::ServerIdentityRejected)?;
+    if !paths_equal(&norm_exe, &norm_after) {
+        return Err(IpcClientError::ServerIdentityRejected(format!(
+            "IPC server pid {} executable path drifted during identity check",
+            before.pid
+        )));
+    }
+
+    Ok(VerifiedServerIdentity {
+        pid: before.pid,
+        exe_path: norm_exe,
+        sha256,
+        uid: before.uid,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_server_identity_with_path_api(
+    fd: std::os::fd::RawFd,
+    policy: &ServiceIdentityPolicy,
+    audited_path: Option<ProcPidPathAuditToken>,
+) -> Result<VerifiedServerIdentity, IpcClientError> {
+    let audited_path = audited_path.ok_or_else(|| {
+        IpcClientError::ServerIdentityRejected(
+            "proc_pidpath_audittoken symbol unavailable on this macOS version (requires macOS 11.0+)"
+                .into(),
+        )
+    })?;
+    verify_macos_server_identity(policy, || {
+        capture_macos_peer(fd, policy.expected_uid, audited_path)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn verify_unix_server_identity(
+    fd: std::os::fd::RawFd,
+    policy: &ServiceIdentityPolicy,
+) -> Result<VerifiedServerIdentity, IpcClientError> {
+    verify_macos_server_identity_with_path_api(fd, policy, resolve_proc_pidpath_audittoken())
 }
 
 #[cfg(target_os = "linux")]
@@ -920,7 +1107,7 @@ fn stat_linux_proc_exe(pid: u32) -> Result<OpenFileIdentity, IpcClientError> {
         .map_err(IpcClientError::ServerIdentityRejected)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn verify_unix_server_identity(
     fd: std::os::fd::RawFd,
     policy: &ServiceIdentityPolicy,
@@ -935,17 +1122,6 @@ pub fn verify_unix_server_identity(
         )));
     }
 
-    #[cfg(target_os = "macos")]
-    let proc_before = {
-        let inst = capture_macos_proc_instance(pid)?;
-        if inst.uid != uid {
-            return Err(IpcClientError::ServerIdentityRejected(format!(
-                "server pid {pid} UID mismatch between socket ({uid}) and proc_pidinfo ({})",
-                inst.uid
-            )));
-        }
-        inst
-    };
     #[cfg(target_os = "linux")]
     let (linux_start_before, linux_exe_id_before) = (
         read_linux_proc_start_time(pid)?,
@@ -965,33 +1141,6 @@ pub fn verify_unix_server_identity(
     }
 
     // Post-check binding: ensure PID did not exit/reuse and executable identity remained pinned.
-    #[cfg(target_os = "macos")]
-    {
-        let proc_after = capture_macos_proc_instance(pid)?;
-        if proc_after != proc_before {
-            return Err(IpcClientError::ServerIdentityRejected(format!(
-                "IPC server pid {pid} process instance changed during identity check"
-            )));
-        }
-        let exe_after = resolve_unix_pid_executable_path(pid)?;
-        let norm_after =
-            normalize_os_alias_path(&exe_after).map_err(IpcClientError::ServerIdentityRejected)?;
-        if !paths_equal(&norm_exe, &norm_after) {
-            return Err(IpcClientError::ServerIdentityRejected(format!(
-                "IPC server pid {pid} executable path drifted during identity check"
-            )));
-        }
-        let trust_policy =
-            TrustChainPolicy::daemon_asset(policy.expected_uid, policy.enforce_binary_permissions);
-        let recheck_allowed = open_verified_regular_file(&matched_allowed, &trust_policy)
-            .map_err(IpcClientError::ServerIdentityRejected)?;
-        if recheck_allowed.identity != verified_id {
-            return Err(IpcClientError::ServerIdentityRejected(format!(
-                "server executable `{}` was modified or replaced during verification",
-                matched_allowed.display()
-            )));
-        }
-    }
     #[cfg(target_os = "linux")]
     {
         let _ = verified_id;
@@ -1010,40 +1159,6 @@ pub fn verify_unix_server_identity(
         sha256,
         uid,
     })
-}
-
-#[cfg(target_os = "macos")]
-fn extract_unix_peer_pid_uid(fd: std::os::fd::RawFd) -> Result<(u32, u32), IpcClientError> {
-    const SOL_LOCAL: libc::c_int = 0;
-    const LOCAL_PEERPID: libc::c_int = 0x002;
-
-    let mut pid: libc::pid_t = 0;
-    let mut len: libc::socklen_t = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    if rc != 0 || pid <= 0 {
-        return Err(IpcClientError::ServerIdentityRejected(
-            "failed retrieving macOS LOCAL_PEERPID for IPC server".into(),
-        ));
-    }
-
-    let mut peer_uid: libc::uid_t = 0;
-    let mut peer_gid: libc::gid_t = 0;
-    let eid_rc = unsafe { libc::getpeereid(fd, &mut peer_uid, &mut peer_gid) };
-    if eid_rc != 0 {
-        return Err(IpcClientError::ServerIdentityRejected(
-            "failed retrieving macOS peer UID via getpeereid".into(),
-        ));
-    }
-
-    Ok((pid as u32, peer_uid))
 }
 
 #[cfg(target_os = "linux")]
@@ -1076,37 +1191,6 @@ fn extract_unix_peer_pid_uid(_fd: std::os::fd::RawFd) -> Result<(u32, u32), IpcC
     Err(IpcClientError::ServerIdentityRejected(
         "OS peer credential lookup unsupported on this Unix platform".into(),
     ))
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_unix_pid_executable_path(pid: u32) -> Result<PathBuf, IpcClientError> {
-    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
-
-    extern "C" {
-        fn proc_pidpath(
-            pid: libc::c_int,
-            buffer: *mut libc::c_void,
-            buffersize: u32,
-        ) -> libc::c_int;
-    }
-
-    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
-    let len = unsafe {
-        proc_pidpath(
-            pid as libc::c_int,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            buf.len() as u32,
-        )
-    };
-    if len <= 0 || (len as usize) >= buf.len() {
-        return Err(IpcClientError::ServerIdentityRejected(format!(
-            "proc_pidpath failed for IPC server pid {pid}"
-        )));
-    }
-    let path_str = std::str::from_utf8(&buf[..(len as usize)]).map_err(|_| {
-        IpcClientError::ServerIdentityRejected("server executable path is not valid UTF-8".into())
-    })?;
-    Ok(PathBuf::from(path_str))
 }
 
 #[cfg(target_os = "linux")]
@@ -1744,6 +1828,221 @@ mod tests {
                 "client MUST NOT send auth or RPC when server_proof is invalid"
             );
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_test_root_policy(exe: &Path) -> ServiceIdentityPolicy {
+        ServiceIdentityPolicy {
+            expected_uid: 0,
+            allowed_executables: vec![exe.to_path_buf()],
+            expected_sha256: Some(compute_executable_sha256(exe).unwrap()),
+            require_sha256: true,
+            enforce_binary_permissions: true,
+            code_sig_verifier: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_nonroot_client_verifies_real_root_socket_identity() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        assert_ne!(unsafe { libc::geteuid() }, 0, "requires an ordinary user");
+        assert_eq!(crate::os_proc::query_macos_live_effective_uid(1), Ok(0));
+        // Both are system launchd sockets. The peer can be launchd itself or the daemon
+        // once it has inherited the listening socket. No service requests are sent.
+        let fixtures = [
+            ("/var/run/portmap.socket", "/usr/sbin/rpcbind"),
+            ("/var/run/cupsd", "/usr/sbin/cupsd"),
+        ];
+        let (stream, daemon) = fixtures
+            .into_iter()
+            .find_map(|(socket, daemon)| match UnixStream::connect(socket) {
+                Ok(stream) => Some((stream, daemon)),
+                Err(error) => {
+                    eprintln!("connect({socket}) failed: {error}");
+                    None
+                }
+            })
+            .expect("requires an installed macOS system launchd socket");
+        let fd = stream.as_raw_fd();
+        let audited_path = resolve_proc_pidpath_audittoken().unwrap();
+        let peer = capture_macos_peer(fd, 0, audited_path).unwrap();
+        assert!([Path::new("/sbin/launchd"), Path::new(daemon)].contains(&peer.exe_path.as_path()));
+        let policy = macos_test_root_policy(&peer.exe_path);
+        let verified = verify_unix_server_identity(fd, &policy).unwrap();
+        assert_eq!(verified.uid, 0);
+        assert_eq!(verified.pid, peer.pid);
+        assert_eq!(verified.exe_path, peer.exe_path);
+        assert_eq!(Some(verified.sha256), policy.expected_sha256);
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_macos_rejection_writes_nothing<S>(
+        client: S,
+        mut server: S,
+        verify: impl FnOnce(&S) -> Result<VerifiedServerIdentity, IpcClientError>,
+    ) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let req = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
+        let result = send_over_verified_stream(
+            client,
+            "macos-peer-regression",
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            &req,
+            verify,
+        )
+        .await;
+
+        let mut bytes = Vec::new();
+        server.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes.is_empty(), "a rejected peer received IPC bytes");
+        match result {
+            Err(IpcClientError::ServerIdentityRejected(message)) => message,
+            other => panic!("expected identity rejection, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_missing_audited_path_symbol_blocks_writes_and_keeps_ui_red() {
+        use std::os::fd::AsRawFd;
+        use tokio::net::{UnixListener, UnixStream};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let policy = ServiceIdentityPolicy {
+            expected_uid: unsafe { libc::geteuid() },
+            expected_sha256: Some(compute_executable_sha256(&exe).unwrap()),
+            allowed_executables: vec![exe],
+            require_sha256: true,
+            enforce_binary_permissions: false,
+            code_sig_verifier: None,
+        };
+
+        // The real socket and policy pass with the API available. Removing the API must reject
+        // that same peer before a PID-only lookup could accept its otherwise trusted path.
+        verify_unix_server_identity(client.as_raw_fd(), &policy).unwrap();
+        let message = assert_macos_rejection_writes_nothing(client, server, |stream| {
+            verify_macos_server_identity_with_path_api(stream.as_raw_fd(), &policy, None)
+        })
+        .await;
+        assert!(message.contains("proc_pidpath_audittoken symbol unavailable"));
+        assert!(message.contains("requires macOS 11.0+"));
+        crate::tests::assert_identity_rejection_keeps_ui_red(&message);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_socket_and_live_uid_mismatches_reject_before_writing() {
+        use std::os::fd::AsRawFd;
+        use tokio::net::{UnixListener, UnixStream};
+
+        let caller_uid = unsafe { libc::geteuid() };
+        assert_ne!(caller_uid, 0, "requires an ordinary user");
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let policy = macos_test_root_policy(Path::new("/sbin/launchd"));
+        let message = assert_macos_rejection_writes_nothing(client, server, |stream| {
+            verify_unix_server_identity(stream.as_raw_fd(), &policy)
+        })
+        .await;
+        assert!(message.contains(&format!("runs as uid {caller_uid}, expected uid 0")));
+
+        let (client, server) = tokio::io::duplex(4096);
+        let message = assert_macos_rejection_writes_nothing(client, server, |_| {
+            verify_macos_peer_uid(42, 0, caller_uid, "proc_pidinfo(PROC_PIDT_SHORTBSDINFO)")?;
+            unreachable!("live process UID mismatch must reject")
+        })
+        .await;
+        assert!(message.contains("pid 42 UID mismatch"));
+        assert!(message.contains("proc_pidinfo(PROC_PIDT_SHORTBSDINFO)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_peer_pid_or_version_drift_rejects_before_writing() {
+        let policy = macos_test_root_policy(Path::new("/sbin/launchd"));
+        for (pid, pid_version) in [(1, 101), (2, 100)] {
+            let (client, server) = tokio::io::duplex(4096);
+            let mut snapshots = [(1, 100), (pid, pid_version)].into_iter();
+            let message = assert_macos_rejection_writes_nothing(client, server, |_| {
+                verify_macos_server_identity(&policy, || {
+                    let (pid, pid_version) = snapshots.next().unwrap();
+                    Ok(MacOsPeerSnapshot {
+                        pid,
+                        uid: 0,
+                        pid_version,
+                        exe_path: PathBuf::from("/sbin/launchd"),
+                    })
+                })
+            })
+            .await;
+            assert!(message.contains("possible PID reuse"), "{message}");
+            assert!(message.contains(&format!(
+                "pid 1 version 100 -> pid {pid} version {pid_version}"
+            )));
+            assert!(snapshots.next().is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_peer_query_errors_and_truncation_reject_with_diagnostics() {
+        let policy = macos_test_root_policy(Path::new("/sbin/launchd"));
+        let audited_path = resolve_proc_pidpath_audittoken().unwrap();
+        let error = match capture_macos_peer(-1, 0, audited_path) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("invalid fd unexpectedly yielded an audit token"),
+        };
+        assert!(error.contains("getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)"));
+        assert!(error.contains("errno=9"));
+        assert!(error.contains("Bad file descriptor"));
+
+        for (rc, errno, description) in [
+            (0, Some(libc::EPERM), "Operation not permitted"),
+            (0, Some(libc::EACCES), "Permission denied"),
+            (0, Some(libc::ESRCH), "No such process"),
+            (3, None, "truncated or malformed path"),
+        ] {
+            for fail_after_file_check in [false, true] {
+                let (client, server) = tokio::io::duplex(4096);
+                let mut first_query = true;
+                let message = assert_macos_rejection_writes_nothing(client, server, |_| {
+                    verify_macos_server_identity(&policy, || {
+                        if fail_after_file_check && std::mem::replace(&mut first_query, false) {
+                            return Ok(MacOsPeerSnapshot {
+                                pid: 1,
+                                uid: 0,
+                                pid_version: 100,
+                                exe_path: PathBuf::from("/sbin/launchd"),
+                            });
+                        }
+                        let _ = macos_peer_path_from_result(1, b"/ab", rc, errno)?;
+                        unreachable!("injected incomplete or failed query must reject")
+                    })
+                })
+                .await;
+                assert!(message.contains("proc_pidpath_audittoken(PROC_PIDPATHINFO)"));
+                assert!(message.contains("IPC server pid 1"));
+                assert!(message.contains(description), "{message}");
+                if let Some(errno) = errno {
+                    assert!(message.contains(&format!("errno={errno}")), "{message}");
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

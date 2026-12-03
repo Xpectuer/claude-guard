@@ -30,6 +30,10 @@ pub fn capture_proc_instance_id(pid: u32) -> Option<ProcInstanceId> {
                 pid,
                 start_stamp: info.start_stamp_string(),
             }),
+            Err(error) => {
+                tracing::warn!(pid, %error, "could not capture spawned process identity");
+                None
+            }
             _ => None,
         }
     }
@@ -91,6 +95,13 @@ pub fn is_macos_proc_enoent_errno(errno: Option<i32>) -> bool {
     }
 }
 
+pub(crate) fn macos_errno_detail(errno: Option<i32>) -> String {
+    match errno.filter(|&code| code != 0) {
+        Some(code) => format!("errno={code} ({})", std::io::Error::from_raw_os_error(code)),
+        None => "no errno reported".into(),
+    }
+}
+
 /// Pure helper classifying failed macOS `proc_pidinfo(PROC_PIDTBSDINFO)` errno results.
 /// ONLY confirmed `ESRCH (3)` maps to `Gone`; `ENOENT`, `EPERM`, `EACCES`, and unknown errors
 /// MUST fail closed.
@@ -100,10 +111,12 @@ pub fn classify_macos_proc_bsd_errno<T>(
     errno: Option<i32>,
 ) -> Result<ProcInspectStatus<T>, String> {
     if is_macos_proc_esrch_errno(errno) {
+        tracing::debug!(pid, error = %macos_errno_detail(errno), "proc_pidinfo(PROC_PIDTBSDINFO) found no process");
         return Ok(ProcInspectStatus::Gone);
     }
     Err(format!(
-        "proc_pidinfo(PROC_PIDTBSDINFO) failed for pid {pid} (errno={errno:?})"
+        "proc_pidinfo(PROC_PIDTBSDINFO) failed for pid {pid} ({})",
+        macos_errno_detail(errno)
     ))
 }
 
@@ -124,13 +137,17 @@ where
     E: FnMut() -> Result<ProcInspectStatus<String>, String>,
 {
     if plen <= 0 {
+        tracing::debug!(pid, rc = plen, error = %macos_errno_detail(errno), "proc_pidpath(PROC_PIDPATHINFO) did not return a path");
         if is_macos_proc_esrch_errno(errno) {
             return Ok(ProcInspectStatus::Gone);
         }
         if is_macos_proc_enoent_errno(errno) {
             return on_enoent();
         }
-        return Err(format!("proc_pidpath failed for pid {pid} (errno={errno:?})"));
+        return Err(format!(
+            "proc_pidpath(PROC_PIDPATHINFO) failed for pid {pid} (rc={plen}, {})",
+            macos_errno_detail(errno)
+        ));
     }
     let len = plen as usize;
     if len >= buf_len || len > raw_bytes.len() {
@@ -199,6 +216,47 @@ impl MacOsProcBsd {
     pub fn start_stamp_string(&self) -> String {
         format!("{}:{}", self.start_tvsec, self.start_tvusec)
     }
+}
+
+/// Read the live effective UID across user boundaries. The caller must also bind the PID to an
+/// instance, since this flavor only returns basic attributes and can observe a reused PID.
+#[cfg(target_os = "macos")]
+pub(crate) fn query_macos_live_effective_uid(pid: libc::pid_t) -> Result<u32, String> {
+    const OP: &str = "proc_pidinfo(PROC_PIDT_SHORTBSDINFO)";
+    const SZOMB: u32 = 5;
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdshortinfo>() };
+    let size = size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+            size,
+        )
+    };
+    if rc <= 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        return Err(format!(
+            "{OP} failed for pid {pid} (rc={rc}, {})",
+            macos_errno_detail(errno)
+        ));
+    }
+    if rc != size {
+        return Err(format!(
+            "{OP} returned {rc} bytes for pid {pid}, expected {size}"
+        ));
+    }
+    if info.pbsi_pid != pid as u32 {
+        return Err(format!(
+            "{OP} returned pid {} when querying pid {pid}",
+            info.pbsi_pid
+        ));
+    }
+    if info.pbsi_status == SZOMB {
+        return Err(format!("{OP} reported a zombie for pid {pid}"));
+    }
+    Ok(info.pbsi_uid)
 }
 
 #[cfg(target_os = "macos")]
@@ -311,7 +369,7 @@ pub fn query_macos_proc_path_checked(
         None
     };
     classify_macos_proc_path_result_with(pid, plen as isize, pbuf.len(), errno, &pbuf, || {
-        recheck_macos_proc_instance("proc_pidpath", "ENOENT", pid, expected_uid, prior_stamp)
+        recheck_macos_proc_instance("proc_pidpath(PROC_PIDPATHINFO)", "ENOENT", pid, expected_uid, prior_stamp)
     })
 }
 
@@ -344,6 +402,11 @@ pub fn classify_macos_recheck_result<T>(
     bsd_recheck: Result<ProcInspectStatus<String>, String>,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<T>, String> {
+    let diagnostic = match reason {
+        "ENOENT" => format!("ENOENT ({})", macos_errno_detail(Some(2))),
+        "EINVAL" => format!("EINVAL ({})", macos_errno_detail(Some(22))),
+        reason => reason.to_owned(),
+    };
     match bsd_recheck {
         Ok(ProcInspectStatus::Gone) => Ok(ProcInspectStatus::Gone),
         Ok(ProcInspectStatus::ForeignOrNonTarget) => {
@@ -354,12 +417,12 @@ pub fn classify_macos_recheck_result<T>(
                 Ok(ProcInspectStatus::Gone)
             } else {
                 Err(format!(
-                    "{op} returned {reason} for live process pid {pid} (stamp={prior_stamp})"
+                    "{op} returned {diagnostic} for live process pid {pid} (stamp={prior_stamp})"
                 ))
             }
         }
         Err(err) => Err(format!(
-            "{op} returned {reason} for pid {pid} and BSD recheck failed: {err}"
+            "{op} returned {diagnostic} for pid {pid} and BSD recheck failed: {err}"
         )),
     }
 }
@@ -371,7 +434,7 @@ pub fn classify_macos_einval_recheck_result<T>(
     bsd_recheck: Result<ProcInspectStatus<String>, String>,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<T>, String> {
-    classify_macos_recheck_result("KERN_PROCARGS2", "EINVAL", pid, bsd_recheck, prior_stamp)
+    classify_macos_recheck_result("sysctl(KERN_PROCARGS2)", "EINVAL", pid, bsd_recheck, prior_stamp)
 }
 
 #[cfg(target_os = "macos")]
@@ -396,7 +459,7 @@ pub fn recheck_macos_einval_after_sysctl<T>(
     expected_uid: u32,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<T>, String> {
-    recheck_macos_proc_instance("KERN_PROCARGS2", "EINVAL", pid, expected_uid, prior_stamp)
+    recheck_macos_proc_instance("sysctl(KERN_PROCARGS2)", "EINVAL", pid, expected_uid, prior_stamp)
 }
 
 /// Inspect a macOS process under `before_stamp -> read_fn(pid) -> after_stamp` instance binding
@@ -530,7 +593,8 @@ pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
     if bytes_hint <= 0 {
         let errno = std::io::Error::last_os_error().raw_os_error();
         return Err(format!(
-            "proc_listpids(PROC_UID_ONLY, {uid}) size query failed (rc={bytes_hint}, errno={errno:?})"
+            "proc_listpids(PROC_UID_ONLY, {uid}) size query failed (rc={bytes_hint}, {})",
+            macos_errno_detail(errno)
         ));
     }
 
@@ -552,7 +616,8 @@ pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
         if bytes_filled <= 0 {
             let errno = std::io::Error::last_os_error().raw_os_error();
             return Err(format!(
-                "proc_listpids(PROC_UID_ONLY, {uid}) failed (rc={bytes_filled}, errno={errno:?})"
+                "proc_listpids(PROC_UID_ONLY, {uid}) failed (rc={bytes_filled}, {})",
+                macos_errno_detail(errno)
             ));
         }
         Ok(bytes_filled as usize)
@@ -602,6 +667,7 @@ where
                 return Ok(ProcInspectStatus::Alive(argv));
             }
             Err(errno) => {
+                tracing::debug!(pid, error = %macos_errno_detail(errno), "sysctl(KERN_PROCARGS2) read failed");
                 if is_macos_proc_esrch_errno(errno) {
                     return Ok(ProcInspectStatus::Gone);
                 }
@@ -616,7 +682,8 @@ where
                     continue;
                 }
                 return Err(format!(
-                    "KERN_PROCARGS2 read failed for pid {pid} (errno={errno:?})"
+                    "sysctl(KERN_PROCARGS2) read failed for pid {pid} ({})",
+                    macos_errno_detail(errno)
                 ));
             }
         }
@@ -655,6 +722,10 @@ pub fn query_macos_kern_procargs2_argv_checked(
     let effective_max = if rc_max == 0 && argmax > 0 {
         (argmax as usize).clamp(64 * 1024, MAX_CAP)
     } else {
+        if rc_max != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            tracing::debug!(pid, error = %macos_errno_detail(errno), "sysctl(KERN_ARGMAX) size query failed");
+        }
         256 * 1024
     };
 
@@ -672,12 +743,13 @@ pub fn query_macos_kern_procargs2_argv_checked(
     } != 0
     {
         let errno = std::io::Error::last_os_error().raw_os_error();
+        tracing::debug!(pid, error = %macos_errno_detail(errno), "sysctl(KERN_PROCARGS2) size query failed");
         if is_macos_proc_esrch_errno(errno) {
             return Ok(ProcInspectStatus::Gone);
         }
         if is_macos_proc_enoent_errno(errno) {
             return recheck_macos_proc_instance(
-                "KERN_PROCARGS2",
+                "sysctl(KERN_PROCARGS2)",
                 "ENOENT",
                 pid,
                 expected_uid,
@@ -688,7 +760,8 @@ pub fn query_macos_kern_procargs2_argv_checked(
             return recheck_macos_einval_after_sysctl(pid, expected_uid, prior_stamp);
         }
         return Err(format!(
-            "KERN_PROCARGS2 size query failed for pid {pid} (errno={errno:?})"
+            "sysctl(KERN_PROCARGS2) size query failed for pid {pid} ({})",
+            macos_errno_detail(errno)
         ));
     }
     if !(8..=MAX_CAP).contains(&hint_size) {
@@ -720,7 +793,7 @@ pub fn query_macos_kern_procargs2_argv_checked(
             Ok(actual_size as usize)
         },
         |reason| {
-            recheck_macos_proc_instance("KERN_PROCARGS2", reason, pid, expected_uid, prior_stamp)
+            recheck_macos_proc_instance("sysctl(KERN_PROCARGS2)", reason, pid, expected_uid, prior_stamp)
         },
     )
 }

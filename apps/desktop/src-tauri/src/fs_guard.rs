@@ -858,7 +858,8 @@ fn walk_or_create_dir_unix(
     let root_c = CString::new("/").unwrap();
     let root_raw = unsafe { libc::open(root_c.as_ptr(), unix_dir_open_flags(true)) };
     if root_raw < 0 {
-        return Err("failed opening root directory `/`".into());
+        let error = std::io::Error::last_os_error();
+        return Err(format!("open failed for root directory `/`: {error}"));
     }
     let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
     let mut cur_path = PathBuf::from("/");
@@ -915,9 +916,8 @@ fn walk_or_create_dir_unix(
                 }
             } else {
                 return Err(format!(
-                    "cannot access ancestor directory `{}`: {}",
-                    cur_path.display(),
-                    err.kind()
+                    "fstatat failed for ancestor directory `{}`: {err}",
+                    cur_path.display()
                 ));
             }
         }
@@ -938,17 +938,22 @@ fn walk_or_create_dir_unix(
                 )
             };
             if raw < 0 {
+                let error = std::io::Error::last_os_error();
                 return Err(format!(
-                    "failed traversing system alias symlink `{}`",
+                    "openat failed for system alias symlink `{}`: {error}",
                     cur_path.display()
                 ));
             }
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let mut target_st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd.as_raw_fd(), &mut target_st) } != 0
-                || target_st.st_uid != 0
-                || (target_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
-            {
+            if unsafe { libc::fstat(fd.as_raw_fd(), &mut target_st) } != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!(
+                    "fstat failed for system alias symlink target `{}`: {error}",
+                    cur_path.display()
+                ));
+            }
+            if target_st.st_uid != 0 || (target_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                 return Err(format!(
                     "system alias symlink target `{}` is not a root-owned directory",
                     cur_path.display()
@@ -967,15 +972,15 @@ fn walk_or_create_dir_unix(
             if raw < 0 {
                 let err = std::io::Error::last_os_error();
                 return Err(format!(
-                    "failed opening directory `{}` without following symlinks: {}",
-                    cur_path.display(),
-                    err.kind()
+                    "openat with O_NOFOLLOW failed for directory `{}`: {err}",
+                    cur_path.display()
                 ));
             }
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(fd.as_raw_fd(), &mut fd_st) } != 0 {
-                return Err(format!("fstat failed for `{}`", cur_path.display()));
+                let error = std::io::Error::last_os_error();
+                return Err(format!("fstat failed for `{}`: {error}", cur_path.display()));
             }
             if fd_st.st_dev != st.st_dev || fd_st.st_ino != st.st_ino {
                 return Err(format!(
@@ -1025,9 +1030,8 @@ fn open_verified_regular_file_unix(
     {
         let err = std::io::Error::last_os_error();
         return Err(format!(
-            "cannot stat `{}`: {}",
-            full_path.display(),
-            err.kind()
+            "fstatat failed for `{}`: {err}",
+            full_path.display()
         ));
     }
     if (lstat.st_mode & libc::S_IFMT) != libc::S_IFREG {
@@ -1048,15 +1052,14 @@ fn open_verified_regular_file_unix(
     if raw_fd < 0 {
         let err = std::io::Error::last_os_error();
         return Err(format!(
-            "failed opening `{}` safely: {}",
-            full_path.display(),
-            err.kind()
+            "openat with O_NOFOLLOW failed for `{}`: {err}",
+            full_path.display()
         ));
     }
     let file = File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
     let meta = file
         .metadata()
-        .map_err(|e| format!("fstat failed for `{}`: {}", full_path.display(), e.kind()))?;
+        .map_err(|e| format!("fstat failed for `{}`: {e}", full_path.display()))?;
     if !meta.is_file() {
         return Err(format!(
             "`{}` resolved to non-regular file handle (possible FIFO swap)",
@@ -2082,7 +2085,8 @@ mod tests {
                 .expect("0000 directory without traverse bit must fail");
             fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                err_no_x.contains("permission denied"),
+                err_no_x.contains(&format!("os error {}", libc::EACCES))
+                    && err_no_x.to_ascii_lowercase().contains("permission denied"),
                 "expected permission denied for 0000 dir, got: {err_no_x}"
             );
         }
