@@ -1606,7 +1606,8 @@ fn macos_interfaces<'a>(
                 }
             }
         } else if let Some((name, content)) = line.split_once(':') {
-            if !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                entries.push(MacosInterface::default());
                 continue;
             }
             let flags: Vec<_> = content
@@ -1658,6 +1659,7 @@ pub fn select_macos_physical_uplink(ifconfig: &str, routes: &str) -> Option<Stri
             matches!(route.destination, "default" | "0.0.0.0/0")
                 && route.usable()
                 && route.flags.contains('G')
+                && !route.flags.contains('H')
                 && config_compiler::is_macos_physical_interface_name(route.interface)
         })
         .find(|route| {

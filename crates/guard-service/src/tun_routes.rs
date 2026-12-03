@@ -203,10 +203,7 @@ pub(crate) struct MacosRoute<'a> {
 
 impl MacosRoute<'_> {
     pub(crate) fn usable(&self) -> bool {
-        self.flags.contains('U')
-            && !self
-                .flags
-                .contains(['R', 'B', 'I', 'L', 'W', 'H', 'X', 'Y'])
+        self.flags.contains('U') && !self.flags.contains(['R', 'B', 'I', 'L', 'W', 'X', 'Y'])
     }
 }
 
@@ -228,7 +225,26 @@ pub(crate) fn macos_routes(text: &str) -> impl Iterator<Item = MacosRoute<'_>> {
 pub(crate) fn macos_coverage(text: &str, interface: &str, v6: bool) -> Vec<String> {
     let prefixes: Vec<_> = macos_routes(text)
         .filter(|row| row.interface == interface && row.usable())
-        .filter_map(|row| macos_prefix(row.destination, v6))
+        .filter_map(|row| {
+            if row.flags.contains('H') {
+                // Darwin omits the mask for host routes. Admit a single address
+                // only, never a malformed host route claiming default coverage.
+                let (address, length) = row
+                    .destination
+                    .split_once('/')
+                    .map_or((row.destination, None), |(address, length)| {
+                        (address, Some(length))
+                    });
+                let ip: IpAddr = address.parse().ok()?;
+                let host_length = if v6 { "128" } else { "32" };
+                if ip.is_ipv6() != v6 || length.is_some_and(|length| length != host_length) {
+                    return None;
+                }
+                Some(format!("{ip}/{host_length}"))
+            } else {
+                macos_prefix(row.destination, v6)
+            }
+        })
         .collect();
     missing_routes(prefixes.iter().map(String::as_str), v6, true)
 }
@@ -540,11 +556,18 @@ fe00::/7";
             assert!(!state.confirmed());
             assert!(!state.interfaces[0].active);
         }
+        // A valid static singleton completes coverage; a 0/1 string with
+        // the host flag cannot be used as a half-default.
+        let before = rows(missing_routes(["1.1.1.1/32"], false, true));
+        assert_eq!(macos_coverage(&before, "utun11", false), ["1.1.1.1/32"]);
+        let with_host = format!("{before}1.1.1.1 link#24 UHS utun11\n");
+        assert!(evidence(TUN, &with_host, &full6, &[]).confirmed());
         for bad in [
             "default utun11 UGSc en0",
             "default 192.0.2.1 UGScI utun11",
             "default 192.0.2.1 UBR utun11",
             "default 192.0.2.1 G utun11",
+            "default 192.0.2.1 UGHS utun11",
         ] {
             assert!(!evidence(TUN, bad, &full6, &[]).confirmed(), "{bad}");
         }
