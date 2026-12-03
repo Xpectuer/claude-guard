@@ -273,24 +273,16 @@ try {
     }
     Write-Output "  PASS: StateDir/InstallDir canonicalized and session-mapped/network/subst drives rejected prior to SCM stop"
 
-    # Build a canary PE binary embedding static strings + `--print-build-info` that writes `$CanaryExecutedMarker`
-    # if EVER executed. Proves install/uninstall ownership checks NEVER execute unverified candidate binaries!
+    # A file-open probe records execution only. It implements no service or build-info interface.
     $CanaryExecutedMarker = Join-Path $Sandbox "canary-executed.flag"
     $CanaryFlagEscaped = $CanaryExecutedMarker.Replace("\", "\\")
-    $RealPeSvc = Join-Path $Sandbox "canary-claude-guard-service.exe"
+    $RealPeSvc = Join-Path $Sandbox "execution-probe.exe"
     $svcCode = @"
-using System;
 using System.IO;
-public static class release_trust_root {}
-public static class builtin_pubkey_b64 {}
-public static class CanaryServiceMain {
-    public static int Main(string[] args) {
+public static class ExecutionProbe {
+    public static int Main() {
         File.WriteAllText("$CanaryFlagEscaped", "EXECUTED");
-        if (args.Length > 0 && args[0] == "--print-build-info") {
-            Console.WriteLine("{\"target_os\":\"windows\",\"trust_root_mode\":\"dev\",\"release_trust_root\":false,\"pubkey_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"builtin_pubkey_b64\":\"WJg/J6r1cM2K8vG3N4w6T1u7y0b3c5d7e9f1a3b5c78=\"}");
-            return 0;
-        }
-        return 0;
+        return 1;
     }
 }
 "@
@@ -4739,6 +4731,7 @@ try {
         if ($dispGot -ne $dispCase.Expect) {
             throw "FAIL (R14 P1 unit): disposition($($dispCase.Rec) [$(@($dispCase.States) -join ',')]) = '$dispGot', expected '$($dispCase.Expect)'"
         }
+        Write-Output "  PASS: journal $($dispCase.Rec) [$($dispCase.States -join ',')] => $dispGot"
     }
     if ((Get-InstallJournalRecoveryDisposition -JournalCheck ([PSCustomObject]@{ Valid = $true; Exists = $false; RecoveryState = "none"; ScmSnapshot = $null; Entries = @() })) -ne "None") {
         throw "FAIL (R14 P1 unit): absent journal must classify as None"

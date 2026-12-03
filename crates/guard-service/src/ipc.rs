@@ -2484,83 +2484,31 @@ mod tests {
         assert_eq!(buf.capacity(), 0);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout() {
-        use tempfile::TempDir;
-        use tokio::net::UnixListener;
-
         let req = RpcRequest::new(
             shared_types::ipc::RpcId::Number(7),
             shared_types::ipc::methods::SERVICE_STATUS,
             None,
         );
-
-        // Case 1: Malicious server skips `challenge` and sends a fake SUCCESS `RpcResponse`!
-        // Client MUST reject it as a protocol violation rather than returning Ok(fake_success)!
-        {
-            let dir = TempDir::new().unwrap();
-            let sock = dir.path().join("fake-success.sock");
-            let listener = UnixListener::bind(&sock).unwrap();
-            let srv = tokio::spawn(async move {
-                if let Ok((stream, _)) = listener.accept().await {
-                    let (r, mut w) = tokio::io::split(stream);
-                    let mut reader = BufReader::new(r);
-                    let mut line = String::new();
-                    let _ = reader.read_line(&mut line).await;
-                    let forged = RpcResponse::success(
-                        shared_types::ipc::RpcId::Number(7),
-                        serde_json::json!({ "state": "Ready", "spoofed": true }),
-                    );
-                    let mut msg = serde_json::to_vec(&forged).unwrap();
-                    msg.push(b'\n');
-                    let _ = w.write_all(&msg).await;
-                    let _ = w.flush().await;
-                }
-            });
-
-            let err = send_unix_rpc_with_handshake(&sock, Some("real-secret-token"), &req)
+        let responses = [
+            (
+                RpcResponse::success(req.id.clone(), serde_json::json!({})),
+                "protocol violation",
+            ),
+            (
+                RpcResponse::failure(None, error_codes::UNAUTHORIZED_PEER, "peer rejected", None),
+                "peer rejected",
+            ),
+        ];
+        for (response, reason) in responses {
+            let mut input = serde_json::to_vec(&response).unwrap();
+            input.push(b'\n');
+            let stream = tokio::io::join(input.as_slice(), tokio::io::sink());
+            let err = client_exchange_over_stream(stream, "memory", Some("fixture"), &req)
                 .await
                 .unwrap_err();
-            assert!(
-                matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains("protocol violation")),
-                "client MUST reject unauthenticated success RpcResponse before server_proof, got {err:?}"
-            );
-            let _ = srv.await;
-        }
-
-        // Case 2: Server sends an error `RpcResponse` during challenge phase -> mapped to UnauthorizedPeer.
-        {
-            let dir = TempDir::new().unwrap();
-            let sock = dir.path().join("err-reject.sock");
-            let listener = UnixListener::bind(&sock).unwrap();
-            let srv = tokio::spawn(async move {
-                if let Ok((stream, _)) = listener.accept().await {
-                    let (r, mut w) = tokio::io::split(stream);
-                    let mut reader = BufReader::new(r);
-                    let mut line = String::new();
-                    let _ = reader.read_line(&mut line).await;
-                    let rejected = RpcResponse::failure(
-                        None,
-                        error_codes::UNAUTHORIZED_PEER,
-                        "peer rejected",
-                        None,
-                    );
-                    let mut msg = serde_json::to_vec(&rejected).unwrap();
-                    msg.push(b'\n');
-                    let _ = w.write_all(&msg).await;
-                    let _ = w.flush().await;
-                }
-            });
-
-            let err = send_unix_rpc_with_handshake(&sock, Some("real-secret-token"), &req)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains("peer rejected")),
-                "error RpcResponse during handshake must map to UnauthorizedPeer, got {err:?}"
-            );
-            let _ = srv.await;
+            assert!(matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains(reason)));
         }
 
         // Case 3: Malicious server floods oversized challenge frame (> MAX_HANDSHAKE_FRAME_BYTES) -> bounded rejection.
@@ -2621,69 +2569,33 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn n01_client_rejects_forged_server_proof_before_sending_auth_or_rpc() {
-        use std::sync::atomic::AtomicBool;
-        use tempfile::TempDir;
-        use tokio::net::UnixListener;
-
-        let dir = TempDir::new().unwrap();
-        let sock = dir.path().join("fake-srv.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let received_second_frame = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&received_second_frame);
-
-        let fake_srv = tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                let (r, mut w) = tokio::io::split(stream);
-                let mut reader = BufReader::new(r);
-                let mut line = String::new();
-                let _ = reader.read_line(&mut line).await;
-                // Send forged server_proof!
-                let fake_challenge = serde_json::json!({
-                    "type": "challenge",
-                    "v": 2,
-                    "server_nonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                    "server_proof": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-                });
-                let mut msg = serde_json::to_vec(&fake_challenge).unwrap();
-                msg.push(b'\n');
-                let _ = w.write_all(&msg).await;
-                let _ = w.flush().await;
-
-                // Wait to see if client sends ANY second frame (auth or RPC) -> MUST NOT!
-                line.clear();
-                if let Ok(n) = reader.read_line(&mut line).await {
-                    if n > 0 {
-                        flag.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
+    async fn invalid_challenge_proof_writes_only_hello() {
+        let input = serde_json::json!({
+            "type": "challenge",
+            "v": 2,
+            "server_nonce": "0".repeat(64),
+            "server_proof": "0".repeat(64),
         });
-
-        let req = RpcRequest::new(
+        let mut bytes = serde_json::to_vec(&input).unwrap();
+        bytes.push(b'\n');
+        let mut writes = Vec::new();
+        let stream = tokio::io::join(bytes.as_slice(), &mut writes);
+        let request = RpcRequest::new(
             shared_types::ipc::RpcId::Number(1),
             shared_types::ipc::methods::SERVICE_STATUS,
             None,
         );
-        let err = send_unix_rpc_with_handshake(
-            &sock,
-            Some("synthetic-real-token-0123456789abcdef"),
-            &req,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, ServiceError::UnauthorizedPeer(ref m) if m.contains("server_proof")),
-            "expected mutual-auth server_proof rejection, got {err:?}"
-        );
-
-        let _ = fake_srv.await;
-        assert!(
-            !received_second_frame.load(Ordering::SeqCst),
-            "client MUST NOT send auth proof or RPC to an unauthenticated server!"
-        );
+        let error = client_exchange_over_stream(stream, "memory", Some("fixture"), &request)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error, ServiceError::UnauthorizedPeer(ref m) if m.contains("server_proof")
+        ));
+        let end = writes.iter().position(|b| *b == b'\n').unwrap();
+        assert_eq!(end + 1, writes.len(), "unexpected bytes after hello");
+        let hello: HandshakeHelloFrame = serde_json::from_slice(&writes[..end]).unwrap();
+        assert_eq!(hello.kind, "hello");
     }
 
     #[tokio::test]

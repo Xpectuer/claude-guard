@@ -38,6 +38,25 @@ REQUIRED_UI = (
     "ipc_client::tests::t7_in_memory_untrusted_peer_verifier_rejects_with_zero_bytes_written",
     "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
 )
+# Require named libtest passes from the normal workspace run. A cfg change,
+# ignored test or empty test binary cannot satisfy a platform's contract.
+REQUIRED_REGRESSIONS = (
+    "fs_trust::tests::service_storage_paths_keep_token_and_teamkey_outside_data",
+    "os_proc::tests::macos_proc_errno_skips_esrch_rechecks_enoent_and_rejects_eperm_eacces_and_unknown",
+    "os_proc::tests::macos_buffer_growth_and_proc_listpids_zero_or_missing_self_fail_closed",
+    "os_proc::tests::post_signal_exit_status_recognizes_zombie_gone_after_sigkill_and_blocks_persistent_alive",
+    "ipc::tests::invalid_challenge_proof_writes_only_hello",
+    "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
+)
+if sys.platform == "darwin":
+    REQUIRED_REGRESSIONS += (
+        "chrome_launcher::tests::macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb",
+        "os_proc::tests::macos_proc_path_rechecks_live_zombie_and_reaped_child",
+        "fs_guard::tests::unix_open_verified_regular_file_supports_0755_and_macos_traverse_only_while_rejecting_writable_or_symlink",
+        "fs_trust::tests::service_dir_0755_upgrade_preserves_data_dir_0700_and_validates_macos_var_run",
+        "tests::service_storage_dir_validation_rejects_collisions_and_non_product_dirs_before_repair",
+        "f2_unix_socket_mode_and_group_permissions_contract",
+    )
 if os.name == "nt":
     REQUIRED_UI += (
         "chrome_launcher::tests::prelaunch_always_resets_tampered_doh_and_proxy_and_builds_required_args",
@@ -209,7 +228,7 @@ def main(action):
         return negative()
     if action == "workspace":
         return tests(action, ["--no-fail-fast", "--workspace", "--all-targets", "--locked"], SKIP,
-                     expected=REQUIRED_UI)
+                     expected=REQUIRED_UI + REQUIRED_REGRESSIONS)
     if action == "guard-windows":
         return tests(action, ["--no-fail-fast", "-p", "guard-service", "--all-targets", "--locked"],
                      expected=("p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs",))

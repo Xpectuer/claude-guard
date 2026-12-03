@@ -1588,31 +1588,47 @@ mod tests {
         // 1. Controlled live child with unlinked executable -> PROC_PIDTBSDINFO confirms still alive
         //    even though proc_pidpath returns ENOENT -> scan MUST fail closed (`Err`), never skip!
         let ephemeral = dir.path().join("ephemeral-helper");
-        fs::copy("/bin/sleep", &ephemeral).unwrap();
+        fs::copy("/bin/cat", &ephemeral).unwrap();
         let mut child = Command::new(&ephemeral)
-            .arg("5")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let child_pid = child.id();
-        fs::remove_file(&ephemeral).unwrap();
+        // Observe the existing launcher fixture through the libproc entrypoint.
+        // Keep stdin open across both identity reads and the launcher scan.
+        let before = os_proc::capture_proc_instance_id(child_pid);
+        let fixture_ready = fs::remove_file(&ephemeral);
+        let path_query = before.as_ref().map(|instance| {
+            os_proc::query_macos_proc_path_checked(child_pid, my_uid, &instance.start_stamp)
+        });
+        let scan = scan_macos_isolated_chrome_instances_in_pids(&profile, my_uid, &[child_pid]);
+        let after = os_proc::capture_proc_instance_id(child_pid);
+        let running = child.try_wait();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        fixture_ready.unwrap();
+        assert!(matches!(running, Ok(None)));
+        assert!(before.is_some());
+        assert_eq!(
+            before, after,
+            "PID and start time must still identify the same live child"
+        );
+        let error = path_query.unwrap().unwrap_err();
+        assert!(
+            error.contains("ENOENT")
+                && error.contains("live process")
+                && error.contains(&child_pid.to_string()),
+            "expected live-instance path rejection: {error}"
+        );
 
-        let err_live =
-            scan_macos_isolated_chrome_instances_in_pids(&profile, my_uid, &[child_pid])
-                .unwrap_err();
+        let err_live = scan.unwrap_err();
         let msg = err_live.to_string();
         assert!(
             msg.contains("ENOENT") && msg.contains(&child_pid.to_string()),
             "isolated Chrome scan must fail closed on live unlinked pid, got: {msg}"
         );
-        // Must NOT terminate the unknown live child process on scan error.
-        assert!(matches!(child.try_wait(), Ok(None)));
-
-        let _ = child.kill();
-        let _ = child.wait();
-
         // 2. Real zombie (SZOMB, exited before wait) controlled child MUST NOT block scan!
         let mut zombie = Command::new("/usr/bin/true")
             .stdin(Stdio::null())
@@ -1621,10 +1637,11 @@ mod tests {
             .spawn()
             .unwrap();
         let zombie_pid = zombie.id();
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        let exited = os_proc::observe_child_exit_without_reaping(&zombie);
         let clean_scan =
             scan_macos_isolated_chrome_instances_in_pids(&profile, my_uid, &[zombie_pid]);
-        let _ = zombie.wait();
+        assert!(zombie.wait().unwrap().success());
+        exited.unwrap();
         assert!(
             clean_scan.is_ok(),
             "isolated Chrome scan must not fail on zombie/exited controlled child, got: {clean_scan:?}"
