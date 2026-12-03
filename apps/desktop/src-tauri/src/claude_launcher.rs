@@ -18,6 +18,50 @@ pub enum ClaudeLaunchError {
 
     #[error("{0}")]
     Scan(String),
+
+    #[cfg(target_os = "macos")]
+    #[error(transparent)]
+    DesktopScan(#[from] DesktopScanFailure),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DesktopScanFailure {
+    #[cfg(any(target_os = "macos", test))]
+    #[error("枚举进程：{0}")]
+    Enumeration(String),
+    #[cfg(any(target_os = "macos", test))]
+    #[error("核验进程 PID {pid}：{diagnostic}")]
+    Inspect { pid: u32, diagnostic: String },
+    #[error("进程扫描任务未完成，请刷新状态后重试")]
+    Task,
+    #[error("系统进程查询失败，请刷新状态后重试")]
+    Platform,
+}
+
+impl DesktopScanFailure {
+    fn log(&self) {
+        let (stage, pid): (&str, Option<u32>) = match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Enumeration(_) => ("enumerate", None),
+            #[cfg(any(target_os = "macos", test))]
+            Self::Inspect { pid, .. } => ("inspect", Some(*pid)),
+            Self::Task => ("task", None),
+            Self::Platform => ("platform", None),
+        };
+        tracing::warn!(stage, pid, diagnostic = %self, "Claude Desktop process scan failed");
+    }
+}
+
+impl From<ClaudeLaunchError> for DesktopScanFailure {
+    fn from(error: ClaudeLaunchError) -> Self {
+        match error {
+            #[cfg(target_os = "macos")]
+            ClaudeLaunchError::DesktopScan(failure) => failure,
+            ClaudeLaunchError::Scan(_) | ClaudeLaunchError::Process(_) | ClaudeLaunchError::NotInstalled => {
+                Self::Platform
+            }
+        }
+    }
 }
 
 /// Discovered Claude Desktop installation target.
@@ -48,13 +92,14 @@ impl ClaudeInstall {
 /// Public summary of Claude Desktop early-launch detection for the desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClaudeEarlyLaunchStatus {
-    /// `true` once the tunnel reaches `Ready` while a pre-Ready Claude Desktop PID is still running.
+    /// `true` when `Ready` and a running Claude Desktop instance may predate readiness.
     pub needs_restart: bool,
-    /// `true` whenever a pre-Ready Claude Desktop process has been observed and has not exited/restarted yet.
+    /// `true` while a running instance is tracked as known or potentially pre-Ready.
     pub running_before_ready: bool,
     pub pre_ready_pids: Vec<u32>,
     /// `true` when the latest process scan failed; previously tracked pre-Ready state is preserved.
     pub scan_error: bool,
+    pub scan_diagnostic: Option<String>,
     pub message: Option<String>,
 }
 
@@ -62,11 +107,12 @@ pub struct ClaudeEarlyLaunchStatus {
 /// so the UI can prompt/assist restarting them to discard pre-tunnel direct connections (SPEC §6.2 #1).
 ///
 /// Tracks `ProcInstanceId` (`(pid, start_stamp)`) so OS PID reuse cannot masquerade as the same
-/// pre-Ready Desktop process, and preserves prior state fail-closed whenever a scan returns `None`.
+/// pre-Ready Desktop process, and preserves prior state fail-closed whenever a scan fails.
 #[derive(Debug, Default)]
 pub struct EarlyLaunchTracker {
     pre_ready_instances: BTreeSet<os_proc::ProcInstanceId>,
-    ready_active: bool,
+    had_unconfirmed_pre_ready_scan: bool,
+    last_scan_failure: Option<DesktopScanFailure>,
 }
 
 impl EarlyLaunchTracker {
@@ -77,10 +123,17 @@ impl EarlyLaunchTracker {
     pub fn observe(
         &mut self,
         service_ready: bool,
-        running_claude: Option<&[os_proc::ProcInstanceId]>,
+        running_claude: Result<&[os_proc::ProcInstanceId], &DesktopScanFailure>,
     ) -> ClaudeEarlyLaunchStatus {
-        let scan_error = running_claude.is_none();
-        if let Some(instances) = running_claude {
+        let failure = running_claude.as_ref().err().copied();
+        if failure != self.last_scan_failure.as_ref() {
+            if let Some(failure) = failure {
+                failure.log();
+            }
+            self.last_scan_failure = failure.cloned();
+        }
+        let scan_error = failure.is_some();
+        if let Ok(instances) = running_claude {
             let live: BTreeSet<os_proc::ProcInstanceId> = instances
                 .iter()
                 .filter(|inst| inst.pid != 0)
@@ -91,32 +144,26 @@ impl EarlyLaunchTracker {
             // different start_stamp is NOT contained in `live` and is safely dropped.
             self.pre_ready_instances.retain(|inst| live.contains(inst));
 
-            if !service_ready {
-                self.ready_active = false;
-                for inst in live {
-                    self.pre_ready_instances.insert(inst);
-                }
-            } else {
-                self.ready_active = true;
+            if !service_ready || self.had_unconfirmed_pre_ready_scan {
+                self.pre_ready_instances.extend(live);
             }
-        } else {
-            // Scan failure MUST fail closed: retain existing `pre_ready_instances` untouched and
-            // preserve prior `needs_restart` / allow transitioning to `needs_restart` if Ready.
-            self.ready_active = service_ready;
+            self.had_unconfirmed_pre_ready_scan = false;
+        } else if !service_ready {
+            self.had_unconfirmed_pre_ready_scan = true;
         }
 
         let unique_pids: BTreeSet<u32> = self.pre_ready_instances.iter().map(|i| i.pid).collect();
         let pre_ready_pids: Vec<u32> = unique_pids.into_iter().collect();
         let running_before_ready = !self.pre_ready_instances.is_empty();
-        let needs_restart = self.ready_active && running_before_ready;
+        let needs_restart = service_ready && running_before_ready;
         let message = if needs_restart {
             Some(
-                "检测到 Claude 桌面端在新加坡固定出口就绪前已启动，可能仍保留直连长连接，建议立即重启 Claude 桌面端"
+                "检测到 Claude 桌面端仍在运行，可能在新加坡固定出口就绪前已启动并保留直连长连接，请立即重启 Claude 桌面端"
                     .to_string(),
             )
         } else if running_before_ready {
             Some(
-                "检测到 Claude 桌面端已在专线未就绪时运行，专线就绪后请重启 Claude 桌面端"
+                "检测到可能在专线就绪前已启动的 Claude 桌面端实例，专线就绪后请重启 Claude 桌面端"
                     .to_string(),
             )
         } else if scan_error {
@@ -130,12 +177,14 @@ impl EarlyLaunchTracker {
             running_before_ready,
             pre_ready_pids,
             scan_error,
+            scan_diagnostic: failure.map(ToString::to_string),
             message,
         }
     }
 
     pub fn mark_restarted(&mut self) {
         self.pre_ready_instances.clear();
+        self.had_unconfirmed_pre_ready_scan = false;
     }
 }
 
@@ -737,6 +786,17 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
     }
 }
 
+fn is_macos_claude_executable_name(name: &str) -> bool {
+    let name = name.trim_end().to_ascii_lowercase();
+    name == "claude"
+        || name == "claude helper"
+        || (name.starts_with("claude helper (") && name.ends_with(')'))
+        || matches!(
+            name.as_str(),
+            "app_shim_loader" | "chrome_crashpad_handler" | "electron" | "shipit"
+        )
+}
+
 fn is_trusted_macos_claude_exe(exe_path: &str) -> bool {
     let lower = exe_path.trim().to_ascii_lowercase();
     if lower.is_empty() || lower.contains("claude-guard") {
@@ -751,7 +811,12 @@ fn is_trusted_macos_claude_exe(exe_path: &str) -> bool {
         return false;
     }
     let after_contents = &lower[app_idx + "/claude.app/contents/".len()..];
-    after_contents == "macos/claude" || after_contents.starts_with("frameworks/")
+    after_contents == "macos/claude"
+        || (after_contents.starts_with("frameworks/")
+            && after_contents
+                .rsplit('/')
+                .next()
+                .is_some_and(is_macos_claude_executable_name))
 }
 
 /// Normalize Windows-style path into lowercase slash-separated components (rejecting `..`).
@@ -1434,13 +1499,13 @@ pub(crate) fn scan_macos_claude_desktop_instances_in_pids(
         if pid == 0 || pid == self_pid {
             continue;
         }
-        let (start_stamp, exe_path) = match os_proc::inspect_macos_same_instance(
+        let (start_stamp, exe_path) = match os_proc::inspect_macos_named_instance(
             pid,
             my_uid,
-            None,
-            |p, stamp| os_proc::query_macos_proc_path_checked(p, my_uid, stamp),
+            is_macos_claude_executable_name,
+            |path, _| Ok(os_proc::ProcInspectStatus::Alive(path)),
         )
-        .map_err(ClaudeLaunchError::Scan)?
+        .map_err(|diagnostic| DesktopScanFailure::Inspect { pid, diagnostic })?
         {
             os_proc::ProcInspectStatus::Alive(v) => v,
             os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
@@ -1454,14 +1519,22 @@ pub(crate) fn scan_macos_claude_desktop_instances_in_pids(
     Ok(matched)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn scan_macos_claude_desktop_with(
+    uid: u32,
+    list_pids: impl FnOnce(u32) -> Result<Vec<u32>, String>,
+) -> Result<Vec<os_proc::ProcInstanceId>, ClaudeLaunchError> {
+    let pids = list_pids(uid).map_err(DesktopScanFailure::Enumeration)?;
+    scan_macos_claude_desktop_instances_in_pids(uid, &pids)
+}
+
 /// Detect running Claude Desktop `(pid, start_stamp)` instances on the host OS. Fails closed!
 pub fn detect_running_claude_desktop_instances(
 ) -> Result<Vec<os_proc::ProcInstanceId>, ClaudeLaunchError> {
     #[cfg(target_os = "macos")]
     {
         let my_uid = unsafe { libc::geteuid() };
-        let all_pids = os_proc::list_macos_uid_pids(my_uid).map_err(ClaudeLaunchError::Scan)?;
-        scan_macos_claude_desktop_instances_in_pids(my_uid, &all_pids)
+        scan_macos_claude_desktop_with(my_uid, os_proc::list_macos_uid_pids)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2066,35 +2139,36 @@ mod tests {
         };
 
         // Started while tunnel is Stopped -> recorded as pre-ready.
-        let s1 = tracker.observe(false, Some(std::slice::from_ref(&inst_4201_a)));
+        let s1 = tracker.observe(false, Ok(std::slice::from_ref(&inst_4201_a)));
         assert!(!s1.needs_restart);
         assert!(s1.running_before_ready);
         assert!(!s1.scan_error);
         assert_eq!(s1.pre_ready_pids, vec![4201]);
 
         // Tunnel transitions to Ready while 4201 is still alive -> prompt restart!
-        let s2 = tracker.observe(true, Some(std::slice::from_ref(&inst_4201_a)));
+        let s2 = tracker.observe(true, Ok(std::slice::from_ref(&inst_4201_a)));
         assert!(s2.needs_restart);
         assert_eq!(s2.pre_ready_pids, vec![4201]);
         assert!(s2.message.is_some());
 
         // Transient scan failure (None) MUST preserve pre_ready_pids AND needs_restart = true!
-        let s_err = tracker.observe(true, None);
+        let s_err = tracker.observe(true, Err(&DesktopScanFailure::Task));
         assert!(s_err.scan_error);
         assert!(s_err.needs_restart);
         assert!(s_err.running_before_ready);
         assert_eq!(s_err.pre_ready_pids, vec![4201]);
 
         // If 4201 exited and OS reused PID 4201 with a different start_stamp -> NOT stale pre-ready!
-        let s_reused = tracker.observe(true, Some(&[inst_4201_reused]));
+        let s_reused = tracker.observe(true, Ok(&[inst_4201_reused]));
         assert!(!s_reused.needs_restart);
         assert!(!s_reused.running_before_ready);
         assert!(s_reused.pre_ready_pids.is_empty());
 
         // Re-record a pre-ready instance and clear via mark_restarted, leaving 5002 clean.
-        let _ = tracker.observe(false, Some(&[inst_4201_a]));
+        let _ = tracker.observe(false, Ok(&[inst_4201_a]));
+        let _ = tracker.observe(false, Err(&DesktopScanFailure::Task));
         tracker.mark_restarted();
-        let s3 = tracker.observe(true, Some(&[inst_5002]));
+        let s3 = tracker.observe(true, Ok(&[inst_5002]));
         assert!(!s3.needs_restart);
         assert!(!s3.running_before_ready);
         assert!(s3.pre_ready_pids.is_empty());
@@ -2875,19 +2949,118 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_claude_scan_is_empty_with_real_foreign_pid_and_unlinked_non_candidate() {
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let my_uid = unsafe { libc::geteuid() };
+        assert_ne!(my_uid, 0, "foreign-PID probe must run as a standard user");
+        assert_eq!(os_proc::query_macos_live_effective_uid(1).unwrap(), 0);
+        let listed = os_proc::list_macos_uid_pids(my_uid).unwrap();
+        assert!(listed.contains(&std::process::id()));
+        assert!(!listed.contains(&1));
+
+        let dir = TempDir::new().unwrap();
+        let executable = dir.path().join("unrelated-updater");
+        let mut process = spawn_macos_fixture(&executable);
+        let pid = process.id();
+        let identity = os_proc::capture_proc_instance_id(pid).unwrap();
+        fs::remove_file(&executable).unwrap();
+        let direct_path = os_proc::query_macos_proc_path_checked(pid, my_uid, &identity.start_stamp);
+        let scan = scan_macos_claude_desktop_instances_in_pids(my_uid, &[1, pid]);
+        let running = process.try_wait();
+        finish_macos_fixture(process);
+
+        assert!(matches!(running, Ok(None)));
+        assert!(direct_path.unwrap_err().contains("ENOENT"));
+        assert!(scan.unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_macos_fixture(executable: &Path) -> std::process::Child {
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::copy("/bin/cat", executable).unwrap();
+        Command::new(executable)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_macos_fixture(mut process: std::process::Child) {
+        drop(process.stdin.take());
+        assert!(process.wait().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scan_macos_fixture(relative_path: &str) -> (u32, Vec<os_proc::ProcInstanceId>) {
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let dir = TempDir::new().unwrap();
+        let process = spawn_macos_fixture(&dir.path().join(relative_path));
+        let pid = process.id();
+        let actual = scan_macos_claude_desktop_instances_in_pids(unsafe { libc::geteuid() }, &[pid]);
+        finish_macos_fixture(process);
+        (pid, actual.unwrap())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_claude_system_app_is_detected_and_requires_restart_before_ready() {
+        let relative_path = "Applications/Claude.app/Contents/MacOS/Claude";
+        assert!(is_trusted_macos_claude_exe(&format!("/{relative_path}")));
+        let (pid, instances) = scan_macos_fixture(relative_path);
+        assert_eq!(instances.len(), 1);
+        let mut tracker = EarlyLaunchTracker::new();
+        assert!(tracker.observe(false, Ok(&instances)).running_before_ready);
+        let ready = tracker.observe(true, Ok(&instances));
+        assert!(ready.needs_restart);
+        assert!(!ready.scan_error);
+        assert_eq!(ready.pre_ready_pids, vec![pid]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_claude_user_app_is_detected() {
+        let relative_path = "Users/fixture/Applications/Claude.app/Contents/MacOS/Claude";
+        assert!(is_trusted_macos_claude_exe(&format!("/{relative_path}")));
+        let (pid, instances) = scan_macos_fixture(relative_path);
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].pid, pid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_claude_executable_and_electron_helpers_require_the_bundle() {
+        let (_, same_name) = scan_macos_fixture("Applications/Other.app/Contents/MacOS/Claude");
+        let (_, trailing_space) =
+            scan_macos_fixture("Applications/Claude.app/Contents/MacOS/Claude ");
+        let (helper_pid, helper) = scan_macos_fixture(
+            "Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)",
+        );
+        for name in ["app_shim_loader", "chrome_crashpad_handler"] {
+            let (pid, instances) = scan_macos_fixture(&format!(
+                "Applications/Claude.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/{name}"
+            ));
+            assert_eq!(instances.len(), 1);
+            assert_eq!(instances[0].pid, pid);
+        }
+        let (_, unrelated) =
+            scan_macos_fixture("Applications/Claude.app/Contents/Frameworks/unrelated-updater");
+        assert!(same_name.is_empty());
+        assert_eq!(trailing_space.len(), 1);
+        assert_eq!(helper.len(), 1);
+        assert_eq!(helper[0].pid, helper_pid);
+        assert!(unrelated.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_claude_scans_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb() {
         let _lock = crate::os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
         let my_uid = unsafe { libc::geteuid() };
         let dir = TempDir::new().unwrap();
-        let ephemeral = dir.path().join("ephemeral-cli-helper");
-        fs::copy("/bin/sleep", &ephemeral).unwrap();
-        let mut child = Command::new(&ephemeral)
-            .arg("5")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let ephemeral = dir.path().join("Claude.app/Contents/MacOS/Claude");
+        let mut child = spawn_macos_fixture(&ephemeral);
         let child_pid = child.id();
         fs::remove_file(&ephemeral).unwrap();
 
@@ -2907,8 +3080,15 @@ mod tests {
         );
         assert!(matches!(child.try_wait(), Ok(None)));
 
-        let _ = child.kill();
-        let _ = child.wait();
+        finish_macos_fixture(child);
+
+        let trailing_path = dir.path().join("Claude.app/Contents/MacOS/Claude ");
+        let trailing_child = spawn_macos_fixture(&trailing_path);
+        let trailing_pid = trailing_child.id();
+        fs::remove_file(trailing_path).unwrap();
+        let trailing_result = scan_macos_claude_desktop_instances_in_pids(my_uid, &[trailing_pid]);
+        finish_macos_fixture(trailing_child);
+        assert!(trailing_result.unwrap_err().to_string().contains("ENOENT"));
 
         // Real zombie (SZOMB) controlled child MUST NOT block either scan (independent of host user apps!).
         let mut zombie = Command::new("/usr/bin/true")
