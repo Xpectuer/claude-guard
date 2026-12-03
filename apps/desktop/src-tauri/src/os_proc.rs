@@ -1380,6 +1380,30 @@ pub fn terminate_verified_windows_process(
 pub(crate) static MACOS_LIVE_PROC_TEST_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn observe_child_exit_without_reaping(
+    child: &std::process::Child,
+) -> std::io::Result<()> {
+    let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1750,26 +1774,15 @@ mod tests {
 
         drop(child.stdin.take());
         // WNOWAIT leaves the exited child available for both libproc queries.
-        let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-        let observed = loop {
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    child_pid,
-                    status.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break rc;
-            }
-        };
+        let observed = observe_child_exit_without_reaping(&child);
         let z_bsd = query_macos_proc_bsd_checked(child_pid, my_uid);
         let z_path = recheck_enoent();
+        let native_path = query_macos_proc_path_checked(child_pid, my_uid, &child_stamp);
         assert!(child.wait().unwrap().success());
-        assert_eq!(observed, 0, "waitid must observe the unreaped child");
+        observed.unwrap();
         assert_eq!(z_bsd.unwrap(), ProcInspectStatus::Gone);
         assert_eq!(z_path.unwrap(), ProcInspectStatus::Gone);
+        assert_eq!(native_path.unwrap(), ProcInspectStatus::Gone);
         assert_eq!(
             query_macos_proc_path_checked(child_pid, my_uid, &child_stamp).unwrap(),
             ProcInspectStatus::Gone

@@ -1540,16 +1540,7 @@ echo "  PASS: Unmarked LaunchDaemon-plist-only root solidified durable marker & 
 # A restricted PATH with no id/dirname/basename/jsc exercises the helpers'
 # explicit system tool paths. The default cross-platform prologue test checks
 # the source entrypoints before any command can run.
-for entry in preinstall postinstall uninstall.sh; do
-    # Run only the verified script's startup through its UID guard. The
-    # function bodies and the host installation operations stay out of this shell.
-    guard="${TMP_ROOT}/uid-guard"
-    awk '/^if \[ "\$\(\/usr\/bin\/id -u\)"/ {found=1} {print} found && /^fi$/ {exit} END {if (!found) exit 1}' \
-        "${RENDERED_SCRIPTS_OUT}/${entry}" > "${guard}"
-    assert_fail "${entry} rejects an ordinary user with an empty inherited PATH" \
-        /usr/bin/env -i PATH= /bin/bash "${guard}"
-    grep -Eq 'must (run as root|be run with root privileges)' "${TMP_ROOT}/err.log"
-done
+python3 "${SCRIPT_DIR}/trace_uid_guards.py" "${RENDERED_SCRIPTS_OUT}"
 for lib in "${PRE_LIB}" "${POST_LIB}" "${UNINST_LIB}"; do
     # The child shell receives the selected paths as positional arguments.
     # shellcheck disable=SC2016

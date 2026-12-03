@@ -50,6 +50,7 @@ REQUIRED_REGRESSIONS = (
 )
 if sys.platform == "darwin":
     REQUIRED_REGRESSIONS += (
+        "chrome_launcher::tests::macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb",
         "os_proc::tests::macos_proc_path_rechecks_live_zombie_and_reaped_child",
         "fs_guard::tests::unix_open_verified_regular_file_supports_0755_and_macos_traverse_only_while_rejecting_writable_or_symlink",
         "fs_trust::tests::service_dir_0755_upgrade_preserves_data_dir_0700_and_validates_macos_var_run",

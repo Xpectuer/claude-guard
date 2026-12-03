@@ -114,7 +114,12 @@ jobs:
         run: |
           test "$(id -u)" -ne 0
           echo 'macOS lifecycle: non-root process, synthetic root ownership records, native file modes and ACLs'
-          bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets"
+          lifecycle_log="$RUNNER_TEMP/macos-lifecycle.log"
+          bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets" | tee "$lifecycle_log"
+          grep -Fxq 'PASS uid_guard_observer_control unexpected_lookups=1' "$lifecycle_log"
+          for entry in preinstall postinstall uninstall.sh; do
+            grep -Fxq "PASS uid_guard_$entry exit=1 diagnostic=matched trusted_id=1 unexpected_lookups=0" "$lifecycle_log"
+          done
 
       - name: Validate macOS package payload
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
