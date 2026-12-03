@@ -64,6 +64,7 @@ REQUIRED_REGRESSIONS = (
     "tun_routes::tests::item80_r3_stdout_snapshot_limits_lists_and_filters_free_form_fields",
     "env_inspect::tests::item80_r3_linux_local_table_accepts_only_typed_system_exemptions",
     "service::tests::item80_r3_logger_distinguishes_stderr_write_errors_from_enqueue_drops",
+    "env_inspect::tests::item80_r4_linux_local_routes_require_same_snapshot_device_and_address",
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
 )
 if sys.platform == "darwin":
@@ -96,6 +97,8 @@ if sys.platform == "darwin":
         "item80_r3_competing_routes_after_put_reject_hot_reload_and_inplace_killswitch",
         "item80_r3_hot_reload_ready_waits_for_fresh_route_and_exit_proofs",
         "item80_r3_stdout_lifecycle_records_success_and_redacted_failure",
+        "item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_stale_owner",
+        "item80_r4_same_uplink_put_hides_proofs_and_revalidates_success_and_rollback",
         "item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit",
     )
 if os.name == "nt":

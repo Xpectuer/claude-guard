@@ -180,6 +180,22 @@ impl TunLifecycleLog {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReloadOwner {
+    generation: u64,
+    pid: u32,
+}
+
+impl ReloadOwner {
+    fn matches(self, rt: &RuntimeState) -> bool {
+        rt.session_generation == self.generation
+            && rt
+                .running
+                .as_ref()
+                .is_some_and(|running| running.pid() == self.pid)
+    }
+}
+
 struct RuntimeState {
     state: ServiceState,
     tun_up: bool,
@@ -1694,6 +1710,7 @@ impl GuardService {
                                 r.controller_port(),
                                 r.controller_secret_clone(),
                                 r.controller().clone(),
+                                r.pid(),
                             )
                         });
                         Ok((tk, ctrl, rt.session_generation))
@@ -1709,7 +1726,7 @@ impl GuardService {
         if let Some(handle) = crash_handle {
             let _ = handle.await;
         }
-        let (teamkey, controller_info, mut expected_gen) = precheck_res?;
+        let (teamkey, controller_info, expected_gen) = precheck_res?;
         let cancellation_revision = self.tun_cancel.borrow().revision;
 
         // 1. Expand remote HTTP providers through constrained fetcher.
@@ -1723,360 +1740,244 @@ impl GuardService {
         self.ensure_apply_still_permitted(expected_gen, session)
             .await?;
 
-        // 2. Compile new runtime.yaml reusing active session port & secret when running.
-        let (port, secret, controller_opt) = match controller_info {
-            Some((p, s, c)) => (p, s, Some(c)),
-            None => (
-                allocate_random_loopback_port()?,
-                generate_controller_secret()?,
-                None,
-            ),
-        };
+        let mut protection = None;
+        let mut failure_reason = String::from("订阅热重载在证明恢复前中止");
+        let result = async {
+            let (port, secret, controller) = match controller_info {
+                Some((port, secret, controller, pid)) => {
+                    (port, secret, Some((controller, ReloadOwner { generation: expected_gen, pid })))
+                }
+                None => (allocate_random_loopback_port()?, generate_controller_secret()?, None),
+            };
 
-        let hot_reload = controller_opt.is_some();
-        let macos_uplink = if hot_reload {
-            match probe_macos_uplink(&self.env_ops).await {
-                Ok(interface) => interface,
-                Err(err) => {
-                    let _ = self.lock_config_desync_and_stop(&format!("订阅热重载无法验证物理上联：{err}")).await;
+            let mut uplink_changed = false;
+            let mut uplink = None;
+            if let Some((_, owner)) = &controller {
+                let detected = match probe_macos_uplink(&self.env_ops).await {
+                    Ok(detected) => detected,
+                    Err(err) => {
+                        protection = Some(*owner);
+                        failure_reason = format!("订阅热重载无法验证物理上联：{err}");
+                        return Err(err);
+                    }
+                };
+                let mut rt = self.runtime.lock().await;
+                if !owner.matches(&rt) {
+                    return Err(ServiceError::ConflictDetected("受管内核已变更".into()));
+                }
+                uplink_changed = detected != rt.macos_uplink;
+                if uplink_changed {
+                    protection = Some(*owner);
+                    let generation = self.begin_hot_reload_verification_locked(
+                        &mut rt, owner.generation,
+                        "订阅热重载发现物理上联变化，正在重新确认双栈路由和出口",
+                    )?;
+                    protection = Some(ReloadOwner { generation, ..*owner });
+                }
+                uplink = detected;
+            }
+
+            failure_reason = "物理上联切换后编译或完整性校验失败，旧证明已撤销".into();
+            let opts = CompileOptions {
+                controller_port: port,
+                controller_secret: secret.as_str().to_string(),
+                log_level: None,
+                macos_uplink: uplink.clone(),
+                allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
+            };
+            let report = compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &opts)?;
+            verify_integrity_manifest(&self.config.mihomo_bin, &self.config.data_dir, &self.config.integrity)?;
+            warnings.extend(report.warnings.clone());
+
+            let mut rolled_back = None;
+            let mut fresh_probe = None;
+            if let Some((controller, original)) = controller {
+                failure_reason = "订阅热重载的权限、会话或取消检查失败".into();
+                let owner = protection.unwrap_or(original);
+                self.check_reload_permitted(owner, session, cancellation_revision).await?;
+
+                let previous = read_protected_snapshot(&self.config.runtime_yaml_path)
+                    .inspect_err(|_| {
+                        failure_reason = "热重载前无法读取上一版本 runtime.yaml 快照".into();
+                    });
+                let previous = match previous {
+                    Ok(previous) => previous,
+                    Err(err) => {
+                        // Before an unchanged-uplink write, preserve the existing
+                        // snapshot fault lock. No PUT or proof transition has started.
+                        if protection.is_none() {
+                            let mut rt = self.runtime.lock().await;
+                            if original.matches(&rt) {
+                                rt.config_desync_locked = true;
+                                rt.state = ServiceState::Alert;
+                                rt.last_error = Some(failure_reason.clone());
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+
+                self.check_reload_permitted(owner, session, cancellation_revision).await?;
+                failure_reason = "订阅热重载校验或写入 runtime.yaml 失败".into();
+                if let Err(err) = self.validate_and_atomic_write_async(report.runtime_yaml.clone()).await {
+                    // An unchanged, still-protected snapshot has never reached the
+                    // controller. Any other write outcome needs the owned failure path.
+                    let disk_unchanged = read_protected_snapshot(&self.config.runtime_yaml_path)
+                        .is_ok_and(|current| current.as_slice() == previous.as_slice());
+                    if !disk_unchanged && protection.is_none() {
+                        protection = Some(original);
+                    }
                     return Err(err);
                 }
-            }
-        } else {
-            None
-        };
-        let uplink_changed = if hot_reload {
-            let mut rt = self.runtime.lock().await;
-            let changed = macos_uplink != rt.macos_uplink;
-            if changed {
-                expected_gen = self.begin_hot_reload_verification_locked(
-                    &mut rt, expected_gen,
-                    "订阅热重载发现物理上联变化，正在重新确认双栈路由和出口",
-                )?;
-            }
-            changed
-        } else {
-            false
-        };
-        let compile_opts = CompileOptions {
-            controller_port: port,
-            controller_secret: secret.as_str().to_string(),
-            log_level: None,
-            macos_uplink: macos_uplink.clone(),
-            allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
-        };
 
-        let prepared = (|| {
-            let report = compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &compile_opts)?;
-            // F-12: Verify mihomo and Geo assets before running mihomo -t.
-            verify_integrity_manifest(
-                &self.config.mihomo_bin,
-                &self.config.data_dir,
-                &self.config.integrity,
-            )?;
-            Ok::<_, ServiceError>(report)
-        })();
-        let report = match prepared {
-            Ok(report) => report,
-            Err(err) => {
-                if uplink_changed {
-                    let _ = self.lock_config_desync_and_stop(
-                        "物理上联切换后编译或完整性校验失败，旧证明已撤销",
-                    ).await;
-                }
-                return Err(err);
-            }
-        };
-        warnings.extend(report.warnings.clone());
+                let owner = if let Some(owner) = protection {
+                    owner
+                } else {
+                    let mut rt = self.runtime.lock().await;
+                    // Patrol may latch Kill-Switch while validation runs. In that case
+                    // its pending protection owns the next controller operation.
+                    let generation = self.begin_hot_reload_verification_locked(
+                        &mut rt, original.generation, "订阅热重载进行中，双栈路由和出口待重验",
+                    )?;
+                    let owner = ReloadOwner { generation, ..original };
+                    protection = Some(owner);
+                    owner
+                };
+                failure_reason = "订阅热重载写盘后会话、代次或取消检查失败".into();
+                self.check_reload_permitted(owner, session, cancellation_revision).await?;
 
-        self.ensure_apply_still_permitted(expected_gen, session)
-            .await?;
-
-        let mut fresh_probe = None;
-        if let Some(controller) = controller_opt {
-            // F-7 + R-04 + R3-07: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
-            // If runtime.yaml is missing/unreadable/oversized while mihomo is running, enter config-desync fault lock!
-            let previous_backup = match read_protected_snapshot(&self.config.runtime_yaml_path) {
-                Ok(snap) => snap,
-                Err(snap_err) => {
-                    let reason = "热重载前无法读取上一版本 runtime.yaml 快照，磁盘与运行中内核一致性已不可确认，已锁定告警状态";
+                failure_reason = "mihomo 热重载 PUT 失败，无法确认当前内核配置".into();
+                if let Err(reload_err) = self.reload_controller(&controller, session, cancellation_revision).await {
                     if uplink_changed {
-                        let _ = self.lock_config_desync_and_stop(reason).await;
-                    } else {
-                        let mut rt = self.runtime.lock().await;
-                        rt.config_desync_locked = true;
-                        rt.state = ServiceState::Alert;
-                        rt.last_error = Some(reason.into());
+                        // Old config binds the invalidated uplink; it is not a recovery candidate.
+                        return Err(reload_err);
                     }
-                    return Err(snap_err);
-                }
-            };
-
-            // P0-B: Re-check Kill-Switch/generation right before touching `runtime.yaml`.
-            self.ensure_apply_still_permitted(expected_gen, session)
-                .await?;
-
-            // R3-11: Run blocking `mihomo -t` validation + atomic write inside `spawn_blocking`.
-            if let Err(write_err) = self
-                .validate_and_atomic_write_async(report.runtime_yaml.clone())
-                .await
-            {
-                // P0-B: If Kill-Switch engaged concurrently, NEVER restore `previous_backup` over it!
-                if self
-                    .ensure_apply_still_permitted(expected_gen, session)
-                    .await
-                    .is_err()
-                {
-                    return Err(write_err);
-                }
-                if uplink_changed {
-                    let _ = self.lock_config_desync_and_stop("物理上联切换后新配置写入失败，旧接口绑定未确认").await;
-                    return Err(write_err);
-                }
-                // N-06: NEVER skip security/ACL confirmation via raw byte equality! Verify the
-                // on-disk file handle ACL/permissions AND bytes; if EITHER is invalid or modified,
-                // restore `previous_backup` through `atomic_write_protected_file`.
-                let on_disk_verified_and_unchanged =
-                    read_protected_snapshot(&self.config.runtime_yaml_path)
-                        .ok()
-                        .is_some_and(|cur| cur.as_slice() == previous_backup.as_slice());
-
-                if !on_disk_verified_and_unchanged {
-                    if let Err(rb_err) = atomic_write_protected_file(
-                        &self.config.runtime_yaml_path,
-                        previous_backup.as_slice(),
-                    ) {
-                        let stop_res = self
-                            .lock_config_desync_and_stop(
-                                "runtime.yaml 写入或权限校验失败且无法恢复上一版本快照，已锁定告警",
-                            )
-                            .await;
-                        let stop_note = match stop_res {
-                            Ok(()) => String::new(),
-                            Err(e) => format!("; stop unconfirmed: {e}"),
-                        };
+                    // A revoked session or a different generation cannot restore disk or issue PUT.
+                    self.check_reload_permitted(owner, session, cancellation_revision).await?;
+                    failure_reason = "mihomo 热重载失败且上一版本 runtime.yaml 回滚写盘失败".into();
+                    if let Err(err) = atomic_write_protected_file(&self.config.runtime_yaml_path, previous.as_slice()) {
                         return Err(ServiceError::MihomoOperation(format!(
-                            "{write_err}; rollback of previous runtime.yaml failed: {rb_err}{stop_note}"
+                            "{reload_err}; rollback of previous runtime.yaml failed: {err}"
                         )));
                     }
-                }
-                return Err(write_err);
-            }
-
-            // P0-B + R3-04: Secondary Kill-Switch/revocation checkpoint AFTER `mihomo -t` write and
-            // BEFORE `PUT /configs` hot-reload!
-            if let Err(abort_err) = self
-                .ensure_apply_still_permitted(expected_gen, session)
-                .await
-            {
-                // Only roll back `previous_backup` if this was a session revocation (NOT Kill-Switch/gen change)!
-                let allow_rollback = {
-                    let rt = self.runtime.lock().await;
-                    !rt.killswitch_active && rt.session_generation == expected_gen
-                };
-                if allow_rollback && uplink_changed {
-                    let _ = self.lock_config_desync_and_stop("物理上联切换时会话被吊销，旧接口绑定未确认").await;
-                } else if allow_rollback {
-                    if let Err(rb_err) = atomic_write_protected_file(
-                        &self.config.runtime_yaml_path,
-                        previous_backup.as_slice(),
-                    ) {
-                        let _ = self
-                            .lock_config_desync_and_stop(
-                                "会话吊销回滚 runtime.yaml 写盘失败，已锁定告警",
-                            )
-                            .await;
-                        return Err(ServiceError::MihomoOperation(format!(
-                            "{abort_err}; rollback of previous runtime.yaml failed: {rb_err}"
-                        )));
+                    // Only a synchronous rejection admits controller rollback. An
+                    // unacknowledged PUT may still be applying on the old child.
+                    if !reload_err.to_string().contains("mihomo hot-reload rejected with HTTP ") {
+                        failure_reason = "mihomo 热重载发生超时或连接中断，无法确认 PUT 是否生效".into();
+                        return Err(reload_err);
                     }
-                }
-                return Err(abort_err);
-            }
-
-            // Trigger hot-reload via TCP 4-tuple PID-verified local loopback controller API (N-09).
-            if let Err(reload_err) = controller.reload_config(&self.config.runtime_yaml_path).await
-            {
-                // P0-B: If Kill-Switch latched while `PUT /configs` was failing, NEVER overwrite with `previous_backup`!
-                let ks_latched = {
-                    let rt = self.runtime.lock().await;
-                    rt.killswitch_active || rt.session_generation != expected_gen
-                };
-                if ks_latched {
-                    return Err(reload_err);
+                    failure_reason = "上一版本明确回滚前会话、代次或取消检查失败".into();
+                    self.check_reload_permitted(owner, session, cancellation_revision).await?;
+                    failure_reason = "mihomo 热重载失败且重新加载回滚配置未确认".into();
+                    self.reload_controller(&controller, session, cancellation_revision).await.map_err(|err| {
+                        ServiceError::MihomoOperation(format!("{reload_err}; rollback recovery reload failed: {err}"))
+                    })?;
+                    rolled_back = Some(reload_err);
                 }
 
-                if uplink_changed {
-                    let _ = self.lock_config_desync_and_stop("物理上联切换后热重载失败，旧接口绑定未确认").await;
-                    return Err(reload_err);
-                }
-
-                // Always attempt to restore `previous_backup` on disk first.
-                if let Err(rollback_err) = atomic_write_protected_file(
-                    &self.config.runtime_yaml_path,
-                    previous_backup.as_slice(),
-                ) {
-                    let stop_res = self
-                        .lock_config_desync_and_stop(
-                            "mihomo 热重载失败且回滚上一版本 runtime.yaml 写盘失败，已锁定告警（巡检不可自动解除）",
-                        )
-                        .await;
-                    let stop_note = match stop_res {
-                        Ok(()) => String::new(),
-                        Err(e) => format!("; stop unconfirmed: {e}"),
-                    };
-                    return Err(ServiceError::MihomoOperation(format!(
-                        "{reload_err}; rollback of previous runtime.yaml failed: {rollback_err}{stop_note}"
-                    )));
-                }
-
-                // P0-B: Distinguish synchronous HTTP 4xx/5xx rejection (handler finished cleanly)
-                // from indeterminate client timeout / TCP drop (where `mihomo` may still be
-                // executing `ApplyConfig` in the background!). On indeterminate commit, NEVER keep
-                // the same kernel instance in `Ready` — lock desync & force-stop the old kernel!
-                let is_sync_http_rejection = reload_err
-                    .to_string()
-                    .contains("mihomo hot-reload rejected with HTTP ");
-                if !is_sync_http_rejection {
-                    let stop_res = self
-                        .lock_config_desync_and_stop(
-                            "mihomo 热重载发生超时或连接中断（不确定提交，旧内核可能仍在后台 ApplyConfig），已锁定告警并停止旧内核以杜绝越界配置共存",
-                        )
-                        .await;
-                    let stop_note = match stop_res {
-                        Ok(()) => String::new(),
-                        Err(e) => format!("; stop unconfirmed: {e}"),
-                    };
-                    return Err(ServiceError::MihomoOperation(format!(
-                        "{reload_err}; indeterminate hot-reload commit locked desync and stopped old mihomo{stop_note}"
-                    )));
-                }
-
-                // Synchronous HTTP rejection: re-apply `previous_backup` to keep disk and memory aligned;
-                // if rollback reload fails or times out, lock desync and stop the old kernel.
-                if let Err(reapply_err) = controller
-                    .reload_config(&self.config.runtime_yaml_path)
-                    .await
-                {
-                    let stop_res = self
-                        .lock_config_desync_and_stop(
-                            "mihomo 热重载失败且无法向运行中内核重新加载旧版 runtime.yaml（磁盘与运行态一致性无法确认），已锁定告警",
-                        )
-                        .await;
-                    let stop_note = match stop_res {
-                        Ok(()) => String::new(),
-                        Err(e) => format!("; stop unconfirmed: {e}"),
-                    };
-                    return Err(ServiceError::MihomoOperation(format!(
-                        "{reload_err}; rollback recovery reload failed: {reapply_err}{stop_note}"
-                    )));
-                }
-
-                return Err(reload_err);
-            }
-
-            // R3-04 + P0-B: If session was revoked (and Kill-Switch is NOT active) during hot-reload,
-            // roll back disk AND re-apply previous config to running mihomo before refusing commit.
-            if let Err(rev_err) = Self::check_session_revocation(session) {
-                let allow_rollback = {
-                    let rt = self.runtime.lock().await;
-                    !rt.killswitch_active && rt.session_generation == expected_gen
-                };
-                if allow_rollback && uplink_changed {
-                    let _ = self.lock_config_desync_and_stop("物理上联切换后会话被吊销，旧接口绑定未确认").await;
-                } else if allow_rollback {
-                    let rollback_ok = atomic_write_protected_file(
-                        &self.config.runtime_yaml_path,
-                        previous_backup.as_slice(),
-                    )
-                    .is_ok()
-                        && controller
-                            .reload_config(&self.config.runtime_yaml_path)
-                            .await
-                            .is_ok();
-                    if !rollback_ok {
-                        let _ = self
-                            .lock_config_desync_and_stop(
-                                "会话吊销后回滚已热重载的 runtime.yaml 失败，已锁定告警",
-                            )
-                            .await;
+                failure_reason = "订阅热重载后会话、代次或取消检查失败".into();
+                self.check_reload_permitted(owner, session, cancellation_revision).await?;
+                fresh_probe = Some(self.verify_hot_reload(
+                    &teamkey, uplink.as_deref(), session.cloned(), cancellation_revision,
+                ).await.map_err(|reason| {
+                    failure_reason = reason.clone();
+                    ServiceError::MihomoOperation(reason)
+                })?);
+            } else {
+                let previous = read_protected_snapshot(&self.config.runtime_yaml_path).ok();
+                self.ensure_apply_still_permitted(expected_gen, session).await?;
+                self.validate_and_atomic_write_async(report.runtime_yaml.clone()).await?;
+                if let Err(rev_err) = Self::check_session_revocation(session) {
+                    if let Some(prev) = previous {
+                        let _ = atomic_write_protected_file(&self.config.runtime_yaml_path, prev.as_slice());
                     }
+                    return Err(rev_err);
                 }
-                return Err(rev_err);
+                warnings.push("隧道当前未运行，已通过 mihomo -t 配置校验并缓存个人订阅，将在下次启动专线时生效".into());
             }
-            if !uplink_changed {
-                let mut rt = self.runtime.lock().await;
-                expected_gen = self.begin_hot_reload_verification_locked(
-                    &mut rt, expected_gen, "订阅已重载，正在重新确认双栈路由和出口",
-                )?;
-            }
-            fresh_probe = match self.verify_hot_reload(
-                &teamkey, macos_uplink.as_deref(), session.cloned(), cancellation_revision,
-            ).await {
-                Ok(outcome) => Some(outcome),
-                Err(reason) => {
-                    let _ = self.lock_config_desync_and_stop(&reason).await;
-                    return Err(ServiceError::MihomoOperation(reason));
-                }
-            };
-        } else {
-            // F-12 + R3-11: Even when tunnel is stopped, validate with `mihomo -t` in `spawn_blocking`
-            // and write cleanly so invalid personal subscriptions fail immediately.
-            let previous_backup_opt = read_protected_snapshot(&self.config.runtime_yaml_path).ok();
-            self.ensure_apply_still_permitted(expected_gen, session)
-                .await?;
-            self.validate_and_atomic_write_async(report.runtime_yaml.clone())
-                .await?;
-            if let Err(rev_err) = Self::check_session_revocation(session) {
-                if let Some(prev) = previous_backup_opt {
-                    let _ = atomic_write_protected_file(
-                        &self.config.runtime_yaml_path,
-                        prev.as_slice(),
-                    );
-                }
-                return Err(rev_err);
-            }
-            warnings.push(
-                "隧道当前未运行，已通过 mihomo -t 配置校验并缓存个人订阅，将在下次启动专线时生效"
-                    .into(),
-            );
-        }
 
-        let committed = {
+            failure_reason = "订阅热重载完成前会话或内核失效，未提交验证证明".into();
             let mut rt = self.runtime.lock().await;
-            (|| {
+            if let (Some(owner), Some(outcome)) = (protection, fresh_probe) {
+                self.check_reload_state(&rt, owner, session, cancellation_revision)?;
+                verify_reload_child_alive(&mut rt).map_err(ServiceError::MihomoOperation)?;
+                rt.probe_tracker.reset();
+                rt.probe_tracker.record_outcome(&outcome);
+                rt.macos_uplink = uplink;
+                rt.tun_interface_confirmed = true;
+                rt.exit_probe_generation = owner.generation;
+                rt.state = ServiceState::Ready;
+                rt.last_error = None;
+                protection = None;
+                if let Some(reload_err) = rolled_back {
+                    return Err(reload_err);
+                }
+            } else {
                 Self::check_session_revocation(session)?;
                 Self::check_apply_state(&rt, expected_gen)?;
-                let signal = *self.tun_cancel.borrow();
-                if signal.shutting_down || signal.revision != cancellation_revision {
-                    return Err(ServiceError::ConflictDetected("订阅应用已被停止或关闭请求取消".into()));
-                }
-                if let Some(outcome) = fresh_probe {
-                    verify_reload_child_alive(&mut rt).map_err(ServiceError::MihomoOperation)?;
-                    rt.probe_tracker.reset();
-                    rt.probe_tracker.record_outcome(&outcome);
-                    rt.macos_uplink = macos_uplink;
-                    rt.tun_interface_confirmed = true;
-                    rt.exit_probe_generation = expected_gen;
-                    rt.state = ServiceState::Ready;
-                    rt.last_error = None;
-                }
-                rt.personal_yaml = Some(personal_yaml_zero);
-                Ok(())
-            })()
-        };
-        if let Err(err) = committed {
-            if hot_reload {
-                let _ = self.lock_config_desync_and_stop("订阅热重载完成前会话失效，未提交验证证明").await;
             }
-            return Err(err);
-        }
+            rt.personal_yaml = Some(personal_yaml_zero);
+            Ok(SubscriptionApplyResult {
+                ok: true,
+                stripped_claude_rules_count: report.stripped_claude_rules_count,
+                warnings,
+            })
+        }.await;
 
-        Ok(SubscriptionApplyResult {
-            ok: true,
-            stripped_claude_rules_count: report.stripped_claude_rules_count,
-            warnings,
-        })
+        if result.is_err() {
+            if let Some(owner) = protection {
+                let _ = self
+                    .lock_config_desync_and_stop(owner, &failure_reason)
+                    .await;
+            }
+        }
+        result
+    }
+
+    async fn reload_controller(
+        &self,
+        controller: &MihomoControllerClient,
+        session: Option<&RpcSessionContext>,
+        revision: u64,
+    ) -> Result<(), ServiceError> {
+        let mut signal = self.tun_cancel.subscribe();
+        let mut session = session.cloned();
+        tokio::select! {
+            biased;
+            reason = wait_for_tun_cancellation(&mut signal, revision, &mut session) => {
+                Self::check_session_revocation(session.as_ref())?;
+                Err(ServiceError::ConflictDetected(reason.into()))
+            }
+            result = controller.reload_config(&self.config.runtime_yaml_path) => result,
+        }
+    }
+
+    fn check_reload_state(
+        &self,
+        rt: &RuntimeState,
+        owner: ReloadOwner,
+        session: Option<&RpcSessionContext>,
+        cancellation_revision: u64,
+    ) -> Result<(), ServiceError> {
+        Self::check_session_revocation(session)?;
+        Self::check_apply_state(rt, owner.generation)?;
+        let signal = *self.tun_cancel.borrow();
+        if !owner.matches(rt) || signal.shutting_down || signal.revision != cancellation_revision {
+            return Err(ServiceError::ConflictDetected(
+                "订阅热重载的受管内核已变更或操作已取消".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn check_reload_permitted(
+        &self,
+        owner: ReloadOwner,
+        session: Option<&RpcSessionContext>,
+        cancellation_revision: u64,
+    ) -> Result<(), ServiceError> {
+        let rt = self.runtime.lock().await;
+        self.check_reload_state(&rt, owner, session, cancellation_revision)
     }
 
     /// N-06 + P0-B: FIRST latch `config_desync_locked = true`, `killswitch_active = true`, and
@@ -2093,23 +1994,23 @@ impl GuardService {
     ///   killswitch_active`, records explicit diagnostics in `last_error`, and attaches a 200ms
     ///   background crash-watcher for the preserved PID (reaping only if the old kernel crashes on
     ///   its own).
-    async fn lock_config_desync_and_stop(&self, reason: &str) -> Result<(), ServiceError> {
+    async fn lock_config_desync_and_stop(
+        &self,
+        owner: ReloadOwner,
+        reason: &str,
+    ) -> Result<(), ServiceError> {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
 
         // Step 1: Latch Alert + config_desync_locked (+ killswitch_active if TUN active or already latched)
         // and snapshot controller info BEFORE releasing `runtime` lock.
-        let (had_running, ks_was_latched, active_tk, old_ctrl_info) = {
+        let (active_tk, old_ctrl_info) = {
             let mut rt = self.runtime.lock().await;
-            let had_running = rt.running.is_some();
-            let ks_was_latched = rt.killswitch_active;
-            rt.config_desync_locked = true;
-            rt.state = ServiceState::Alert;
-            rt.tun_interface_confirmed = false;
-            rt.exit_probe_generation = 0;
-            if had_running || ks_was_latched {
-                rt.killswitch_active = true;
+            if !owner.matches(&rt) {
+                return Ok(());
             }
-            rt.last_error = Some(reason.to_string());
+            rt.config_desync_locked = true;
+            rt.killswitch_active = true;
+            revoke_tun_proof(&mut rt, reason);
             let ctrl_info = rt.running.as_ref().map(|r| {
                 (
                     r.controller().clone(),
@@ -2117,183 +2018,150 @@ impl GuardService {
                     r.controller_secret_clone(),
                 )
             });
-            (
-                had_running,
-                ks_was_latched,
-                rt.active_teamkey.clone(),
-                ctrl_info,
-            )
+            (rt.active_teamkey.clone(), ctrl_info)
         };
 
         // Step 2 (r4/r5 P0-B): Confirm termination of managed Claude Desktop / isolated Chrome apps
         // STRICTLY BEFORE calling `stop_running_locked(force=true)` to tear down old TUN!
         let mut pre_stop_notes = String::new();
-        let ran_terminator = had_running || ks_was_latched;
-        if ran_terminator {
-            let term = Arc::clone(&self.process_terminator);
-            let term_res =
-                tokio::task::spawn_blocking(move || term.terminate_managed_claude_apps()).await;
-            let term_ok = match term_res {
-                Ok(Ok(pids)) => {
-                    pre_stop_notes.push_str(&format!(
-                        "；撤旧 TUN 前已确认终止受管 Claude/隔离 Chrome 进程：{pids:?}"
-                    ));
-                    true
-                }
-                Ok(Err(err)) => {
-                    pre_stop_notes.push_str(&format!(
-                        "；撤旧 TUN 前终止受管 Claude 进程失败（未确认受管应用阻断）：{err}"
-                    ));
-                    false
-                }
-                Err(_) => {
-                    pre_stop_notes.push_str(
-                        "；撤旧 TUN 前终止受管 Claude 进程任务异常（未确认受管应用阻断）",
-                    );
-                    false
-                }
-            };
-
-            // r5 P0-B: When managed-app termination is NOT confirmed (`!term_ok`) while an old
-            // TUN kernel was running, NEVER actively call `stop_running_locked` to tear down a
-            // still-alive old TUN! Make a best-effort in-place Kill-Switch `PUT /configs` +
-            // `DELETE /connections`, lock Alert + config_desync_locked + killswitch_active, and
-            // attach a 200ms crash watcher to the preserved PID (only reaping if it died itself).
-            if !term_ok && had_running {
-                if let (Some(tk), Some((old_ctrl, old_port, old_secret))) =
-                    (active_tk.as_ref(), old_ctrl_info.as_ref())
-                {
-                    match reload_inplace_killswitch(
-                        &self.config, &self.env_ops, &self.runtime, tk,
-                        (old_ctrl, *old_port, old_secret.as_str()),
-                    ).await {
-                        Ok(uplink) => {
-                            let mut rt = self.runtime.lock().await;
-                            rt.macos_uplink = uplink;
-                            rt.tun_interface_confirmed = true;
-                            pre_stop_notes.push_str(
-                                "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接，已重验双栈路由",
-                            );
-                        }
-                        Err(err) => pre_stop_notes.push_str(&format!("；原地 Kill-Switch 失败（保护未确认）：{err}")),
-                    }
-                }
-
-                let preserved_gen = {
-                    let mut rt = self.runtime.lock().await;
-                    // r6 P0-B: Advance session_generation & cancel old patrol BEFORE reaping so
-                    // any crash fallback dispatched inside this lock captures the exact final
-                    // `session_generation` without invalidation!
-                    rt.session_generation = rt.session_generation.wrapping_add(1);
-                    if let Some(cancel) = rt.patrol_cancel.take() {
-                        let _ = cancel.send(true);
-                    }
-                    rt.config_desync_locked = true;
-                    rt.killswitch_active = true;
-                    rt.state = ServiceState::Alert;
-                    rt.crash_fallback_dispatched = false;
-
-                    let crash_handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
-                        &mut rt,
-                        &state_path,
-                        &self.runtime,
-                        &self.process_terminator,
-                    );
-                    if let Some(old_pid) = rt.running.as_ref().map(|r| r.pid()) {
-                        rt.last_error = Some(format!(
-                            "{reason}{pre_stop_notes}（受管应用退出未确认，严禁主动撤掉存活旧 TUN pid={old_pid}；已锁死 config_desync_locked + killswitch_active + Alert 并挂接 200ms 后台崩溃监视，需排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
-                        ));
-                        Some(rt.session_generation)
-                    } else {
-                        rt.tun_up = false;
-                        rt.tun_interface_confirmed = false;
-                        rt.last_error = Some(format!(
-                            "{reason}{pre_stop_notes}（旧内核已自行退出，受管应用退出未确认；已锁死 config_desync_locked + killswitch_active + Alert 并派发崩溃回退重试终止受管应用）"
-                        ));
-                        if crash_handle.is_none() {
-                            rt.crash_fallback_dispatched = true;
-                            let crash_gen = rt.session_generation;
-                            let rt_clone = Arc::clone(&self.runtime);
-                            let term_clone = Arc::clone(&self.process_terminator);
-                            tokio::spawn(async move {
-                                run_crash_killswitch_fallback_inner(
-                                    rt_clone,
-                                    term_clone,
-                                    crash_gen,
-                                )
-                                .await;
-                            });
-                        }
-                        None
-                    }
-                };
-
-                if let Some(ks_gen) = preserved_gen {
-                    spawn_killswitch_crash_watcher(
-                        Arc::clone(&self.runtime),
-                        Arc::clone(&self.process_terminator),
-                        state_path,
-                        ks_gen,
-                    )
-                    .await;
-                }
-                return Ok(());
+        let term = Arc::clone(&self.process_terminator);
+        let term_res =
+            tokio::task::spawn_blocking(move || term.terminate_managed_claude_apps()).await;
+        let term_ok = match term_res {
+            Ok(Ok(pids)) => {
+                pre_stop_notes.push_str(&format!(
+                    "；撤旧 TUN 前已确认终止受管 Claude/隔离 Chrome 进程：{pids:?}"
+                ));
+                true
             }
-        }
-
-        // Step 3: Managed apps confirmed terminated (or no running TUN) -> force-stop old `mihomo`
-        // and affirmatively confirm OS exit (closes any indeterminate `PUT /configs` tail work!).
-        let (stop_res, need_late_terminator) = {
-            let mut rt = self.runtime.lock().await;
-            rt.config_desync_locked = true;
-            rt.state = ServiceState::Alert;
-            let res = stop_running_locked(
-                &mut rt,
-                true,
-                self.config.mihomo_stop_grace_period,
-                &state_path,
-            )
-            .await;
-
-            let ks_now = ks_was_latched || rt.killswitch_active;
-            if ks_now || had_running {
-                rt.killswitch_active = true;
+            Ok(Err(err)) => {
+                pre_stop_notes.push_str(&format!(
+                    "；撤旧 TUN 前终止受管 Claude 进程失败（未确认受管应用阻断）：{err}"
+                ));
+                false
             }
-            match &res {
-                Ok(_) => {
-                    rt.last_error = Some(format!(
-                        "{reason}{pre_stop_notes}（已确认停止受管内核）"
-                    ));
-                }
-                Err(stop_err) => {
-                    // N-06: Keep `rt.running`, keep `rt.stop_unconfirmed = true`, NEVER force `tun_up = false`!
-                    rt.stop_unconfirmed = true;
-                    rt.last_error = Some(format!(
-                        "{reason}{pre_stop_notes}；且停止受管内核未确认（子进程可能仍在运行，stop_unconfirmed=true）：{stop_err}"
-                    ));
-                }
+            Err(_) => {
+                pre_stop_notes
+                    .push_str("；撤旧 TUN 前终止受管 Claude 进程任务异常（未确认受管应用阻断）");
+                false
             }
-            (res, !ran_terminator && ks_now)
         };
 
-        if need_late_terminator {
-            let term = Arc::clone(&self.process_terminator);
-            let term_res =
-                tokio::task::spawn_blocking(move || term.terminate_managed_claude_apps()).await;
-            let term_note = match term_res {
-                Ok(Ok(pids)) => format!("；已终止受管 Claude/隔离 Chrome 进程：{pids:?}"),
-                Ok(Err(err)) => format!("；终止受管 Claude 进程失败：{err}"),
-                Err(_) => "；终止受管 Claude 进程任务异常".into(),
-            };
-            let mut rt = self.runtime.lock().await;
-            rt.killswitch_active = true;
-            rt.config_desync_locked = true;
-            rt.state = ServiceState::Alert;
-            let base = rt.last_error.take().unwrap_or_else(|| reason.to_string());
-            rt.last_error = Some(format!("{base}{term_note}"));
-        }
+        // r5 P0-B: When managed-app termination is NOT confirmed (`!term_ok`) while an old
+        // TUN kernel was running, NEVER actively call `stop_running_locked` to tear down a
+        // still-alive old TUN! Make a best-effort in-place Kill-Switch `PUT /configs` +
+        // `DELETE /connections`, lock Alert + config_desync_locked + killswitch_active, and
+        // attach a 200ms crash watcher to the preserved PID (only reaping if it died itself).
+        if !term_ok {
+            if !owner.matches(&*self.runtime.lock().await) {
+                return Ok(());
+            }
+            if let (Some(tk), Some((old_ctrl, old_port, old_secret))) =
+                (active_tk.as_ref(), old_ctrl_info.as_ref())
+            {
+                match reload_inplace_killswitch(
+                    &self.config,
+                    &self.env_ops,
+                    &self.runtime,
+                    tk,
+                    owner,
+                    (old_ctrl, *old_port, old_secret.as_str()),
+                )
+                .await
+                {
+                    Ok(uplink) => {
+                        let mut rt = self.runtime.lock().await;
+                        if !owner.matches(&rt) {
+                            return Ok(());
+                        }
+                        rt.macos_uplink = uplink;
+                        rt.tun_interface_confirmed = true;
+                        pre_stop_notes.push_str(
+                            "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接，已重验双栈路由",
+                        );
+                    }
+                    Err(err) => pre_stop_notes
+                        .push_str(&format!("；原地 Kill-Switch 失败（保护未确认）：{err}")),
+                }
+            }
 
-        stop_res.map(|_| ())
+            let preserved_gen = {
+                let mut rt = self.runtime.lock().await;
+                if !owner.matches(&rt) {
+                    return Ok(());
+                }
+                // r6 P0-B: Advance session_generation & cancel old patrol BEFORE reaping so
+                // any crash fallback dispatched inside this lock captures the exact final
+                // `session_generation` without invalidation!
+                rt.session_generation = rt.session_generation.wrapping_add(1);
+                if let Some(cancel) = rt.patrol_cancel.take() {
+                    let _ = cancel.send(true);
+                }
+                rt.config_desync_locked = true;
+                rt.killswitch_active = true;
+                rt.state = ServiceState::Alert;
+                rt.crash_fallback_dispatched = false;
+
+                let crash_handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
+                    &mut rt,
+                    &state_path,
+                    &self.runtime,
+                    &self.process_terminator,
+                );
+                if let Some(old_pid) = rt.running.as_ref().map(|r| r.pid()) {
+                    rt.last_error = Some(format!(
+                        "{reason}{pre_stop_notes}（受管应用退出未确认，严禁主动撤掉存活旧 TUN pid={old_pid}；已锁死 config_desync_locked + killswitch_active + Alert 并挂接 200ms 后台崩溃监视，需排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
+                    ));
+                    Some(rt.session_generation)
+                } else {
+                    rt.tun_up = false;
+                    rt.tun_interface_confirmed = false;
+                    rt.last_error = Some(format!(
+                        "{reason}{pre_stop_notes}（旧内核已自行退出，受管应用退出未确认；已锁死 config_desync_locked + killswitch_active + Alert 并派发崩溃回退重试终止受管应用）"
+                    ));
+                    if crash_handle.is_none() {
+                        rt.crash_fallback_dispatched = true;
+                        let crash_gen = rt.session_generation;
+                        let rt_clone = Arc::clone(&self.runtime);
+                        let term_clone = Arc::clone(&self.process_terminator);
+                        tokio::spawn(async move {
+                            run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_gen)
+                                .await;
+                        });
+                    }
+                    None
+                }
+            };
+
+            if let Some(ks_gen) = preserved_gen {
+                spawn_killswitch_crash_watcher(
+                    Arc::clone(&self.runtime),
+                    Arc::clone(&self.process_terminator),
+                    state_path,
+                    ks_gen,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+        // Termination has been confirmed. Recheck ownership before stopping
+        // the old child, including any indeterminate controller work.
+        let mut rt = self.runtime.lock().await;
+        if !owner.matches(&rt) {
+            return Ok(());
+        }
+        let res = stop_running_locked(
+            &mut rt,
+            true,
+            self.config.mihomo_stop_grace_period,
+            &state_path,
+        )
+        .await;
+        rt.last_error = Some(match &res {
+            Ok(_) => format!("{reason}{pre_stop_notes}（已确认停止受管内核）"),
+            Err(err) => format!("{reason}{pre_stop_notes}；停止受管内核未确认：{err}"),
+        });
+        res.map(|_| ())
     }
 
     /// `proxies.list` (SPEC Section 3.2): query local mihomo controller with server-side hard filtering.
@@ -3202,7 +3070,7 @@ async fn engage_killswitch_inner(
             }
             rt.running.as_ref().map(|r| {
                 (
-                    r.pid(),
+                    ReloadOwner { generation: rt.session_generation, pid: r.pid() },
                     r.controller().clone(),
                     r.controller_port(),
                     r.controller_secret_clone(),
@@ -3210,12 +3078,12 @@ async fn engage_killswitch_inner(
             })
         };
 
-        let inplace_outcome = if let (Some(tk), Some((old_pid, old_ctrl, old_port, old_secret))) =
+        let inplace_outcome = if let (Some(tk), Some((owner, old_ctrl, old_port, old_secret))) =
             (active_tk.as_ref(), old_live_info)
         {
             reload_inplace_killswitch(
-                &config, &env_ops, &runtime, tk, (&old_ctrl, old_port, old_secret.as_str()),
-            ).await.map(|uplink| (old_pid, uplink))
+                &config, &env_ops, &runtime, tk, owner, (&old_ctrl, old_port, old_secret.as_str()),
+            ).await.map(|uplink| (owner.pid, uplink))
         } else {
             Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
         };
@@ -4087,10 +3955,14 @@ async fn reload_inplace_killswitch(
     env: &Arc<dyn EnvOperations>,
     runtime: &Arc<Mutex<RuntimeState>>,
     teamkey: &TeamKey,
+    owner: ReloadOwner,
     (controller, port, secret): (&MihomoControllerClient, u16, &str),
 ) -> Result<Option<String>, String> {
     {
         let mut rt = runtime.lock().await;
+        if !owner.matches(&rt) {
+            return Err("原地重载前受管内核已变更".into());
+        }
         revoke_tun_proof(&mut rt, "正在原地重载 Kill-Switch，双栈路由保护待重验");
     }
     let uplink = match probe_macos_uplink(env).await {
@@ -4105,8 +3977,16 @@ async fn reload_inplace_killswitch(
             ));
         }
     };
-    write_killswitch_config(config, teamkey, port, secret, uplink.clone())
-        .map_err(|e| format!("原地 Kill-Switch 配置编译/写盘失败：{e}"))?;
+    if !owner.matches(&*runtime.lock().await) {
+        return Err("探测上联期间受管内核已变更".into());
+    }
+    if let Err(err) = write_killswitch_config(config, teamkey, port, secret, uplink.clone()) {
+        let close = controller.close_all_connections().await;
+        return Err(format!(
+            "原地 Kill-Switch 配置编译/写盘失败：{err}；切断既有连接={}",
+            close.is_ok()
+        ));
+    }
     let reload = controller.reload_config(&config.runtime_yaml_path).await;
     let close = controller.close_all_connections().await;
     reload.map_err(|e| format!("原地 Kill-Switch PUT /configs 失败（旧内核不可控）：{e}"))?;

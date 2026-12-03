@@ -418,7 +418,19 @@ if not cfg_path or not os.path.exists(cfg_path):
 with open(cfg_path, "r", encoding="utf-8") as fh:
     content = fh.read()
 
+def r4_gate(base, phase):
+    prefix = base + ".r4-" + phase
+    with open(prefix + "-entered", "w", encoding="utf-8"):
+        pass
+    deadline = time.monotonic() + 3.5
+    while not os.path.exists(prefix + "-release"):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("synthetic R4 gate release timed out")
+        time.sleep(0.01)
+
 if is_test:
+    if "R4ValidateGate" in content:
+        r4_gate(os.path.join(os.path.dirname(cfg_path), "runtime.yaml"), "validate")
     if "SlowNode" in content:
         time.sleep(0.25)
     if "MOCK_FAIL_VALIDATE" in content:
@@ -520,9 +532,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             marker = tag
                             break
                     lfh.write(marker + "\n")
+                if "R4PutSuccess" in new_cfg or "R4PutReject" in new_cfg:
+                    r4_gate(new_path, "put")
+                    if "R4PutReject" in new_cfg:
+                        self.send_response(500)
+                        self.end_headers()
+                        return
                 if "TriggerSlowDropPut" in new_cfg:
-                    # Simulate a slow in-flight PUT /configs that drops TCP mid-flight (allows concurrent patrol to latch killswitch_active).
-                    time.sleep(0.18)
+                    # Hold the indeterminate PUT until the concurrent patrol has observed the proof state.
+                    r4_gate(new_path, "drop-put")
                     self.connection.close()
                     return
                 if "TriggerDropAfterApply" in new_cfg:
@@ -5052,6 +5070,249 @@ async fn item80_r3_hot_reload_ready_waits_for_fresh_route_and_exit_proofs() {
 }
 
 #[cfg(all(unix, not(feature = "release-trust-root")))]
+fn item80_r4_node(name: &str) -> SubscriptionApplyParams {
+    SubscriptionApplyParams {
+        personal_yaml: format!(
+            "proxies:\n  - name: {name}\n    type: socks5\n    server: 198.51.100.77\n    port: 1080\n\
+             proxy-groups:\n  - name: Daily\n    type: select\n    proxies: [{name}]\nrules:\n  - MATCH,Daily\n"
+        ),
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+async fn item80_r4_wait_gate(svc: &GuardService, phase: &str) -> PathBuf {
+    let prefix = format!("{}.r4-{phase}", svc.config().runtime_yaml_path.display());
+    let entered = PathBuf::from(format!("{prefix}-entered"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    PathBuf::from(format!("{prefix}-release"))
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_stale_owner() {
+    use guard_service::peer_auth::RpcSessionContext;
+    for scenario in ["revoked", "revoked-write-failure", "revoked-during-put", "stale-child"] {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps::clean());
+        env.item80_uplink.store(1, Ordering::SeqCst);
+        let terminator = Arc::new(MockProcessTerminator::new());
+        let svc = Arc::new(
+            item80_r2_service(
+                &dir,
+                env.clone(),
+                terminator.clone(),
+                ScriptedProbeRunner::always_match("198.51.100.95".parse().unwrap()),
+                |_| {},
+            )
+            .await,
+        );
+        assert_eq!(
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None
+            })
+            .await
+            .unwrap()
+            .state,
+            ServiceState::Ready
+        );
+        let pid = svc.service_status().await.mihomo_pid.unwrap();
+        let (session_tx, session_rx) = watch::channel(SessionEpochState {
+            epoch: 0,
+            active_unix_uid: Some(unsafe { libc::geteuid() }),
+            active_unix_console_stamp: None,
+            active_windows_sid: None,
+            active_windows_session_id: None,
+            active_windows_auth_id: None,
+        });
+        let in_put = scenario == "revoked-during-put";
+        if !in_put {
+            env.item80_uplink.store(8, Ordering::SeqCst);
+        }
+        let apply = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let ctx = RpcSessionContext::new(0, session_rx);
+                let params = item80_r4_node(if in_put { "R4PutSuccess" } else { "R4ValidateGate" });
+                let req = RpcRequest::new(
+                    RpcId::Number(4),
+                    methods::SUBSCRIPTION_APPLY,
+                    serde_json::to_value(params).unwrap().as_object().cloned(),
+                );
+                svc.handle_rpc_request_with_session(req, Some(&ctx)).await
+            }
+        });
+        let release = item80_r4_wait_gate(&svc, if in_put { "put" } else { "validate" }).await;
+        let status = svc.service_status().await;
+        assert_eq!(status.state, ServiceState::Alert);
+        assert!(!status.tun_interface_confirmed && status.exit_probe_generation == 0);
+        assert_eq!(status.mihomo_pid, Some(pid));
+        assert_eq!(terminator.call_count(), 0);
+        assert_eq!(item80_r3_reload_log(&svc).exists(), in_put);
+
+        if scenario == "revoked-write-failure" {
+            // Replace the final target with a directory while mihomo -t is blocked.
+            // The worker already created its temporary YAML; final persist must fail.
+            fs::remove_file(&svc.config().runtime_yaml_path).unwrap();
+            fs::create_dir(&svc.config().runtime_yaml_path).unwrap();
+        }
+        if scenario == "stale-child" {
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while svc.service_status().await.process_alive || terminator.call_count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        session_tx.send_modify(|state| state.epoch = 1);
+        if !in_put {
+            fs::write(release, []).unwrap();
+        }
+        // For the in-flight PUT, deliberately leave the controller response
+        // blocked; revocation must trigger protection without that response.
+        let response = tokio::time::timeout(Duration::from_secs(2), apply)
+            .await.unwrap().unwrap();
+        assert_eq!(
+            response.error().unwrap().code,
+            error_codes::UNAUTHORIZED_PEER
+        );
+        let puts = fs::read_to_string(item80_r3_reload_log(&svc)).unwrap_or_default();
+        assert_eq!(puts.lines().count(), usize::from(in_put), "{scenario}");
+        let status = svc.service_status().await;
+        assert!(
+            status.killswitch_active && !status.process_alive && !status.tun_interface_confirmed,
+            "{scenario}"
+        );
+        assert_eq!(status.exit_probe_generation, 0);
+        assert_eq!(
+            terminator.call_count(),
+            1,
+            "stale cleanup must not terminate applications again"
+        );
+        let error = status.last_error.unwrap();
+        let expected = match scenario {
+            "revoked" => "写盘后会话",
+            "revoked-write-failure" => "写入 runtime.yaml 失败",
+            "revoked-during-put" => "PUT 失败",
+            _ => "内核异常退出",
+        };
+        assert!(error.contains(expected), "{scenario}: {error}");
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r4_same_uplink_put_hides_proofs_and_revalidates_success_and_rollback() {
+    for (reject, competing_rollback) in [(false, false), (true, false), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps {
+            item80_structured: true,
+            ..MockEnvOps::clean()
+        });
+        env.item80_uplink.store(1, Ordering::SeqCst);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release_probe = Arc::new(tokio::sync::Notify::new());
+        let terminator = Arc::new(MockProcessTerminator::new());
+        let svc = Arc::new(
+            item80_r2_service(
+                &dir,
+                env.clone(),
+                terminator.clone(),
+                Item80R3GatedProbe {
+                    calls: AtomicUsize::new(0),
+                    entered: entered.clone(),
+                    release: release_probe.clone(),
+                },
+                |_| {},
+            )
+            .await,
+        );
+        assert_eq!(
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None
+            })
+            .await
+            .unwrap()
+            .state,
+            ServiceState::Ready
+        );
+        let before = svc.service_status().await;
+        let original_config = fs::read(&svc.config().runtime_yaml_path).unwrap();
+        env.item80_observed_pid.store(0, Ordering::SeqCst);
+        let apply = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                svc.subscription_apply(item80_r4_node(if reject {
+                    "R4PutReject"
+                } else {
+                    "R4PutSuccess"
+                }))
+                .await
+            }
+        });
+        let release = item80_r4_wait_gate(&svc, "put").await;
+        let pending = svc.service_status().await;
+        assert_eq!(pending.state, ServiceState::Alert);
+        assert!(!pending.tun_interface_confirmed && pending.exit_probe_generation == 0);
+        assert_eq!(pending.mihomo_pid, before.mihomo_pid);
+        assert_eq!(env.item80_observed_pid.load(Ordering::SeqCst), 0);
+        env.item80_competing_route
+            .store(competing_rollback, Ordering::SeqCst);
+        fs::write(release, []).unwrap();
+
+        if !competing_rollback {
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            let probing = svc.service_status().await;
+            assert_eq!(probing.state, ServiceState::Alert);
+            assert!(!probing.tun_interface_confirmed && probing.exit_probe_generation == 0);
+            assert_eq!(
+                Some(env.item80_observed_pid.load(Ordering::SeqCst) as u32),
+                before.mihomo_pid
+            );
+            release_probe.notify_one();
+        }
+
+        let result = apply.await.unwrap();
+        let writes = fs::read_to_string(item80_r3_reload_log(&svc)).unwrap();
+        assert_eq!(writes.lines().count(), if reject { 2 } else { 1 });
+        assert_eq!(result.is_err(), reject);
+        if reject {
+            assert!(fs::read(&svc.config().runtime_yaml_path).unwrap() == original_config);
+        }
+        let status = svc.service_status().await;
+        if competing_rollback {
+            assert_eq!(status.state, ServiceState::Alert);
+            assert!(
+                !status.tun_interface_confirmed
+                    && !status.process_alive
+                    && status.killswitch_active
+            );
+            assert_eq!(status.exit_probe_generation, 0);
+            assert_eq!(terminator.call_count(), 1);
+            assert!(status.last_error.unwrap().contains("1.1.1.0/24 经 utun10"));
+        } else {
+            assert_eq!(status.state, ServiceState::Ready);
+            assert!(status.tun_interface_confirmed);
+            assert_ne!(status.exit_probe_generation, 0);
+            assert_ne!(status.exit_probe_generation, before.exit_probe_generation);
+            assert_eq!(status.mihomo_pid, before.mihomo_pid);
+            svc.tunnel_stop(TunnelStopParams { force: true })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn item80_r3_stdout_lifecycle_records_success_and_redacted_failure() {
     for fail in [false, true] {
@@ -5722,10 +5983,11 @@ async fn p0_b_killswitch_transaction_arbitration_blocks_concurrent_subscription_
         .unwrap();
     assert_eq!(started.state, ServiceState::Ready);
 
-    // `SlowNode` pauses 250ms inside `mihomo -t` while `subscription.apply` holds `operation_lock`.
+    // Hold mihomo -t while subscription.apply owns operation_lock and the
+    // previous configuration remains active.
     let personal_yaml = r#"
 proxies:
-  - name: SlowNode
+  - name: R4ValidateGate
     type: ss
     server: 198.51.100.22
     port: 8388
@@ -5735,7 +5997,7 @@ proxy-groups:
   - name: Daily
     type: select
     proxies:
-      - SlowNode
+      - R4ValidateGate
 rules:
   - MATCH,Daily
 "#
@@ -5749,10 +6011,15 @@ rules:
             .await
     });
 
-    // Wait briefly so `subscription.apply` enters `mihomo -t`, then trigger Kill-Switch!
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let release_validation = item80_r4_wait_gate(&svc, "validate").await;
     let svc_ks = Arc::clone(&svc);
     let ks_task = tokio::spawn(async move { svc_ks.run_probe_patrol_once().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !svc.service_status().await.killswitch_active {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    fs::write(release_validation, []).unwrap();
 
     let apply_res = apply_task.await.unwrap();
     let ks_res = ks_task.await.unwrap().unwrap();
@@ -5762,10 +6029,10 @@ rules:
         "concurrent subscription.apply MUST abort fail-closed when Kill-Switch latches, got {apply_res:?}"
     );
 
-    // Final on-disk `runtime.yaml` MUST be Kill-Switch config (never overwritten by SlowNode!).
+    // Final on-disk `runtime.yaml` MUST be Kill-Switch config (never overwritten by R4ValidateGate!).
     let final_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
     assert!(
-        !final_yaml.contains("SlowNode"),
+        !final_yaml.contains("R4ValidateGate"),
         "subscription.apply must NEVER overwrite Kill-Switch runtime.yaml with normal nodes"
     );
     assert!(final_yaml.contains("SRC-IP-CIDR,::/0,REJECT"));
@@ -6608,18 +6875,18 @@ rules:
             .await
     });
 
-    // Wait until PUT /configs is in-flight, then trigger concurrent patrol IpMismatch.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let svc_patrol = Arc::clone(&svc);
-    let patrol_handle = tokio::spawn(async move { svc_patrol.run_probe_patrol_once().await });
+    // A patrol starting during the unconfirmed PUT cannot consume an exit
+    // probe or reclassify pending state as Ready. Failure owns app teardown.
+    let release_put = item80_r4_wait_gate(&svc, "drop-put").await;
+    let patrol_err = svc.run_probe_patrol_once().await.unwrap_err();
+    assert!(patrol_err.to_string().contains("TUN 路由证明尚未确认"));
+    fs::write(release_put, []).unwrap();
 
     let apply_res = apply_handle.await.unwrap();
     assert!(
         apply_res.is_err(),
         "concurrent indeterminate PUT /configs drop must fail closed"
     );
-    let _patrol_res = patrol_handle.await.unwrap().unwrap();
-
     let st2 = svc.service_status().await;
     assert_eq!(st2.state, ServiceState::Alert);
     assert!(st2.killswitch_active);

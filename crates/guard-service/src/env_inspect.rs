@@ -2061,22 +2061,36 @@ fn linux_tun_evidence(
         *v6 |= cols[2] == "inet6" && ip_token_matches(cols[3], expected_ipv6);
     }
 
-    let v4_routes = linux_forwarding_table(routes_v4_out, false);
-    let v6_routes = linux_forwarding_table(routes_v6_out, true);
-    let interfaces = addresses.into_iter().map(|(name, (has_ipv4, has_ipv6))| {
-        let v4 = forwarding_coverage(&v4_routes, name, false, false);
-        let v6 = forwarding_coverage(&v6_routes, name, true, false);
-        TunCandidate {
-            interface: name.to_owned(),
-            flags: "UP".into(),
-            in_baseline: baseline.contains(name),
-            active: true, // Production queries ip addr show up.
-            has_ipv4, has_ipv6,
-            missing_ipv4: v4.missing,
-            missing_ipv6: v6.missing,
-            route_conflicts: v4.conflicts.into_iter().chain(v6.conflicts).collect(),
-        }
-    }).collect();
+    linux_route_evidence(addresses, routes_v4_out, routes_v6_out, baseline, linux_physical_device)
+}
+
+fn linux_route_evidence(
+    addresses: std::collections::BTreeMap<&str, (bool, bool)>,
+    routes_v4_out: &str,
+    routes_v6_out: &str,
+    baseline: &BTreeSet<String>,
+    is_physical: impl Fn(&str) -> bool,
+) -> TunEvidence {
+    let v4_routes = linux_forwarding_table(routes_v4_out, false, &is_physical);
+    let v6_routes = linux_forwarding_table(routes_v6_out, true, &is_physical);
+    let interfaces = addresses
+        .into_iter()
+        .map(|(name, (has_ipv4, has_ipv6))| {
+            let v4 = forwarding_coverage(&v4_routes, name, false, false);
+            let v6 = forwarding_coverage(&v6_routes, name, true, false);
+            TunCandidate {
+                interface: name.to_owned(),
+                flags: "UP".into(),
+                in_baseline: baseline.contains(name),
+                active: true, // Production queries ip addr show up.
+                has_ipv4,
+                has_ipv6,
+                missing_ipv4: v4.missing,
+                missing_ipv6: v6.missing,
+                route_conflicts: v4.conflicts.into_iter().chain(v6.conflicts).collect(),
+            }
+        })
+        .collect();
     TunEvidence {
         interfaces,
         ..TunEvidence::default()
@@ -2099,65 +2113,256 @@ fn linux_standard_route_rules(output: &str) -> Option<bool> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn validate_linux_local_table(output: &str, v6: bool) -> Result<(), &'static str> {
+#[derive(Deserialize)]
+struct LinuxInterfaceAddresses {
+    ifname: String,
+    flags: Vec<String>,
+    #[serde(default)]
+    addr_info: Vec<LinuxAddress>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Deserialize)]
+struct LinuxAddress {
+    local: std::net::IpAddr,
+    prefixlen: u8,
+    #[serde(default)]
+    tentative: bool,
+    #[serde(default)]
+    dadfailed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxAddress {
+    fn assigned_unicast(&self) -> bool {
+        use std::net::IpAddr;
+        !self.tentative
+            && !self.dadfailed
+            && match self.local {
+                IpAddr::V4(ip) => {
+                    self.prefixlen <= 32
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                }
+                IpAddr::V6(ip) => {
+                    self.prefixlen <= 128 && !ip.is_unspecified() && !ip.is_multicast()
+                }
+            }
+    }
+
+    fn matches_broadcast(&self, dest: std::net::Ipv4Addr) -> bool {
+        let std::net::IpAddr::V4(ip) = self.local else {
+            return false;
+        };
+        if !(1..=30).contains(&self.prefixlen) {
+            return false;
+        }
+        let mask = u32::MAX << (32 - self.prefixlen);
+        let network = u32::from(ip) & mask;
+        let destination = u32::from(dest);
+        destination == network || destination == (network | !mask)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_linux_local_table(
+    output: &str,
+    v6: bool,
+    addresses: &[LinuxInterfaceAddresses],
+) -> Result<(), &'static str> {
+    use std::net::IpAddr;
+    const REJECTED: &str = "非豁免或未匹配同次接口地址的 Linux local 表路由";
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
         let mut fields = line.split_whitespace();
-        if !matches!((fields.next(), fields.next()), (Some(kind), Some(destination))
-            if is_system_local_route(kind, destination, v6))
-        {
-            return Err("非豁免 Linux local 表路由；无法确认双栈接管");
+        let (Some(kind), Some(destination)) = (fields.next(), fields.next()) else {
+            return Err(REJECTED);
+        };
+        if is_system_local_route(kind, destination, v6) {
+            continue;
+        }
+        let host_length = if v6 { "128" } else { "32" };
+        let host = match destination.split_once('/') {
+            Some((host, length)) if length == host_length => host,
+            Some(_) => return Err(REJECTED),
+            None => destination,
+        };
+        let dest: IpAddr = host.parse().map_err(|_| REJECTED)?;
+        if dest.is_ipv6() != v6 {
+            return Err(REJECTED);
+        }
+        let device = fields
+            .find(|field| *field == "dev")
+            .and_then(|_| fields.next());
+        let Some(interface) = addresses
+            .iter()
+            .find(|iface| Some(iface.ifname.as_str()) == device)
+        else {
+            return Err(REJECTED);
+        };
+        let matched = interface
+            .addr_info
+            .iter()
+            .filter(|addr| addr.assigned_unicast())
+            .any(|address| match (kind, dest) {
+                ("local", _) => address.local == dest,
+                ("broadcast", IpAddr::V4(ip))
+                    if interface.flags.iter().any(|flag| flag == "BROADCAST") =>
+                {
+                    address.matches_broadcast(ip)
+                }
+                _ => false,
+            });
+        if !matched {
+            return Err(REJECTED);
         }
     }
     Ok(())
 }
 
-fn linux_forwarding_table(output: &str, v6: bool) -> Vec<ForwardingRoute> {
+#[cfg(any(target_os = "linux", test))]
+fn linux_snapshot_tun_evidence(
+    addresses: &str,
+    (main4, local4): (&str, &str),
+    (main6, local6): (&str, &str),
+    baseline: &BTreeSet<String>,
+    is_physical: impl Fn(&str) -> bool,
+) -> Result<TunEvidence, (&'static str, &'static str)> {
+    let interfaces: Vec<LinuxInterfaceAddresses> = serde_json::from_str(addresses)
+        .map_err(|_| ("ip addresses", "malformed address snapshot"))?;
+    validate_linux_local_table(local4, false, &interfaces).map_err(|why| ("ip IPv4 local", why))?;
+    validate_linux_local_table(local6, true, &interfaces).map_err(|why| ("ip IPv6 local", why))?;
+
+    let expected_ipv4 = EXPECTED_MANAGED_TUN_IPV4.parse::<std::net::IpAddr>().ok();
+    let expected_ipv6 = EXPECTED_MANAGED_TUN_IPV6.parse::<std::net::IpAddr>().ok();
+    let candidates = interfaces
+        .iter()
+        .filter(|iface| {
+            linux_device_name(&iface.ifname)
+                && (is_tun_name(&iface.ifname)
+                    || iface.ifname.to_ascii_lowercase().contains("meta"))
+                && iface.flags.iter().any(|flag| flag == "UP")
+        })
+        .map(|iface| {
+            let mut has_ipv4 = false;
+            let mut has_ipv6 = false;
+            for addr in iface
+                .addr_info
+                .iter()
+                .filter(|addr| addr.assigned_unicast())
+            {
+                has_ipv4 |= Some(addr.local) == expected_ipv4;
+                has_ipv6 |= Some(addr.local) == expected_ipv6;
+            }
+            (iface.ifname.as_str(), (has_ipv4, has_ipv6))
+        })
+        .collect();
+    Ok(linux_route_evidence(
+        candidates,
+        main4,
+        main6,
+        baseline,
+        is_physical,
+    ))
+}
+
+fn linux_physical_device(name: &str) -> bool {
     #[cfg(target_os = "linux")]
-    let physical_defaults: BTreeSet<_> = output.lines().flat_map(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let active = fields.first() == Some(&"default") && fields.contains(&"via")
-            && !fields.contains(&"linkdown") && !fields.contains(&"dead");
-        fields.windows(2).filter_map(|word| (active && word[0] == "dev").then_some(word[1]))
-            .collect::<Vec<_>>()
-    }).filter(|iface| {
-        let sysfs = Path::new("/sys/class/net").join(iface);
-        linux_device_name(iface) && sysfs.join("device").exists()
+    {
+        let sysfs = Path::new("/sys/class/net").join(name);
+        linux_device_name(name)
+            && sysfs.join("device").exists()
             && fs::read_to_string(sysfs.join("operstate")).is_ok_and(|state| state.trim() == "up")
-    }).collect();
+    }
     #[cfg(not(target_os = "linux"))]
-    let physical_defaults = BTreeSet::<&str>::new();
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn linux_forwarding_table(
+    output: &str,
+    v6: bool,
+    is_physical: &impl Fn(&str) -> bool,
+) -> Vec<ForwardingRoute> {
+    let physical_defaults: BTreeSet<_> = output
+        .lines()
+        .flat_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let active = fields.first() == Some(&"default")
+                && fields.contains(&"via")
+                && !fields.contains(&"linkdown")
+                && !fields.contains(&"dead");
+            fields
+                .windows(2)
+                .filter_map(|word| (active && word[0] == "dev").then_some(word[1]))
+                .collect::<Vec<_>>()
+        })
+        .filter(|iface| is_physical(iface))
+        .collect();
 
     let mut routes = Vec::new();
     for line in output.lines() {
         let cols: Vec<_> = line.split_whitespace().collect();
-        let Some(first) = cols.first().copied() else { continue };
+        let Some(first) = cols.first().copied() else {
+            continue;
+        };
         if cols.contains(&"linkdown") || cols.contains(&"dead") {
             continue;
         }
         let terminal = matches!(first, "blackhole" | "unreachable" | "prohibit" | "throw");
-        let Some(destination) = (if terminal { cols.get(1).copied() } else { Some(first) }) else { continue };
-        let metric = cols.iter().position(|word| *word == "metric")
-            .map_or(Some(0), |pos| cols.get(pos + 1).and_then(|value| value.parse().ok()));
+        let Some(destination) = (if terminal {
+            cols.get(1).copied()
+        } else {
+            Some(first)
+        }) else {
+            continue;
+        };
+        let metric = cols
+            .iter()
+            .position(|word| *word == "metric")
+            .map_or(Some(0), |pos| {
+                cols.get(pos + 1).and_then(|value| value.parse().ok())
+            });
         let prefix = match destination {
-            "default" => if v6 { "::/0".to_owned() } else { "0.0.0.0/0".to_owned() },
+            "default" => {
+                if v6 {
+                    "::/0".to_owned()
+                } else {
+                    "0.0.0.0/0".to_owned()
+                }
+            }
             value if !value.contains('/') => format!("{value}/{}", if v6 { 128 } else { 32 }),
             value => value.to_owned(),
         };
         if terminal || cols.contains(&"from") || cols.contains(&"nhid") {
             // These entries cannot attest global capture. Model them as a
             // competing outlet where the route's priority could win.
-            if let Some(route) = ForwardingRoute::parse(&prefix, v6, "kernel:unresolved".into(), metric, false) {
+            if let Some(route) =
+                ForwardingRoute::parse(&prefix, v6, "kernel:unresolved".into(), metric, false)
+            {
                 routes.push(route);
             }
             continue;
         }
         // Preserve all nexthop devices rather than picking the first.
-        for iface in cols.windows(2).filter(|field| field[0] == "dev").map(|field| field[1]) {
+        for iface in cols
+            .windows(2)
+            .filter(|field| field[0] == "dev")
+            .map(|field| field[1])
+        {
             let on_link = physical_defaults.contains(iface)
-                && !cols.contains(&"via") && !cols.contains(&"nexthop")
+                && !cols.contains(&"via")
+                && !cols.contains(&"nexthop")
                 && cols.windows(2).any(|field| field == ["proto", "kernel"]);
-            let iface = if linux_device_name(iface) { iface } else { "unknown-interface" };
-            if let Some(route) = ForwardingRoute::parse(&prefix, v6, iface.into(), metric, on_link) {
+            let iface = if linux_device_name(iface) {
+                iface
+            } else {
+                "unknown-interface"
+            };
+            if let Some(route) = ForwardingRoute::parse(&prefix, v6, iface.into(), metric, on_link)
+            {
                 routes.push(route);
             }
         }
@@ -2560,7 +2765,7 @@ fn read_tun_evidence(
 
     #[cfg(target_os = "linux")]
     {
-        let addresses = run_tun_command("ip", &["-o", "addr", "show", "up"])
+        let addresses = run_tun_command("ip", &["-j", "addr", "show"])
             .map_err(|(_, kind)| ("ip addresses", kind))?;
         let routes = |version, label, rules_label| {
             let rules = run_tun_command("ip", &[version, "rule", "show"])
@@ -2571,6 +2776,7 @@ fn read_tun_evidence(
                 .map_err(|(_, kind)| (label, kind))?;
             // Standard rules consult local before main and optional default
             // after main. Arbitrary entries in those tables cannot be flattened.
+            let mut local = String::new();
             for table in ["local", "default"].into_iter().take(if has_default_table { 2 } else { 1 }) {
                 let data = run_command_with_timeout(
                     "ip", &[version, "route", "show", "table", table],
@@ -2591,17 +2797,16 @@ fn read_tun_evidence(
                     return Err((label, "populated fallback routing table; cannot prove destination-only forwarding"));
                 }
                 if table == "local" {
-                    validate_linux_local_table(&entries, version == "-6")
-                        .map_err(|kind| (label, kind))?;
+                    local = entries;
                 }
             }
-            Ok(routes)
+            Ok((routes, local))
         };
         let v4 = routes("-4", "ip IPv4 routes", "ip IPv4 rules")?;
         let v6 = routes("-6", "ip IPv6 routes", "ip IPv6 rules")?;
-        Ok(linux_tun_evidence(
-            &addresses, &v4, &v6, baseline, EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
-        ))
+        linux_snapshot_tun_evidence(
+            &addresses, (&v4.0, &v4.1), (&v6.0, &v6.1), baseline, linux_physical_device,
+        )
     }
     #[cfg(windows)]
     {
@@ -3392,8 +3597,8 @@ mod tests {
         let v6 = "local ::1 dev lo proto kernel metric 0 pref medium\n\
             local fe80::1234 dev en0 proto kernel metric 0 pref medium\n\
             multicast ff00::/8 dev en0 proto kernel metric 256 pref medium\n";
-        assert_eq!(validate_linux_local_table(v4, false), Ok(()));
-        assert_eq!(validate_linux_local_table(v6, true), Ok(()));
+        assert_eq!(validate_linux_local_table(v4, false, &[]), Ok(()));
+        assert_eq!(validate_linux_local_table(v6, true, &[]), Ok(()));
         for invalid in [
             "local 1.1.1.0/24 dev lo",
             "local 1.1.1.1 dev lo",
@@ -3404,7 +3609,7 @@ mod tests {
             "local",
         ] {
             assert!(
-                validate_linux_local_table(&format!("{v4}{invalid}\n"), false).is_err(),
+                validate_linux_local_table(&format!("{v4}{invalid}\n"), false, &[]).is_err(),
                 "{invalid}"
             );
         }
@@ -3414,7 +3619,84 @@ mod tests {
             "local 127.0.0.0/8 dev lo",
         ] {
             assert!(
-                validate_linux_local_table(&format!("{v6}{invalid}\n"), true).is_err(),
+                validate_linux_local_table(&format!("{v6}{invalid}\n"), true, &[]).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn item80_r4_linux_local_routes_require_same_snapshot_device_and_address() {
+        let addresses = r#"[
+            {"ifname":"lo","flags":["UP","LOOPBACK"],"addr_info":[
+                {"local":"127.0.0.1","prefixlen":8},{"local":"::1","prefixlen":128}
+            ]},
+            {"ifname":"eth0","flags":["UP","BROADCAST"],"addr_info":[
+                {"local":"192.168.40.37","prefixlen":24},{"local":"fd42:1::25","prefixlen":64}
+            ]},
+            {"ifname":"eth1","flags":["BROADCAST"],"addr_info":[]},
+            {"ifname":"tun11","flags":["UP","POINTOPOINT"],"addr_info":[
+                {"local":"198.18.0.1","prefixlen":30},{"local":"fdfe:dcba:9876::1","prefixlen":126}
+            ]}
+        ]"#;
+        let main4 = "default via 192.168.40.1 dev eth0 metric 100\n\
+            0.0.0.0/1 dev tun11\n128.0.0.0/1 dev tun11\n\
+            192.168.40.0/24 dev eth0 proto kernel scope link src 192.168.40.37\n";
+        let main6 = "default via fe80::1 dev eth0 metric 100\n\
+            ::/1 dev tun11\n8000::/1 dev tun11\n\
+            fd42:1::/64 dev eth0 proto kernel\nfe80::/64 dev eth0 proto kernel\n";
+        let local4 = "local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1\n\
+            local 198.18.0.1 dev tun11 proto kernel scope host src 198.18.0.1\n\
+            local 192.168.40.37/32 dev eth0 proto kernel scope host src 192.168.40.37\n\
+            broadcast 192.168.40.0 dev eth0 proto kernel scope link src 192.168.40.37\n\
+            broadcast 192.168.40.255/32 dev eth0 proto kernel scope link src 192.168.40.37\n";
+        let local6 = "local ::1 dev lo proto kernel metric 0 pref medium\n\
+            local fdfe:dcba:9876::1/128 dev tun11 proto kernel metric 0 pref medium\n\
+            local fd42:1::25 dev eth0 proto kernel metric 0 pref medium\n\
+            multicast ff00::/8 dev eth0 proto kernel metric 256 pref medium\n";
+        let baseline = ["lo".into(), "eth0".into(), "eth1".into()]
+            .into_iter()
+            .collect();
+        let read = |main4: &str, local4: &str, local6: &str| {
+            linux_snapshot_tun_evidence(
+                addresses,
+                (main4, local4),
+                (main6, local6),
+                &baseline,
+                |iface| iface == "eth0",
+            )
+        };
+        let state = read(main4, local4, local6).unwrap();
+        assert!(state.confirmed(), "{}", state.diagnostic());
+        // Valid local ownership must not hide a more-specific public main route.
+        let competed = format!("{main4}1.1.1.0/24 via 192.168.40.1 dev eth0");
+        let state = read(&competed, local4, local6).unwrap();
+        assert!(!state.confirmed());
+        assert!(state.diagnostic().contains("1.1.1.0/24 经 eth0"));
+
+        for (v6, invalid) in [
+            (false, "local 203.0.113.9/32 dev eth0"),
+            (false, "local 198.18.0.1/32 dev eth0"),
+            (false, "local 198.51.100.0/24 dev tun11"),
+            (false, "local 192.168.40.37/24 dev eth0"),
+            (false, "broadcast 192.168.40.254 dev eth0"),
+            (false, "broadcast 192.168.40.255/32 dev eth1"),
+            (false, "broadcast 192.168.40.0/24 dev eth0"),
+            (false, "broadcast 198.18.0.3 dev tun11"),
+            (true, "local fd42:1::26/128 dev eth0"),
+            (true, "local fd42:1::25/128 dev tun11"),
+            (true, "local fd42:1::25/64 dev eth0"),
+            (true, "broadcast fd42:1::25/128 dev eth0"),
+        ] {
+            let modified = format!("{}{invalid}\n", if v6 { local6 } else { local4 });
+            let result = if v6 {
+                read(main4, local4, &modified)
+            } else {
+                read(main4, &modified, local6)
+            };
+            assert_eq!(
+                result.unwrap_err().0,
+                if v6 { "ip IPv6 local" } else { "ip IPv4 local" },
                 "{invalid}"
             );
         }
@@ -3427,7 +3709,7 @@ mod tests {
         assert_eq!(linux_standard_route_rules("0: from all lookup local\n100: from all lookup 2022\n32766: from all lookup main"), None);
         let fixed = "0.0.0.0/1 dev tun0\n128.0.0.0/1 dev tun0 metric 11\ndefault via 192.168.1.1 dev en0";
         let check = |row: &str| {
-            let routes = linux_forwarding_table(&format!("{fixed}\n{row}"), false);
+            let routes = linux_forwarding_table(&format!("{fixed}\n{row}"), false, &|_| false);
             forwarding_coverage(&routes, "tun0", false, false)
         };
         for (metric, covered) in [(12, true), (11, false), (10, false)] {
