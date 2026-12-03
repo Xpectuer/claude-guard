@@ -226,6 +226,8 @@ pub struct CompileOptions {
     pub controller_secret: String,
     /// Optional `mihomo` log level (defaults to `"info"`).
     pub log_level: Option<String>,
+    /// Physical interface selected by the privileged Darwin service.
+    pub macos_uplink: Option<String>,
     /// Allow RFC 5737 documentation IPv4 addresses during validation (tests/fixtures only; `false` in production).
     pub allow_documentation_ips: bool,
 }
@@ -237,6 +239,7 @@ impl CompileOptions {
             controller_port,
             controller_secret: controller_secret.into(),
             log_level: None,
+            macos_uplink: None,
             allow_documentation_ips: false,
         }
     }
@@ -435,7 +438,10 @@ pub fn compile_runtime_config(
     insert_bool(&mut root, "geo-auto-update", false);
 
     // 2. TUN block with IPv6 takeover (SPEC Section 5.2, P0-3).
-    root.insert(str_val("tun"), Value::Mapping(build_tun_block()));
+    if let Some(uplink) = &options.macos_uplink {
+        insert_str(&mut root, "interface-name", uplink);
+    }
+    root.insert(str_val("tun"), Value::Mapping(build_tun_block(options)));
 
     // 3. DNS block with dynamic dns_profile & nameserver-policy (SPEC Section 5.2).
     root.insert(
@@ -538,7 +544,10 @@ pub fn compile_killswitch_config(
     insert_bool(&mut root, "geodata-mode", false);
     insert_bool(&mut root, "geo-auto-update", false);
 
-    root.insert(str_val("tun"), Value::Mapping(build_tun_block()));
+    if let Some(uplink) = &options.macos_uplink {
+        insert_str(&mut root, "interface-name", uplink);
+    }
+    root.insert(str_val("tun"), Value::Mapping(build_tun_block(options)));
     root.insert(
         str_val("dns"),
         Value::Mapping(build_killswitch_dns_block(teamkey.dns_profile)),
@@ -613,6 +622,15 @@ fn validate_options(options: &CompileOptions) -> Result<(), CompileError> {
             "controller_secret must be non-empty without whitespace or control characters".into(),
         ));
     }
+    if options
+        .macos_uplink
+        .as_deref()
+        .is_some_and(|name| !is_macos_physical_interface_name(name))
+    {
+        return Err(CompileError::InvalidOptions(
+            "invalid macOS physical uplink".into(),
+        ));
+    }
     if let Some(ref level) = options.log_level {
         match level.as_str() {
             "silent" | "error" | "warning" | "info" | "debug" => {}
@@ -626,12 +644,45 @@ fn validate_options(options: &CompileOptions) -> Result<(), CompileError> {
     Ok(())
 }
 
-fn build_tun_block() -> Mapping {
+/// Product-owned route exceptions. Personal YAML cannot supply TUN settings.
+pub const TAILSCALE_ROUTE_EXCLUSIONS: [&str; 3] =
+    ["100.64.0.0/10", "100.100.100.100/32", "fd7a:115c:a1e0::/48"];
+
+/// Darwin Ethernet and Wi-Fi interface names. The service also checks link state.
+pub fn is_macos_physical_interface_name(name: &str) -> bool {
+    name.strip_prefix("en").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.len() <= 6 && suffix.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn build_tun_block(options: &CompileOptions) -> Mapping {
     let mut tun = Mapping::new();
     insert_bool(&mut tun, "enable", true);
     insert_str(&mut tun, "stack", "mixed");
     insert_bool(&mut tun, "auto-route", true);
-    insert_bool(&mut tun, "auto-detect-interface", true);
+    insert_bool(
+        &mut tun,
+        "auto-detect-interface",
+        options.macos_uplink.is_none(),
+    );
+    tun.insert(
+        str_val("inet4-route-address"),
+        Value::Sequence(
+            ["0.0.0.0/1", "128.0.0.0/1"]
+                .into_iter()
+                .map(str_val)
+                .collect(),
+        ),
+    );
+    tun.insert(
+        str_val("route-exclude-address"),
+        Value::Sequence(
+            TAILSCALE_ROUTE_EXCLUSIONS
+                .into_iter()
+                .map(str_val)
+                .collect(),
+        ),
+    );
     insert_bool(&mut tun, "strict-route", true);
     // P0-3: Explicitly assign TUN IPv6 address & takeover routes so IPv6 packets enter TUN and
     // hit our leading `IP-CIDR6,::/0,REJECT,no-resolve` rule instead of escaping via physical NIC.

@@ -228,6 +228,7 @@ pub struct RunningMihomo {
     controller: MihomoControllerClient,
     child: ManagedChild,
     stderr_buffer: StderrRingBuffer,
+    startup_events: StderrRingBuffer,
     /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (F-5, R-05, R3-10)
     /// bound to `PROCESS_INFORMATION.hProcess` BEFORE `ResumeThread(pi.hThread)` so an unexpected
     /// daemon crash cannot leave an orphaned `mihomo.exe` holding Wintun/routes.
@@ -264,6 +265,30 @@ impl RunningMihomo {
 
     pub fn stderr_snapshot(&self) -> Vec<String> {
         self.stderr_buffer.snapshot()
+    }
+
+    pub(crate) fn startup_events(&self) -> Vec<String> {
+        self.startup_events.snapshot()
+    }
+
+    /// Waiting on Unix's child is cancellation-safe. The Windows launcher
+    /// exposes a process HANDLE rather than a Tokio child.
+    pub(crate) async fn wait_for_exit(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            match self.child.wait().await {
+                Ok(_) => "mihomo 进程提前退出",
+                Err(_) => "无法等待 mihomo 进程状态",
+            }
+        }
+        #[cfg(windows)]
+        loop {
+            match self.try_check_exited() {
+                Ok(Some(_)) => return "mihomo 进程提前退出",
+                Err(_) => return "无法等待 mihomo 进程状态",
+                Ok(None) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
     }
 
     /// Non-blocking check whether the child process has exited unexpectedly.
@@ -509,6 +534,14 @@ async fn force_kill_and_confirm_exit(
     child.force_kill_and_confirm_exit(pid, wait_timeout).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MihomoStartupEvent {
+    Spawned(u32),
+    VersionReady(u32, Duration),
+    ExitedBeforeVersion(u32),
+    VersionTimeout(u32, Duration),
+}
+
 /// Spawn `mihomo -d <data_dir> -f <runtime_yaml_path>` and wait until its loopback
 /// `external-controller` becomes responsive (or detect premature exit).
 pub async fn spawn_mihomo(
@@ -519,7 +552,29 @@ pub async fn spawn_mihomo(
     controller_secret: Zeroizing<String>,
     startup_timeout: Duration,
 ) -> Result<RunningMihomo, ServiceError> {
+    spawn_mihomo_with_observer(
+        mihomo_bin,
+        data_dir,
+        runtime_yaml_path,
+        controller_port,
+        controller_secret,
+        startup_timeout,
+        |_| {},
+    )
+    .await
+}
+
+pub(crate) async fn spawn_mihomo_with_observer(
+    mihomo_bin: &Path,
+    data_dir: &Path,
+    runtime_yaml_path: &Path,
+    controller_port: u16,
+    controller_secret: Zeroizing<String>,
+    startup_timeout: Duration,
+    mut observe: impl FnMut(MihomoStartupEvent),
+) -> Result<RunningMihomo, ServiceError> {
     let stderr_buffer = StderrRingBuffer::default();
+    let startup_events = StderrRingBuffer::new(12, 1024);
 
     #[cfg(unix)]
     let (mut child, pid) = {
@@ -548,7 +603,7 @@ pub async fn spawn_mihomo(
         };
 
         if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(drain_async_stream(stdout));
+            tokio::spawn(drain_tun_events(stdout, startup_events.clone()));
         }
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(drain_stderr_to_ring_buffer(stderr, stderr_buffer.clone()));
@@ -566,8 +621,10 @@ pub async fn spawn_mihomo(
         data_dir,
         runtime_yaml_path,
         stderr_buffer.clone(),
+        startup_events.clone(),
     )?;
 
+    observe(MihomoStartupEvent::Spawned(pid));
     // R-07: Bind controller client to the exact spawned child PID so ZERO Bearer secrets are
     // ever transmitted unless OS kernel socket tables confirm this PID listens on `controller_port`.
     let controller = MihomoControllerClient::new_for_pid(
@@ -581,6 +638,7 @@ pub async fn spawn_mihomo(
         if let Some(status) = child.try_wait().map_err(|e| {
             ServiceError::MihomoOperation(format!("failed checking mihomo startup: {}", e.kind()))
         })? {
+            observe(MihomoStartupEvent::ExitedBeforeVersion(pid));
             // Give stderr drain task a brief moment to collect final redacted line(s).
             tokio::time::sleep(Duration::from_millis(25)).await;
             let recent = stderr_buffer.snapshot();
@@ -596,17 +654,20 @@ pub async fn spawn_mihomo(
         }
 
         if controller.health_check().await.is_ok() {
+            observe(MihomoStartupEvent::VersionReady(pid, start.elapsed()));
             return Ok(RunningMihomo {
                 pid,
                 controller,
                 child,
                 stderr_buffer,
+                startup_events,
                 #[cfg(windows)]
                 _job_object: job_object,
             });
         }
 
         if start.elapsed() >= startup_timeout {
+            observe(MihomoStartupEvent::VersionTimeout(pid, start.elapsed()));
             let kill_res =
                 force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(3)).await;
             let suffix = match kill_res {
@@ -623,15 +684,95 @@ pub async fn spawn_mihomo(
     }
 }
 
-#[cfg(unix)]
-async fn drain_async_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+/// Only known startup categories and safe interface names leave the pipe.
+#[derive(Default)]
+struct TunLogLines {
+    line: Vec<u8>,
+    overflow: bool,
+}
+
+impl TunLogLines {
+    fn push(&mut self, chunk: &[u8], events: &StderrRingBuffer) {
+        for &byte in chunk {
+            if byte == b'\n' {
+                self.finish(events);
+            } else if self.line.len() < 1024 {
+                self.line.push(byte);
+            } else {
+                self.overflow = true;
+            }
         }
     }
+
+    fn finish(&mut self, events: &StderrRingBuffer) {
+        if !self.overflow {
+            if let Ok(line) = std::str::from_utf8(&self.line) {
+                if let Some(event) = tun_startup_event(line) {
+                    events.push_raw_line(&event);
+                }
+            }
+        }
+        self.line.clear();
+        self.overflow = false;
+    }
+}
+
+fn tun_startup_event(line: &str) -> Option<String> {
+    let msg = line
+        .split_once("msg=")
+        .map_or(line, |(_, msg)| msg)
+        .trim_matches('"');
+    if let Some(detail) = msg.strip_prefix("Start TUN listening error: ") {
+        let phase = if detail.contains("add route:") {
+            "route add"
+        } else if detail.contains("configure tun interface") {
+            "interface configuration"
+        } else {
+            "listener startup"
+        };
+        let reason = [
+            "file exists",
+            "operation not permitted",
+            "permission denied",
+            "network is unreachable",
+        ]
+        .into_iter()
+        .find(|reason| detail.contains(reason))
+        .unwrap_or("other");
+        Some(format!("TUN startup error: {phase}: {reason}"))
+    } else if msg.starts_with("[TUN] Tun adapter listening at: ") {
+        Some("TUN adapter listening".into())
+    } else if let Some(name) = msg.strip_prefix("[TUN] default interface changed by monitor, => ") {
+        let name = name.trim();
+        let safe = config_compiler::is_macos_physical_interface_name(name)
+            || name.strip_prefix("utun").is_some_and(|rest| {
+                !rest.is_empty() && rest.len() <= 6 && rest.bytes().all(|b| b.is_ascii_digit())
+            });
+        Some(format!(
+            "TUN default interface changed: {}",
+            if safe { name } else { "[redacted]" }
+        ))
+    } else if msg.starts_with("[TUN] default interface lost by monitor") {
+        Some("TUN default interface lost".into())
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+async fn drain_tun_events<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    events: StderrRingBuffer,
+) {
+    let mut buf = [0u8; 4096];
+    let mut lines = TunLogLines::default();
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        lines.push(&buf[..n], &events);
+    }
+    lines.finish(&events);
 }
 
 #[cfg(unix)]
@@ -1650,6 +1791,7 @@ mod windows_proc {
         data_dir: &Path,
         runtime_yaml_path: &Path,
         stderr_buffer: StderrRingBuffer,
+        startup_events: StderrRingBuffer,
     ) -> Result<(WindowsManagedChild, u32, JobObjectGuard), ServiceError> {
         let bin_str = mihomo_bin.to_str().ok_or_else(|| {
             ServiceError::MihomoOperation("mihomo binary path is not valid UTF-8".into())
@@ -1768,11 +1910,14 @@ mod windows_proc {
             .name("mihomo-stdout-drain".into())
             .spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut lines = super::TunLogLines::default();
                 while let Ok(n) = stdout_file.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
+                    lines.push(&buf[..n], &startup_events);
                 }
+                lines.finish(&startup_events);
             });
 
         let mut stderr_file = unsafe { std::fs::File::from_raw_handle(stderr_read.into_raw()) };
@@ -1819,6 +1964,28 @@ mod windows_proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item80_whitelisted_stdout_events_drop_secrets_and_bound_input() {
+        let ring = StderrRingBuffer::new(12, 1024);
+        let mut lines = TunLogLines::default();
+        lines.push(b"other secret=must-not-escape\nlevel=warning msg=\"[TUN] default interface changed by monitor, => utun10\"\n", &ring);
+        lines.push(b"level=error msg=\"Start TUN listening error: configure tun interface: add route: 0/1: file exists https://secret.invalid/opaque\"\n", &ring);
+        lines.push(
+            b"[TUN] default interface changed by monitor, => customer-secret\n",
+            &ring,
+        );
+        lines.push(&[b'x'; 2000], &ring);
+        lines.finish(&ring);
+        assert_eq!(
+            ring.snapshot(),
+            [
+                "TUN default interface changed: utun10",
+                "TUN startup error: route add: file exists",
+                "TUN default interface changed: [redacted]",
+            ]
+        );
+    }
 
     #[test]
     fn f23_stderr_ring_buffer_bounds_memory_and_redacts_secrets() {
@@ -2104,6 +2271,7 @@ mod tests {
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: exited_child,
             stderr_buffer: StderrRingBuffer::new(4, 256),
+            startup_events: StderrRingBuffer::default(),
         };
         tokio::time::sleep(Duration::from_millis(80)).await;
         let outcome = exited_handle
@@ -2128,6 +2296,7 @@ mod tests {
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: live_child_graceful,
             stderr_buffer: StderrRingBuffer::new(4, 256),
+            startup_events: StderrRingBuffer::default(),
         };
         let outcome_graceful = live_handle_graceful
             .stop(false, Duration::from_secs(1))
@@ -2149,6 +2318,7 @@ mod tests {
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: live_child_force,
             stderr_buffer: StderrRingBuffer::new(4, 256),
+            startup_events: StderrRingBuffer::default(),
         };
         let outcome_force = live_handle_force
             .stop(true, Duration::from_secs(1))
@@ -2192,6 +2362,7 @@ mod tests {
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: force_exited,
             stderr_buffer: StderrRingBuffer::new(4, 256),
+            startup_events: StderrRingBuffer::default(),
         };
         tokio::time::sleep(Duration::from_millis(80)).await;
         let force_outcome = force_handle
@@ -2332,6 +2503,7 @@ mod tests {
                     .unwrap(),
                 child,
                 stderr_buffer: StderrRingBuffer::new(4, 256),
+                startup_events: StderrRingBuffer::default(),
             };
             let outcome = handle
                 .stop(force_flag, Duration::from_secs(1))

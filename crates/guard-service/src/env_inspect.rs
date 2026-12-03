@@ -12,6 +12,10 @@ use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult, Legac
 
 use crate::error::ServiceError;
 use crate::platform_user;
+use crate::tun_routes::{forwarding_coverage, macos_coverage, macos_forwarding_table, macos_routes, ForwardingRoute};
+#[cfg(any(target_os = "linux", test))]
+use crate::tun_routes::is_system_local_route;
+pub use crate::tun_routes::{RouteConflict, TunCandidate, TunEvidence};
 
 const MAX_SHELL_PROFILE_BYTES: usize = 512 * 1024;
 const DEFAULT_ENV_CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -220,6 +224,22 @@ pub trait EnvOperations: Send + Sync {
             .is_empty()
     }
 
+    /// Only production Darwin requires a physical uplink. Test hooks stay isolated.
+    fn macos_physical_uplink(&self) -> Result<Option<String>, ServiceError> {
+        Ok(None)
+    }
+
+    fn tun_evidence(&self, pid: u32, legacy_port: u16, baseline: &BTreeSet<String>) -> TunEvidence {
+        TunEvidence {
+            legacy_confirmed: self.verify_tun_and_route_evidence_with_baseline(
+                Some(pid),
+                legacy_port,
+                baseline,
+            ),
+            ..TunEvidence::default()
+        }
+    }
+
     /// Verify OS-level active managed TUN interface AND dual-stack IPv4+IPv6 route takeover evidence
     /// while rejecting any interface whose stable ID was present in `pre_existing_interfaces` (P1-A).
     fn verify_tun_and_route_evidence_with_baseline(
@@ -369,7 +389,7 @@ impl EnvOperations for SystemEnvOperations {
         _managed_mihomo_pid: Option<u32>,
         _legacy_port: u16,
     ) -> bool {
-        verify_managed_tun_and_dual_stack_routes_os(&BTreeSet::new())
+        verify_managed_tun_and_dual_stack_routes_os(&BTreeSet::new()).confirmed()
     }
 
     fn verify_tun_and_route_evidence_with_baseline(
@@ -378,7 +398,39 @@ impl EnvOperations for SystemEnvOperations {
         _legacy_port: u16,
         pre_existing_interfaces: &BTreeSet<String>,
     ) -> bool {
-        verify_managed_tun_and_dual_stack_routes_os(pre_existing_interfaces)
+        verify_managed_tun_and_dual_stack_routes_os(pre_existing_interfaces).confirmed()
+    }
+
+    fn tun_evidence(
+        &self,
+        _pid: u32,
+        _legacy_port: u16,
+        baseline: &BTreeSet<String>,
+    ) -> TunEvidence {
+        verify_managed_tun_and_dual_stack_routes_os(baseline)
+    }
+
+    fn macos_physical_uplink(&self) -> Result<Option<String>, ServiceError> {
+        #[cfg(target_os = "macos")]
+        {
+            let interfaces = run_tun_command("ifconfig", &[]).map_err(|(_, kind)| {
+                ServiceError::Internal(format!("macOS 物理上联检测 ifconfig: {kind}"))
+            })?;
+            let routes =
+                run_tun_command("netstat", &["-rn", "-f", "inet"]).map_err(|(_, kind)| {
+                    ServiceError::Internal(format!("macOS 物理上联检测 netstat: {kind}"))
+                })?;
+            select_macos_physical_uplink(&interfaces, &routes)
+                .map(Some)
+                .ok_or_else(|| {
+                    ServiceError::Internal(
+                        "macOS 未找到有效的物理 IPv4 默认上联，拒绝将 mihomo 出站绑定到 VPN 接口"
+                            .into(),
+                    )
+                })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(None)
     }
 }
 
@@ -793,6 +845,8 @@ struct WindowsNetAdapterRecord {
     interface_description: String,
     #[serde(rename = "Status", default, deserialize_with = "de_lossy_string")]
     status: String,
+    #[serde(rename = "HardwareInterface", default)]
+    hardware_interface: bool,
 }
 
 /// Locale-independent parser for Windows PowerShell `Get-NetAdapter` JSON output (R-12).
@@ -1472,6 +1526,14 @@ struct WindowsNetRouteRecord {
     interface_alias: String,
     #[serde(rename = "DestinationPrefix", default)]
     destination_prefix: String,
+    #[serde(rename = "RouteMetric", default)]
+    route_metric: Option<u32>,
+    #[serde(rename = "InterfaceMetric", default)]
+    interface_metric: Option<u32>,
+    #[serde(rename = "NextHop", default)]
+    next_hop: String,
+    #[serde(rename = "State", default)]
+    state: String,
 }
 
 /// Cross-platform parser identifying stale Windows Wintun/Mihomo/Claude Guard default routes
@@ -1528,77 +1590,96 @@ fn ip_token_matches(token: &str, expected: &str) -> bool {
     }
 }
 
-/// Parse `ifconfig` output (macOS/BSD) and return ONLY `UP` + `RUNNING` TUN interfaces carrying
-/// BOTH Claude Guard's managed IPv4 (`198.18.0.1`) AND IPv6 (`fdfe:dcba:9876::1`) addresses (P1-A).
-///
-/// Unrelated active VPN interfaces (Tailscale, WireGuard, corporate VPN) do not match.
+#[derive(Default)]
+struct MacosInterface<'a> {
+    name: &'a str,
+    up_running: bool,
+    link_active: bool,
+    flags: Vec<&'a str>,
+    ipv4: bool,
+    ipv6: bool,
+}
+
+fn macos_interfaces<'a>(
+    text: &'a str,
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> Vec<MacosInterface<'a>> {
+    let mut entries: Vec<MacosInterface> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(entry) = entries.last_mut() {
+                let mut fields = line.split_whitespace();
+                match (fields.next(), fields.next()) {
+                    (Some("inet"), Some(ip)) => entry.ipv4 |= ip_token_matches(ip, expected_ipv4),
+                    (Some("inet6"), Some(ip)) => entry.ipv6 |= ip_token_matches(ip, expected_ipv6),
+                    (Some("status:"), Some("active")) => entry.link_active = true,
+                    _ => {}
+                }
+            }
+        } else if let Some((name, content)) = line.split_once(':') {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                entries.push(MacosInterface::default());
+                continue;
+            }
+            let flags: Vec<_> = content
+                .split_once('<')
+                .and_then(|(_, tail)| tail.split_once('>'))
+                .map(|(list, _)| {
+                    list.split(',')
+                        .filter(|v| {
+                            v.len() <= 20
+                                && v.bytes()
+                                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.push(MacosInterface {
+                name,
+                up_running: flags.contains(&"UP") && flags.contains(&"RUNNING"),
+                flags,
+                ..Default::default()
+            });
+        }
+    }
+    entries
+}
+
+fn is_tun_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("utun") || name.starts_with("tun") || name.starts_with("wintun")
+}
+
 pub fn parse_ifconfig_managed_tun_interfaces(
     output: &str,
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current_iface: Option<String> = None;
-    let mut is_up_running = false;
-    let mut has_expected_v4 = false;
-    let mut has_expected_v6 = false;
+    macos_interfaces(output, expected_ipv4, expected_ipv6)
+        .into_iter()
+        .filter(|i| is_tun_name(i.name) && i.up_running && i.ipv4 && i.ipv6)
+        .map(|i| i.name.to_owned())
+        .collect()
+}
 
-    let flush = |iface: &mut Option<String>,
-                 up_running: bool,
-                 v4: bool,
-                 v6: bool,
-                 out: &mut Vec<String>| {
-        if let Some(name) = iface.take() {
-            let lower = name.to_ascii_lowercase();
-            let is_tun = lower.starts_with("utun")
-                || lower.starts_with("tun")
-                || lower.starts_with("wintun");
-            if is_tun && up_running && v4 && v6 {
-                out.push(name);
-            }
-        }
-    };
-
-    for line in output.lines() {
-        if !line.starts_with('\t') && !line.starts_with(' ') {
-            flush(
-                &mut current_iface,
-                is_up_running,
-                has_expected_v4,
-                has_expected_v6,
-                &mut result,
-            );
-            if let Some((name, rest)) = line.split_once(':') {
-                current_iface = Some(name.trim().to_string());
-                is_up_running = rest.contains("UP") && rest.contains("RUNNING");
-                has_expected_v4 = false;
-                has_expected_v6 = false;
-            }
-        } else if current_iface.is_some() {
-            let mut parts = line.split_whitespace();
-            match (parts.next(), parts.next()) {
-                (Some("inet"), Some(addr)) => {
-                    if ip_token_matches(addr, expected_ipv4) {
-                        has_expected_v4 = true;
-                    }
-                }
-                (Some("inet6"), Some(addr)) => {
-                    if ip_token_matches(addr, expected_ipv6) {
-                        has_expected_v6 = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    flush(
-        &mut current_iface,
-        is_up_running,
-        has_expected_v4,
-        has_expected_v6,
-        &mut result,
-    );
-    result
+/// Accept an active Ethernet/Wi-Fi default link, never a VPN or scoped default.
+pub fn select_macos_physical_uplink(ifconfig: &str, routes: &str) -> Option<String> {
+    let interfaces = macos_interfaces(ifconfig, "", "");
+    macos_routes(routes)
+        .filter(|route| {
+            matches!(route.destination, "default" | "0.0.0.0/0")
+                && route.usable()
+                && route.flags.contains('G')
+                && !route.flags.contains('H')
+                && config_compiler::is_macos_physical_interface_name(route.interface)
+        })
+        .find(|route| {
+            interfaces
+                .iter()
+                .any(|iface| iface.name == route.interface && iface.up_running && iface.link_active)
+        })
+        .map(|route| route.interface.to_owned())
 }
 
 /// Cross-platform parser checking macOS `netstat -rn -f inet` output for active TUN route takeover
@@ -1634,58 +1715,13 @@ pub fn parse_macos_netstat_tun_routes(output: &str, active_tun_ifaces: &[String]
     false
 }
 
-/// Cross-platform parser checking macOS `netstat -rn -f inet` output for FULL IPv4 TUN route
-/// takeover (`default` / `0.0.0.0/0` OR BOTH `0/1` AND `128.0/1`) bound to `iface` (P1-A).
-///
-/// Strictly rejects partial Fake-IP-only (`198.18.*`) or one-sided half-default (`0/1` alone) routes!
+/// Check exact effective IPv4 or IPv6 prefix coverage on one Darwin interface.
 pub fn parse_macos_netstat_ipv4_full_tun_routes_for_iface(output: &str, iface: &str) -> bool {
-    let mut has_default = false;
-    let mut has_lower_half = false;
-    let mut has_upper_half = false;
-
-    for line in output.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        if !cols.iter().skip(1).any(|col| *col == iface) {
-            continue;
-        }
-        match cols[0] {
-            "default" | "0.0.0.0/0" => has_default = true,
-            "0/1" | "0.0.0.0/1" => has_lower_half = true,
-            "128.0/1" | "128/1" | "128.0.0.0/1" => has_upper_half = true,
-            _ => {}
-        }
-    }
-
-    has_default || (has_lower_half && has_upper_half)
+    macos_coverage(output, iface, false).is_empty()
 }
 
-/// Cross-platform parser checking macOS `netstat -rn -f inet6` output for IPv6 TUN route takeover
-/// (`default` / `::/0` OR BOTH `::/1` AND `8000::/1`) bound to `iface` (P1-A).
 pub fn parse_macos_netstat_ipv6_tun_routes_for_iface(output: &str, iface: &str) -> bool {
-    let mut has_default = false;
-    let mut has_lower_half = false;
-    let mut has_upper_half = false;
-
-    for line in output.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 4 {
-            continue;
-        }
-        if !cols.iter().skip(1).any(|col| *col == iface) {
-            continue;
-        }
-        match cols[0] {
-            "default" | "::/0" => has_default = true,
-            "::/1" => has_lower_half = true,
-            "8000::/1" => has_upper_half = true,
-            _ => {}
-        }
-    }
-
-    has_default || (has_lower_half && has_upper_half)
+    macos_coverage(output, iface, true).is_empty()
 }
 
 /// Parse macOS `ifconfig -l` output into the complete set of pre-existing host interface names
@@ -1895,11 +1931,8 @@ fn snapshot_pre_spawn_interfaces_os() -> Result<BTreeSet<String>, ServiceError> 
     }
 }
 
-/// Verify macOS managed TUN dual-stack evidence with full pre-spawn interface baseline exclusion (P1-A):
-/// requires a single newly created `UP`+`RUNNING` `utun*`/`tun*` interface (NOT in `pre_existing_interfaces`)
-/// carrying BOTH `expected_ipv4` and `expected_ipv6` AND bound to BOTH FULL IPv4 takeover routes
-/// (`default` / `0.0.0.0/0` or BOTH `0/1` and `128.0/1`) AND FULL IPv6 takeover routes
-/// (`default` / `::/0` or BOTH `::/1` and `8000::/1`).
+/// Verify that a newly created, active interface has both managed addresses and
+/// captures both address families outside the fixed product exceptions.
 pub fn verify_macos_managed_tun_dual_stack_evidence_with_baseline(
     ifconfig_out: &str,
     netstat_v4_out: &str,
@@ -1908,14 +1941,52 @@ pub fn verify_macos_managed_tun_dual_stack_evidence_with_baseline(
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> bool {
-    let managed = parse_ifconfig_managed_tun_interfaces(ifconfig_out, expected_ipv4, expected_ipv6);
-    managed.iter().any(|iface| {
-        if pre_existing_interfaces.contains(iface) {
-            return false;
-        }
-        parse_macos_netstat_ipv4_full_tun_routes_for_iface(netstat_v4_out, iface)
-            && parse_macos_netstat_ipv6_tun_routes_for_iface(netstat_v6_out, iface)
-    })
+    macos_tun_evidence(
+        ifconfig_out,
+        netstat_v4_out,
+        netstat_v6_out,
+        pre_existing_interfaces,
+        expected_ipv4,
+        expected_ipv6,
+    )
+    .confirmed()
+}
+
+pub fn macos_tun_evidence(
+    ifconfig_out: &str,
+    netstat_v4_out: &str,
+    netstat_v6_out: &str,
+    baseline: &BTreeSet<String>,
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> TunEvidence {
+    let uplink = select_macos_physical_uplink(ifconfig_out, netstat_v4_out);
+    let routes_v4 = macos_forwarding_table(netstat_v4_out, false, uplink.as_deref());
+    let routes_v6 = macos_forwarding_table(netstat_v6_out, true, uplink.as_deref());
+    let mut interfaces: Vec<_> = macos_interfaces(ifconfig_out, expected_ipv4, expected_ipv6)
+        .into_iter()
+        .filter(|i| is_tun_name(i.name) && (!baseline.contains(i.name) || i.ipv4 || i.ipv6))
+        .map(|i| {
+            let v4 = forwarding_coverage(&routes_v4, i.name, false, true);
+            let v6 = forwarding_coverage(&routes_v6, i.name, true, true);
+            TunCandidate {
+                interface: i.name.to_string(),
+                flags: i.flags.join(","),
+                in_baseline: baseline.contains(i.name),
+                active: i.up_running,
+                has_ipv4: i.ipv4,
+                has_ipv6: i.ipv6,
+                missing_ipv4: v4.missing,
+                missing_ipv6: v6.missing,
+                route_conflicts: v4.conflicts.into_iter().chain(v6.conflicts).collect(),
+            }
+        })
+        .collect();
+    interfaces.sort_by_key(|i| (i.in_baseline, !i.has_ipv4, !i.has_ipv6, !i.active));
+    TunEvidence {
+        interfaces,
+        ..TunEvidence::default()
+    }
 }
 
 /// Verify macOS managed TUN dual-stack evidence (P1-A, empty baseline convenience wrapper).
@@ -1948,69 +2019,360 @@ pub fn parse_linux_managed_tun_and_dual_stack_routes_with_baseline(
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> bool {
-    let mut v4_ifaces: Vec<String> = Vec::new();
-    let mut v6_ifaces: Vec<String> = Vec::new();
+    linux_tun_evidence(
+        ip_addr_out,
+        routes_v4_out,
+        routes_v6_out,
+        pre_existing_interfaces,
+        expected_ipv4,
+        expected_ipv6,
+    )
+    .confirmed()
+}
 
+fn linux_tun_evidence(
+    ip_addr_out: &str,
+    routes_v4_out: &str,
+    routes_v6_out: &str,
+    baseline: &BTreeSet<String>,
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> TunEvidence {
+    let mut addresses = std::collections::BTreeMap::<&str, (bool, bool)>::new();
     for line in ip_addr_out.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // Format: `<idx>: <iface> inet <ip>/<prefix> ...`
-        if cols.len() < 4 {
+        let cols: Vec<_> = line.split_whitespace().collect();
+        if cols.len() < 4 || cols.iter().any(|v| matches!(*v, "tentative" | "dadfailed")) {
             continue;
         }
-        let iface = cols[1].trim_end_matches(':');
-        let lower = iface.to_ascii_lowercase();
-        let is_tun = lower.starts_with("tun") || lower.starts_with("utun") || lower.contains("meta");
-        if !is_tun || pre_existing_interfaces.contains(iface) {
+        let iface = cols[1]
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(':');
+        if !iface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || [b'-', b'_'].contains(&b))
+            || !(is_tun_name(iface) || iface.to_ascii_lowercase().contains("meta"))
+        {
             continue;
         }
-        if cols[2] == "inet" && ip_token_matches(cols[3], expected_ipv4) {
-            v4_ifaces.push(iface.to_string());
-        } else if cols[2] == "inet6" && ip_token_matches(cols[3], expected_ipv6) {
-            v6_ifaces.push(iface.to_string());
-        }
+        let (v4, v6) = addresses.entry(iface).or_default();
+        *v4 |= cols[2] == "inet" && ip_token_matches(cols[3], expected_ipv4);
+        *v6 |= cols[2] == "inet6" && ip_token_matches(cols[3], expected_ipv6);
     }
 
-    let managed: Vec<String> = v4_ifaces
+    linux_route_evidence(addresses, routes_v4_out, routes_v6_out, baseline, linux_physical_device)
+}
+
+fn linux_route_evidence(
+    addresses: std::collections::BTreeMap<&str, (bool, bool)>,
+    routes_v4_out: &str,
+    routes_v6_out: &str,
+    baseline: &BTreeSet<String>,
+    is_physical: impl Fn(&str) -> bool,
+) -> TunEvidence {
+    let v4_routes = linux_forwarding_table(routes_v4_out, false, &is_physical);
+    let v6_routes = linux_forwarding_table(routes_v6_out, true, &is_physical);
+    let interfaces = addresses
         .into_iter()
-        .filter(|i| v6_ifaces.iter().any(|j| j == i))
+        .map(|(name, (has_ipv4, has_ipv6))| {
+            let v4 = forwarding_coverage(&v4_routes, name, false, false);
+            let v6 = forwarding_coverage(&v6_routes, name, true, false);
+            TunCandidate {
+                interface: name.to_owned(),
+                flags: "UP".into(),
+                in_baseline: baseline.contains(name),
+                active: true, // Production queries ip addr show up.
+                has_ipv4,
+                has_ipv6,
+                missing_ipv4: v4.missing,
+                missing_ipv6: v6.missing,
+                route_conflicts: v4.conflicts.into_iter().chain(v6.conflicts).collect(),
+            }
+        })
+        .collect();
+    TunEvidence {
+        interfaces,
+        ..TunEvidence::default()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_standard_route_rules(output: &str) -> Option<bool> {
+    let rows: Vec<Vec<_>> = output.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let (local, main, fallback) = match rows.as_slice() {
+        [local, main] => (local, main, false),
+        [local, main, fallback] if fallback == &["32767:", "from", "all", "lookup", "default"] => (local, main, true),
+        _ => return None,
+    };
+    (local == &["0:", "from", "all", "lookup", "local"]
+        && main == &["32766:", "from", "all", "lookup", "main"]).then_some(fallback)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Deserialize)]
+struct LinuxInterfaceAddresses {
+    ifname: String,
+    flags: Vec<String>,
+    #[serde(default)]
+    addr_info: Vec<LinuxAddress>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Deserialize)]
+struct LinuxAddress {
+    local: std::net::IpAddr,
+    prefixlen: u8,
+    #[serde(default)]
+    tentative: bool,
+    #[serde(default)]
+    dadfailed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxAddress {
+    fn assigned_unicast(&self) -> bool {
+        use std::net::IpAddr;
+        !self.tentative
+            && !self.dadfailed
+            && match self.local {
+                IpAddr::V4(ip) => {
+                    self.prefixlen <= 32
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                }
+                IpAddr::V6(ip) => {
+                    self.prefixlen <= 128 && !ip.is_unspecified() && !ip.is_multicast()
+                }
+            }
+    }
+
+    fn matches_broadcast(&self, dest: std::net::Ipv4Addr) -> bool {
+        let std::net::IpAddr::V4(ip) = self.local else {
+            return false;
+        };
+        if !(1..=30).contains(&self.prefixlen) {
+            return false;
+        }
+        let mask = u32::MAX << (32 - self.prefixlen);
+        let network = u32::from(ip) & mask;
+        let destination = u32::from(dest);
+        destination == network || destination == (network | !mask)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_linux_local_table(
+    output: &str,
+    v6: bool,
+    addresses: &[LinuxInterfaceAddresses],
+) -> Result<(), &'static str> {
+    use std::net::IpAddr;
+    const REJECTED: &str = "非豁免或未匹配同次接口地址的 Linux local 表路由";
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let (Some(kind), Some(destination)) = (fields.next(), fields.next()) else {
+            return Err(REJECTED);
+        };
+        if is_system_local_route(kind, destination, v6) {
+            continue;
+        }
+        let host_length = if v6 { "128" } else { "32" };
+        let host = match destination.split_once('/') {
+            Some((host, length)) if length == host_length => host,
+            Some(_) => return Err(REJECTED),
+            None => destination,
+        };
+        let dest: IpAddr = host.parse().map_err(|_| REJECTED)?;
+        if dest.is_ipv6() != v6 {
+            return Err(REJECTED);
+        }
+        let device = fields
+            .find(|field| *field == "dev")
+            .and_then(|_| fields.next());
+        let Some(interface) = addresses
+            .iter()
+            .find(|iface| Some(iface.ifname.as_str()) == device)
+        else {
+            return Err(REJECTED);
+        };
+        let matched = interface
+            .addr_info
+            .iter()
+            .filter(|addr| addr.assigned_unicast())
+            .any(|address| match (kind, dest) {
+                ("local", _) => address.local == dest,
+                ("broadcast", IpAddr::V4(ip))
+                    if interface.flags.iter().any(|flag| flag == "BROADCAST") =>
+                {
+                    address.matches_broadcast(ip)
+                }
+                _ => false,
+            });
+        if !matched {
+            return Err(REJECTED);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_snapshot_tun_evidence(
+    addresses: &str,
+    (main4, local4): (&str, &str),
+    (main6, local6): (&str, &str),
+    baseline: &BTreeSet<String>,
+    is_physical: impl Fn(&str) -> bool,
+) -> Result<TunEvidence, (&'static str, &'static str)> {
+    let interfaces: Vec<LinuxInterfaceAddresses> = serde_json::from_str(addresses)
+        .map_err(|_| ("ip addresses", "malformed address snapshot"))?;
+    validate_linux_local_table(local4, false, &interfaces).map_err(|why| ("ip IPv4 local", why))?;
+    validate_linux_local_table(local6, true, &interfaces).map_err(|why| ("ip IPv6 local", why))?;
+
+    let expected_ipv4 = EXPECTED_MANAGED_TUN_IPV4.parse::<std::net::IpAddr>().ok();
+    let expected_ipv6 = EXPECTED_MANAGED_TUN_IPV6.parse::<std::net::IpAddr>().ok();
+    let candidates = interfaces
+        .iter()
+        .filter(|iface| {
+            linux_device_name(&iface.ifname)
+                && (is_tun_name(&iface.ifname)
+                    || iface.ifname.to_ascii_lowercase().contains("meta"))
+                && iface.flags.iter().any(|flag| flag == "UP")
+        })
+        .map(|iface| {
+            let mut has_ipv4 = false;
+            let mut has_ipv6 = false;
+            for addr in iface
+                .addr_info
+                .iter()
+                .filter(|addr| addr.assigned_unicast())
+            {
+                has_ipv4 |= Some(addr.local) == expected_ipv4;
+                has_ipv6 |= Some(addr.local) == expected_ipv6;
+            }
+            (iface.ifname.as_str(), (has_ipv4, has_ipv6))
+        })
+        .collect();
+    Ok(linux_route_evidence(
+        candidates,
+        main4,
+        main6,
+        baseline,
+        is_physical,
+    ))
+}
+
+fn linux_physical_device(name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let sysfs = Path::new("/sys/class/net").join(name);
+        linux_device_name(name)
+            && sysfs.join("device").exists()
+            && fs::read_to_string(sysfs.join("operstate")).is_ok_and(|state| state.trim() == "up")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn linux_forwarding_table(
+    output: &str,
+    v6: bool,
+    is_physical: &impl Fn(&str) -> bool,
+) -> Vec<ForwardingRoute> {
+    let physical_defaults: BTreeSet<_> = output
+        .lines()
+        .flat_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let active = fields.first() == Some(&"default")
+                && fields.contains(&"via")
+                && !fields.contains(&"linkdown")
+                && !fields.contains(&"dead");
+            fields
+                .windows(2)
+                .filter_map(|word| (active && word[0] == "dev").then_some(word[1]))
+                .collect::<Vec<_>>()
+        })
+        .filter(|iface| is_physical(iface))
         .collect();
 
-    managed.iter().any(|iface| {
-        let dev_marker = format!("dev {iface}");
-        let mut v4_default = false;
-        let mut v4_lo = false;
-        let mut v4_hi = false;
-        for line in routes_v4_out.lines() {
-            if !line.contains(&dev_marker) {
-                continue;
+    let mut routes = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<_> = line.split_whitespace().collect();
+        let Some(first) = cols.first().copied() else {
+            continue;
+        };
+        if cols.contains(&"linkdown") || cols.contains(&"dead") {
+            continue;
+        }
+        let terminal = matches!(first, "blackhole" | "unreachable" | "prohibit" | "throw");
+        let Some(destination) = (if terminal {
+            cols.get(1).copied()
+        } else {
+            Some(first)
+        }) else {
+            continue;
+        };
+        let metric = cols
+            .iter()
+            .position(|word| *word == "metric")
+            .map_or(Some(0), |pos| {
+                cols.get(pos + 1).and_then(|value| value.parse().ok())
+            });
+        let prefix = match destination {
+            "default" => {
+                if v6 {
+                    "::/0".to_owned()
+                } else {
+                    "0.0.0.0/0".to_owned()
+                }
             }
-            let trimmed = line.trim();
-            if trimmed.starts_with("default ") || trimmed.starts_with("0.0.0.0/0 ") {
-                v4_default = true;
-            } else if trimmed.starts_with("0.0.0.0/1 ") {
-                v4_lo = true;
-            } else if trimmed.starts_with("128.0.0.0/1 ") {
-                v4_hi = true;
+            value if !value.contains('/') => format!("{value}/{}", if v6 { 128 } else { 32 }),
+            value => value.to_owned(),
+        };
+        if terminal || cols.contains(&"from") || cols.contains(&"nhid") {
+            // These entries cannot attest global capture. Model them as a
+            // competing outlet where the route's priority could win.
+            if let Some(route) =
+                ForwardingRoute::parse(&prefix, v6, "kernel:unresolved".into(), metric, false)
+            {
+                routes.push(route);
+            }
+            continue;
+        }
+        // Preserve all nexthop devices rather than picking the first.
+        for iface in cols
+            .windows(2)
+            .filter(|field| field[0] == "dev")
+            .map(|field| field[1])
+        {
+            let on_link = physical_defaults.contains(iface)
+                && !cols.contains(&"via")
+                && !cols.contains(&"nexthop")
+                && cols.windows(2).any(|field| field == ["proto", "kernel"]);
+            let iface = if linux_device_name(iface) {
+                iface
+            } else {
+                "unknown-interface"
+            };
+            if let Some(route) = ForwardingRoute::parse(&prefix, v6, iface.into(), metric, on_link)
+            {
+                routes.push(route);
             }
         }
-        let mut v6_default = false;
-        let mut v6_lo = false;
-        let mut v6_hi = false;
-        for line in routes_v6_out.lines() {
-            if !line.contains(&dev_marker) {
-                continue;
-            }
-            let trimmed = line.trim();
-            if trimmed.starts_with("default ") || trimmed.starts_with("::/0 ") {
-                v6_default = true;
-            } else if trimmed.starts_with("::/1 ") {
-                v6_lo = true;
-            } else if trimmed.starts_with("8000::/1 ") {
-                v6_hi = true;
-            }
-        }
-        (v4_default || (v4_lo && v4_hi)) && (v6_default || (v6_lo && v6_hi))
-    })
+    }
+    routes
+}
+
+fn linux_device_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 15
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || [b'-', b'_', b'.'].contains(&b))
 }
 
 /// Verify Linux managed TUN dual-stack evidence (empty baseline convenience wrapper, P1-A).
@@ -2157,120 +2519,136 @@ pub fn parse_windows_managed_tun_and_dual_stack_routes_strict(
     expected_ipv4: &str,
     expected_ipv6: &str,
 ) -> bool {
-    fn non_empty_trimmed(raw: &str) -> Option<&str> {
-        let t = raw.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t)
+    windows_tun_evidence(
+        adapters_json,
+        ip_json,
+        routes_json,
+        pre_existing_interfaces,
+        expected_ipv4,
+        expected_ipv6,
+    )
+    .confirmed()
+}
+
+fn windows_tun_evidence(
+    adapters_json: &str,
+    ip_json: &str,
+    routes_json: &str,
+    pre_existing_interfaces: &BTreeSet<String>,
+    expected_ipv4: &str,
+    expected_ipv6: &str,
+) -> TunEvidence {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Records<T> {
+        Many(Vec<T>),
+        One(T),
+    }
+    fn rows<T: serde::de::DeserializeOwned>(text: &str) -> Option<Vec<T>> {
+        match serde_json::from_str(text).ok()? {
+            Records::Many(rows) => Some(rows),
+            Records::One(row) => Some(vec![row]),
         }
     }
-    let (Some(a_raw), Some(ip_raw), Some(r_raw)) = (
-        non_empty_trimmed(adapters_json),
-        non_empty_trimmed(ip_json),
-        non_empty_trimmed(routes_json),
-    ) else {
-        return false;
+    let Some(adapters) = rows::<WindowsNetAdapterRecord>(adapters_json) else {
+        return TunEvidence::error("Get-NetAdapter", "invalid or empty output");
+    };
+    let Some(ip_records) = rows::<WindowsNetIpAddressRecord>(ip_json) else {
+        return TunEvidence::error("Get-NetIPAddress", "invalid or empty output");
+    };
+    let Some(route_records) = rows::<WindowsNetRouteRecord>(routes_json) else {
+        return TunEvidence::error("Get-NetRoute", "invalid or empty output");
     };
 
-    let adapters: Vec<WindowsNetAdapterRecord> = if a_raw.starts_with('[') {
-        serde_json::from_str(a_raw).unwrap_or_default()
-    } else if a_raw.starts_with('{') {
-        serde_json::from_str::<WindowsNetAdapterRecord>(a_raw)
-            .map(|r| vec![r])
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let ip_records: Vec<WindowsNetIpAddressRecord> = if ip_raw.starts_with('[') {
-        serde_json::from_str(ip_raw).unwrap_or_default()
-    } else if ip_raw.starts_with('{') {
-        serde_json::from_str::<WindowsNetIpAddressRecord>(ip_raw)
-            .map(|r| vec![r])
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let route_records: Vec<WindowsNetRouteRecord> = if r_raw.starts_with('[') {
-        serde_json::from_str(r_raw).unwrap_or_default()
-    } else if r_raw.starts_with('{') {
-        serde_json::from_str::<WindowsNetRouteRecord>(r_raw)
-            .map(|r| vec![r])
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    // Only consider newly appeared adapters with `Status == "Up"` whose stable IDs were NOT present
-    // in the pre-spawn snapshot (including previously Down or non-"tun" named adapters).
-    let candidate_adapters: Vec<&WindowsNetAdapterRecord> = adapters
+    let v4_routes = windows_forwarding_table(&route_records, &adapters, false);
+    let v6_routes = windows_forwarding_table(&route_records, &adapters, true);
+    let interfaces = adapters
         .iter()
-        .filter(|a| {
-            a.status.trim().eq_ignore_ascii_case("up")
-                && (!a.name.trim().is_empty() || a.if_index > 0)
-                && !windows_adapter_matches_baseline(
-                    &a.interface_guid,
-                    a.if_index,
-                    &a.name,
-                    pre_existing_interfaces,
-                )
+        .filter(|a| !a.name.trim().is_empty() || a.if_index > 0)
+        .filter_map(|adapter| {
+            let matches_ip_owner = |rec_idx: u32, rec_alias: &str| -> bool {
+                if adapter.if_index > 0 && rec_idx > 0 {
+                    rec_idx == adapter.if_index
+                } else {
+                    !adapter.name.trim().is_empty()
+                        && adapter.name.trim().eq_ignore_ascii_case(rec_alias.trim())
+                }
+            };
+
+            let mut has_v4_addr = false;
+            let mut has_v6_addr = false;
+            for ip in &ip_records {
+                if !matches_ip_owner(ip.interface_index, &ip.interface_alias) {
+                    continue;
+                }
+                if !is_windows_address_state_preferred(&ip.address_state, true) {
+                    continue;
+                }
+                if ip_token_matches(&ip.ip_address, expected_ipv4) {
+                    has_v4_addr = true;
+                }
+                if ip_token_matches(&ip.ip_address, expected_ipv6) {
+                    has_v6_addr = true;
+                }
+            }
+            if !has_v4_addr && !has_v6_addr {
+                return None;
+            }
+            let active = adapter.status.trim().eq_ignore_ascii_case("up");
+            let owner = windows_route_owner(adapter.if_index, &adapter.name);
+            let v4 = forwarding_coverage(&v4_routes, &owner, false, false);
+            let v6 = forwarding_coverage(&v6_routes, &owner, true, false);
+            Some(TunCandidate {
+                interface: format!("ifIndex={}", adapter.if_index),
+                flags: if active { "Up" } else { "NotUp" }.into(),
+                in_baseline: windows_adapter_matches_baseline(
+                    &adapter.interface_guid, adapter.if_index, &adapter.name, pre_existing_interfaces,
+                ),
+                active,
+                has_ipv4: has_v4_addr,
+                has_ipv6: has_v6_addr,
+                missing_ipv4: v4.missing,
+                missing_ipv6: v6.missing,
+                route_conflicts: v4.conflicts.into_iter().chain(v6.conflicts).collect(),
+            })
         })
         .collect();
+    TunEvidence {
+        interfaces,
+        ..TunEvidence::default()
+    }
+}
 
-    candidate_adapters.iter().any(|adapter| {
-        let matches_ip_owner = |rec_idx: u32, rec_alias: &str| -> bool {
-            if adapter.if_index > 0 && rec_idx > 0 {
-                rec_idx == adapter.if_index
-            } else {
-                !adapter.name.trim().is_empty()
-                    && adapter.name.trim().eq_ignore_ascii_case(rec_alias.trim())
-            }
+fn windows_route_owner(index: u32, alias: &str) -> String {
+    if index != 0 {
+        format!("ifIndex={index}")
+    } else {
+        format!("alias={}", alias.trim().to_ascii_lowercase())
+    }
+}
+
+fn windows_forwarding_table(
+    records: &[WindowsNetRouteRecord], adapters: &[WindowsNetAdapterRecord], v6: bool,
+) -> Vec<ForwardingRoute> {
+    let default = if v6 { "::/0" } else { "0.0.0.0/0" };
+    let physical_uplinks: BTreeSet<_> = adapters.iter().filter(|adapter| {
+        adapter.if_index != 0 && adapter.hardware_interface && adapter.status.eq_ignore_ascii_case("up")
+        && records.iter().any(|route| route.interface_index == adapter.if_index
+            && route.destination_prefix == default && !route.next_hop.is_empty()
+            && !matches!(route.next_hop.as_str(), "::" | "0.0.0.0")
+            && !route.state.eq_ignore_ascii_case("dead"))
+    }).map(|adapter| adapter.if_index).collect();
+    records.iter().filter(|record| !record.state.eq_ignore_ascii_case("dead")).filter_map(|route| {
+        let owner = if route.interface_index == 0 && !adapters.is_empty() {
+            "unknown-interface".to_owned()
+        } else {
+            windows_route_owner(route.interface_index, &route.interface_alias)
         };
-
-        let mut has_v4_addr = false;
-        let mut has_v6_addr = false;
-        for ip in &ip_records {
-            if !matches_ip_owner(ip.interface_index, &ip.interface_alias) {
-                continue;
-            }
-            if !is_windows_address_state_preferred(&ip.address_state, true) {
-                continue;
-            }
-            if ip_token_matches(&ip.ip_address, expected_ipv4) {
-                has_v4_addr = true;
-            }
-            if ip_token_matches(&ip.ip_address, expected_ipv6) {
-                has_v6_addr = true;
-            }
-        }
-        if !(has_v4_addr && has_v6_addr) {
-            return false;
-        }
-
-        let mut has_v4_default = false;
-        let mut has_v4_lo = false;
-        let mut has_v4_hi = false;
-        let mut has_v6_default = false;
-        let mut has_v6_lo = false;
-        let mut has_v6_hi = false;
-        for r in &route_records {
-            if !matches_ip_owner(r.interface_index, &r.interface_alias) {
-                continue;
-            }
-            match r.destination_prefix.trim() {
-                "0.0.0.0/0" => has_v4_default = true,
-                "0.0.0.0/1" => has_v4_lo = true,
-                "128.0.0.0/1" => has_v4_hi = true,
-                "::/0" => has_v6_default = true,
-                "::/1" => has_v6_lo = true,
-                "8000::/1" => has_v6_hi = true,
-                _ => {}
-            }
-        }
-        (has_v4_default || (has_v4_lo && has_v4_hi)) && (has_v6_default || (has_v6_lo && has_v6_hi))
-    })
+        let metric = route.route_metric.zip(route.interface_metric).map(|(r,i)| u64::from(r) + u64::from(i));
+        let on_link = physical_uplinks.contains(&route.interface_index)
+            && matches!(route.next_hop.as_str(), "::" | "0.0.0.0");
+        ForwardingRoute::parse(route.destination_prefix.trim(), v6, owner, metric, on_link)
+    }).collect()
 }
 
 /// Verify Windows managed TUN dual-stack routes (`Get-NetIPAddress` JSON + `Get-NetRoute` JSON) (P1-A).
@@ -2309,178 +2687,165 @@ fn check_windows_full_dual_stack_routes_for_ifaces(
         Vec::new()
     };
 
+    let normalized: Vec<_> = records.into_iter().map(|mut record| {
+        record.interface_index = 0;
+        record
+    }).collect();
+    let v4 = windows_forwarding_table(&normalized, &[], false);
+    let v6 = windows_forwarding_table(&normalized, &[], true);
     managed.iter().any(|iface| {
-        let mut has_v4_default = false;
-        let mut has_v4_lo = false;
-        let mut has_v4_hi = false;
-        let mut has_v6_default = false;
-        let mut has_v6_lo = false;
-        let mut has_v6_hi = false;
-
-        for r in &records {
-            if !iface.eq_ignore_ascii_case(r.interface_alias.trim()) {
-                continue;
-            }
-            match r.destination_prefix.trim() {
-                "0.0.0.0/0" => has_v4_default = true,
-                "0.0.0.0/1" => has_v4_lo = true,
-                "128.0.0.0/1" => has_v4_hi = true,
-                "::/0" => has_v6_default = true,
-                "::/1" => has_v6_lo = true,
-                "8000::/1" => has_v6_hi = true,
-                _ => {}
-            }
-        }
-        let v4_ok = has_v4_default || (has_v4_lo && has_v4_hi);
-        let v6_ok = has_v6_default || (has_v6_lo && has_v6_hi);
-        v4_ok && v6_ok
+        let owner = windows_route_owner(0, iface);
+        forwarding_coverage(&v4, &owner, false, false).missing.is_empty() &&
+            forwarding_coverage(&v6, &owner, true, false).missing.is_empty()
     })
 }
 
-fn verify_managed_tun_and_dual_stack_routes_os(
-    pre_existing_interfaces: &BTreeSet<String>,
-) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(if_out) = run_command_with_timeout(
-            "ifconfig",
-            &[],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn run_tun_command(
+    command: &'static str,
+    args: &[&str],
+) -> Result<String, (&'static str, &'static str)> {
+    let output = run_command_with_timeout(
+        command,
+        args,
+        Duration::from_millis(1500),
+        MAX_ENV_CMD_OUTPUT_BYTES,
+    )
+    .map_err(|e| {
+        let kind = match e {
+            ServiceError::Internal(message) if message.contains("timed out") => "timeout",
+            _ => "execute/read failed",
         };
-        if !if_out.status.success() {
-            return false;
-        }
-        let Ok(v4_out) = run_command_with_timeout(
-            "netstat",
-            &["-rn", "-f", "inet"],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        if !v4_out.status.success() {
-            return false;
-        }
-        let Ok(v6_out) = run_command_with_timeout(
-            "netstat",
-            &["-rn", "-f", "inet6"],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        if !v6_out.status.success() {
-            return false;
-        }
-        verify_macos_managed_tun_dual_stack_evidence_with_baseline(
-            &String::from_utf8_lossy(&if_out.stdout),
-            &String::from_utf8_lossy(&v4_out.stdout),
-            &String::from_utf8_lossy(&v6_out.stdout),
-            pre_existing_interfaces,
-            EXPECTED_MANAGED_TUN_IPV4,
-            EXPECTED_MANAGED_TUN_IPV6,
-        )
+        (command, kind)
+    })?;
+    if !output.status.success() {
+        return Err((command, "nonzero exit"));
     }
-
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(addr_out) = run_command_with_timeout(
-            "ip",
-            &["-o", "addr", "show"],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        let Ok(v4_out) = run_command_with_timeout(
-            "ip",
-            &["-4", "route", "show"],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        let Ok(v6_out) = run_command_with_timeout(
-            "ip",
-            &["-6", "route", "show"],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        if !addr_out.status.success() || !v4_out.status.success() || !v6_out.status.success() {
-            return false;
-        }
-        parse_linux_managed_tun_and_dual_stack_routes_with_baseline(
-            &String::from_utf8_lossy(&addr_out.stdout),
-            &String::from_utf8_lossy(&v4_out.stdout),
-            &String::from_utf8_lossy(&v6_out.stdout),
-            pre_existing_interfaces,
-            EXPECTED_MANAGED_TUN_IPV4,
-            EXPECTED_MANAGED_TUN_IPV6,
-        )
+    if output.stdout.is_empty() || output.stdout.len() >= MAX_ENV_CMD_OUTPUT_BYTES {
+        return Err((command, "empty or truncated output"));
     }
+    String::from_utf8(output.stdout).map_err(|_| (command, "malformed output"))
+}
 
-    #[cfg(windows)]
+fn verify_managed_tun_and_dual_stack_routes_os(baseline: &BTreeSet<String>) -> TunEvidence {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
-        let adapter_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-            Get-NetAdapter -ErrorAction SilentlyContinue | \
-            ForEach-Object { [PSCustomObject]@{ InterfaceGuid = [string]$_.InterfaceGuid; ifIndex = [int]$_.ifIndex; Name = [string]$_.Name; InterfaceDescription = [string]$_.InterfaceDescription; Status = [string]$_.Status } } | \
-            ConvertTo-Json -Compress";
-        let ip_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-            Get-NetIPAddress -ErrorAction SilentlyContinue | \
-            ForEach-Object { [PSCustomObject]@{ InterfaceIndex = [int]$_.InterfaceIndex; InterfaceAlias = [string]$_.InterfaceAlias; IPAddress = [string]$_.IPAddress; AddressState = [string]$_.AddressState } } | \
-            ConvertTo-Json -Compress";
-        let route_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
-            Get-NetRoute -ErrorAction SilentlyContinue | \
-            Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1') } | \
-            Select-Object InterfaceIndex, InterfaceAlias, DestinationPrefix | \
-            ConvertTo-Json -Compress";
-        let Ok(adapter_out) = run_command_with_timeout(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", adapter_ps],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        let Ok(ip_out) = run_command_with_timeout(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", ip_ps],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        let Ok(route_out) = run_command_with_timeout(
-            "powershell",
-            &["-NoProfile", "-NonInteractive", "-Command", route_ps],
-            DEFAULT_ENV_CMD_TIMEOUT,
-            MAX_ENV_CMD_OUTPUT_BYTES,
-        ) else {
-            return false;
-        };
-        if !adapter_out.status.success() || !ip_out.status.success() || !route_out.status.success()
-        {
-            return false;
-        }
-        parse_windows_managed_tun_and_dual_stack_routes_strict(
-            &String::from_utf8_lossy(&adapter_out.stdout),
-            &String::from_utf8_lossy(&ip_out.stdout),
-            &String::from_utf8_lossy(&route_out.stdout),
-            pre_existing_interfaces,
-            EXPECTED_MANAGED_TUN_IPV4,
-            EXPECTED_MANAGED_TUN_IPV6,
-        )
+        read_tun_evidence(baseline)
+            .unwrap_or_else(|(command, kind)| TunEvidence::error(command, kind))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
-        let _ = pre_existing_interfaces;
-        false
+        let _ = baseline;
+        TunEvidence::error("TUN inspection", "unsupported platform")
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn read_tun_evidence(
+    baseline: &BTreeSet<String>,
+) -> Result<TunEvidence, (&'static str, &'static str)> {
+    #[cfg(target_os = "macos")]
+    {
+        let interfaces =
+            run_tun_command("ifconfig", &[]).map_err(|(_, kind)| ("ifconfig", kind))?;
+        let v4 = run_tun_command("netstat", &["-rn", "-f", "inet"])
+            .map_err(|(_, kind)| ("netstat IPv4", kind))?;
+        let v6 = run_tun_command("netstat", &["-rn", "-f", "inet6"])
+            .map_err(|(_, kind)| ("netstat IPv6", kind))?;
+        Ok(macos_tun_evidence(
+            &interfaces,
+            &v4,
+            &v6,
+            baseline,
+            EXPECTED_MANAGED_TUN_IPV4,
+            EXPECTED_MANAGED_TUN_IPV6,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let addresses = run_tun_command("ip", &["-j", "addr", "show"])
+            .map_err(|(_, kind)| ("ip addresses", kind))?;
+        let routes = |version, label, rules_label| {
+            let rules = run_tun_command("ip", &[version, "rule", "show"])
+                .map_err(|(_, kind)| (rules_label, kind))?;
+            let has_default_table = linux_standard_route_rules(&rules)
+                .ok_or((rules_label, "unsupported policy routing; cannot prove destination-only forwarding"))?;
+            let routes = run_tun_command("ip", &["-o", version, "route", "show", "table", "main"])
+                .map_err(|(_, kind)| (label, kind))?;
+            // Standard rules consult local before main and optional default
+            // after main. Arbitrary entries in those tables cannot be flattened.
+            let mut local = String::new();
+            for table in ["local", "default"].into_iter().take(if has_default_table { 2 } else { 1 }) {
+                let data = run_command_with_timeout(
+                    "ip", &[version, "route", "show", "table", table],
+                    Duration::from_millis(1500), MAX_ENV_CMD_OUTPUT_BYTES,
+                ).map_err(|_| (label, "ancillary routing table read failed"))?;
+                if !data.status.success() {
+                    // Linux does not instantiate table default unless populated.
+                    if table == "default" && data.stderr.starts_with(b"Error: ipv4: FIB table does not exist") {
+                        continue;
+                    }
+                    return Err((label, "ancillary routing table query failed"));
+                }
+                if data.stdout.len() >= MAX_ENV_CMD_OUTPUT_BYTES {
+                    return Err((label, "truncated ancillary routing table"));
+                }
+                let entries = String::from_utf8(data.stdout).map_err(|_| (label, "malformed ancillary routing table"))?;
+                if table == "default" && !entries.trim().is_empty() {
+                    return Err((label, "populated fallback routing table; cannot prove destination-only forwarding"));
+                }
+                if table == "local" {
+                    local = entries;
+                }
+            }
+            Ok((routes, local))
+        };
+        let v4 = routes("-4", "ip IPv4 routes", "ip IPv4 rules")?;
+        let v6 = routes("-6", "ip IPv6 routes", "ip IPv6 rules")?;
+        linux_snapshot_tun_evidence(
+            &addresses, (&v4.0, &v4.1), (&v6.0, &v6.1), baseline, linux_physical_device,
+        )
+    }
+    #[cfg(windows)]
+    {
+        let adapter_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+            Get-NetAdapter -ErrorAction Stop | \
+            ForEach-Object { [PSCustomObject]@{ InterfaceGuid = [string]$_.InterfaceGuid; ifIndex = [int]$_.ifIndex; Name = [string]$_.Name; InterfaceDescription = [string]$_.InterfaceDescription; Status = [string]$_.Status; HardwareInterface = [bool]$_.HardwareInterface } } | \
+            ConvertTo-Json -Compress";
+        let ip_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+            Get-NetIPAddress -ErrorAction Stop | \
+            ForEach-Object { [PSCustomObject]@{ InterfaceIndex = [int]$_.InterfaceIndex; InterfaceAlias = [string]$_.InterfaceAlias; IPAddress = [string]$_.IPAddress; AddressState = [string]$_.AddressState } } | \
+            ConvertTo-Json -Compress";
+        let route_ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); \
+            $metrics = @{}; \
+            Get-NetIPInterface -PolicyStore ActiveStore -ErrorAction Stop | ForEach-Object { \
+                $metrics[[string]$_.AddressFamily + '/' + [string]$_.InterfaceIndex] = $_.InterfaceMetric \
+            }; \
+            Get-NetRoute -PolicyStore ActiveStore -ErrorAction Stop | \
+            Select-Object InterfaceIndex, DestinationPrefix, RouteMetric, NextHop, \
+                @{Name='InterfaceMetric'; Expression={$metrics[[string]$_.AddressFamily + '/' + [string]$_.InterfaceIndex]}}, \
+                @{Name='State'; Expression={[string]$_.State}} | \
+            ConvertTo-Json -Compress";
+        let query = |label, ps| {
+            run_tun_command(
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command", ps],
+            )
+            .map_err(|(_, kind)| (label, kind))
+        };
+        let adapters = query("Get-NetAdapter", adapter_ps)?;
+        let ips = query("Get-NetIPAddress", ip_ps)?;
+        let routes = query("Get-NetRoute", route_ps)?;
+        Ok(windows_tun_evidence(
+            &adapters,
+            &ips,
+            &routes,
+            baseline,
+            EXPECTED_MANAGED_TUN_IPV4,
+            EXPECTED_MANAGED_TUN_IPV6,
+        ))
     }
 }
 
@@ -3173,6 +3538,195 @@ fn stop_legacy_singbox_os(legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn item80_r2_windows_effective_metrics_and_longest_prefix() {
+        use serde_json::json;
+        let adapters = json!([
+            {"ifIndex": 42, "Name": "Claude Guard", "Status": "Up"},
+            {"ifIndex": 2, "Name": "Ethernet", "Status": "Up", "HardwareInterface": true},
+            {"ifIndex": 10, "Name": "Third-party", "Status": "Up"}
+        ]);
+        let addresses = json!([
+            {"InterfaceIndex": 42, "IPAddress": EXPECTED_MANAGED_TUN_IPV4, "AddressState": "Preferred"},
+            {"InterfaceIndex": 42, "IPAddress": EXPECTED_MANAGED_TUN_IPV6, "AddressState": "Preferred"}
+        ]);
+        let fixed = [
+            json!({"InterfaceIndex": 42, "DestinationPrefix": "0.0.0.0/1", "RouteMetric": 2, "InterfaceMetric": 5}),
+            json!({"InterfaceIndex": 42, "DestinationPrefix": "128.0.0.0/1", "RouteMetric": 2, "InterfaceMetric": 5}),
+            json!({"InterfaceIndex": 42, "DestinationPrefix": "::/1", "RouteMetric": 2, "InterfaceMetric": 5}),
+            json!({"InterfaceIndex": 42, "DestinationPrefix": "8000::/1", "RouteMetric": 2, "InterfaceMetric": 5}),
+            json!({"InterfaceIndex": 2, "DestinationPrefix": "0.0.0.0/0", "RouteMetric": 0, "InterfaceMetric": 1, "NextHop": "192.168.25.1"}),
+            json!({"InterfaceIndex": 2, "DestinationPrefix": "192.168.25.0/24", "RouteMetric": 1, "InterfaceMetric": 1, "NextHop": "0.0.0.0"}),
+        ];
+        let check = |extra| {
+            let routes: Vec<_> = fixed.iter().cloned().chain([extra]).collect();
+            windows_tun_evidence(
+                &adapters.to_string(), &addresses.to_string(), &json!(routes).to_string(),
+                &BTreeSet::new(), EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
+            )
+        };
+        for (metric, confirmed) in [(Some(8), true), (Some(7), false), (Some(6), false), (None, false)] {
+            let state = check(json!({
+                "InterfaceIndex": 10, "DestinationPrefix": "0.0.0.0/1",
+                "RouteMetric": 0, "InterfaceMetric": metric
+            }));
+            assert_eq!(state.confirmed(), confirmed, "{}", state.diagnostic());
+            if !confirmed {
+                assert!(state.diagnostic().contains("竞争路由 0.0.0.0/2 经 ifIndex=10"));
+            }
+        }
+        let state = check(json!({
+            "InterfaceIndex": 2, "DestinationPrefix": "2606:4700::/32",
+            "RouteMetric": 999, "InterfaceMetric": 999, "NextHop": "::"
+        }));
+        assert!(!state.confirmed());
+        assert_eq!(state.interfaces[0].missing_ipv6, ["2606:4700::/32"]);
+        assert!(state.diagnostic().contains("2606:4700::/32 经 ifIndex=2"));
+        assert!(check(json!({
+            "InterfaceIndex": 2, "DestinationPrefix": "2606:4700::/32", "State": "Dead"
+        })).confirmed());
+    }
+
+    #[test]
+    fn item80_r3_linux_local_table_accepts_only_typed_system_exemptions() {
+        let v4 = "local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1\n\
+            broadcast 127.255.255.255 dev lo proto kernel scope link src 127.0.0.1\n\
+            broadcast 255.255.255.255 dev en0 proto kernel scope link\n\
+            local 169.254.42.7 dev en0 proto kernel scope host\n";
+        let v6 = "local ::1 dev lo proto kernel metric 0 pref medium\n\
+            local fe80::1234 dev en0 proto kernel metric 0 pref medium\n\
+            multicast ff00::/8 dev en0 proto kernel metric 256 pref medium\n";
+        assert_eq!(validate_linux_local_table(v4, false, &[]), Ok(()));
+        assert_eq!(validate_linux_local_table(v6, true, &[]), Ok(()));
+        for invalid in [
+            "local 1.1.1.0/24 dev lo",
+            "local 1.1.1.1 dev lo",
+            "local 127.0.0.0/7 dev lo",
+            "unicast 127.0.0.0/8 dev lo",
+            "multicast 127.0.0.0/8 dev lo",
+            "local 100.64.0.0/10 dev lo",
+            "local",
+        ] {
+            assert!(
+                validate_linux_local_table(&format!("{v4}{invalid}\n"), false, &[]).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            "local ff00::/8 dev lo",
+            "multicast fe00::/7 dev en0",
+            "local 127.0.0.0/8 dev lo",
+        ] {
+            assert!(
+                validate_linux_local_table(&format!("{v6}{invalid}\n"), true, &[]).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn item80_r4_linux_local_routes_require_same_snapshot_device_and_address() {
+        let addresses = r#"[
+            {"ifname":"lo","flags":["UP","LOOPBACK"],"addr_info":[
+                {"local":"127.0.0.1","prefixlen":8},{"local":"::1","prefixlen":128}
+            ]},
+            {"ifname":"eth0","flags":["UP","BROADCAST"],"addr_info":[
+                {"local":"192.168.40.37","prefixlen":24},{"local":"fd42:1::25","prefixlen":64}
+            ]},
+            {"ifname":"eth1","flags":["BROADCAST"],"addr_info":[]},
+            {"ifname":"tun11","flags":["UP","POINTOPOINT"],"addr_info":[
+                {"local":"198.18.0.1","prefixlen":30},{"local":"fdfe:dcba:9876::1","prefixlen":126}
+            ]}
+        ]"#;
+        let main4 = "default via 192.168.40.1 dev eth0 metric 100\n\
+            0.0.0.0/1 dev tun11\n128.0.0.0/1 dev tun11\n\
+            192.168.40.0/24 dev eth0 proto kernel scope link src 192.168.40.37\n";
+        let main6 = "default via fe80::1 dev eth0 metric 100\n\
+            ::/1 dev tun11\n8000::/1 dev tun11\n\
+            fd42:1::/64 dev eth0 proto kernel\nfe80::/64 dev eth0 proto kernel\n";
+        let local4 = "local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1\n\
+            local 198.18.0.1 dev tun11 proto kernel scope host src 198.18.0.1\n\
+            local 192.168.40.37/32 dev eth0 proto kernel scope host src 192.168.40.37\n\
+            broadcast 192.168.40.0 dev eth0 proto kernel scope link src 192.168.40.37\n\
+            broadcast 192.168.40.255/32 dev eth0 proto kernel scope link src 192.168.40.37\n";
+        let local6 = "local ::1 dev lo proto kernel metric 0 pref medium\n\
+            local fdfe:dcba:9876::1/128 dev tun11 proto kernel metric 0 pref medium\n\
+            local fd42:1::25 dev eth0 proto kernel metric 0 pref medium\n\
+            multicast ff00::/8 dev eth0 proto kernel metric 256 pref medium\n";
+        let baseline = ["lo".into(), "eth0".into(), "eth1".into()]
+            .into_iter()
+            .collect();
+        let read = |main4: &str, local4: &str, local6: &str| {
+            linux_snapshot_tun_evidence(
+                addresses,
+                (main4, local4),
+                (main6, local6),
+                &baseline,
+                |iface| iface == "eth0",
+            )
+        };
+        let state = read(main4, local4, local6).unwrap();
+        assert!(state.confirmed(), "{}", state.diagnostic());
+        // Valid local ownership must not hide a more-specific public main route.
+        let competed = format!("{main4}1.1.1.0/24 via 192.168.40.1 dev eth0");
+        let state = read(&competed, local4, local6).unwrap();
+        assert!(!state.confirmed());
+        assert!(state.diagnostic().contains("1.1.1.0/24 经 eth0"));
+
+        for (v6, invalid) in [
+            (false, "local 203.0.113.9/32 dev eth0"),
+            (false, "local 198.18.0.1/32 dev eth0"),
+            (false, "local 198.51.100.0/24 dev tun11"),
+            (false, "local 192.168.40.37/24 dev eth0"),
+            (false, "broadcast 192.168.40.254 dev eth0"),
+            (false, "broadcast 192.168.40.255/32 dev eth1"),
+            (false, "broadcast 192.168.40.0/24 dev eth0"),
+            (false, "broadcast 198.18.0.3 dev tun11"),
+            (true, "local fd42:1::26/128 dev eth0"),
+            (true, "local fd42:1::25/128 dev tun11"),
+            (true, "local fd42:1::25/64 dev eth0"),
+            (true, "broadcast fd42:1::25/128 dev eth0"),
+        ] {
+            let modified = format!("{}{invalid}\n", if v6 { local6 } else { local4 });
+            let result = if v6 {
+                read(main4, local4, &modified)
+            } else {
+                read(main4, &modified, local6)
+            };
+            assert_eq!(
+                result.unwrap_err().0,
+                if v6 { "ip IPv6 local" } else { "ip IPv4 local" },
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn item80_r2_linux_routes_apply_lpm_metrics_and_reject_unmodeled_policy() {
+        let standard = "0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default";
+        assert_eq!(linux_standard_route_rules(standard), Some(true));
+        assert_eq!(linux_standard_route_rules("0: from all lookup local\n100: from all lookup 2022\n32766: from all lookup main"), None);
+        let fixed = "0.0.0.0/1 dev tun0\n128.0.0.0/1 dev tun0 metric 11\ndefault via 192.168.1.1 dev en0";
+        let check = |row: &str| {
+            let routes = linux_forwarding_table(&format!("{fixed}\n{row}"), false, &|_| false);
+            forwarding_coverage(&routes, "tun0", false, false)
+        };
+        for (metric, covered) in [(12, true), (11, false), (10, false)] {
+            let cov = check(&format!("128.0.0.0/1 dev tun1 metric {metric}"));
+            assert_eq!(cov.missing.is_empty(), covered);
+        }
+        let cov = check("1.1.1.0/24 dev tun1 metric 9999");
+        assert_eq!(cov.missing, ["1.1.1.0/24"]);
+        assert_eq!(cov.conflicts[0].interfaces, ["tun1"]);
+        assert_eq!(check("1.1.1.0/24 nhid 27 proto static").missing, ["1.1.1.0/24"]);
+        assert_eq!(check("blackhole 1.1.1.0/24 proto static").missing, ["1.1.1.0/24"]);
+        assert!(!check("0.0.0.0/1 dev tun1").missing.is_empty());
+        let ecmp = check("1.1.1.0/24 metric 4 nexthop dev tun0 weight 1 nexthop dev tun1 weight 1");
+        assert_eq!(ecmp.missing, ["1.1.1.0/24"]);
+        assert_eq!(ecmp.conflicts[0].interfaces, ["tun1"]);
+    }
+
     use super::*;
 
     #[test]

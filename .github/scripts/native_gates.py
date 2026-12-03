@@ -48,6 +48,23 @@ REQUIRED_REGRESSIONS = (
     "os_proc::tests::macos_buffer_growth_and_proc_listpids_zero_or_missing_self_fail_closed",
     "os_proc::tests::post_signal_exit_status_recognizes_zombie_gone_after_sigkill_and_blocks_persistent_alive",
     "ipc::tests::invalid_challenge_proof_writes_only_hello",
+    "tests::item80_compiler_owns_routes_exceptions_and_physical_binding",
+    "mihomo::tests::item80_whitelisted_stdout_events_drop_secrets_and_bound_input",
+    "tun_routes::tests::item80_darwin_eight_routes_cover_full_routable_ipv4_and_each_missing_prefix_fails",
+    "tun_routes::tests::item80_tailscale_and_pinned_excluded_prefixes_coexist_without_vpn_uplink",
+    "tun_routes::tests::item80_missing_small_public_prefix_and_ipv6_half_fail_closed",
+    "tun_routes::tests::item80_baseline_bad_flags_and_gateway_cannot_attest_routes",
+    "service::tests::item80_convergence_waits_for_delayed_routes_and_reports_exact_timeout",
+    "service::tests::item80_convergence_interrupts_pending_snapshot_on_exit_or_stop",
+    "env_inspect::tests::item80_r2_windows_effective_metrics_and_longest_prefix",
+    "env_inspect::tests::item80_r2_linux_routes_apply_lpm_metrics_and_reject_unmodeled_policy",
+    "tun_routes::tests::item80_r2_darwin_lpm_same_length_and_verified_local_lan",
+    "service::tests::item80_r2_bounded_logger_counts_drops_while_sink_is_blocked",
+    "tun_routes::tests::item80_r3_darwin_global_terminal_routes_win_lpm",
+    "tun_routes::tests::item80_r3_stdout_snapshot_limits_lists_and_filters_free_form_fields",
+    "env_inspect::tests::item80_r3_linux_local_table_accepts_only_typed_system_exemptions",
+    "service::tests::item80_r3_logger_distinguishes_stderr_write_errors_from_enqueue_drops",
+    "env_inspect::tests::item80_r4_linux_local_routes_require_same_snapshot_device_and_address",
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
 )
 if sys.platform == "darwin":
@@ -71,6 +88,21 @@ if sys.platform == "darwin":
         "fs_trust::tests::service_dir_0755_upgrade_preserves_data_dir_0700_and_validates_macos_var_run",
         "tests::service_storage_dir_validation_rejects_collisions_and_non_product_dirs_before_repair",
         "f2_unix_socket_mode_and_group_permissions_contract",
+        "tun_routes::tests::item80_darwin_route_event_wakes_the_observer",
+        "item80_r2_competing_routes_reject_normal_and_killswitch_replacement",
+        "item80_r2_hot_reload_and_killswitch_reselect_changed_uplink",
+        "item80_r2_hot_reload_and_killswitch_fail_closed_with_only_vpn_uplink",
+        "item80_r2_blocked_log_sink_does_not_delay_failure_cleanup",
+        "item80_r3_uplink_change_revokes_proofs_when_pre_put_validation_fails",
+        "item80_r3_competing_routes_after_put_reject_hot_reload_and_inplace_killswitch",
+        "item80_r3_hot_reload_ready_waits_for_fresh_route_and_exit_proofs",
+        "item80_r3_stdout_lifecycle_records_success_and_redacted_failure",
+        "item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_stale_owner",
+        "item80_r4_same_uplink_put_hides_proofs_and_revalidates_success_and_rollback",
+        "item80_r5_revoked_inflight_put_orders_inplace_reject_or_leaves_protection_unconfirmed",
+        "item80_r5_offline_apply_stop_or_shutdown_preserves_published_subscription",
+        "service::tests::item80_r5_offline_publication_rejects_cancelled_stage_and_preserves_memory",
+        "item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit",
     )
 if os.name == "nt":
     REQUIRED_UI += (
@@ -84,16 +116,20 @@ CASE7 = "tests::case7_validation_atomic_write_permissions_redaction_drain_and_re
 JOB_OBJECT = "mihomo::tests::windows_job_object_kill_on_close_terminates_child_within_3s"
 
 
-def run(argv, env=None):
-    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    log = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+def run(argv, env=None, *, separate_stderr=False):
+    stderr = subprocess.PIPE if separate_stderr else subprocess.STDOUT
+    result = subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=stderr)
+    output = result.stdout + (b"\n" + result.stderr if result.stderr else b"")
+    log = output.decode("utf-8", errors="replace").replace("\r\n", "\n")
     return result.returncode, log
 
 
 def tests(label, options, filters=(), env=None, expected=()):
     argv = ["cargo", "test", *options, "--", "--test-threads=1", *filters]
     print("Running", " ".join(argv), flush=True)
-    code, log = run(argv, env)
+    # The service writes TUN failure evidence directly to stderr. Keep it
+    # separate while capturing so it cannot split libtest's named stdout marker.
+    code, log = run(argv, env, separate_stderr=True)
     # Arbitrary panic values may contain a user SID, proxy setting, or RPC data.
     # Keep libtest outcomes, compiler diagnostics and panic source locations.
     for line in log.splitlines():
@@ -168,7 +204,17 @@ def config_test():
         for name in ("geoip.metadb", "geosite.dat"):
             shutil.copyfile(STAGE / name, data / name)
         cfg = data / "smoke.yaml"
-        cfg.write_text("mode: rule\nrules:\n  - GEOIP,CN,DIRECT\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n")
+        cfg.write_text(
+            "mode: rule\nipv6: true\ninterface-name: en7\n"
+            "tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n"
+            "  auto-detect-interface: false\n  strict-route: true\n"
+            "  inet4-route-address: [0.0.0.0/1, 128.0.0.0/1]\n"
+            "  inet6-address: ['fdfe:dcba:9876::1/126']\n"
+            "  inet6-route-address: ['::/1', '8000::/1']\n"
+            "  route-exclude-address: [100.64.0.0/10, 100.100.100.100/32, 'fd7a:115c:a1e0::/48']\n"
+            "rules:\n  - GEOIP,CN,DIRECT\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n",
+            encoding="utf-8",
+        )
         code, log = run([str(BINARY), "-t", "-d", str(data), "-f", str(cfg)])
         success = re.search(r"test is successful", log, re.I)
         offline = "start download" not in log.lower()

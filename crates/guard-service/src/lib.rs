@@ -11,6 +11,7 @@ pub mod platform_user;
 pub mod probe;
 pub mod service;
 pub mod trust_root_validation;
+mod tun_routes;
 pub mod windows_scm;
 
 pub use config::{

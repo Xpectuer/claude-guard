@@ -290,6 +290,13 @@ tun:
   auto-route: true
   auto-detect-interface: true
   strict-route: true
+  inet4-route-address:
+    - "0.0.0.0/1"
+    - "128.0.0.0/1"
+  route-exclude-address:
+    - "100.64.0.0/10"
+    - "100.100.100.100/32"
+    - "fd7a:115c:a1e0::/48"
   inet6-address:
     - "fdfe:dcba:9876::1/126"
   inet6-route-address:
@@ -336,7 +343,8 @@ dns:
     "+.anthropic.com": "https://1.1.1.1/dns-query#TEAM-CLAUDE-EXIT"
     # ... 其余全部 claude_domains 与 probe_urls 主机名 ...
 ```
-- **双栈 IPv6 接管与全量阻断（P0-3 / P0-E）**：通过顶层 `ipv6: true` + `dns.ipv6: false` + `tun.inet6-address: ["fdfe:dcba:9876::1/126"]` + `tun.inet6-route-address: ["::/1", "8000::/1"]` 配合置顶双保险规则 `SRC-IP-CIDR,::/0,REJECT`（免疫 `sniffer.override-destination: true` 清空 `DstIP` 的影响，精准命中经 TUN IPv6 源地址进入的全部 IPv6 流量而不误伤 IPv4）与 `IP-CIDR6,::/0,REJECT,no-resolve`，在双栈网络下将全机 IPv6 流量吸入 TUN 并直接黑洞阻断，避免物理网卡直出泄漏。权衡：个人订阅中的纯 IPv6 字面量代理节点被显式拒绝。
+- **双栈 IPv6 接管与全量阻断（P0-3 / P0-E）**：通过顶层 `ipv6: true` + `dns.ipv6: false` + `tun.inet6-address: ["fdfe:dcba:9876::1/126"]` + `tun.inet6-route-address: ["::/1", "8000::/1"]` 配合置顶双保险规则 `SRC-IP-CIDR,::/0,REJECT`（免疫 `sniffer.override-destination: true` 清空 `DstIP` 的影响，精准命中经 TUN IPv6 源地址进入的全部 IPv6 流量而不误伤 IPv4）与 `IP-CIDR6,::/0,REJECT,no-resolve`，在双栈网络下将非例外 IPv6 流量吸入 TUN 并直接黑洞阻断，避免物理网卡直出泄漏。权衡：个人订阅中的纯 IPv6 字面量代理节点被显式拒绝。
+- **受管路由覆盖与 Tailscale 共存**：TUN 接管两族的非例外目的地。唯一 Tailnet 例外由产品固定为上述三个前缀，订阅无法扩充它们。同属 `100.64.0.0/10` 的 MagicDNS `100.100.100.100/32` 单独列出。macOS 接管检查另外识别 RFC 1122 `0.0.0.0/8` 保留网段。验证器按目标前缀并集判断，非例外范围漏掉任意一段都不进入 READY。macOS 生产配置以活跃物理默认接口作为顶层 `interface-name`，并关闭 `tun.auto-detect-interface`。没有有效物理默认接口时拒绝启动。
 - **TLS/QUIC/HTTP Sniffer + DNS 缓存冲刷（P0-2）**：`runtime.yaml` 与 Kill-Switch 配置均启用 `sniffer`（`parse-pure-ip: true`、`override-destination: true`），在 `tunnel.start` 进入 `READY` 后与 `tunnel.stop` 完成后由 `guard-service` 执行 OS DNS 缓存冲刷（macOS: `dscacheutil -flushcache` + `killall -HUP mDNSResponder`；Windows: `ipconfig /flushdns`），防止预缓存真实 IP 或残余 Fake-IP 导致绕过或断网。
 
 ### 5.3 强制置顶规则（Prepend Rules，严格按序）
