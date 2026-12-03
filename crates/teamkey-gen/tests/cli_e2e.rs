@@ -118,3 +118,5 @@ fn binary_cli_keygen_issue_and_redacted_verify_end_to_end() {
     assert!(!verify_stdout.contains(synthetic_relay_ip));
     assert!(!verify_stdout.contains("cli-secret-token"));
 }
+
+// Isolated CI path-selection sample.

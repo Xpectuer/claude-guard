@@ -182,3 +182,5 @@ test("sanitizeProxyGroupsForDisplay removes internal groups and formats DNS labe
   assert.equal(formatDnsProfileLabel("cn"), "国内分流兼容模式");
   assert.equal(formatDnsProfileLabel("global"), "海外直连模式");
 });
+
+// Isolated CI path-selection sample.
