@@ -6,30 +6,48 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  rust:
-    name: Rust / ${{ matrix.os }} / ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+  paths:
+    name: Select packaging checks
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.select.outputs.macos }}
+      windows: ${{ steps.select.outputs.windows }}
+    steps:
+      - &checkout
+        name: Check out exact event head
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select from the full event diff
+        id: select
+        run: python3 .github/scripts/package_paths.py
+
+  native_macos:
+    name: Native tests / macos-15
+    runs-on: macos-15
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
+    strategy: &macos
       matrix:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
             assets: darwin-arm64
             python: python3
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-            assets: windows-amd64
-            python: python
-    defaults:
-      run:
-        shell: bash
-    env:
+    env: &rust_env
       RUSTUP_TOOLCHAIN: 1.94.0-${{ matrix.target }}
       CARGO_BUILD_TARGET: ${{ matrix.target }}
       CARGO_TERM_COLOR: never
@@ -38,15 +56,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       PY: ${{ matrix.python }}
       ASSET_TARGET: ${{ matrix.assets }}
-    steps:
-      - name: Check out exact event head
-        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+    steps: &native_steps
+      - *checkout
 
-      - name: Verify checkout and lockfile
+      - &source
+        name: Verify checkout and lockfile
         id: source
         env:
           EVENT_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -58,7 +72,8 @@ jobs:
           echo "Cargo.lock=$(git rev-parse HEAD:Cargo.lock) source_diff_exit=0"
           git show -s --format='checkout=%H tree=%T' HEAD
 
-      - name: Verify native Rust toolchain
+      - &toolchain
+        name: Verify native Rust toolchain
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         id: rust
         run: |
@@ -68,6 +83,15 @@ jobs:
           host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
           test "$host" = "$CARGO_BUILD_TARGET"
           if [ "$RUNNER_OS" = macOS ]; then test "$(uname -m)" = arm64; fi
+
+      - &cache
+        name: Cache Cargo registry and external build dependencies
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          cache-bin: false
+          cache-workspace-crates: false
 
       - name: Build desktop assets
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
@@ -81,7 +105,8 @@ jobs:
         run: |
           npm test
 
-      - name: Verify fixed release assets
+      - &assets
+        name: Verify fixed release assets
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         id: assets
         env:
@@ -89,7 +114,8 @@ jobs:
         run: |
           "$PY" .github/scripts/pinned_assets.py "$ASSET_TARGET"
 
-      - name: Verify product assets manifest
+      - &manifest
+        name: Verify product assets manifest
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' }}
         id: manifest
         run: |
@@ -98,47 +124,6 @@ jobs:
       - name: Check privileged installer PATH prologues
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         run: '"$PY" packaging/macos/tests/test_root_path.py'
-
-      - name: Lint macOS package scripts
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
-        run: |
-          plutil -lint packaging/macos/com.claudeguard.service.plist
-          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-acl-and-lifecycle.sh)
-          for f in "${files[@]}"; do bash -n "$f"; echo "bash -n $f exit=0"; done
-          if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
-          shellcheck -s bash "${files[@]}"
-          echo 'shellcheck exit=0'
-
-      - name: Test macOS packaging lifecycle as an ordinary user
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && steps.rust.outcome == 'success' && runner.os == 'macOS' }}
-        run: |
-          test "$(id -u)" -ne 0
-          echo 'macOS lifecycle: non-root process, synthetic root ownership records, native file modes and ACLs'
-          lifecycle_log="$RUNNER_TEMP/macos-lifecycle.log"
-          bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets" | tee "$lifecycle_log"
-          grep -Fxq 'PASS uid_guard_observer_control unexpected_lookups=1' "$lifecycle_log"
-          for entry in preinstall postinstall uninstall.sh; do
-            grep -Fxq "PASS uid_guard_$entry exit=1 diagnostic=matched trusted_id=1 unexpected_lookups=0" "$lifecycle_log"
-          done
-
-      - name: Validate macOS package payload
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
-        run: |
-          bash packaging/macos/build-pkg.sh --arch arm64 --stage-dir "$RUNNER_TEMP/cg-pinned-assets" --validate-only
-
-      - name: Parse Windows packaging scripts
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          ./.github/scripts/windows-package.ps1 -Mode Parse
-
-      - name: Test Windows packaging lifecycle
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
-        shell: powershell
-        run: |
-          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-          Write-Output "Windows lifecycle: admin_token=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)), temporary NTFS trees, simulated SCM"
-          ./packaging/windows/tests/verify-windows-lifecycle.ps1
 
       - name: Run pinned kernel configuration check
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' }}
@@ -185,7 +170,8 @@ jobs:
         run: |
           "$PY" .github/scripts/native_gates.py negative
 
-      - name: Generate job-local public build inputs
+      - &inputs
+        name: Generate job-local public build inputs
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
         id: inputs
         run: |
@@ -212,6 +198,103 @@ jobs:
           rustup target add x86_64-apple-darwin
           cargo check --target x86_64-apple-darwin --workspace --all-targets --locked
 
+  native_windows:
+    name: Native tests / windows-2025
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy: &windows
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            assets: windows-amd64
+            python: python
+    env: *rust_env
+    steps: *native_steps
+
+  package_macos:
+    name: Packaging / macos-15
+    needs: paths
+    if: needs.paths.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy: *macos
+    env: *rust_env
+    steps:
+      - *checkout
+      - *source
+
+      - *toolchain
+
+      - *cache
+
+      - *assets
+
+      - *manifest
+
+      - name: Lint macOS package scripts
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          plutil -lint packaging/macos/com.claudeguard.service.plist
+          files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-acl-and-lifecycle.sh)
+          for f in "${files[@]}"; do bash -n "$f"; echo "bash -n $f exit=0"; done
+          if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
+          shellcheck -s bash "${files[@]}"
+          echo 'shellcheck exit=0'
+
+      - name: Test macOS packaging lifecycle as an ordinary user
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && steps.rust.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          test "$(id -u)" -ne 0
+          echo 'macOS lifecycle: non-root process, synthetic root ownership records, native file modes and ACLs'
+          lifecycle_log="$RUNNER_TEMP/macos-lifecycle.log"
+          bash packaging/macos/tests/verify-acl-and-lifecycle.sh --assets-dir "$RUNNER_TEMP/cg-pinned-assets" | tee "$lifecycle_log"
+          grep -Fxq 'PASS uid_guard_observer_control unexpected_lookups=1' "$lifecycle_log"
+          for entry in preinstall postinstall uninstall.sh; do
+            grep -Fxq "PASS uid_guard_$entry exit=1 diagnostic=matched trusted_id=1 unexpected_lookups=0" "$lifecycle_log"
+          done
+
+      - name: Validate macOS package payload
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.assets.outcome == 'success' && steps.manifest.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          bash packaging/macos/build-pkg.sh --arch arm64 --stage-dir "$RUNNER_TEMP/cg-pinned-assets" --validate-only
+
+  package_windows:
+    name: Packaging / windows-2025
+    needs: paths
+    if: needs.paths.outputs.windows == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy: *windows
+    env: *rust_env
+    steps:
+      - *checkout
+      - *source
+
+      - *toolchain
+
+      - *cache
+
+      - *assets
+
+      - *manifest
+
+      - name: Parse Windows packaging scripts
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          ./.github/scripts/windows-package.ps1 -Mode Parse
+
+      - name: Test Windows packaging lifecycle
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          Write-Output "Windows lifecycle: admin_token=$($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)), temporary NTFS trees, simulated SCM"
+          ./packaging/windows/tests/verify-windows-lifecycle.ps1
+
+      - *inputs
+
       - name: Build Windows packaging inputs
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.rust.outcome == 'success' && steps.inputs.outcome == 'success' && runner.os == 'Windows' }}
         id: bins
@@ -223,3 +306,36 @@ jobs:
         shell: pwsh
         run: |
           ./.github/scripts/windows-package.ps1 -Mode Build
+
+  required_macos:
+    name: Rust / macos-15 / aarch64-apple-darwin
+    if: always()
+    needs: [paths, native_macos, package_macos]
+    runs-on: ubuntu-latest
+    env:
+      PATHS_RESULT: ${{ needs.paths.result }}
+      SELECTED: ${{ needs.paths.outputs.macos }}
+      NATIVE_RESULT: ${{ needs.native_macos.result }}
+      PACKAGE_RESULT: ${{ needs.package_macos.result }}
+    steps: &required_steps
+      - name: Verify required outcomes
+        run: |
+          echo "paths=$PATHS_RESULT selected=$SELECTED native=$NATIVE_RESULT package=$PACKAGE_RESULT"
+          test "$PATHS_RESULT" = success
+          test "$NATIVE_RESULT" = success
+          case "$SELECTED/$PACKAGE_RESULT" in
+            true/success|false/skipped) ;;
+            *) exit 1 ;;
+          esac
+
+  required_windows:
+    name: Rust / windows-2025 / x86_64-pc-windows-msvc
+    if: always()
+    needs: [paths, native_windows, package_windows]
+    runs-on: ubuntu-latest
+    env:
+      PATHS_RESULT: ${{ needs.paths.result }}
+      SELECTED: ${{ needs.paths.outputs.windows }}
+      NATIVE_RESULT: ${{ needs.native_windows.result }}
+      PACKAGE_RESULT: ${{ needs.package_windows.result }}
+    steps: *required_steps
