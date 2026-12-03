@@ -287,6 +287,8 @@ def main(action):
         return make_inputs()
     if action == "negative":
         return negative()
+    if action == "unit":
+        return tests(action, ["--workspace", "--lib", "--bins", "--locked"], SKIP)
     if action == "workspace":
         return tests(action, ["--no-fail-fast", "--workspace", "--all-targets", "--locked"], SKIP,
                      expected=REQUIRED_UI + REQUIRED_REGRESSIONS)

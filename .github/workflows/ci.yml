@@ -1,14 +1,11 @@
-name: Rust CI
+name: Full CI
+run-name: Full CI · ${{ github.event.action || github.event_name }} · ${{ github.event.pull_request.head.sha || github.sha }}
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
   push:
     branches: [main]
-  workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -18,7 +15,29 @@ defaults:
     shell: bash
 
 jobs:
+  request:
+    name: Select full CI event
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ci:full') ||
+      (github.event.action != 'labeled' && github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.event.outputs.full }}
+    steps:
+      - id: event
+        env:
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+        run: |
+          # GitHub expression string comparison is case-insensitive.
+          if [[ "$ACTION" != labeled || "$LABEL" == ci:full ]]; then
+            echo 'full=true' >> "$GITHUB_OUTPUT"
+          fi
+
   paths:
+    needs: request
+    if: needs.request.outputs.full == 'true'
     name: Select packaging checks
     runs-on: ubuntu-latest
     outputs:
@@ -37,6 +56,8 @@ jobs:
         run: python3 .github/scripts/package_paths.py
 
   native_macos:
+    needs: request
+    if: needs.request.outputs.full == 'true'
     name: Native tests / macos-15
     runs-on: macos-15
     timeout-minutes: 90
@@ -199,6 +220,8 @@ jobs:
           cargo check --target x86_64-apple-darwin --workspace --all-targets --locked
 
   native_windows:
+    needs: request
+    if: needs.request.outputs.full == 'true'
     name: Native tests / windows-2025
     runs-on: windows-2025
     timeout-minutes: 90
@@ -309,8 +332,8 @@ jobs:
 
   required_macos:
     name: Rust / macos-15 / aarch64-apple-darwin
-    if: always()
-    needs: [paths, native_macos, package_macos]
+    if: always() && needs.request.outputs.full == 'true'
+    needs: [request, paths, native_macos, package_macos]
     runs-on: ubuntu-latest
     env:
       PATHS_RESULT: ${{ needs.paths.result }}
@@ -330,8 +353,8 @@ jobs:
 
   required_windows:
     name: Rust / windows-2025 / x86_64-pc-windows-msvc
-    if: always()
-    needs: [paths, native_windows, package_windows]
+    if: always() && needs.request.outputs.full == 'true'
+    needs: [request, paths, native_windows, package_windows]
     runs-on: ubuntu-latest
     env:
       PATHS_RESULT: ${{ needs.paths.result }}
@@ -339,3 +362,18 @@ jobs:
       NATIVE_RESULT: ${{ needs.native_windows.result }}
       PACKAGE_RESULT: ${{ needs.package_windows.result }}
     steps: *required_steps
+
+  full:
+    # Skipped jobs satisfy required checks. Give ignored events a different name.
+    name: ${{ needs.request.outputs.full == 'true' && 'ci-full' || 'Full CI not requested' }}
+    if: always() && needs.request.outputs.full == 'true'
+    needs: [request, required_macos, required_windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both native platform verdicts
+        env:
+          MACOS: ${{ needs.required_macos.result }}
+          WINDOWS: ${{ needs.required_windows.result }}
+        run: |
+          echo "macos=$MACOS windows=$WINDOWS"
+          test "$MACOS/$WINDOWS" = success/success
