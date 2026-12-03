@@ -13,6 +13,8 @@ use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult, Legac
 use crate::error::ServiceError;
 use crate::platform_user;
 use crate::tun_routes::{forwarding_coverage, macos_coverage, macos_forwarding_table, macos_routes, ForwardingRoute};
+#[cfg(any(target_os = "linux", test))]
+use crate::tun_routes::is_system_local_route;
 pub use crate::tun_routes::{RouteConflict, TunCandidate, TunEvidence};
 
 const MAX_SHELL_PROFILE_BYTES: usize = 512 * 1024;
@@ -2096,6 +2098,19 @@ fn linux_standard_route_rules(output: &str) -> Option<bool> {
         && main == &["32766:", "from", "all", "lookup", "main"]).then_some(fallback)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn validate_linux_local_table(output: &str, v6: bool) -> Result<(), &'static str> {
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        if !matches!((fields.next(), fields.next()), (Some(kind), Some(destination))
+            if is_system_local_route(kind, destination, v6))
+        {
+            return Err("非豁免 Linux local 表路由；无法确认双栈接管");
+        }
+    }
+    Ok(())
+}
+
 fn linux_forwarding_table(output: &str, v6: bool) -> Vec<ForwardingRoute> {
     #[cfg(target_os = "linux")]
     let physical_defaults: BTreeSet<_> = output.lines().flat_map(|line| {
@@ -2576,12 +2591,8 @@ fn read_tun_evidence(
                     return Err((label, "populated fallback routing table; cannot prove destination-only forwarding"));
                 }
                 if table == "local" {
-                    if !entries.lines().all(|line| {
-                        let mut fields = line.split_whitespace();
-                        matches!((fields.next(), fields.next()), (Some("local" | "broadcast" | "multicast"), Some(address)) if !address.contains('/'))
-                    }) {
-                        return Err((label, "non-host local table route; cannot prove destination-only forwarding"));
-                    }
+                    validate_linux_local_table(&entries, version == "-6")
+                        .map_err(|kind| (label, kind))?;
                 }
             }
             Ok(routes)
@@ -3370,6 +3381,43 @@ mod tests {
         assert!(check(json!({
             "InterfaceIndex": 2, "DestinationPrefix": "2606:4700::/32", "State": "Dead"
         })).confirmed());
+    }
+
+    #[test]
+    fn item80_r3_linux_local_table_accepts_only_typed_system_exemptions() {
+        let v4 = "local 127.0.0.0/8 dev lo proto kernel scope host src 127.0.0.1\n\
+            broadcast 127.255.255.255 dev lo proto kernel scope link src 127.0.0.1\n\
+            broadcast 255.255.255.255 dev en0 proto kernel scope link\n\
+            local 169.254.42.7 dev en0 proto kernel scope host\n";
+        let v6 = "local ::1 dev lo proto kernel metric 0 pref medium\n\
+            local fe80::1234 dev en0 proto kernel metric 0 pref medium\n\
+            multicast ff00::/8 dev en0 proto kernel metric 256 pref medium\n";
+        assert_eq!(validate_linux_local_table(v4, false), Ok(()));
+        assert_eq!(validate_linux_local_table(v6, true), Ok(()));
+        for invalid in [
+            "local 1.1.1.0/24 dev lo",
+            "local 1.1.1.1 dev lo",
+            "local 127.0.0.0/7 dev lo",
+            "unicast 127.0.0.0/8 dev lo",
+            "multicast 127.0.0.0/8 dev lo",
+            "local 100.64.0.0/10 dev lo",
+            "local",
+        ] {
+            assert!(
+                validate_linux_local_table(&format!("{v4}{invalid}\n"), false).is_err(),
+                "{invalid}"
+            );
+        }
+        for invalid in [
+            "local ff00::/8 dev lo",
+            "multicast fe00::/7 dev en0",
+            "local 127.0.0.0/8 dev lo",
+        ] {
+            assert!(
+                validate_linux_local_table(&format!("{v6}{invalid}\n"), true).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

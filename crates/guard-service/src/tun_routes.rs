@@ -38,6 +38,64 @@ impl TunEvidence {
                 }))
     }
 
+    pub(crate) fn observed_interface(&self) -> Option<&str> {
+        self.interfaces
+            .iter()
+            .find(|candidate| {
+                !candidate.in_baseline
+                    && candidate.active
+                    && candidate.has_ipv4
+                    && candidate.has_ipv6
+            })
+            .and_then(|candidate| log_interface_name(&candidate.interface))
+    }
+
+    pub(crate) fn confirmed_interface(&self) -> Option<&str> {
+        self.interfaces
+            .iter()
+            .find(|candidate| {
+                !candidate.in_baseline
+                    && candidate.active
+                    && candidate.has_ipv4
+                    && candidate.has_ipv6
+                    && candidate.missing_ipv4.is_empty()
+                    && candidate.missing_ipv6.is_empty()
+            })
+            .and_then(|candidate| log_interface_name(&candidate.interface))
+    }
+
+    /// Limit the independently useful fields before serializing JSON. Report
+    /// original counts so truncated lists cannot be mistaken for completeness.
+    pub(crate) fn log_snapshot(&self) -> serde_json::Value {
+        use serde_json::json;
+        let candidates: Vec<_> = self.interfaces.iter().take(3).map(|candidate| {
+            let flags: Vec<_> = candidate.flags.split(',').take(12)
+                .filter(|flag| flag.len() <= 20 && flag.bytes().all(|b| b.is_ascii_alphabetic()))
+                .collect();
+            let conflicts: Vec<_> = candidate.route_conflicts.iter().take(8).filter_map(|conflict| {
+                let prefix = log_cidr(&conflict.cidr)?;
+                let outlets: Vec<_> = conflict.interfaces.iter().take(3)
+                    .filter_map(|iface| log_interface_name(iface)).collect();
+                Some(json!({"cidr": prefix, "interfaces": outlets}))
+            }).collect();
+            json!({
+                "interface": log_interface_name(&candidate.interface),
+                "flags": flags,
+                "in_baseline": candidate.in_baseline,
+                "active": candidate.active,
+                "has_ipv4": candidate.has_ipv4,
+                "has_ipv6": candidate.has_ipv6,
+                "missing_ipv4": candidate.missing_ipv4.iter().take(16).filter_map(|p| log_cidr(p)).collect::<Vec<_>>(),
+                "missing_ipv4_count": candidate.missing_ipv4.len(),
+                "missing_ipv6": candidate.missing_ipv6.iter().take(16).filter_map(|p| log_cidr(p)).collect::<Vec<_>>(),
+                "missing_ipv6_count": candidate.missing_ipv6.len(),
+                "conflicts": conflicts,
+                "conflict_count": candidate.route_conflicts.len(),
+            })
+        }).collect();
+        json!({"candidate_count": self.interfaces.len(), "candidates": candidates, "command_error": self.command_error})
+    }
+
     pub(crate) fn error(command: &'static str, kind: &'static str) -> Self {
         Self {
             command_error: Some((command, kind)),
@@ -92,6 +150,19 @@ impl TunEvidence {
         }
         result
     }
+}
+
+fn log_interface_name(name: &str) -> Option<&str> {
+    (!name.is_empty()
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b'_' | b'-' | b'.')))
+    .then_some(name)
+}
+
+fn log_cidr(prefix: &str) -> Option<&str> {
+    (prefix.len() <= 43 && prefix_range(prefix, prefix.contains(':')).is_some()).then_some(prefix)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -186,6 +257,36 @@ impl ForwardingRoute {
     }
 }
 
+// Keep the Linux local-table allowlist and the coverage exceptions in sync.
+const SYSTEM_LOCAL_ROUTES: [(&str, &[&str]); 7] = [
+    ("127.0.0.0/8", &["local", "broadcast"]),
+    ("169.254.0.0/16", &["local", "broadcast"]),
+    ("224.0.0.0/4", &["multicast"]),
+    ("255.255.255.255/32", &["broadcast"]),
+    ("::1/128", &["local"]),
+    ("fe80::/10", &["local"]),
+    ("ff00::/8", &["multicast"]),
+];
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_system_local_route(kind: &str, destination: &str, v6: bool) -> bool {
+    let host;
+    let prefix = if destination.contains('/') {
+        destination
+    } else {
+        host = format!("{destination}/{}", if v6 { 128 } else { 32 });
+        &host
+    };
+    let Some(range) = prefix_range(prefix, v6) else {
+        return false;
+    };
+    SYSTEM_LOCAL_ROUTES.iter().any(|(allowed, kinds)| {
+        kinds.contains(&kind)
+            && prefix_range(allowed, v6)
+                .is_some_and(|exception| exception.0 <= range.0 && range.1 <= exception.1)
+    })
+}
+
 /// Sweep the boundaries of the whole table. Within each resulting atomic
 /// interval membership, prefix length and route priority are constant.
 pub(crate) fn forwarding_coverage(
@@ -216,18 +317,9 @@ pub(crate) fn forwarding_coverage(
                 .push(idx);
         }
     }
-    let system_local = [
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "224.0.0.0/4",
-        "255.255.255.255/32",
-        "::1/128",
-        "fe80::/10",
-        "ff00::/8",
-    ];
     for Range(first, last) in TAILSCALE_ROUTE_EXCLUSIONS
         .into_iter()
-        .chain(system_local)
+        .chain(SYSTEM_LOCAL_ROUTES.map(|(prefix, _)| prefix))
         .chain(darwin.then_some("0.0.0.0/8"))
         .filter_map(|prefix| prefix_range(prefix, v6))
     {
@@ -371,6 +463,19 @@ impl MacosRoute<'_> {
     pub(crate) fn usable(&self) -> bool {
         self.flags.contains('U') && !self.flags.contains(['R', 'B', 'I', 'L', 'W', 'X', 'Y'])
     }
+
+    fn terminal(&self) -> Option<&'static str> {
+        if !self.flags.contains('U') || self.flags.contains('I') {
+            return None;
+        }
+        if self.flags.contains('R') {
+            Some("kernel:reject")
+        } else if self.flags.contains('B') {
+            Some("kernel:blackhole")
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) fn macos_routes(text: &str) -> impl Iterator<Item = MacosRoute<'_>> {
@@ -395,8 +500,11 @@ pub(crate) fn macos_forwarding_table(
     physical_uplink: Option<&str>,
 ) -> Vec<ForwardingRoute> {
     macos_routes(text)
-        .filter(|row| row.usable())
         .filter_map(|row| {
+            let terminal = row.terminal();
+            if terminal.is_none() && !row.usable() {
+                return None;
+            }
             let prefix = if row.flags.contains('H') {
                 let (address, length) = row
                     .destination
@@ -426,9 +534,9 @@ pub(crate) fn macos_forwarding_table(
             ForwardingRoute::parse(
                 &prefix,
                 v6,
-                iface.to_owned(),
+                terminal.unwrap_or(iface).to_owned(),
                 None,
-                on_link && physical_uplink == Some(iface),
+                terminal.is_none() && on_link && physical_uplink == Some(iface),
             )
         })
         .collect()
@@ -813,6 +921,79 @@ fe00::/7";
         let state = evidence(&down, &v4, &v6, &["en0", "utun10"]);
         assert!(!state.confirmed());
         assert!(state.diagnostic().contains("192.168.18.0/24 经 en0"));
+    }
+
+    #[test]
+    fn item80_r3_stdout_snapshot_limits_lists_and_filters_free_form_fields() {
+        let candidate = || TunCandidate {
+            interface: "proxy://raw-token".into(),
+            in_baseline: false,
+            active: true,
+            flags: "UP,https://example.test/secret,RUNNING".into(),
+            has_ipv4: true,
+            has_ipv6: true,
+            missing_ipv4: vec!["1.1.1.0/24".into(); 50],
+            missing_ipv6: ["https://token.example.test".into()]
+                .into_iter()
+                .chain(std::iter::repeat_n("2606:4700::/32".into(), 49))
+                .collect(),
+            route_conflicts: (0..20)
+                .map(|_| RouteConflict {
+                    cidr: "1.1.1.0/24".into(),
+                    interfaces: vec!["utun10".into(), "proxy://raw-token".into()],
+                })
+                .collect(),
+        };
+        let value = TunEvidence {
+            interfaces: (0..12).map(|_| candidate()).collect(),
+            ..TunEvidence::default()
+        }
+        .log_snapshot();
+        assert_eq!(value["candidate_count"], 12);
+        let candidates = value["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates[0]["interface"].is_null());
+        assert_eq!(candidates[0]["flags"], serde_json::json!(["UP", "RUNNING"]));
+        assert_eq!(candidates[0]["missing_ipv4"].as_array().unwrap().len(), 16);
+        assert_eq!(candidates[0]["missing_ipv6_count"], 50);
+        assert_eq!(candidates[0]["conflicts"].as_array().unwrap().len(), 8);
+        let line = value.to_string();
+        assert!(line.len() < 16 * 1024);
+        assert!(!line.contains("token") && !line.contains("example.test"));
+    }
+
+    #[test]
+    fn item80_r3_darwin_global_terminal_routes_win_lpm() {
+        let v4 = rows(["0/1", "128.0/1"]);
+        let v6 = rows(V6_HALVES);
+        for (flag, terminal) in [("R", "kernel:reject"), ("B", "kernel:blackhole")] {
+            // Even a terminal route attached to the managed interface cannot
+            // attest coverage. A scoped or down terminal row is not global.
+            for (base4, base6, missing4, missing6) in [
+                (
+                    format!("{v4}1.1.1/24 link#4 US{flag} utun11\n"),
+                    v6.clone(),
+                    &["1.1.1.0/24"][..],
+                    &[][..],
+                ),
+                (
+                    v4.clone(),
+                    format!("{v6}2606:4700::/32 link#4 US{flag} en0\n"),
+                    &[][..],
+                    &["2606:4700::/32"][..],
+                ),
+            ] {
+                let state = evidence(TUN, &base4, &base6, &[]);
+                assert!(!state.confirmed());
+                let route = &state.interfaces[0];
+                assert_eq!(route.missing_ipv4, missing4);
+                assert_eq!(route.missing_ipv6, missing6);
+                assert_eq!(route.route_conflicts[0].interfaces, [terminal]);
+            }
+            let scoped =
+                format!("{v4}1.1.1/24 link#4 UIS{flag} en0\n1.1.1/24 link#4 S{flag} en0\n");
+            assert!(evidence(TUN, &scoped, &v6, &[]).confirmed());
+        }
     }
 
     #[cfg(target_os = "macos")]

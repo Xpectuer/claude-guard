@@ -36,8 +36,8 @@ use crate::integrity::verify_integrity_manifest;
 use crate::mihomo::{
     allocate_random_loopback_port, atomic_write_protected_file, clear_mihomo_state,
     generate_controller_secret, mihomo_state_file_path, query_process_start_time_raw,
-    reclaim_orphaned_mihomo_state, save_mihomo_state, spawn_mihomo, PersistedMihomoState,
-    RunningMihomo, StopOutcome, MIHOMO_STATE_SCHEMA_VERSION,
+    reclaim_orphaned_mihomo_state, save_mihomo_state, spawn_mihomo_with_observer,
+    MihomoStartupEvent, PersistedMihomoState, RunningMihomo, StopOutcome, MIHOMO_STATE_SCHEMA_VERSION,
 };
 use crate::peer_auth::RpcSessionContext;
 use crate::probe::{
@@ -54,39 +54,129 @@ pub const MAX_TEAMKEY_FILE_BYTES: usize = 64 * 1024;
 /// escaping + JSON-RPC envelope overhead never blocks a valid <= 8 MiB YAML payload.
 pub const MAX_PERSONAL_YAML_BYTES: usize = 8 * 1024 * 1024;
 
+const MAX_TUN_LOG_BYTES: usize = 16 * 1024;
+
 #[derive(Clone)]
 struct TunDiagnosticWriter {
     sender: mpsc::SyncSender<String>,
-    dropped: Arc<AtomicU64>,
+    enqueue_drops: Arc<AtomicU64>,
+    write_failures: Arc<AtomicU64>,
 }
 
 impl TunDiagnosticWriter {
-    fn new(mut sink: impl FnMut(&str) + Send + 'static) -> Self {
+    fn new(mut sink: impl FnMut(&str) -> std::io::Result<()> + Send + 'static) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<String>(8);
+        let write_failures = Arc::new(AtomicU64::new(0));
+        let sink_failures = Arc::clone(&write_failures);
         // A failed spawn disconnects the receiver. The same drop accounting
         // handles a full queue, missing writer or closed sink.
         let _ = std::thread::Builder::new()
             .name("tun-diagnostics".into())
             .spawn(move || {
                 for diagnostic in receiver {
-                    sink(&diagnostic);
+                    if sink(&diagnostic).is_err() {
+                        sink_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             });
-        Self { sender, dropped: Arc::new(AtomicU64::new(0)) }
+        Self {
+            sender,
+            enqueue_drops: Arc::new(AtomicU64::new(0)),
+            write_failures,
+        }
     }
 
     fn stderr() -> Self {
         use std::io::Write as _;
         static WRITER: OnceLock<TunDiagnosticWriter> = OnceLock::new();
-        WRITER.get_or_init(|| Self::new(|message| {
-            let _ = writeln!(std::io::stderr().lock(), "{message}");
-        })).clone()
+        WRITER
+            .get_or_init(|| Self::new(|message| writeln!(std::io::stderr().lock(), "{message}")))
+            .clone()
     }
 
-    fn enqueue(&self, diagnostic: String) {
-        if self.sender.try_send(diagnostic).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+    fn stdout() -> Self {
+        use std::io::Write as _;
+        static WRITER: OnceLock<TunDiagnosticWriter> = OnceLock::new();
+        WRITER
+            .get_or_init(|| {
+                Self::new(|message| {
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "{message}")?;
+                    stdout.flush()
+                })
+            })
+            .clone()
+    }
+
+    fn enqueue(&self, mut diagnostic: String) {
+        // Reserve one byte for the line ending added by the sink.
+        if diagnostic.len() >= MAX_TUN_LOG_BYTES {
+            let end = diagnostic.floor_char_boundary(MAX_TUN_LOG_BYTES - 1);
+            diagnostic.truncate(end);
+            diagnostic.shrink_to_fit();
         }
+        if self.sender.try_send(diagnostic).is_err() {
+            self.enqueue_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct TunLifecycleLog {
+    writer: Option<TunDiagnosticWriter>,
+    mode: &'static str,
+}
+
+impl TunLifecycleLog {
+    fn emit(&self, event: &'static str, pid: u32, detail: impl FnOnce() -> serde_json::Value) {
+        let Some(writer) = &self.writer else { return };
+        let record = serde_json::json!({
+            "event": event, "mode": self.mode, "pid": pid, "detail": detail(),
+        })
+        .to_string();
+        if record.len() < MAX_TUN_LOG_BYTES {
+            writer.enqueue(record);
+        } else {
+            // Preserve a valid, attributable JSON line even if fields grow.
+            writer.enqueue(
+                serde_json::json!({
+                    "event": event, "mode": self.mode, "pid": pid, "detail_truncated": true,
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    fn mihomo(&self, event: MihomoStartupEvent) {
+        use serde_json::json;
+        match event {
+            MihomoStartupEvent::Spawned(pid) => self.emit("mihomo_spawn", pid, || json!({})),
+            MihomoStartupEvent::VersionReady(pid, elapsed) => self.emit(
+                "mihomo_version_ready",
+                pid,
+                || json!({"elapsed_ms": elapsed.as_millis()}),
+            ),
+            MihomoStartupEvent::ExitedBeforeVersion(pid) => {
+                self.emit("mihomo_exit_before_version", pid, || json!({}))
+            }
+            MihomoStartupEvent::VersionTimeout(pid, elapsed) => self.emit(
+                "mihomo_version_timeout",
+                pid,
+                || json!({"elapsed_ms": elapsed.as_millis()}),
+            ),
+        }
+    }
+
+    fn failed(&self, running: &RunningMihomo, failure: &TunConfirmationFailure) {
+        self.emit("tun_failed", running.pid(), || {
+            serde_json::json!({
+                "reason": failure.reason,
+                "attempts": failure.attempts,
+                "elapsed_ms": failure.elapsed.as_millis(),
+                "snapshot": failure.last_snapshot.log_snapshot(),
+                "last_command_error": failure.last_command_error,
+                "mihomo_events": running.startup_events().into_iter().take(8).collect::<Vec<_>>(),
+            })
+        });
     }
 }
 
@@ -129,9 +219,12 @@ struct RuntimeState {
     last_mihomo_stderr: Vec<String>,
     last_tun_diagnostic: Option<String>,
     tun_diagnostic_writer: TunDiagnosticWriter,
+    tun_lifecycle_writer: Option<TunDiagnosticWriter>,
     patrol_cancel: Option<watch::Sender<bool>>,
     tun_cancel: watch::Receiver<TunCancellation>,
     macos_uplink: Option<String>,
+    /// Interface identities from before the current child was spawned.
+    tun_baseline: Arc<BTreeSet<String>>,
 }
 
 /// Core privileged Claude Guard daemon service implementing all SPEC Section 3.2 IPC methods.
@@ -166,6 +259,7 @@ impl GuardService {
         let env_ops: Arc<dyn EnvOperations> = Arc::new(SystemEnvOperations);
         let terminator: Arc<dyn ManagedProcessTerminator> = Arc::new(SystemProcessTerminator);
         Self::with_hooks_and_terminator(config, probe_runner, env_ops, terminator)
+            .map(|service| service.with_tun_lifecycle_writer(TunDiagnosticWriter::stdout()))
     }
 
     /// Construct a `GuardService` with explicit probe runner and environment hooks (using a safe
@@ -259,9 +353,11 @@ impl GuardService {
                 last_mihomo_stderr: Vec::new(),
                 last_tun_diagnostic: None,
                 tun_diagnostic_writer: TunDiagnosticWriter::stderr(),
+                tun_lifecycle_writer: None,
                 patrol_cancel: None,
                 tun_cancel: tun_cancel_rx,
                 macos_uplink: None,
+                tun_baseline: Arc::default(),
             })),
             fetcher,
             probe_runner,
@@ -271,12 +367,31 @@ impl GuardService {
     }
 
     /// Inject a TUN diagnostic sink when constructing a service with test hooks.
-    pub fn with_tun_diagnostic_sink(mut self, sink: impl FnMut(&str) + Send + 'static) -> Self {
+    pub fn with_tun_diagnostic_sink(mut self, mut sink: impl FnMut(&str) + Send + 'static) -> Self {
         Arc::get_mut(&mut self.runtime)
             .expect("service runtime is not shared during construction")
             .get_mut()
-            .tun_diagnostic_writer = TunDiagnosticWriter::new(sink);
+            .tun_diagnostic_writer = TunDiagnosticWriter::new(move |message| {
+                sink(message);
+                Ok(())
+            });
         self
+    }
+
+    fn with_tun_lifecycle_writer(mut self, writer: TunDiagnosticWriter) -> Self {
+        Arc::get_mut(&mut self.runtime)
+            .expect("service runtime is not shared during construction")
+            .get_mut()
+            .tun_lifecycle_writer = Some(writer);
+        self
+    }
+
+    /// Capture production-format events with an isolated writer in tests.
+    pub fn with_tun_lifecycle_sink(
+        self,
+        sink: impl FnMut(&str) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
+        self.with_tun_lifecycle_writer(TunDiagnosticWriter::new(sink))
     }
 
     pub fn config(&self) -> &ServiceConfig {
@@ -987,13 +1102,18 @@ impl GuardService {
 
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
         let mut route_events = RouteEvents::open();
-        let mut running = match spawn_mihomo(
+        let lifecycle = TunLifecycleLog {
+            writer: self.runtime.lock().await.tun_lifecycle_writer.clone(),
+            mode: "start",
+        };
+        let mut running = match spawn_mihomo_with_observer(
             &self.config.mihomo_bin,
             &self.config.data_dir,
             &self.config.runtime_yaml_path,
             controller_port,
             controller_secret,
             self.config.mihomo_startup_timeout,
+            |event| lifecycle.mihomo(event),
         )
         .await
         {
@@ -1025,17 +1145,19 @@ impl GuardService {
             ));
         }
 
+        let pre_existing_interfaces = Arc::new(pre_existing_interfaces);
         let confirmation = confirm_tun(
             &mut running,
             Arc::clone(&self.env_ops),
             self.config.legacy_singbox_port,
-            pre_existing_interfaces,
-            &mut route_events,
+            Arc::clone(&pre_existing_interfaces),
+            (&mut route_events, &lifecycle),
             (cancellation, cancellation_revision),
             session.cloned(),
         )
         .await;
         if let Err(failure) = confirmation {
+            lifecycle.failed(&running, &failure);
             let mut rt = self.runtime.lock().await;
             let missing_tun_msg = record_tun_confirmation_failure(&mut rt, "启动", &running, &failure);
             rt.running = Some(running);
@@ -1075,6 +1197,7 @@ impl GuardService {
             rt.config_desync_locked = false;
             rt.killswitch_active = false;
             rt.running = Some(running);
+            rt.tun_baseline = pre_existing_interfaces;
             rt.macos_uplink = macos_uplink;
             rt.tun_up = true;
             rt.tun_interface_confirmed = true;
@@ -1440,6 +1563,10 @@ impl GuardService {
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
         let rt = self.runtime.lock().await;
+        Self::check_apply_state(&rt, expected_gen)
+    }
+
+    fn check_apply_state(rt: &RuntimeState, expected_gen: u64) -> Result<(), ServiceError> {
         if rt.killswitch_active
             || rt.config_desync_locked
             || rt.stop_unconfirmed
@@ -1456,6 +1583,72 @@ impl GuardService {
             ));
         }
         Ok(())
+    }
+
+    async fn begin_hot_reload_verification(
+        &self,
+        expected_gen: u64,
+        reason: &str,
+    ) -> Result<u64, ServiceError> {
+        let generation = {
+            let mut rt = self.runtime.lock().await;
+            Self::check_apply_state(&rt, expected_gen)?;
+            revoke_tun_proof(&mut rt, reason);
+            // Retire in-flight probes from the previous config even though
+            // the child process has the same PID.
+            rt.session_generation = rt.session_generation.wrapping_add(1);
+            rt.session_generation
+        };
+        // Keep crash supervision during handover. Patrol probes skip any
+        // generation whose TUN proof is still pending.
+        self.spawn_patrol_task(generation).await;
+        Ok(generation)
+    }
+
+    async fn verify_hot_reload(
+        &self,
+        teamkey: &TeamKey,
+        uplink: Option<&str>,
+        mut session: Option<RpcSessionContext>,
+        revision: u64,
+    ) -> Result<ProbeRoundOutcome, String> {
+        let mut signal = self.tun_cancel.subscribe();
+        let check = async {
+            verify_reloaded_tun(
+                &self.runtime,
+                &self.env_ops,
+                self.config.legacy_singbox_port,
+            )
+            .await?;
+            let expected_ip = teamkey
+                .constraints
+                .expected_exit_ip
+                .parse()
+                .map_err(|_| "活动团队凭证出口地址无效".to_owned())?;
+            let outcome = self
+                .probe_runner
+                .run_round(&teamkey.constraints.probe_urls, expected_ip)
+                .await;
+            if !matches!(outcome, ProbeRoundOutcome::Matched { observed_ip, .. } if observed_ip == expected_ip)
+            {
+                return Err("订阅热重载后未取得新出口探针证明".into());
+            }
+            if uplink.is_some()
+                && probe_macos_uplink(&self.env_ops)
+                    .await
+                    .map_err(|err| format!("订阅热重载后无法再验证物理上联：{err}"))?
+                    .as_deref()
+                    != uplink
+            {
+                return Err("订阅热重载验证期间物理上联再次变化".into());
+            }
+            Ok(outcome)
+        };
+        tokio::select! {
+            biased;
+            reason = wait_for_tun_cancellation(&mut signal, revision, &mut session) => Err(reason.into()),
+            result = check => result,
+        }
     }
 
     async fn subscription_apply_with_session(
@@ -1521,7 +1714,8 @@ impl GuardService {
         if let Some(handle) = crash_handle {
             let _ = handle.await;
         }
-        let (teamkey, controller_info, expected_gen) = precheck_res?;
+        let (teamkey, controller_info, mut expected_gen) = precheck_res?;
+        let cancellation_revision = self.tun_cancel.borrow().revision;
 
         // 1. Expand remote HTTP providers through constrained fetcher.
         let expanded = self
@@ -1557,6 +1751,11 @@ impl GuardService {
             None
         };
         let uplink_changed = hot_reload && macos_uplink != self.runtime.lock().await.macos_uplink;
+        if uplink_changed {
+            expected_gen = self.begin_hot_reload_verification(
+                expected_gen, "订阅热重载发现物理上联变化，正在重新确认双栈路由和出口",
+            ).await?;
+        }
         let compile_opts = CompileOptions {
             controller_port: port,
             controller_secret: secret.as_str().to_string(),
@@ -1565,32 +1764,48 @@ impl GuardService {
             allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
         };
 
-        let report =
-            compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &compile_opts)?;
+        let prepared = (|| {
+            let report = compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &compile_opts)?;
+            // F-12: Verify mihomo and Geo assets before running mihomo -t.
+            verify_integrity_manifest(
+                &self.config.mihomo_bin,
+                &self.config.data_dir,
+                &self.config.integrity,
+            )?;
+            Ok::<_, ServiceError>(report)
+        })();
+        let report = match prepared {
+            Ok(report) => report,
+            Err(err) => {
+                if uplink_changed {
+                    let _ = self.lock_config_desync_and_stop(
+                        "物理上联切换后编译或完整性校验失败，旧证明已撤销",
+                    ).await;
+                }
+                return Err(err);
+            }
+        };
         warnings.extend(report.warnings.clone());
-
-        // Verify mihomo & Geo integrity before running `mihomo -t` (both running and stopped paths, F-12).
-        verify_integrity_manifest(
-            &self.config.mihomo_bin,
-            &self.config.data_dir,
-            &self.config.integrity,
-        )?;
 
         self.ensure_apply_still_permitted(expected_gen, session)
             .await?;
 
+        let mut fresh_probe = None;
         if let Some(controller) = controller_opt {
             // F-7 + R-04 + R3-07: Snapshot previous runtime.yaml MUST succeed before hot-reload (SPEC §5.4).
             // If runtime.yaml is missing/unreadable/oversized while mihomo is running, enter config-desync fault lock!
             let previous_backup = match read_protected_snapshot(&self.config.runtime_yaml_path) {
                 Ok(snap) => snap,
                 Err(snap_err) => {
-                    let mut rt = self.runtime.lock().await;
-                    rt.config_desync_locked = true;
-                    rt.state = ServiceState::Alert;
-                    rt.last_error = Some(
-                        "热重载前无法读取上一版本 runtime.yaml 快照，磁盘与运行中内核一致性已不可确认，已锁定告警状态".into(),
-                    );
+                    let reason = "热重载前无法读取上一版本 runtime.yaml 快照，磁盘与运行中内核一致性已不可确认，已锁定告警状态";
+                    if uplink_changed {
+                        let _ = self.lock_config_desync_and_stop(reason).await;
+                    } else {
+                        let mut rt = self.runtime.lock().await;
+                        rt.config_desync_locked = true;
+                        rt.state = ServiceState::Alert;
+                        rt.last_error = Some(reason.into());
+                    }
                     return Err(snap_err);
                 }
             };
@@ -1787,6 +2002,20 @@ impl GuardService {
                 }
                 return Err(rev_err);
             }
+            if !uplink_changed {
+                expected_gen = self.begin_hot_reload_verification(
+                    expected_gen, "订阅已重载，正在重新确认双栈路由和出口",
+                ).await?;
+            }
+            fresh_probe = match self.verify_hot_reload(
+                &teamkey, macos_uplink.as_deref(), session.cloned(), cancellation_revision,
+            ).await {
+                Ok(outcome) => Some(outcome),
+                Err(reason) => {
+                    let _ = self.lock_config_desync_and_stop(&reason).await;
+                    return Err(ServiceError::MihomoOperation(reason));
+                }
+            };
         } else {
             // F-12 + R3-11: Even when tunnel is stopped, validate with `mihomo -t` in `spawn_blocking`
             // and write cleanly so invalid personal subscriptions fail immediately.
@@ -1810,19 +2039,34 @@ impl GuardService {
             );
         }
 
-        {
+        let committed = {
             let mut rt = self.runtime.lock().await;
-            Self::check_session_revocation(session)?;
-            if rt.killswitch_active || rt.session_generation != expected_gen {
-                return Err(ServiceError::ConflictDetected(
-                    "隧道在订阅热重载期间触发了 Kill-Switch 或会话变更，已拒绝提交个人订阅状态"
-                        .into(),
-                ));
-            }
-            rt.personal_yaml = Some(personal_yaml_zero);
+            (|| {
+                Self::check_session_revocation(session)?;
+                Self::check_apply_state(&rt, expected_gen)?;
+                let signal = *self.tun_cancel.borrow();
+                if signal.shutting_down || signal.revision != cancellation_revision {
+                    return Err(ServiceError::ConflictDetected("订阅应用已被停止或关闭请求取消".into()));
+                }
+                if let Some(outcome) = fresh_probe {
+                    verify_reload_child_alive(&mut rt).map_err(ServiceError::MihomoOperation)?;
+                    rt.probe_tracker.reset();
+                    rt.probe_tracker.record_outcome(&outcome);
+                    rt.macos_uplink = macos_uplink;
+                    rt.tun_interface_confirmed = true;
+                    rt.exit_probe_generation = expected_gen;
+                    rt.state = ServiceState::Ready;
+                    rt.last_error = None;
+                }
+                rt.personal_yaml = Some(personal_yaml_zero);
+                Ok(())
+            })()
+        };
+        if let Err(err) = committed {
             if hot_reload {
-                rt.macos_uplink = macos_uplink;
+                let _ = self.lock_config_desync_and_stop("订阅热重载完成前会话失效，未提交验证证明").await;
             }
+            return Err(err);
         }
 
         Ok(SubscriptionApplyResult {
@@ -1917,12 +2161,15 @@ impl GuardService {
                     (active_tk.as_ref(), old_ctrl_info.as_ref())
                 {
                     match reload_inplace_killswitch(
-                        &self.config, &self.env_ops, tk, old_ctrl, *old_port, old_secret.as_str(),
+                        &self.config, &self.env_ops, &self.runtime, tk,
+                        (old_ctrl, *old_port, old_secret.as_str()),
                     ).await {
                         Ok(uplink) => {
-                            self.runtime.lock().await.macos_uplink = uplink;
+                            let mut rt = self.runtime.lock().await;
+                            rt.macos_uplink = uplink;
+                            rt.tun_interface_confirmed = true;
                             pre_stop_notes.push_str(
-                                "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接",
+                                "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接，已重验双栈路由",
                             );
                         }
                         Err(err) => pre_stop_notes.push_str(&format!("；原地 Kill-Switch 失败（保护未确认）：{err}")),
@@ -2209,7 +2456,9 @@ impl GuardService {
             last_error,
             stderr_lines,
             tun_diagnostic,
-            tun_dropped,
+            stderr_enqueue_drops,
+            stderr_write_failures,
+            stdout_counts,
             crash_handle,
         ) = {
             let mut rt = self.runtime.lock().await;
@@ -2242,7 +2491,12 @@ impl GuardService {
                 rt.last_error.clone(),
                 stderr_snap,
                 rt.last_tun_diagnostic.clone(),
-                rt.tun_diagnostic_writer.dropped.load(Ordering::Relaxed),
+                rt.tun_diagnostic_writer.enqueue_drops.load(Ordering::Relaxed),
+                rt.tun_diagnostic_writer.write_failures.load(Ordering::Relaxed),
+                rt.tun_lifecycle_writer.as_ref().map(|writer| (
+                    writer.enqueue_drops.load(Ordering::Relaxed),
+                    writer.write_failures.load(Ordering::Relaxed),
+                )),
                 handle,
             )
         };
@@ -2329,11 +2583,18 @@ impl GuardService {
                 )
             },
         });
+        if let Some((dropped, failures)) = stdout_counts {
+            checks.push(DiagnosticCheck {
+                name: "tun_lifecycle_stdout".into(),
+                ok: dropped == 0 && failures == 0,
+                detail: format!("stdout_enqueue_drops={dropped} stdout_write_failures={failures}"),
+            });
+        }
         if let Some(detail) = tun_diagnostic {
             checks.push(DiagnosticCheck {
                 name: "last_tun_confirmation_failure".into(),
                 ok: false,
-                detail: format!("{detail}；日志进程累计丢弃={tun_dropped}"),
+                detail: format!("{detail}；stderr_enqueue_drops={stderr_enqueue_drops} stderr_write_failures={stderr_write_failures}"),
             });
         }
         if stop_unconfirmed {
@@ -2469,6 +2730,8 @@ impl GuardService {
             );
             if handle.is_some() || rt.running.is_none() {
                 (0, Vec::new(), Ipv4Addr::UNSPECIFIED, None, handle)
+            } else if !rt.tun_interface_confirmed {
+                return Err(ServiceError::MihomoOperation("TUN 路由证明尚未确认".into()));
             } else {
                 let tk = rt
                     .active_teamkey
@@ -2675,6 +2938,7 @@ impl GuardService {
                             if rt.session_generation != expected_gen
                                 || handle.is_some()
                                 || rt.running.is_none()
+                                || !rt.tun_interface_confirmed
                             {
                                 (None, None, handle, false)
                             } else {
@@ -2944,7 +3208,7 @@ async fn engage_killswitch_inner(
             (active_tk.as_ref(), old_live_info)
         {
             reload_inplace_killswitch(
-                &config, &env_ops, tk, &old_ctrl, old_port, old_secret.as_str(),
+                &config, &env_ops, &runtime, tk, (&old_ctrl, old_port, old_secret.as_str()),
             ).await.map(|uplink| (old_pid, uplink))
         } else {
             Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
@@ -2973,6 +3237,7 @@ async fn engage_killswitch_inner(
                 rt.last_error = Some(match inplace_outcome {
                     Ok((old_pid, uplink)) => {
                         rt.macos_uplink = uplink;
+                        rt.tun_interface_confirmed = true;
                         format!(
                             "{reason}{pre_handover_term_note}（交接期无法确认终止受管应用，拒绝盲目撤旧 TUN；已对存活旧内核 pid={old_pid} 原地下发 Kill-Switch REJECT 配置并切断所有既有连接，维持现有 TUN 阻断保护并挂接 200ms 崩溃监视，需显式 tunnel.stop / 重新 tunnel.start 解除）"
                         )
@@ -3088,13 +3353,18 @@ async fn engage_killswitch_inner(
             match baseline_res {
                 Ok(Ok(pre_spawn_baseline)) => {
                     let mut route_events = RouteEvents::open();
-                    match spawn_mihomo(
+                    let lifecycle = TunLifecycleLog {
+                        writer: runtime.lock().await.tun_lifecycle_writer.clone(),
+                        mode: "killswitch_replace",
+                    };
+                    match spawn_mihomo_with_observer(
                         &config.mihomo_bin,
                         &config.data_dir,
                         &config.runtime_yaml_path,
                         ks_port,
                         ks_secret,
                         config.mihomo_startup_timeout,
+                        |event| lifecycle.mihomo(event),
                     )
                     .await
                     {
@@ -3111,17 +3381,19 @@ async fn engage_killswitch_inner(
                             };
                             let _ = save_mihomo_state(&state_path, &persisted);
 
+                            let pre_spawn_baseline = Arc::new(pre_spawn_baseline);
                             let confirmation = confirm_tun(
                                 &mut ks_running,
                                 Arc::clone(&env_ops),
                                 config.legacy_singbox_port,
-                                pre_spawn_baseline,
-                                &mut route_events,
+                                Arc::clone(&pre_spawn_baseline),
+                                (&mut route_events, &lifecycle),
                                 (cancellation, cancellation_revision),
                                 None,
                             )
                             .await;
                             if let Err(failure) = confirmation {
+                                lifecycle.failed(&ks_running, &failure);
                                 let mut rt = runtime.lock().await;
                                 let summary = record_tun_confirmation_failure(
                                     &mut rt, "Kill-Switch 换核", &ks_running, &failure,
@@ -3150,6 +3422,7 @@ async fn engage_killswitch_inner(
                                     let mut rt = runtime.lock().await;
                                     rt.session_generation = rt.session_generation.wrapping_add(1);
                                     rt.running = Some(ks_running);
+                                    rt.tun_baseline = pre_spawn_baseline;
                                     rt.macos_uplink = uplink;
                                     rt.killswitch_active = true;
                                     rt.state = ServiceState::Alert;
@@ -3524,6 +3797,8 @@ fn reap_crashed_mihomo_locked(rt: &mut RuntimeState, state_path: &Path) -> bool 
         rt.session_generation = rt.session_generation.wrapping_add(1);
         rt.tun_up = false;
         rt.tun_interface_confirmed = false;
+        rt.tun_baseline = Arc::default();
+        rt.exit_probe_generation = 0;
         rt.stop_unconfirmed = false;
         rt.killswitch_active = true;
         rt.state = ServiceState::Alert;
@@ -3596,6 +3871,8 @@ async fn stop_running_locked(
     rt.stop_unconfirmed = false;
     rt.tun_up = false;
     rt.tun_interface_confirmed = false;
+    rt.tun_baseline = Arc::default();
+    rt.exit_probe_generation = 0;
     Ok(outcome)
 }
 
@@ -3629,13 +3906,13 @@ async fn confirm_tun(
     running: &mut RunningMihomo,
     env_ops: Arc<dyn EnvOperations>,
     legacy_port: u16,
-    baseline: BTreeSet<String>,
-    events: &mut RouteEvents,
+    baseline: Arc<BTreeSet<String>>,
+    (events, lifecycle): (&mut RouteEvents, &TunLifecycleLog),
     (mut signal, revision): (watch::Receiver<TunCancellation>, u64),
     mut session: Option<RpcSessionContext>,
 ) -> Result<(), TunConfirmationFailure> {
     let pid = running.pid();
-    let baseline = Arc::new(baseline);
+    let mut observed = false;
     converge_tun(
         || {
             let env = Arc::clone(&env_ops);
@@ -3650,6 +3927,22 @@ async fn confirm_tun(
         wait_for_tun_cancellation(&mut signal, revision, &mut session),
         events,
         Duration::from_secs(5),
+        |sample, attempts, elapsed| {
+            if !observed {
+                if let Some(interface) = sample.observed_interface() {
+                    observed = true;
+                    lifecycle.emit("tun_observed", pid, || serde_json::json!({
+                        "interface": interface, "attempts": attempts, "elapsed_ms": elapsed.as_millis(),
+                    }));
+                }
+            }
+            if sample.confirmed() {
+                lifecycle.emit("tun_confirmed", pid, || serde_json::json!({
+                    "interface": sample.confirmed_interface(), "attempts": attempts,
+                    "elapsed_ms": elapsed.as_millis(),
+                }));
+            }
+        },
     )
     .await
 }
@@ -3660,6 +3953,7 @@ async fn converge_tun<S, F>(
     cancelled: impl std::future::Future<Output = &'static str>,
     events: &mut RouteEvents,
     timeout: Duration,
+    mut observe: impl FnMut(&TunEvidence, u32, Duration),
 ) -> Result<(), TunConfirmationFailure>
 where
     S: FnMut() -> F,
@@ -3681,6 +3975,7 @@ where
             _ = &mut deadline => break "双栈 TUN 证据收敛超时",
             sample = snapshot() => sample,
         };
+        observe(&sample, attempts, start.elapsed());
         if sample.confirmed() {
             return Ok(());
         }
@@ -3734,21 +4029,74 @@ fn write_killswitch_config(
     atomic_write_protected_file(&config.runtime_yaml_path, report.runtime_yaml.as_bytes())
 }
 
+fn revoke_tun_proof(rt: &mut RuntimeState, reason: &str) {
+    rt.tun_interface_confirmed = false;
+    rt.exit_probe_generation = 0;
+    rt.state = ServiceState::Alert;
+    rt.last_error = Some(reason.into());
+}
+
+fn verify_reload_child_alive(rt: &mut RuntimeState) -> Result<u32, String> {
+    let running = rt.running.as_mut().ok_or("受管 mihomo 已停止")?;
+    match running.try_check_exited() {
+        Ok(None) => Ok(running.pid()),
+        Ok(Some(_)) => Err("受管 mihomo 已退出".into()),
+        Err(_) => Err("无法确认受管 mihomo 存活".into()),
+    }
+}
+
+async fn verify_reloaded_tun(
+    runtime: &Arc<Mutex<RuntimeState>>,
+    env: &Arc<dyn EnvOperations>,
+    legacy_port: u16,
+) -> Result<(), String> {
+    let (pid, baseline, generation) = {
+        let mut rt = runtime.lock().await;
+        let pid = verify_reload_child_alive(&mut rt)?;
+        (pid, Arc::clone(&rt.tun_baseline), rt.session_generation)
+    };
+    let env = Arc::clone(env);
+    let snapshot = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || env.tun_evidence(pid, legacy_port, &baseline)),
+    )
+    .await
+    .map_err(|_| "重载后双栈路由重新采样超时")?
+    .map_err(|_| "重载后双栈路由重新采样任务异常")?;
+    if !snapshot.confirmed() {
+        return Err(format!(
+            "重载后双栈路由保护未确认：{}",
+            snapshot.diagnostic()
+        ));
+    }
+    let mut rt = runtime.lock().await;
+    if rt.session_generation != generation || verify_reload_child_alive(&mut rt)? != pid {
+        return Err("重载后双栈路由验证期间受管进程已变更".into());
+    }
+    Ok(())
+}
+
 async fn reload_inplace_killswitch(
     config: &ServiceConfig,
     env: &Arc<dyn EnvOperations>,
+    runtime: &Arc<Mutex<RuntimeState>>,
     teamkey: &TeamKey,
-    controller: &MihomoControllerClient,
-    port: u16,
-    secret: &str,
+    (controller, port, secret): (&MihomoControllerClient, u16, &str),
 ) -> Result<Option<String>, String> {
+    {
+        let mut rt = runtime.lock().await;
+        revoke_tun_proof(&mut rt, "正在原地重载 Kill-Switch，双栈路由保护待重验");
+    }
     let uplink = match probe_macos_uplink(env).await {
         Ok(uplink) => uplink,
         Err(err) => {
             // If applications could not be terminated, keep the old tunnel
             // and try to close open connections without loading an unbound config.
             let close = controller.close_all_connections().await;
-            return Err(format!("无法验证物理上联：{err}；切断既有连接={}", close.is_ok()));
+            return Err(format!(
+                "无法验证物理上联：{err}；切断既有连接={}",
+                close.is_ok()
+            ));
         }
     };
     write_killswitch_config(config, teamkey, port, secret, uplink.clone())
@@ -3756,7 +4104,10 @@ async fn reload_inplace_killswitch(
     let reload = controller.reload_config(&config.runtime_yaml_path).await;
     let close = controller.close_all_connections().await;
     reload.map_err(|e| format!("原地 Kill-Switch PUT /configs 失败（旧内核不可控）：{e}"))?;
-    close.map_err(|e| format!("原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}"))?;
+    close.map_err(|e| {
+        format!("原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}")
+    })?;
+    verify_reloaded_tun(runtime, env, config.legacy_singbox_port).await?;
     Ok(uplink)
 }
 
@@ -3793,14 +4144,30 @@ mod tests {
         let writer = TunDiagnosticWriter::new(move |message| {
             let _ = entered.send(message.to_owned());
             let _ = blocked.recv();
+            Ok(())
         });
         writer.enqueue("first".into());
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1)).unwrap(), "first");
         for _ in 0..20 {
             writer.enqueue("bounded snapshot".into());
         }
-        assert_eq!(writer.dropped.load(Ordering::Relaxed), 12);
+        assert_eq!(writer.enqueue_drops.load(Ordering::Relaxed), 12);
+        assert_eq!(writer.write_failures.load(Ordering::Relaxed), 0);
         drop(release);
+    }
+
+    #[test]
+    fn item80_r3_logger_distinguishes_stderr_write_errors_from_enqueue_drops() {
+        let writer = TunDiagnosticWriter::new(|_| Err(std::io::ErrorKind::BrokenPipe.into()));
+        writer.enqueue("test".into());
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while writer.write_failures.load(Ordering::Relaxed) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(writer.write_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(writer.enqueue_drops.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -3820,6 +4187,7 @@ mod tests {
             pending(),
             &mut observer,
             Duration::from_secs(2),
+            |_, _, _| {},
         )
         .await
         .unwrap();
@@ -3845,6 +4213,7 @@ mod tests {
             pending(),
             &mut observer,
             Duration::from_millis(60),
+            |_, _, _| {},
         )
         .await
         .unwrap_err();
@@ -3867,6 +4236,7 @@ mod tests {
             pending(),
             &mut observer,
             Duration::from_secs(5),
+            |_, _, _| {},
         )
         .await
         .unwrap_err();
@@ -3883,6 +4253,7 @@ mod tests {
             wait_for_tun_cancellation(&mut rx, 0, &mut None),
             &mut observer,
             Duration::from_secs(5),
+            |_, _, _| {},
         )
         .await
         .unwrap_err();

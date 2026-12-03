@@ -534,6 +534,14 @@ async fn force_kill_and_confirm_exit(
     child.force_kill_and_confirm_exit(pid, wait_timeout).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MihomoStartupEvent {
+    Spawned(u32),
+    VersionReady(u32, Duration),
+    ExitedBeforeVersion(u32),
+    VersionTimeout(u32, Duration),
+}
+
 /// Spawn `mihomo -d <data_dir> -f <runtime_yaml_path>` and wait until its loopback
 /// `external-controller` becomes responsive (or detect premature exit).
 pub async fn spawn_mihomo(
@@ -543,6 +551,27 @@ pub async fn spawn_mihomo(
     controller_port: u16,
     controller_secret: Zeroizing<String>,
     startup_timeout: Duration,
+) -> Result<RunningMihomo, ServiceError> {
+    spawn_mihomo_with_observer(
+        mihomo_bin,
+        data_dir,
+        runtime_yaml_path,
+        controller_port,
+        controller_secret,
+        startup_timeout,
+        |_| {},
+    )
+    .await
+}
+
+pub(crate) async fn spawn_mihomo_with_observer(
+    mihomo_bin: &Path,
+    data_dir: &Path,
+    runtime_yaml_path: &Path,
+    controller_port: u16,
+    controller_secret: Zeroizing<String>,
+    startup_timeout: Duration,
+    mut observe: impl FnMut(MihomoStartupEvent),
 ) -> Result<RunningMihomo, ServiceError> {
     let stderr_buffer = StderrRingBuffer::default();
     let startup_events = StderrRingBuffer::new(12, 1024);
@@ -595,6 +624,7 @@ pub async fn spawn_mihomo(
         startup_events.clone(),
     )?;
 
+    observe(MihomoStartupEvent::Spawned(pid));
     // R-07: Bind controller client to the exact spawned child PID so ZERO Bearer secrets are
     // ever transmitted unless OS kernel socket tables confirm this PID listens on `controller_port`.
     let controller = MihomoControllerClient::new_for_pid(
@@ -608,6 +638,7 @@ pub async fn spawn_mihomo(
         if let Some(status) = child.try_wait().map_err(|e| {
             ServiceError::MihomoOperation(format!("failed checking mihomo startup: {}", e.kind()))
         })? {
+            observe(MihomoStartupEvent::ExitedBeforeVersion(pid));
             // Give stderr drain task a brief moment to collect final redacted line(s).
             tokio::time::sleep(Duration::from_millis(25)).await;
             let recent = stderr_buffer.snapshot();
@@ -623,6 +654,7 @@ pub async fn spawn_mihomo(
         }
 
         if controller.health_check().await.is_ok() {
+            observe(MihomoStartupEvent::VersionReady(pid, start.elapsed()));
             return Ok(RunningMihomo {
                 pid,
                 controller,
@@ -635,6 +667,7 @@ pub async fn spawn_mihomo(
         }
 
         if start.elapsed() >= startup_timeout {
+            observe(MihomoStartupEvent::VersionTimeout(pid, start.elapsed()));
             let kill_res =
                 force_kill_and_confirm_exit(&mut child, pid, Duration::from_secs(3)).await;
             let suffix = match kill_res {
