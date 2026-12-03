@@ -553,6 +553,29 @@ struct MihomoProxyEntry {
     all: Option<Vec<String>>,
 }
 
+pub(crate) enum ReloadCompletion {
+    Applied,
+    Rejected(u16),
+    NotSent(ServiceError),
+    Uncertain(ServiceError),
+}
+
+impl ReloadCompletion {
+    pub(crate) fn proves_order(&self) -> bool {
+        !matches!(self, Self::Uncertain(_))
+    }
+
+    pub(crate) fn into_result(self) -> Result<(), ServiceError> {
+        match self {
+            Self::Applied => Ok(()),
+            Self::Rejected(status) => Err(ServiceError::MihomoOperation(format!(
+                "mihomo hot-reload rejected with HTTP {status}"
+            ))),
+            Self::NotSent(err) | Self::Uncertain(err) => Err(err),
+        }
+    }
+}
+
 struct ControllerHttpResponse {
     status: u16,
     body: Vec<u8>,
@@ -621,6 +644,27 @@ impl MihomoControllerClient {
         json_body: Option<&[u8]>,
         op_label: &str,
     ) -> Result<ControllerHttpResponse, ServiceError> {
+        let mut send_attempted = false;
+        self.send_bound_request_tracked(
+            method,
+            path_and_query,
+            json_body,
+            op_label,
+            &mut send_attempted,
+            || Ok(()),
+        )
+        .await
+    }
+
+    async fn send_bound_request_tracked(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        json_body: Option<&[u8]>,
+        op_label: &str,
+        send_attempted: &mut bool,
+        before_send: impl FnOnce() -> Result<(), ServiceError>,
+    ) -> Result<ControllerHttpResponse, ServiceError> {
         let deadline = Instant::now() + CONTROLLER_IO_TIMEOUT;
 
         let stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
@@ -644,8 +688,7 @@ impl MihomoControllerClient {
         // N-09: Verify the EXACT connected TCP 4-tuple belongs to `expected_pid` BEFORE writing a
         // single byte (0 bytes sent if ownership verification fails!).
         if let Some(pid) = self.expected_pid {
-            let verify_deadline =
-                (Instant::now() + CONTROLLER_ACCEPT_VERIFY_TIMEOUT).min(deadline);
+            let verify_deadline = (Instant::now() + CONTROLLER_ACCEPT_VERIFY_TIMEOUT).min(deadline);
             let last_err = loop {
                 match verify_established_loopback_connection_owned_by_pid(
                     self.addr.port(),
@@ -689,9 +732,8 @@ impl MihomoControllerClient {
             let _ = conn.await;
         });
 
-        let http_method = Method::from_bytes(method.as_bytes()).map_err(|_| {
-            ServiceError::MihomoOperation("invalid controller HTTP method".into())
-        })?;
+        let http_method = Method::from_bytes(method.as_bytes())
+            .map_err(|_| ServiceError::MihomoOperation("invalid controller HTTP method".into()))?;
         let auth_raw = Zeroizing::new(format!("Bearer {}", self.secret.as_str()));
         let mut auth_val = HeaderValue::from_str(auth_raw.as_str()).map_err(|_| {
             ServiceError::MihomoOperation("invalid controller authorization header".into())
@@ -709,8 +751,8 @@ impl MihomoControllerClient {
 
         let body_bytes = match json_body {
             Some(b) => {
-                req_builder = req_builder
-                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                req_builder =
+                    req_builder.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 Bytes::copy_from_slice(b)
             }
             None => Bytes::new(),
@@ -720,6 +762,13 @@ impl MihomoControllerClient {
             ServiceError::MihomoOperation(format!("failed building controller {op_label} request"))
         })?;
 
+        if let Err(err) = before_send() {
+            conn_task.abort();
+            return Err(err);
+        }
+        // Once the request enters Hyper, a transport error no longer proves
+        // the server-side handler never received or applied it.
+        *send_attempted = true;
         let resp_res = tokio::time::timeout_at(deadline, sender.send_request(request)).await;
         let resp = match resp_res {
             Ok(Ok(r)) => r,
@@ -786,23 +835,45 @@ impl MihomoControllerClient {
 
     /// Hot-reload `mihomo` configuration from `runtime_yaml_path` (`PUT /configs?force=true`).
     pub async fn reload_config(&self, runtime_yaml_path: &Path) -> Result<(), ServiceError> {
-        let path_str = runtime_yaml_path.to_str().ok_or_else(|| {
-            ServiceError::MihomoOperation("runtime.yaml path is not valid UTF-8".into())
-        })?;
-        let body = serde_json::to_vec(&json!({ "path": path_str })).map_err(|_| {
-            ServiceError::MihomoOperation("failed serializing reload payload".into())
-        })?;
-        let resp = self
-            .send_bound_request("PUT", "/configs?force=true", Some(&body), "config reload")
-            .await?;
+        self.reload_config_tracked(runtime_yaml_path, || Ok(()))
+            .await
+            .into_result()
+    }
 
-        if (200..300).contains(&resp.status) {
-            Ok(())
-        } else {
-            Err(ServiceError::MihomoOperation(format!(
-                "mihomo hot-reload rejected with HTTP {}",
-                resp.status
-            )))
+    pub(crate) async fn reload_config_tracked(
+        &self,
+        runtime_yaml_path: &Path,
+        before_send: impl FnOnce() -> Result<(), ServiceError>,
+    ) -> ReloadCompletion {
+        let Some(path_str) = runtime_yaml_path.to_str() else {
+            return ReloadCompletion::NotSent(ServiceError::MihomoOperation(
+                "runtime.yaml path is not valid UTF-8".into(),
+            ));
+        };
+        let body = match serde_json::to_vec(&json!({ "path": path_str })) {
+            Ok(body) => body,
+            Err(_) => {
+                return ReloadCompletion::NotSent(ServiceError::MihomoOperation(
+                    "failed serializing reload payload".into(),
+                ))
+            }
+        };
+        let mut attempted = false;
+        match self
+            .send_bound_request_tracked(
+                "PUT",
+                "/configs?force=true",
+                Some(&body),
+                "config reload",
+                &mut attempted,
+                before_send,
+            )
+            .await
+        {
+            Ok(resp) if (200..300).contains(&resp.status) => ReloadCompletion::Applied,
+            Ok(resp) => ReloadCompletion::Rejected(resp.status),
+            Err(err) if attempted => ReloadCompletion::Uncertain(err),
+            Err(err) => ReloadCompletion::NotSent(err),
         }
     }
 

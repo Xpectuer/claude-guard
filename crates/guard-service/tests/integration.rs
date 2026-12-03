@@ -456,6 +456,10 @@ state = {
     "selected": "HK-01",
 }
 
+def r5_event(path, event):
+    with open(path + ".r5-order.log", "a", encoding="utf-8") as events:
+        events.write(event + "\n")
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -532,6 +536,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             marker = tag
                             break
                     lfh.write(marker + "\n")
+                if "R5OrdinaryPut" in new_cfg:
+                    r5_event(new_path, "ordinary-start")
+                    r4_gate(new_path, "r5-ordinary")
+                    r5_event(new_path, "ordinary-complete")
+                elif os.path.exists(new_path + ".r5-track") and "proxies: []" in new_cfg:
+                    r5_event(new_path, "reject")
                 if "R4PutSuccess" in new_cfg or "R4PutReject" in new_cfg:
                     r4_gate(new_path, "put")
                     if "R4PutReject" in new_cfg:
@@ -583,6 +593,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conn_log = cfg_path + ".connections.log"
             with open(conn_log, "a", encoding="utf-8") as cfh:
                 cfh.write(f"DELETE {self.path}\n")
+            if os.path.exists(cfg_path + ".r5-track"):
+                r5_event(cfg_path, "disconnect")
             if os.path.exists(cfg_path + ".fail_close_connections"):
                 self.send_response(500)
                 self.end_headers()
@@ -5305,6 +5317,247 @@ async fn item80_r4_same_uplink_put_hides_proofs_and_revalidates_success_and_roll
             assert_ne!(status.exit_probe_generation, 0);
             assert_ne!(status.exit_probe_generation, before.exit_probe_generation);
             assert_eq!(status.mihomo_pid, before.mihomo_pid);
+            svc.tunnel_stop(TunnelStopParams { force: true })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+struct Item80R5UnconfirmedTermination(Arc<tokio::sync::Notify>);
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+impl guard_service::ManagedProcessTerminator for Item80R5UnconfirmedTermination {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+        self.0.notify_one();
+        Err(ServiceError::Internal(
+            "synthetic unconfirmed termination".into(),
+        ))
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r5_revoked_inflight_put_orders_inplace_reject_or_leaves_protection_unconfirmed() {
+    use guard_service::peer_auth::RpcSessionContext;
+    for (complete_before_reject, competing) in [(false, false), (true, false), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps {
+            item80_structured: true,
+            ..MockEnvOps::clean()
+        });
+        env.item80_uplink.store(1, Ordering::SeqCst);
+        let termination = Arc::new(tokio::sync::Notify::new());
+        let svc = Arc::new(
+            item80_r2_service(
+                &dir,
+                env.clone(),
+                Arc::new(Item80R5UnconfirmedTermination(termination.clone())),
+                ScriptedProbeRunner::always_match("198.51.100.95".parse().unwrap()),
+                |_| {},
+            )
+            .await,
+        );
+        let target = svc.config().runtime_yaml_path.display();
+        fs::write(format!("{target}.r5-track"), []).unwrap();
+        let order_path = PathBuf::from(format!("{target}.r5-order.log"));
+        let read_order = || fs::read_to_string(&order_path).unwrap();
+        assert_eq!(
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None
+            })
+            .await
+            .unwrap()
+            .state,
+            ServiceState::Ready,
+        );
+        let pid = svc.service_status().await.mihomo_pid.unwrap();
+        let (session_tx, session_rx) = watch::channel(SessionEpochState {
+            epoch: 0,
+            active_unix_uid: Some(unsafe { libc::geteuid() }),
+            active_unix_console_stamp: None,
+            active_windows_sid: None,
+            active_windows_session_id: None,
+            active_windows_auth_id: None,
+        });
+        env.item80_observed_pid.store(0, Ordering::SeqCst);
+        let apply = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let params = item80_r4_node("R5OrdinaryPut");
+                svc.handle_rpc_request_with_session(
+                    RpcRequest::new(
+                        RpcId::Number(5),
+                        methods::SUBSCRIPTION_APPLY,
+                        serde_json::to_value(params).unwrap().as_object().cloned(),
+                    ),
+                    Some(&RpcSessionContext::new(0, session_rx)),
+                )
+                .await
+            }
+        });
+        let release = item80_r4_wait_gate(&svc, "r5-ordinary").await;
+        session_tx.send_modify(|state| state.epoch = 1);
+        tokio::time::timeout(Duration::from_secs(2), termination.notified())
+            .await
+            .unwrap();
+        let revoked = svc.service_status().await;
+        assert_eq!(revoked.state, ServiceState::Alert);
+        assert_eq!(revoked.mihomo_pid, Some(pid));
+        assert!(
+            !revoked.tun_interface_confirmed
+                && revoked.exit_probe_generation == 0
+                && revoked.killswitch_active
+        );
+        assert_eq!(read_order(), "ordinary-start\n");
+
+        env.item80_competing_route
+            .store(competing, Ordering::SeqCst);
+        if complete_before_reject {
+            fs::write(&release, []).unwrap();
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(3), apply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.error().unwrap().code, error_codes::UNAUTHORIZED_PEER);
+        let status = svc.service_status().await;
+        assert_eq!(status.state, ServiceState::Alert);
+        assert_eq!(status.mihomo_pid, Some(pid));
+        assert_eq!(status.exit_probe_generation, 0);
+        assert!(status.killswitch_active);
+
+        if complete_before_reject {
+            assert_eq!(
+                read_order(),
+                "ordinary-start\nordinary-complete\nreject\ndisconnect\n"
+            );
+            assert_eq!(env.item80_observed_pid.load(Ordering::SeqCst), pid as usize);
+            assert_eq!(status.tun_interface_confirmed, !competing);
+            if competing {
+                assert!(status.last_error.unwrap().contains("1.1.1.0/24 经 utun10"));
+            }
+        } else {
+            assert_eq!(read_order(), "ordinary-start\nreject\ndisconnect\n");
+            assert_eq!(env.item80_observed_pid.load(Ordering::SeqCst), 0);
+            assert!(!status.tun_interface_confirmed);
+            assert!(status
+                .last_error
+                .unwrap()
+                .contains("无法证明原地 REJECT 不会被覆写"));
+            fs::write(release, []).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !read_order().ends_with("ordinary-complete\n") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                read_order(),
+                "ordinary-start\nreject\ndisconnect\nordinary-complete\n"
+            );
+            let late = svc.service_status().await;
+            assert!(!late.tun_interface_confirmed && late.exit_probe_generation == 0);
+            assert_eq!(late.state, ServiceState::Alert);
+        }
+
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while svc.service_status().await.process_alive {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r5_offline_apply_stop_or_shutdown_preserves_published_subscription() {
+    for (shutdown, validator_rejects) in [(false, false), (true, false), (true, true)] {
+        let dir = TempDir::new().unwrap();
+        let svc = Arc::new(
+            item80_r2_service(
+                &dir,
+                Arc::new(MockEnvOps::clean()),
+                Arc::new(MockProcessTerminator::new()),
+                ScriptedProbeRunner::always_match("198.51.100.95".parse().unwrap()),
+                |_| {},
+            )
+            .await,
+        );
+        svc.subscription_apply(item80_r4_node("R5OldSubscription"))
+            .await
+            .unwrap();
+        let target = &svc.config().runtime_yaml_path;
+        let previous = fs::read(target).unwrap();
+        assert!(String::from_utf8_lossy(&previous).contains("R5OldSubscription"));
+
+        let apply = tokio::spawn({
+            let svc = Arc::clone(&svc);
+            async move {
+                let node = if validator_rejects {
+                    "R4ValidateGate-MOCK_FAIL_VALIDATE"
+                } else {
+                    "R4ValidateGate"
+                };
+                svc.subscription_apply(item80_r4_node(node)).await
+            }
+        });
+        let release = item80_r4_wait_gate(&svc, "validate").await;
+        let stop = svc.tunnel_stop(TunnelStopParams { force: true });
+        tokio::pin!(stop);
+        if shutdown {
+            svc.begin_shutdown();
+        } else {
+            // The first poll publishes cancellation before waiting for the lock
+            // held by apply. Keep the same future for teardown after apply exits.
+            let waiting = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(stop.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(waiting);
+        }
+        fs::write(release, []).unwrap();
+        let err = apply.await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("subscription apply cancelled"),
+            "{err}"
+        );
+        assert!(err.to_string().contains(if shutdown {
+            "shutting down"
+        } else {
+            "tunnel.stop"
+        }));
+        assert!(fs::read(target).unwrap() == previous);
+        assert!(!fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("runtime.yaml.tmp.")
+            }));
+        assert_eq!(svc.service_status().await.state, ServiceState::Stopped);
+        if !shutdown {
+            assert!(stop.await.unwrap().ok);
+            assert_eq!(
+                svc.tunnel_start(TunnelStartParams {
+                    personal_yaml_opt: None
+                })
+                .await
+                .unwrap()
+                .state,
+                ServiceState::Ready,
+            );
+            let restarted = fs::read_to_string(target).unwrap();
+            assert!(
+                restarted.contains("R5OldSubscription") && !restarted.contains("R4ValidateGate")
+            );
             svc.tunnel_stop(TunnelStopParams { force: true })
                 .await
                 .unwrap();

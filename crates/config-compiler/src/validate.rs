@@ -467,6 +467,30 @@ pub fn validate_and_atomic_write(
     target_path: &Path,
     runtime_yaml: &str,
 ) -> Result<MihomoValidationResult, CompileError> {
+    stage_runtime_config(mihomo_bin, data_dir, target_path, runtime_yaml)?.commit()
+}
+
+/// A validated protected temporary file. Dropping it leaves the current
+/// runtime configuration untouched.
+pub struct StagedRuntimeConfig {
+    file: ProtectedTempFile,
+    target: PathBuf,
+    validation: MihomoValidationResult,
+}
+
+impl StagedRuntimeConfig {
+    pub fn commit(self) -> Result<MihomoValidationResult, CompileError> {
+        self.file.persist_to(&self.target)?;
+        Ok(self.validation)
+    }
+}
+
+pub fn stage_runtime_config(
+    mihomo_bin: &Path,
+    data_dir: &Path,
+    target_path: &Path,
+    runtime_yaml: &str,
+) -> Result<StagedRuntimeConfig, CompileError> {
     if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
         return Err(CompileError::SecurityBoundary {
             path: target_path.to_path_buf(),
@@ -510,10 +534,11 @@ pub fn validate_and_atomic_write(
     // Validate before replacing target_path; if validation fails, `tmp` is dropped & deleted.
     let validation = validate_yaml_with_mihomo(mihomo_bin, data_dir, tmp.path())?;
 
-    // Re-check parent trust boundary, atomically replace, and handle-verify persisted ACL/mode.
-    tmp.persist_to(&abs_target)?;
-
-    Ok(validation)
+    Ok(StagedRuntimeConfig {
+        file: tmp,
+        target: abs_target,
+        validation,
+    })
 }
 
 fn ensure_secure_runtime_dir_and_target(

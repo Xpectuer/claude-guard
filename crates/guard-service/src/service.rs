@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use config_compiler::validate::{stage_runtime_config, StagedRuntimeConfig};
 use config_compiler::{
     compile_killswitch_config, compile_runtime_config, open_and_verify_protected_file,
     validate_and_atomic_write, CompileOptions, ProtectedFileAclPolicy, MAX_RUNTIME_YAML_BYTES,
@@ -25,7 +26,7 @@ use tokio::sync::{watch, Mutex};
 use zeroize::Zeroizing;
 
 use crate::config::ServiceConfig;
-use crate::controller::MihomoControllerClient;
+use crate::controller::{MihomoControllerClient, ReloadCompletion};
 use crate::env_inspect::{
     EnvOperations, ManagedProcessTerminator, NoopProcessTerminator, SystemEnvOperations,
     SystemProcessTerminator, TunEvidence,
@@ -177,6 +178,27 @@ impl TunLifecycleLog {
                 "mihomo_events": running.startup_events().into_iter().take(8).collect::<Vec<_>>(),
             })
         });
+    }
+}
+
+#[derive(Default)]
+enum OrdinaryPut {
+    #[default]
+    Settled,
+    Pending(tokio::task::JoinHandle<ReloadCompletion>),
+    Uncertain,
+}
+
+impl OrdinaryPut {
+    async fn precedes_reject(self) -> bool {
+        match self {
+            Self::Settled => true,
+            Self::Pending(task) => matches!(
+                tokio::time::timeout(Duration::from_secs(1), task).await,
+                Ok(Ok(completion)) if completion.proves_order()
+            ),
+            Self::Uncertain => false,
+        }
     }
 }
 
@@ -1670,6 +1692,7 @@ impl GuardService {
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
         let _op_guard = self.operation_lock.lock().await;
+        let cancellation_revision = self.tun_cancel.borrow().revision;
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
 
@@ -1727,7 +1750,6 @@ impl GuardService {
             let _ = handle.await;
         }
         let (teamkey, controller_info, expected_gen) = precheck_res?;
-        let cancellation_revision = self.tun_cancel.borrow().revision;
 
         // 1. Expand remote HTTP providers through constrained fetcher.
         let expanded = self
@@ -1741,6 +1763,7 @@ impl GuardService {
             .await?;
 
         let mut protection = None;
+        let mut ordinary_put = OrdinaryPut::Settled;
         let mut failure_reason = String::from("订阅热重载在证明恢复前中止");
         let result = async {
             let (port, secret, controller) = match controller_info {
@@ -1785,12 +1808,20 @@ impl GuardService {
                 macos_uplink: uplink.clone(),
                 allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
             };
-            let report = compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &opts)?;
-            verify_integrity_manifest(&self.config.mihomo_bin, &self.config.data_dir, &self.config.integrity)?;
+            let compiled = (|| {
+                let report = compile_runtime_config(&teamkey, Some(expanded.yaml.as_str()), &opts)?;
+                verify_integrity_manifest(&self.config.mihomo_bin, &self.config.data_dir, &self.config.integrity)?;
+                Ok::<_, ServiceError>(report)
+            })();
+            if controller.is_none() {
+                Self::check_apply_cancellation(*self.tun_cancel.borrow(), cancellation_revision)?;
+            }
+            let report = compiled?;
             warnings.extend(report.warnings.clone());
 
             let mut rolled_back = None;
             let mut fresh_probe = None;
+            let mut offline_stage = None;
             if let Some((controller, original)) = controller {
                 failure_reason = "订阅热重载的权限、会话或取消检查失败".into();
                 let owner = protection.unwrap_or(original);
@@ -1847,7 +1878,7 @@ impl GuardService {
                 self.check_reload_permitted(owner, session, cancellation_revision).await?;
 
                 failure_reason = "mihomo 热重载 PUT 失败，无法确认当前内核配置".into();
-                if let Err(reload_err) = self.reload_controller(&controller, session, cancellation_revision).await {
+                if let Err(reload_err) = self.reload_controller(&controller, session, cancellation_revision, &mut ordinary_put).await {
                     if uplink_changed {
                         // Old config binds the invalidated uplink; it is not a recovery candidate.
                         return Err(reload_err);
@@ -1869,7 +1900,7 @@ impl GuardService {
                     failure_reason = "上一版本明确回滚前会话、代次或取消检查失败".into();
                     self.check_reload_permitted(owner, session, cancellation_revision).await?;
                     failure_reason = "mihomo 热重载失败且重新加载回滚配置未确认".into();
-                    self.reload_controller(&controller, session, cancellation_revision).await.map_err(|err| {
+                    self.reload_controller(&controller, session, cancellation_revision, &mut ordinary_put).await.map_err(|err| {
                         ServiceError::MihomoOperation(format!("{reload_err}; rollback recovery reload failed: {err}"))
                     })?;
                     rolled_back = Some(reload_err);
@@ -1884,15 +1915,19 @@ impl GuardService {
                     ServiceError::MihomoOperation(reason)
                 })?);
             } else {
-                let previous = read_protected_snapshot(&self.config.runtime_yaml_path).ok();
                 self.ensure_apply_still_permitted(expected_gen, session).await?;
-                self.validate_and_atomic_write_async(report.runtime_yaml.clone()).await?;
-                if let Err(rev_err) = Self::check_session_revocation(session) {
-                    if let Some(prev) = previous {
-                        let _ = atomic_write_protected_file(&self.config.runtime_yaml_path, prev.as_slice());
-                    }
-                    return Err(rev_err);
-                }
+                Self::check_apply_cancellation(*self.tun_cancel.borrow(), cancellation_revision)?;
+                let mihomo = self.config.mihomo_bin.clone();
+                let data = self.config.data_dir.clone();
+                let target = self.config.runtime_yaml_path.clone();
+                let yaml = report.runtime_yaml.clone();
+                let validated = tokio::task::spawn_blocking(move || {
+                    stage_runtime_config(&mihomo, &data, &target, &yaml)
+                }).await;
+                Self::check_apply_cancellation(*self.tun_cancel.borrow(), cancellation_revision)?;
+                offline_stage = Some(validated
+                    .map_err(|_| ServiceError::Internal("mihomo validation worker task panicked".into()))?
+                    .map_err(ServiceError::ConfigCompile)?);
                 warnings.push("隧道当前未运行，已通过 mihomo -t 配置校验并缓存个人订阅，将在下次启动专线时生效".into());
             }
 
@@ -1912,11 +1947,29 @@ impl GuardService {
                 if let Some(reload_err) = rolled_back {
                     return Err(reload_err);
                 }
+                rt.personal_yaml = Some(personal_yaml_zero);
             } else {
-                Self::check_session_revocation(session)?;
+                // Hold the two watch read guards across the synchronous rename
+                // and memory commit, so stop/shutdown or an epoch change cannot
+                // land between the final checks and either publication.
+                let cancellation = self.tun_cancel.borrow();
+                let live_session = session.map(|ctx| ctx.session_rx.borrow());
+                if live_session.as_deref().zip(session).is_some_and(|(state, ctx)| {
+                    state.epoch != ctx.conn_epoch
+                }) {
+                    return Err(ServiceError::UnauthorizedPeer(
+                        "IPC session revoked during offline subscription apply".into(),
+                    ));
+                }
                 Self::check_apply_state(&rt, expected_gen)?;
+                let stage = offline_stage.ok_or_else(|| {
+                    ServiceError::Internal("missing staged offline runtime configuration".into())
+                })?;
+                Self::publish_offline_subscription(
+                    *cancellation, cancellation_revision, stage,
+                    &mut rt.personal_yaml, personal_yaml_zero,
+                )?;
             }
-            rt.personal_yaml = Some(personal_yaml_zero);
             Ok(SubscriptionApplyResult {
                 ok: true,
                 stripped_claude_rules_count: report.stripped_claude_rules_count,
@@ -1927,7 +1980,7 @@ impl GuardService {
         if result.is_err() {
             if let Some(owner) = protection {
                 let _ = self
-                    .lock_config_desync_and_stop(owner, &failure_reason)
+                    .lock_config_desync_and_stop(owner, &failure_reason, ordinary_put)
                     .await;
             }
         }
@@ -1939,17 +1992,76 @@ impl GuardService {
         controller: &MihomoControllerClient,
         session: Option<&RpcSessionContext>,
         revision: u64,
+        ordinary_put: &mut OrdinaryPut,
     ) -> Result<(), ServiceError> {
         let mut signal = self.tun_cancel.subscribe();
         let mut session = session.cloned();
+        Self::check_session_revocation(session.as_ref())?;
+        Self::check_apply_cancellation(*signal.borrow(), revision)?;
+        let controller = controller.clone();
+        let path = self.config.runtime_yaml_path.clone();
+        let request_session = session.clone();
+        let request_signal = signal.clone();
+        let mut task = tokio::spawn(async move {
+            controller
+                .reload_config_tracked(&path, || {
+                    Self::check_session_revocation(request_session.as_ref())?;
+                    Self::check_apply_cancellation(*request_signal.borrow(), revision)
+                })
+                .await
+        });
         tokio::select! {
             biased;
             reason = wait_for_tun_cancellation(&mut signal, revision, &mut session) => {
+                // The ordinary request can still be running on the controller.
+                // Its owner must drain it before claiming same-kernel REJECT.
+                *ordinary_put = OrdinaryPut::Pending(task);
                 Self::check_session_revocation(session.as_ref())?;
                 Err(ServiceError::ConflictDetected(reason.into()))
             }
-            result = controller.reload_config(&self.config.runtime_yaml_path) => result,
+            result = &mut task => {
+                let Ok(completion) = result else {
+                    *ordinary_put = OrdinaryPut::Uncertain;
+                    return Err(ServiceError::MihomoOperation("controller config reload task failed".into()));
+                };
+                *ordinary_put = if completion.proves_order() {
+                    OrdinaryPut::Settled
+                } else {
+                    OrdinaryPut::Uncertain
+                };
+                completion.into_result()
+            }
         }
+    }
+
+    fn check_apply_cancellation(
+        signal: TunCancellation,
+        revision: u64,
+    ) -> Result<(), ServiceError> {
+        if signal.shutting_down {
+            return Err(ServiceError::ConflictDetected(
+                "guard-service is shutting down; subscription apply cancelled".into(),
+            ));
+        }
+        if signal.revision != revision {
+            return Err(ServiceError::ConflictDetected(
+                "subscription apply cancelled by tunnel.stop".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn publish_offline_subscription(
+        cancellation: TunCancellation,
+        revision: u64,
+        stage: StagedRuntimeConfig,
+        cached: &mut Option<Zeroizing<String>>,
+        personal: Zeroizing<String>,
+    ) -> Result<(), ServiceError> {
+        Self::check_apply_cancellation(cancellation, revision)?;
+        stage.commit()?;
+        *cached = Some(personal);
+        Ok(())
     }
 
     fn check_reload_state(
@@ -1961,13 +2073,10 @@ impl GuardService {
     ) -> Result<(), ServiceError> {
         Self::check_session_revocation(session)?;
         Self::check_apply_state(rt, owner.generation)?;
-        let signal = *self.tun_cancel.borrow();
-        if !owner.matches(rt) || signal.shutting_down || signal.revision != cancellation_revision {
-            return Err(ServiceError::ConflictDetected(
-                "订阅热重载的受管内核已变更或操作已取消".into(),
-            ));
+        if !owner.matches(rt) {
+            return Err(ServiceError::ConflictDetected("订阅热重载的受管内核已变更".into()));
         }
-        Ok(())
+        Self::check_apply_cancellation(*self.tun_cancel.borrow(), cancellation_revision)
     }
 
     async fn check_reload_permitted(
@@ -1998,6 +2107,7 @@ impl GuardService {
         &self,
         owner: ReloadOwner,
         reason: &str,
+        ordinary_put: OrdinaryPut,
     ) -> Result<(), ServiceError> {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
 
@@ -2053,8 +2163,12 @@ impl GuardService {
         // `DELETE /connections`, lock Alert + config_desync_locked + killswitch_active, and
         // attach a 200ms crash watcher to the preserved PID (only reaping if it died itself).
         if !term_ok {
+            let prior_put_ordered = ordinary_put.precedes_reject().await;
             if !owner.matches(&*self.runtime.lock().await) {
                 return Ok(());
+            }
+            if !prior_put_ordered {
+                pre_stop_notes.push_str("；在途普通 PUT 尚未确认完成，无法证明原地 REJECT 不会被覆写（保护未确认）");
             }
             if let (Some(tk), Some((old_ctrl, old_port, old_secret))) =
                 (active_tk.as_ref(), old_ctrl_info.as_ref())
@@ -2065,6 +2179,7 @@ impl GuardService {
                     &self.runtime,
                     tk,
                     owner,
+                    prior_put_ordered,
                     (old_ctrl, *old_port, old_secret.as_str()),
                 )
                 .await
@@ -3082,7 +3197,7 @@ async fn engage_killswitch_inner(
             (active_tk.as_ref(), old_live_info)
         {
             reload_inplace_killswitch(
-                &config, &env_ops, &runtime, tk, owner, (&old_ctrl, old_port, old_secret.as_str()),
+                &config, &env_ops, &runtime, tk, owner, true, (&old_ctrl, old_port, old_secret.as_str()),
             ).await.map(|uplink| (owner.pid, uplink))
         } else {
             Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
@@ -3956,6 +4071,7 @@ async fn reload_inplace_killswitch(
     runtime: &Arc<Mutex<RuntimeState>>,
     teamkey: &TeamKey,
     owner: ReloadOwner,
+    prior_put_ordered: bool,
     (controller, port, secret): (&MihomoControllerClient, u16, &str),
 ) -> Result<Option<String>, String> {
     {
@@ -3993,6 +4109,9 @@ async fn reload_inplace_killswitch(
     close.map_err(|e| {
         format!("原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}")
     })?;
+    if !prior_put_ordered {
+        return Err("已尝试原地 REJECT 并切断既有连接，在途普通 PUT 的执行顺序仍未确认".into());
+    }
     verify_reloaded_tun(runtime, env, config.legacy_singbox_port).await?;
     Ok(uplink)
 }
@@ -4146,6 +4265,44 @@ mod tests {
         sender.await.unwrap();
         assert!(failure.reason.contains("取消"));
         assert!(failure.elapsed < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn item80_r5_offline_publication_rejects_cancelled_stage_and_preserves_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let validator = dir.path().join("test-mihomo");
+        fs::write(&validator, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&validator, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.path().join("runtime.yaml");
+        atomic_write_protected_file(&target, b"synthetic old config").unwrap();
+
+        for signal in [
+            TunCancellation {
+                revision: 1,
+                shutting_down: false,
+            },
+            TunCancellation {
+                revision: 0,
+                shutting_down: true,
+            },
+        ] {
+            let stage =
+                stage_runtime_config(&validator, dir.path(), &target, "synthetic new config")
+                    .unwrap();
+            let mut cached = Some(Zeroizing::new(String::from("synthetic old subscription")));
+            let result = GuardService::publish_offline_subscription(
+                signal,
+                0,
+                stage,
+                &mut cached,
+                Zeroizing::new(String::from("cancelled subscription")),
+            );
+            assert!(matches!(result, Err(ServiceError::ConflictDetected(_))));
+            assert_eq!(cached.unwrap().as_str(), "synthetic old subscription");
+            assert_eq!(fs::read(&target).unwrap(), b"synthetic old config");
+        }
     }
 
     #[test]

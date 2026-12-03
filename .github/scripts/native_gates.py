@@ -99,6 +99,9 @@ if sys.platform == "darwin":
         "item80_r3_stdout_lifecycle_records_success_and_redacted_failure",
         "item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_stale_owner",
         "item80_r4_same_uplink_put_hides_proofs_and_revalidates_success_and_rollback",
+        "item80_r5_revoked_inflight_put_orders_inplace_reject_or_leaves_protection_unconfirmed",
+        "item80_r5_offline_apply_stop_or_shutdown_preserves_published_subscription",
+        "service::tests::item80_r5_offline_publication_rejects_cancelled_stage_and_preserves_memory",
         "item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit",
     )
 if os.name == "nt":
