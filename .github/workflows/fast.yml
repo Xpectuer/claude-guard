@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   fast:
-    name: ci-fast
+    name: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository) && 'ci-fast' || 'Fast CI handled by push' }}
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     concurrency:
       group: fast-${{ github.event.pull_request.number || github.ref }}
