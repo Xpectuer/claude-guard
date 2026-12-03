@@ -839,12 +839,36 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" {
-    fn proc_pidpath_audittoken(
-        token: *mut MacOsAuditToken,
-        buffer: *mut libc::c_void,
-        buffersize: u32,
-    ) -> libc::c_int;
+type ProcPidPathAuditToken =
+    unsafe extern "C" fn(*mut MacOsAuditToken, *mut libc::c_void, u32) -> libc::c_int;
+
+#[cfg(target_os = "macos")]
+fn resolve_proc_pidpath_audittoken() -> Option<ProcPidPathAuditToken> {
+    static PATH_API: std::sync::OnceLock<Option<ProcPidPathAuditToken>> =
+        std::sync::OnceLock::new();
+
+    *PATH_API.get_or_init(|| {
+        // SAFETY: Clear the thread's previous loader error before resolving this fixed C symbol.
+        // Copy any new error before another loader call can invalidate it.
+        let address = unsafe {
+            libc::dlerror();
+            libc::dlsym(libc::RTLD_DEFAULT, c"proc_pidpath_audittoken".as_ptr())
+        };
+        let error = unsafe { libc::dlerror() };
+        if !error.is_null() {
+            let detail = unsafe { std::ffi::CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned();
+            tracing::debug!(%detail, "dlsym failed for proc_pidpath_audittoken");
+            return None;
+        }
+        if address.is_null() {
+            return None;
+        }
+        // SAFETY: Darwin dlsym returns a callable address for this libSystem function. The
+        // signature matches libproc.h and libSystem stays loaded for the process lifetime.
+        Some(unsafe { std::mem::transmute::<*mut libc::c_void, ProcPidPathAuditToken>(address) })
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -911,6 +935,7 @@ fn macos_peer_path_from_result(
 fn capture_macos_peer(
     fd: std::os::fd::RawFd,
     expected_uid: u32,
+    audited_path: ProcPidPathAuditToken,
 ) -> Result<MacOsPeerSnapshot, IpcClientError> {
     const TOKEN_OP: &str = "getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)";
     let mut token = MacOsAuditToken { words: [0; 8] };
@@ -969,8 +994,7 @@ fn capture_macos_peer(
     // The kernel checks the token's PID and PID version in the same lookup as it reads the
     // executable path. A PID recycled before the UID query or between the two calls cannot pass.
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let len =
-        unsafe { proc_pidpath_audittoken(&mut token, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let len = unsafe { audited_path(&mut token, buf.as_mut_ptr().cast(), buf.len() as u32) };
     let errno = (len <= 0)
         .then(|| std::io::Error::last_os_error().raw_os_error())
         .flatten();
@@ -1030,11 +1054,28 @@ fn verify_macos_server_identity(
 }
 
 #[cfg(target_os = "macos")]
+fn verify_macos_server_identity_with_path_api(
+    fd: std::os::fd::RawFd,
+    policy: &ServiceIdentityPolicy,
+    audited_path: Option<ProcPidPathAuditToken>,
+) -> Result<VerifiedServerIdentity, IpcClientError> {
+    let audited_path = audited_path.ok_or_else(|| {
+        IpcClientError::ServerIdentityRejected(
+            "proc_pidpath_audittoken symbol unavailable on this macOS version (requires macOS 11.0+)"
+                .into(),
+        )
+    })?;
+    verify_macos_server_identity(policy, || {
+        capture_macos_peer(fd, policy.expected_uid, audited_path)
+    })
+}
+
+#[cfg(target_os = "macos")]
 pub fn verify_unix_server_identity(
     fd: std::os::fd::RawFd,
     policy: &ServiceIdentityPolicy,
 ) -> Result<VerifiedServerIdentity, IpcClientError> {
-    verify_macos_server_identity(policy, || capture_macos_peer(fd, policy.expected_uid))
+    verify_macos_server_identity_with_path_api(fd, policy, resolve_proc_pidpath_audittoken())
 }
 
 #[cfg(target_os = "linux")]
@@ -1826,7 +1867,8 @@ mod tests {
             })
             .expect("requires an installed macOS system launchd socket");
         let fd = stream.as_raw_fd();
-        let peer = capture_macos_peer(fd, 0).unwrap();
+        let audited_path = resolve_proc_pidpath_audittoken().unwrap();
+        let peer = capture_macos_peer(fd, 0, audited_path).unwrap();
         assert!([Path::new("/sbin/launchd"), Path::new(daemon)].contains(&peer.exe_path.as_path()));
         let policy = macos_test_root_policy(&peer.exe_path);
         let verified = verify_unix_server_identity(fd, &policy).unwrap();
@@ -1864,6 +1906,39 @@ mod tests {
             Err(IpcClientError::ServerIdentityRejected(message)) => message,
             other => panic!("expected identity rejection, got {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_missing_audited_path_symbol_blocks_writes_and_keeps_ui_red() {
+        use std::os::fd::AsRawFd;
+        use tokio::net::{UnixListener, UnixStream};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let policy = ServiceIdentityPolicy {
+            expected_uid: unsafe { libc::geteuid() },
+            expected_sha256: Some(compute_executable_sha256(&exe).unwrap()),
+            allowed_executables: vec![exe],
+            require_sha256: true,
+            enforce_binary_permissions: false,
+            code_sig_verifier: None,
+        };
+
+        // The real socket and policy pass with the API available. Removing the API must reject
+        // that same peer before a PID-only lookup could accept its otherwise trusted path.
+        verify_unix_server_identity(client.as_raw_fd(), &policy).unwrap();
+        let message = assert_macos_rejection_writes_nothing(client, server, |stream| {
+            verify_macos_server_identity_with_path_api(stream.as_raw_fd(), &policy, None)
+        })
+        .await;
+        assert!(message.contains("proc_pidpath_audittoken symbol unavailable"));
+        assert!(message.contains("requires macOS 11.0+"));
+        crate::tests::assert_identity_rejection_keeps_ui_red(&message);
     }
 
     #[cfg(target_os = "macos")]
@@ -1927,7 +2002,8 @@ mod tests {
     #[tokio::test]
     async fn macos_peer_query_errors_and_truncation_reject_with_diagnostics() {
         let policy = macos_test_root_policy(Path::new("/sbin/launchd"));
-        let error = match capture_macos_peer(-1, 0) {
+        let audited_path = resolve_proc_pidpath_audittoken().unwrap();
+        let error = match capture_macos_peer(-1, 0, audited_path) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("invalid fd unexpectedly yielded an audit token"),
         };

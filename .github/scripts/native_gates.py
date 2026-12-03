@@ -51,6 +51,7 @@ REQUIRED_REGRESSIONS = (
 if sys.platform == "darwin":
     REQUIRED_UI += (
         "ipc_client::tests::macos_nonroot_client_verifies_real_root_socket_identity",
+        "ipc_client::tests::macos_missing_audited_path_symbol_blocks_writes_and_keeps_ui_red",
         "ipc_client::tests::macos_socket_and_live_uid_mismatches_reject_before_writing",
         "ipc_client::tests::macos_peer_pid_or_version_drift_rejects_before_writing",
         "ipc_client::tests::macos_peer_query_errors_and_truncation_reject_with_diagnostics",
