@@ -170,6 +170,8 @@ struct MockEnvOps {
     dns_flush_calls: AtomicUsize,
     item80_structured: bool,
     item80_observed_pid: AtomicUsize,
+    item80_competing_route: AtomicBool,
+    item80_uplink: AtomicUsize,
 }
 
 #[cfg(unix)]
@@ -188,6 +190,8 @@ impl MockEnvOps {
             dns_flush_calls: AtomicUsize::new(0),
             item80_structured: false,
             item80_observed_pid: AtomicUsize::new(0),
+            item80_competing_route: AtomicBool::new(false),
+            item80_uplink: AtomicUsize::new(0),
         }
     }
 
@@ -279,6 +283,22 @@ impl EnvOperations for MockEnvOps {
         Ok(std::collections::BTreeSet::new())
     }
 
+    fn macos_physical_uplink(&self) -> Result<Option<String>, ServiceError> {
+        use guard_service::env_inspect::select_macos_physical_uplink;
+        let index = self.item80_uplink.load(Ordering::SeqCst);
+        if index == 0 {
+            return Ok(None);
+        }
+        let interfaces = "en0: flags=8863<UP,RUNNING>\n\tstatus: active\nen7: flags=8863<UP,RUNNING>\n\tstatus: active\n";
+        let mut routes = "default link#10 UGSc utun10\n".to_owned();
+        if index != usize::MAX {
+            routes.push_str(&format!("default 192.168.12.1 UGSc en{}\n", index - 1));
+        }
+        select_macos_physical_uplink(interfaces, &routes)
+            .map(Some)
+            .ok_or_else(|| ServiceError::ConflictDetected("未找到活跃物理上联".into()))
+    }
+
     fn tun_evidence(
         &self,
         pid: u32,
@@ -296,6 +316,17 @@ impl EnvOperations for MockEnvOps {
         }
         self.item80_observed_pid
             .store(pid as usize, Ordering::SeqCst);
+        if self.item80_competing_route.load(Ordering::SeqCst) {
+            use guard_service::env_inspect::{
+                macos_tun_evidence, EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
+            };
+            return macos_tun_evidence(
+                "utun11: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST>\n\tinet 198.18.0.1\n\tinet6 fdfe:dcba:9876::1 prefixlen 126\n",
+                "0/1 link#24 US utun11\n128.0/1 link#24 US utun11\n1.1.1/24 link#23 US utun10\n",
+                "::/1 link#24 US utun11\n8000::/1 link#24 US utun11\n",
+                baseline, EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
+            );
+        }
         TunEvidence {
             interfaces: vec![TunCandidate {
                 interface: "utun11".into(),
@@ -310,6 +341,7 @@ impl EnvOperations for MockEnvOps {
                     vec!["1.1.1.0/24".into()]
                 },
                 missing_ipv6: Vec::new(),
+                    route_conflicts: Vec::new(),
             }],
             ..TunEvidence::default()
         }
@@ -4587,6 +4619,214 @@ async fn item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_chi
     assert!(failure.contains("收敛超时") && failure.contains("IPv4 缺失 CIDR=[1.1.1.0/24]"));
     assert!(failure.contains("expected_ipv6=true") && failure.contains("耗时="));
     assert!(timeout.warnings.contains(&failure));
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+async fn item80_r2_service(
+    dir: &TempDir,
+    env: Arc<MockEnvOps>,
+    terminator: Arc<dyn guard_service::ManagedProcessTerminator>,
+    probe: ScriptedProbeRunner,
+    sink: impl FnMut(&str) + Send + 'static,
+) -> GuardService {
+    let (sk, vk) = generate_keypair().unwrap();
+    let sealed = seal_teamkey_to_json_with_policy(
+        &sample_teamkey(), &sk, ValidationPolicy::allow_documentation(),
+    ).unwrap();
+    let service = GuardService::with_hooks_and_terminator(
+        build_test_service_config(dir, vk, vec![std::env::current_exe().unwrap()]),
+        Arc::new(probe), env, terminator,
+    ).unwrap().with_tun_diagnostic_sink(sink);
+    service.teamkey_import(TeamKeyImportParams {
+        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+    }).await.unwrap();
+    service
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+fn item80_r2_mismatch_probe() -> ScriptedProbeRunner {
+    let expected = "198.51.100.95".parse().unwrap();
+    ScriptedProbeRunner::sequence(vec![
+        ProbeRoundOutcome::Matched { observed_ip: expected, host: "probe.example.test".into() },
+        ProbeRoundOutcome::IpMismatch {
+            observed_ip: "192.0.2.48".parse().unwrap(),
+            expected_ip: expected,
+            host: "probe.example.test".into(),
+        },
+    ])
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r2_competing_routes_reject_normal_and_killswitch_replacement() {
+    for replacement in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps { item80_structured: true, ..MockEnvOps::clean() });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let svc = item80_r2_service(
+            &dir, env.clone(), Arc::new(MockProcessTerminator::new()),
+            item80_r2_mismatch_probe(), move |message| { let _ = tx.send(message.to_owned()); },
+        ).await;
+        if replacement {
+            let start = svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap();
+            assert_eq!(start.state, ServiceState::Ready);
+        }
+        env.item80_competing_route.store(true, Ordering::SeqCst);
+        if replacement {
+            assert!(matches!(svc.run_probe_patrol_once().await.unwrap(), ProbeDecision::Alert(_)));
+        } else {
+            let start = svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap();
+            assert_eq!(start.state, ServiceState::Alert);
+            assert!(!start.ok);
+        }
+        let status = svc.service_status().await;
+        assert!(status.killswitch_active && !status.tun_interface_confirmed && !status.process_alive);
+        for report in [
+            status.last_error.unwrap(),
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap(),
+        ] {
+            assert!(report.contains("竞争路由 1.1.1.0/24 经 utun10"), "{report}");
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+struct Item80R2FailingTerminator;
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+impl guard_service::ManagedProcessTerminator for Item80R2FailingTerminator {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+        Err(ServiceError::Internal("synthetic failed termination".into()))
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+async fn item80_r2_exercise_uplink_reload(unavailable: bool) {
+    let expected = if unavailable { usize::MAX } else { 8 };
+    let paths = ["subscription", "in-place", "replace", "subscription-in-place"];
+    for path in paths.into_iter().take(if unavailable { 4 } else { 3 }) {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps::clean());
+        env.item80_uplink.store(1, Ordering::SeqCst);
+        let term: Arc<dyn guard_service::ManagedProcessTerminator> = if path.ends_with("in-place") {
+            Arc::new(Item80R2FailingTerminator)
+        } else {
+            Arc::new(MockProcessTerminator::new())
+        };
+        let svc = item80_r2_service(&dir, env.clone(), term, item80_r2_mismatch_probe(), |_| {}).await;
+        assert_eq!(svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap().state, ServiceState::Ready);
+        let status = svc.service_status().await;
+        let read_binding = || {
+            // Only inspect the synthetic config's two expected fields.
+            let yaml = fs::read_to_string(&svc.config().runtime_yaml_path).unwrap();
+            yaml.lines().map(str::trim).filter(|line| {
+                line.starts_with("interface-name:") || line.starts_with("auto-detect-interface:")
+            }).map(ToOwned::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(read_binding(), ["interface-name: en0", "auto-detect-interface: false"]);
+        env.item80_uplink.store(expected, Ordering::SeqCst);
+        if path == "subscription" || path == "subscription-in-place" {
+            let result = svc.subscription_apply(SubscriptionApplyParams {
+                personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+            }).await;
+            assert_eq!(result.is_ok(), !unavailable, "{path}");
+        } else {
+            assert!(matches!(svc.run_probe_patrol_once().await.unwrap(), ProbeDecision::Alert(_)));
+        }
+        let after = svc.service_status().await;
+        if unavailable {
+            assert_eq!(after.state, ServiceState::Alert, "{path}");
+            assert!(after.killswitch_active && !after.tun_interface_confirmed, "{path}");
+            assert!(after.last_error.unwrap().contains("物理上联"), "{path}");
+            assert_eq!(after.mihomo_pid, if path.ends_with("in-place") { status.mihomo_pid } else { None }, "{path}");
+            assert_eq!(read_binding(), ["interface-name: en0", "auto-detect-interface: false"], "{path}");
+        } else {
+            assert_eq!(read_binding(), ["interface-name: en7", "auto-detect-interface: false"], "{path}");
+            assert!(after.process_alive && after.tun_interface_confirmed, "{path}");
+            if path == "replace" {
+                assert_ne!(after.mihomo_pid, status.mihomo_pid);
+            } else {
+                assert_eq!(after.mihomo_pid, status.mihomo_pid, "{path}");
+            }
+        }
+        // In the intentionally failing terminator cases, release the mock via
+        // explicit child exit before ordinary service cleanup.
+        if path.ends_with("in-place") {
+            if let Some(pid) = after.mihomo_pid {
+                assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while svc.service_status().await.process_alive {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.unwrap();
+            }
+        } else {
+            svc.tunnel_stop(TunnelStopParams { force: true }).await.unwrap();
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r2_hot_reload_and_killswitch_reselect_changed_uplink() {
+    item80_r2_exercise_uplink_reload(false).await;
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r2_hot_reload_and_killswitch_fail_closed_with_only_vpn_uplink() {
+    item80_r2_exercise_uplink_reload(true).await;
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn item80_r2_blocked_log_sink_does_not_delay_failure_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let env = Arc::new(MockEnvOps { item80_structured: true, ..MockEnvOps::clean() });
+    env.item80_competing_route.store(true, Ordering::SeqCst);
+    let (entered, wait_for_sink) = tokio::sync::oneshot::channel();
+    let (release_sink, blocked) = std::sync::mpsc::channel::<()>();
+    let mut entered = Some(entered);
+    let svc = Arc::new(item80_r2_service(
+        &dir, env.clone(), Arc::new(MockProcessTerminator::new()), item80_r2_mismatch_probe(),
+        move |message| {
+            if let Some(entered) = entered.take() {
+                let _ = entered.send(message.to_owned());
+            }
+            let _ = blocked.recv();
+        },
+    ).await);
+    let task = tokio::spawn({
+        let svc = Arc::clone(&svc);
+        async move { svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap() }
+    });
+    let pid = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let pid = env.item80_observed_pid.load(Ordering::SeqCst);
+            if pid > 0 {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    // Let the parser snapshot arrive before interrupting convergence. The
+    // child is still live, so the service must actually terminate and reap it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+    svc.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let message = wait_for_sink.await.unwrap();
+        assert!(message.contains("竞争路由 1.1.1.0/24 经 utun10"));
+        assert_eq!(task.await.unwrap().state, ServiceState::Alert);
+        let status = svc.service_status().await;
+        assert!(!status.process_alive && !status.tun_interface_confirmed && status.killswitch_active);
+        assert!(status.last_error.unwrap().contains("竞争路由 1.1.1.0/24 经 utun10"));
+        assert!(!guard_service::mihomo::mihomo_state_file_path(&svc.config().data_dir).exists());
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    }).await.unwrap();
+    let diag = svc.diagnostics_bundle().await;
+    assert!(diag.checks.iter().any(|check| check.name == "last_tun_confirmation_failure"
+        && check.detail.contains("竞争路由 1.1.1.0/24 经 utun10")));
+    drop(release_sink);
 }
 
 /// DEF-NP-01: When mihomo controller `/version` returns HTTP 200 AND even if exit probe returns

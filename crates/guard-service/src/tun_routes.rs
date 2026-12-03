@@ -21,6 +21,7 @@ pub struct TunCandidate {
     pub has_ipv6: bool,
     pub missing_ipv4: Vec<String>,
     pub missing_ipv6: Vec<String>,
+    pub route_conflicts: Vec<RouteConflict>,
 }
 
 impl TunEvidence {
@@ -75,6 +76,19 @@ impl TunEvidence {
                 missing("IPv4", &c.missing_ipv4),
                 missing("IPv6", &c.missing_ipv6),
             ));
+            for conflict in c.route_conflicts.iter().take(24) {
+                result.push_str(&format!(
+                    "；竞争路由 {} 经 {}",
+                    conflict.cidr,
+                    conflict
+                        .interfaces
+                        .iter()
+                        .take(8)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            }
         }
         result
     }
@@ -108,43 +122,6 @@ fn prefix_range(prefix: &str, v6: bool) -> Option<Range> {
     Some(Range(start, last_address(start, host_bits)))
 }
 
-/// Report the smallest exact CIDR partition of destinations not covered by this
-/// interface or explicitly excepted by the product.
-pub(crate) fn missing_routes<'a>(
-    prefixes: impl IntoIterator<Item = &'a str>,
-    v6: bool,
-    darwin: bool,
-) -> Vec<String> {
-    let mut covered: Vec<_> = prefixes
-        .into_iter()
-        .chain(TAILSCALE_ROUTE_EXCLUSIONS)
-        .filter_map(|p| prefix_range(p, v6))
-        .collect();
-    // RFC 1122's "this network" range is absent from the pinned Darwin default.
-    if darwin && !v6 {
-        covered.push(Range(0, 0x00ff_ffff));
-    }
-    covered.sort_unstable();
-    let maximum = if v6 { u128::MAX } else { u32::MAX as u128 };
-    let bits = if v6 { 128 } else { 32 };
-    let mut missing = Vec::new();
-    let mut next = 0;
-    for Range(start, end) in covered {
-        if end < next {
-            continue;
-        }
-        if start > next {
-            append_cidrs(next, start - 1, bits, &mut missing);
-        }
-        if end == maximum {
-            return missing;
-        }
-        next = end + 1;
-    }
-    append_cidrs(next, maximum, bits, &mut missing);
-    missing
-}
-
 fn append_cidrs(mut start: u128, end: u128, bits: u32, missing: &mut Vec<String>) {
     loop {
         let remaining = (end - start).checked_add(1).map_or(128, u128::ilog2);
@@ -161,6 +138,194 @@ fn append_cidrs(mut start: u128, end: u128, bits: u32, missing: &mut Vec<String>
         }
         start = last + 1;
     }
+}
+
+#[derive(Debug)]
+pub struct RouteConflict {
+    pub cidr: String,
+    pub interfaces: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct RouteCoverage {
+    pub missing: Vec<String>,
+    pub conflicts: Vec<RouteConflict>,
+}
+
+pub(crate) struct ForwardingRoute {
+    range: Range,
+    length: u32,
+    pub interface: String,
+    metric: Option<u64>,
+    local_lan: bool,
+}
+
+impl ForwardingRoute {
+    pub(crate) fn parse(
+        prefix: &str,
+        v6: bool,
+        interface: String,
+        metric: Option<u64>,
+        physical_on_link: bool,
+    ) -> Option<Self> {
+        let range = prefix_range(prefix, v6)?;
+        let length = prefix.split_once('/')?.1.parse().ok()?;
+        let local_lan = physical_on_link
+            && length > 1
+            && ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+                .into_iter()
+                .filter_map(|p| prefix_range(p, v6))
+                .any(|subnet| subnet.0 <= range.0 && range.1 <= subnet.1);
+        Some(Self {
+            range,
+            length,
+            interface,
+            metric,
+            local_lan,
+        })
+    }
+}
+
+/// Sweep the boundaries of the whole table. Within each resulting atomic
+/// interval membership, prefix length and route priority are constant.
+pub(crate) fn forwarding_coverage(
+    routes: &[ForwardingRoute],
+    interface: &str,
+    v6: bool,
+    darwin: bool,
+) -> RouteCoverage {
+    use std::collections::{BTreeMap, BTreeSet};
+    #[derive(Default)]
+    struct Changes {
+        add: Vec<usize>,
+        remove: Vec<usize>,
+        exceptions: i32,
+    }
+
+    let bits = if v6 { 128 } else { 32 };
+    let maximum = last_address(0, bits);
+    let mut boundaries = BTreeMap::<u128, Changes>::new();
+    boundaries.entry(0).or_default();
+    for (idx, route) in routes.iter().enumerate() {
+        boundaries.entry(route.range.0).or_default().add.push(idx);
+        if route.range.1 < maximum {
+            boundaries
+                .entry(route.range.1 + 1)
+                .or_default()
+                .remove
+                .push(idx);
+        }
+    }
+    let system_local = [
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "::1/128",
+        "fe80::/10",
+        "ff00::/8",
+    ];
+    for Range(first, last) in TAILSCALE_ROUTE_EXCLUSIONS
+        .into_iter()
+        .chain(system_local)
+        .chain(darwin.then_some("0.0.0.0/8"))
+        .filter_map(|prefix| prefix_range(prefix, v6))
+    {
+        boundaries.entry(first).or_default().exceptions += 1;
+        if last < maximum {
+            boundaries.entry(last + 1).or_default().exceptions -= 1;
+        }
+    }
+    let mut active = BTreeMap::<u32, BTreeSet<usize>>::new();
+    let mut exceptions = 0;
+    let mut missing = Vec::new();
+    let mut stolen = Vec::<(Range, Vec<String>)>::new();
+    let mut events = boundaries.into_iter().peekable();
+    while let Some((first, changes)) = events.next() {
+        for idx in changes.remove {
+            let length = routes[idx].length;
+            if let Some(entries) = active.get_mut(&length) {
+                entries.remove(&idx);
+                if entries.is_empty() {
+                    active.remove(&length);
+                }
+            }
+        }
+        for idx in changes.add {
+            active.entry(routes[idx].length).or_default().insert(idx);
+        }
+        exceptions += changes.exceptions;
+        if exceptions > 0 {
+            continue;
+        }
+        let last = events.peek().map_or(maximum, |(next, _)| next - 1);
+        let winners = active.last_key_value().map(|(_, indices)| indices);
+        let best_metric = winners
+            .filter(|indices| indices.iter().all(|i| routes[*i].metric.is_some()))
+            .and_then(|indices| indices.iter().filter_map(|i| routes[*i].metric).min());
+        let mut best = winners
+            .into_iter()
+            .flat_map(|idx| idx.iter())
+            .map(|idx| &routes[*idx])
+            .filter(|route| best_metric.is_none() || route.metric == best_metric);
+        let mut foreign = Vec::new();
+        let covered = match best.next() {
+            Some(first_route) => {
+                let mut single_owner = true;
+                let mut all_lan = first_route.local_lan;
+                if first_route.interface != interface {
+                    foreign.push(first_route.interface.clone());
+                }
+                for route in best {
+                    single_owner &= route.interface == first_route.interface;
+                    all_lan &= route.local_lan;
+                    if route.interface != interface {
+                        foreign.push(route.interface.clone());
+                    }
+                }
+                single_owner && (first_route.interface == interface || all_lan)
+            }
+            None => false,
+        };
+        if covered {
+            continue;
+        }
+        let range = Range(first, last);
+        if let Some(previous) = missing
+            .last_mut()
+            .filter(|prev: &&mut Range| prev.1.checked_add(1) == Some(first))
+        {
+            previous.1 = last;
+        } else {
+            missing.push(range);
+        }
+        if !foreign.is_empty() {
+            foreign.sort_unstable();
+            foreign.dedup();
+            if let Some((previous, _)) = stolen.last_mut().filter(|(previous, names)| {
+                previous.1.checked_add(1) == Some(first) && *names == foreign
+            }) {
+                previous.1 = last;
+            } else {
+                stolen.push((range, foreign));
+            }
+        }
+    }
+    let mut result = RouteCoverage::default();
+    for Range(first, last) in missing {
+        append_cidrs(first, last, bits, &mut result.missing);
+    }
+    for (Range(first, last), interfaces) in stolen {
+        let mut blocks = Vec::new();
+        append_cidrs(first, last, bits, &mut blocks);
+        result
+            .conflicts
+            .extend(blocks.into_iter().map(|cidr| RouteConflict {
+                cidr,
+                interfaces: interfaces.clone(),
+            }));
+    }
+    result
 }
 
 /// netstat -rn uses classful abbreviations when the mask equals the class mask.
@@ -198,6 +363,7 @@ pub(crate) fn macos_prefix(token: &str, v6: bool) -> Option<String> {
 pub(crate) struct MacosRoute<'a> {
     pub destination: &'a str,
     pub flags: &'a str,
+    gateway: &'a str,
     pub interface: &'a str,
 }
 
@@ -211,42 +377,65 @@ pub(crate) fn macos_routes(text: &str) -> impl Iterator<Item = MacosRoute<'_>> {
     text.lines().filter_map(|line| {
         let mut columns = line.split_ascii_whitespace();
         let destination = columns.next()?;
-        let _gateway = columns.next()?;
+        let gateway = columns.next()?;
         let flags = columns.next()?;
         let interface = columns.next()?;
         Some(MacosRoute {
             destination,
             flags,
+            gateway,
             interface,
         })
     })
 }
 
-pub(crate) fn macos_coverage(text: &str, interface: &str, v6: bool) -> Vec<String> {
-    let prefixes: Vec<_> = macos_routes(text)
-        .filter(|row| row.interface == interface && row.usable())
+pub(crate) fn macos_forwarding_table(
+    text: &str,
+    v6: bool,
+    physical_uplink: Option<&str>,
+) -> Vec<ForwardingRoute> {
+    macos_routes(text)
+        .filter(|row| row.usable())
         .filter_map(|row| {
-            if row.flags.contains('H') {
-                // Darwin omits the mask for host routes. Admit a single address
-                // only, never a malformed host route claiming default coverage.
+            let prefix = if row.flags.contains('H') {
                 let (address, length) = row
                     .destination
                     .split_once('/')
-                    .map_or((row.destination, None), |(address, length)| {
-                        (address, Some(length))
-                    });
+                    .map_or((row.destination, None), |(addr, len)| (addr, Some(len)));
                 let ip: IpAddr = address.parse().ok()?;
                 let host_length = if v6 { "128" } else { "32" };
                 if ip.is_ipv6() != v6 || length.is_some_and(|length| length != host_length) {
                     return None;
                 }
-                Some(format!("{ip}/{host_length}"))
+                format!("{ip}/{host_length}")
             } else {
-                macos_prefix(row.destination, v6)
-            }
+                macos_prefix(row.destination, v6)?
+            };
+            let on_link = !row.flags.contains('G')
+                && row
+                    .gateway
+                    .strip_prefix("link#")
+                    .is_some_and(|n| n.parse::<u32>().is_ok());
+            let iface = if row.interface.len() <= 20
+                && row.interface.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                row.interface
+            } else {
+                "unknown-interface"
+            };
+            ForwardingRoute::parse(
+                &prefix,
+                v6,
+                iface.to_owned(),
+                None,
+                on_link && physical_uplink == Some(iface),
+            )
         })
-        .collect();
-    missing_routes(prefixes.iter().map(String::as_str), v6, true)
+        .collect()
+}
+
+pub(crate) fn macos_coverage(text: &str, interface: &str, v6: bool) -> Vec<String> {
+    forwarding_coverage(&macos_forwarding_table(text, v6, None), interface, v6, true).missing
 }
 
 #[derive(Clone, Copy, Default)]
@@ -441,12 +630,30 @@ fe00::/7";
             let status = evidence(TUN, &v4, &v6, &[]);
             assert!(!status.confirmed(), "missed {dropped}");
             let missing = &status.interfaces[0].missing_ipv4;
-            if *dropped != "64/2" {
-                assert_eq!(*missing, vec![macos_prefix(dropped, false).unwrap()]);
-            } else {
-                assert_eq!(missing.first().unwrap(), "64.0.0.0/3");
-                assert_eq!(missing.last().unwrap(), "112.0.0.0/4");
-                assert!(!missing.iter().any(|p| p == "100.64.0.0/10"));
+            match *dropped {
+                "64/2" => {
+                    assert_eq!(
+                        missing,
+                        &[
+                            "64.0.0.0/3",
+                            "96.0.0.0/6",
+                            "100.0.0.0/10",
+                            "100.128.0.0/9",
+                            "101.0.0.0/8",
+                            "102.0.0.0/7",
+                            "104.0.0.0/5",
+                            "112.0.0.0/5",
+                            "120.0.0.0/6",
+                            "124.0.0.0/7",
+                            "126.0.0.0/8",
+                        ]
+                    );
+                }
+                "128.0/1" => {
+                    assert_eq!(missing.first().unwrap(), "128.0.0.0/3");
+                    assert_eq!(missing.last().unwrap(), "255.255.255.254/32");
+                }
+                _ => assert_eq!(*missing, vec![macos_prefix(dropped, false).unwrap()]),
             }
             assert!(status.interfaces[0].missing_ipv6.is_empty());
         }
@@ -512,11 +719,158 @@ fe00::/7";
         assert!(state.diagnostic().contains("1.1.1.0/24"));
         let state = evidence(TUN, &rows(DARWIN_DEFAULT), &rows(["8000::/1"]), &[]);
         assert!(!state.confirmed());
-        assert_eq!(state.interfaces[0].missing_ipv6, ["::/1"]);
+        assert!(state.interfaces[0]
+            .missing_ipv6
+            .contains(&"2000::/3".into()));
+        assert!(!state.interfaces[0].missing_ipv6.contains(&"::1/128".into()));
         for bad in [rows(["128.0/1"]), rows(["198.18/15"])] {
             assert!(!evidence(TUN, &bad, &rows(V6_HALVES), &[]).confirmed());
         }
         assert!(!evidence(TUN, &rows(DARWIN_DEFAULT), "", &[]).confirmed());
+    }
+
+    const UPLINK: &str = "en0: flags=8863<UP,RUNNING>\n\tstatus: active\n";
+    const LOCAL4: &str = "Destination Gateway Flags Netif Expire\n\
+        default 192.168.18.1 UGScg en0\n\
+        default link#23 UGSc utun10\n\
+        127 link#1 UCS lo0\n\
+        127.0.0.1 127.0.0.1 UH lo0\n\
+        169.254 link#4 UCS en0\n\
+        192.168.18 link#4 UCS en0\n\
+        192.168.18.101 link#4 UHS en0\n\
+        192.168.18.102 00:11:22:33:44:55 UHLWI en0 99\n\
+        100.64/10 link#23 UCS utun10\n\
+        100.100.100.100 link#23 UH utun10\n\
+        224.0.0/4 link#4 UmCS en0\n\
+        255.255.255.255 link#4 UHS en0\n";
+    const LOCAL6: &str = "default fe80::1%utun10 UGcIg utun10\n\
+        ::1 link#1 UHL lo0\n\
+        fe80::%en0/64 link#4 UcI en0\n\
+        fd12:3456:789a::/64 link#4 UCS en0\n\
+        fd7a:115c:a1e0::/48 link#23 Uc utun10\n\
+        ff00::/8 link#4 UmCI en0\n";
+
+    #[test]
+    fn item80_r2_darwin_lpm_same_length_and_verified_local_lan() {
+        let links = format!("{TUN}{UPLINK}");
+        let (v6, v4): (Vec<_>, Vec<_>) = AIR_ROUTES.lines().partition(|p| p.contains(':'));
+        let v4 = format!("{LOCAL4}{}", rows(v4));
+        let v6 = format!("{LOCAL6}{}", rows(v6));
+        assert!(evidence(&links, &v4, &v6, &["en0", "utun10"]).confirmed());
+        // Scoped routes and link-cache entries cannot compete in the global table.
+        let incidental =
+            format!("{v4}1.1.1/24 link#23 UCSI utun10\n1.1.1.1 00:11:22:33:44:55 UHLW en0\n");
+        assert!(evidence(&links, &incidental, &v6, &["en0", "utun10"]).confirmed());
+        for (extra4, extra6, stolen, owner) in [
+            (
+                "1.1.1/24 100.74.188.1 UGS utun10\n",
+                "",
+                "1.1.1.0/24",
+                "utun10",
+            ),
+            ("128.0/1 192.168.18.1 UGS en0\n", "", "128.0.0.0/3", "en0"),
+            (
+                "192.168.42/24 link#32 UCS feth4283\n",
+                "",
+                "192.168.42.0/24",
+                "feth4283",
+            ),
+            (
+                "192.168.43/24 192.168.18.1 UGS en0\n",
+                "",
+                "192.168.43.0/24",
+                "en0",
+            ),
+            (
+                "192.168.44/24 link#23 UCS utun10\n",
+                "",
+                "192.168.44.0/24",
+                "utun10",
+            ),
+            (
+                "",
+                "2606:4700::/32 fe80::1 UGS en0\n",
+                "2606:4700::/32",
+                "en0",
+            ),
+        ] {
+            let state = evidence(
+                &links,
+                &format!("{v4}{extra4}"),
+                &format!("{v6}{extra6}"),
+                &["en0", "utun10"],
+            );
+            assert!(!state.confirmed());
+            assert!(
+                state.interfaces[0].route_conflicts.iter().any(|c| {
+                    c.cidr == stolen && c.interfaces.iter().any(|iface| iface == owner)
+                }),
+                "{}",
+                state.diagnostic()
+            );
+        }
+        let down = links.replace("status: active", "status: inactive");
+        let state = evidence(&down, &v4, &v6, &["en0", "utun10"]);
+        assert!(!state.confirmed());
+        assert!(state.diagnostic().contains("192.168.18.0/24 经 en0"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "manual read-only replay of the current host forwarding tables"]
+    fn item80_r2_live_darwin_route_table_replay() {
+        use std::process::Command;
+        fn read(command: &str, args: &[&str]) -> String {
+            let result = Command::new(command).args(args).output().unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        }
+        let real_links = read("ifconfig", &[]);
+        let real_v4 = read("netstat", &["-rn", "-f", "inet"]);
+        let real_v6 = read("netstat", &["-rn", "-f", "inet6"]);
+        let baseline = read("ifconfig", &["-l"]);
+        let baseline: Vec<_> = baseline.split_whitespace().collect();
+        assert!(
+            !baseline.contains(&"utun11"),
+            "fixture expects a free utun11"
+        );
+        let (v6, v4): (Vec<_>, Vec<_>) = AIR_ROUTES.lines().partition(|p| p.contains(':'));
+        let links = format!("{real_links}\n{TUN}");
+        let routes4 = format!("{real_v4}\n{}", rows(v4));
+        let routes6 = format!("{real_v6}\n{}", rows(v6));
+        let state = evidence(&links, &routes4, &routes6, &baseline);
+        if !state.confirmed() {
+            let candidate = &state.interfaces[0];
+            assert!(!candidate.route_conflicts.is_empty());
+            assert!(
+                candidate
+                    .route_conflicts
+                    .iter()
+                    .all(|c| c.interfaces.iter().all(|iface| iface.starts_with("feth"))),
+                "unexpected foreign interface"
+            );
+            // Keep the captured table intact. Overlay more specific synthetic
+            // TUN routes only for the observed competitors to test recovery.
+            let mut repaired = routes4;
+            for conflict in &candidate.route_conflicts {
+                let (address, length) = conflict.cidr.split_once('/').unwrap();
+                let address = u32::from(address.parse::<Ipv4Addr>().unwrap());
+                let length: u32 = length.parse().unwrap();
+                assert!(length < 32);
+                repaired.push_str(&rows([
+                    format!("{}/{}", Ipv4Addr::from(address), length + 1),
+                    format!(
+                        "{}/{}",
+                        Ipv4Addr::from(address | (1 << (31 - length))),
+                        length + 1
+                    ),
+                ]));
+            }
+            assert!(evidence(&links, &repaired, &routes6, &baseline).confirmed());
+            println!("Original replay rejected the active virtual feth; overlay coverage restored confirmation.");
+        } else {
+            println!("Original replay confirmed both families with the current physical LAN.");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -558,7 +912,11 @@ fe00::/7";
         }
         // A valid static singleton completes coverage; a 0/1 string with
         // the host flag cannot be used as a half-default.
-        let before = rows(missing_routes(["1.1.1.1/32"], false, true));
+        let host = u128::from(u32::from(Ipv4Addr::new(1, 1, 1, 1)));
+        let mut complement = Vec::new();
+        append_cidrs(0, host - 1, 32, &mut complement);
+        append_cidrs(host + 1, u128::from(u32::MAX), 32, &mut complement);
+        let before = rows(complement);
         assert_eq!(macos_coverage(&before, "utun11", false), ["1.1.1.1/32"]);
         let with_host = format!("{before}1.1.1.1 link#24 UHS utun11\n");
         assert!(evidence(TUN, &with_host, &full6, &[]).confirmed());

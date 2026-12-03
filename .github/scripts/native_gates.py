@@ -54,6 +54,10 @@ REQUIRED_REGRESSIONS = (
     "tun_routes::tests::item80_baseline_bad_flags_and_gateway_cannot_attest_routes",
     "service::tests::item80_convergence_waits_for_delayed_routes_and_reports_exact_timeout",
     "service::tests::item80_convergence_interrupts_pending_snapshot_on_exit_or_stop",
+    "env_inspect::tests::item80_r2_windows_effective_metrics_and_longest_prefix",
+    "env_inspect::tests::item80_r2_linux_routes_apply_lpm_metrics_and_reject_unmodeled_policy",
+    "tun_routes::tests::item80_r2_darwin_lpm_same_length_and_verified_local_lan",
+    "service::tests::item80_r2_bounded_logger_counts_drops_while_sink_is_blocked",
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
 )
 if sys.platform == "darwin":
@@ -72,6 +76,10 @@ if sys.platform == "darwin":
         "tests::service_storage_dir_validation_rejects_collisions_and_non_product_dirs_before_repair",
         "f2_unix_socket_mode_and_group_permissions_contract",
         "tun_routes::tests::item80_darwin_route_event_wakes_the_observer",
+        "item80_r2_competing_routes_reject_normal_and_killswitch_replacement",
+        "item80_r2_hot_reload_and_killswitch_reselect_changed_uplink",
+        "item80_r2_hot_reload_and_killswitch_fail_closed_with_only_vpn_uplink",
+        "item80_r2_blocked_log_sink_does_not_delay_failure_cleanup",
         "item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit",
     )
 if os.name == "nt":

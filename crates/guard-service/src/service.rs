@@ -3,8 +3,8 @@ use std::fs;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -54,6 +54,42 @@ pub const MAX_TEAMKEY_FILE_BYTES: usize = 64 * 1024;
 /// escaping + JSON-RPC envelope overhead never blocks a valid <= 8 MiB YAML payload.
 pub const MAX_PERSONAL_YAML_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone)]
+struct TunDiagnosticWriter {
+    sender: mpsc::SyncSender<String>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl TunDiagnosticWriter {
+    fn new(mut sink: impl FnMut(&str) + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<String>(8);
+        // A failed spawn disconnects the receiver. The same drop accounting
+        // handles a full queue, missing writer or closed sink.
+        let _ = std::thread::Builder::new()
+            .name("tun-diagnostics".into())
+            .spawn(move || {
+                for diagnostic in receiver {
+                    sink(&diagnostic);
+                }
+            });
+        Self { sender, dropped: Arc::new(AtomicU64::new(0)) }
+    }
+
+    fn stderr() -> Self {
+        use std::io::Write as _;
+        static WRITER: OnceLock<TunDiagnosticWriter> = OnceLock::new();
+        WRITER.get_or_init(|| Self::new(|message| {
+            let _ = writeln!(std::io::stderr().lock(), "{message}");
+        })).clone()
+    }
+
+    fn enqueue(&self, diagnostic: String) {
+        if self.sender.try_send(diagnostic).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct RuntimeState {
     state: ServiceState,
     tun_up: bool,
@@ -91,6 +127,8 @@ struct RuntimeState {
     last_error: Option<String>,
     /// Bounded, redacted stderr snapshot preserved from the most recent crashed `mihomo` process (F-23).
     last_mihomo_stderr: Vec<String>,
+    last_tun_diagnostic: Option<String>,
+    tun_diagnostic_writer: TunDiagnosticWriter,
     patrol_cancel: Option<watch::Sender<bool>>,
     tun_cancel: watch::Receiver<TunCancellation>,
     macos_uplink: Option<String>,
@@ -219,6 +257,8 @@ impl GuardService {
                 probe_tracker,
                 last_error: initial_error,
                 last_mihomo_stderr: Vec::new(),
+                last_tun_diagnostic: None,
+                tun_diagnostic_writer: TunDiagnosticWriter::stderr(),
                 patrol_cancel: None,
                 tun_cancel: tun_cancel_rx,
                 macos_uplink: None,
@@ -228,6 +268,15 @@ impl GuardService {
             env_ops,
             process_terminator,
         })
+    }
+
+    /// Inject a TUN diagnostic sink when constructing a service with test hooks.
+    pub fn with_tun_diagnostic_sink(mut self, sink: impl FnMut(&str) + Send + 'static) -> Self {
+        Arc::get_mut(&mut self.runtime)
+            .expect("service runtime is not shared during construction")
+            .get_mut()
+            .tun_diagnostic_writer = TunDiagnosticWriter::new(sink);
+        self
     }
 
     pub fn config(&self) -> &ServiceConfig {
@@ -836,22 +885,16 @@ impl GuardService {
         let controller_port = allocate_random_loopback_port()?;
         let controller_secret = generate_controller_secret()?;
 
-        let env_ops = Arc::clone(&self.env_ops);
-        let macos_uplink =
-            match tokio::task::spawn_blocking(move || env_ops.macos_physical_uplink())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ServiceError::Internal("macOS 物理上联检测任务异常".into()))
-                }) {
-                Ok(interface) => interface,
-                Err(err) => {
-                    let mut rt = self.runtime.lock().await;
-                    rt.state = ServiceState::Alert;
-                    rt.killswitch_active = true;
-                    rt.last_error = Some(err.to_string());
-                    return Err(err);
-                }
-            };
+        let macos_uplink = match probe_macos_uplink(&self.env_ops).await {
+            Ok(interface) => interface,
+            Err(err) => {
+                let mut rt = self.runtime.lock().await;
+                rt.state = ServiceState::Alert;
+                rt.killswitch_active = true;
+                rt.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
 
         let compile_opts = CompileOptions {
             controller_port,
@@ -993,9 +1036,8 @@ impl GuardService {
         )
         .await;
         if let Err(failure) = confirmation {
-            let missing_tun_msg = log_tun_confirmation_failure("启动", &running, &failure);
             let mut rt = self.runtime.lock().await;
-            rt.last_error = Some(missing_tun_msg.clone());
+            let missing_tun_msg = record_tun_confirmation_failure(&mut rt, "启动", &running, &failure);
             rt.running = Some(running);
             let stop_res = stop_running_locked(
                 &mut rt,
@@ -1502,11 +1544,24 @@ impl GuardService {
             ),
         };
 
+        let hot_reload = controller_opt.is_some();
+        let macos_uplink = if hot_reload {
+            match probe_macos_uplink(&self.env_ops).await {
+                Ok(interface) => interface,
+                Err(err) => {
+                    let _ = self.lock_config_desync_and_stop(&format!("订阅热重载无法验证物理上联：{err}")).await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let uplink_changed = hot_reload && macos_uplink != self.runtime.lock().await.macos_uplink;
         let compile_opts = CompileOptions {
             controller_port: port,
             controller_secret: secret.as_str().to_string(),
             log_level: None,
-            macos_uplink: self.runtime.lock().await.macos_uplink.clone(),
+            macos_uplink: macos_uplink.clone(),
             allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
         };
 
@@ -1557,6 +1612,10 @@ impl GuardService {
                 {
                     return Err(write_err);
                 }
+                if uplink_changed {
+                    let _ = self.lock_config_desync_and_stop("物理上联切换后新配置写入失败，旧接口绑定未确认").await;
+                    return Err(write_err);
+                }
                 // N-06: NEVER skip security/ACL confirmation via raw byte equality! Verify the
                 // on-disk file handle ACL/permissions AND bytes; if EITHER is invalid or modified,
                 // restore `previous_backup` through `atomic_write_protected_file`.
@@ -1598,7 +1657,9 @@ impl GuardService {
                     let rt = self.runtime.lock().await;
                     !rt.killswitch_active && rt.session_generation == expected_gen
                 };
-                if allow_rollback {
+                if allow_rollback && uplink_changed {
+                    let _ = self.lock_config_desync_and_stop("物理上联切换时会话被吊销，旧接口绑定未确认").await;
+                } else if allow_rollback {
                     if let Err(rb_err) = atomic_write_protected_file(
                         &self.config.runtime_yaml_path,
                         previous_backup.as_slice(),
@@ -1625,6 +1686,11 @@ impl GuardService {
                     rt.killswitch_active || rt.session_generation != expected_gen
                 };
                 if ks_latched {
+                    return Err(reload_err);
+                }
+
+                if uplink_changed {
+                    let _ = self.lock_config_desync_and_stop("物理上联切换后热重载失败，旧接口绑定未确认").await;
                     return Err(reload_err);
                 }
 
@@ -1699,7 +1765,9 @@ impl GuardService {
                     let rt = self.runtime.lock().await;
                     !rt.killswitch_active && rt.session_generation == expected_gen
                 };
-                if allow_rollback {
+                if allow_rollback && uplink_changed {
+                    let _ = self.lock_config_desync_and_stop("物理上联切换后会话被吊销，旧接口绑定未确认").await;
+                } else if allow_rollback {
                     let rollback_ok = atomic_write_protected_file(
                         &self.config.runtime_yaml_path,
                         previous_backup.as_slice(),
@@ -1752,6 +1820,9 @@ impl GuardService {
                 ));
             }
             rt.personal_yaml = Some(personal_yaml_zero);
+            if hot_reload {
+                rt.macos_uplink = macos_uplink;
+            }
         }
 
         Ok(SubscriptionApplyResult {
@@ -1786,6 +1857,8 @@ impl GuardService {
             let ks_was_latched = rt.killswitch_active;
             rt.config_desync_locked = true;
             rt.state = ServiceState::Alert;
+            rt.tun_interface_confirmed = false;
+            rt.exit_probe_generation = 0;
             if had_running || ks_was_latched {
                 rt.killswitch_active = true;
             }
@@ -1843,41 +1916,16 @@ impl GuardService {
                 if let (Some(tk), Some((old_ctrl, old_port, old_secret))) =
                     (active_tk.as_ref(), old_ctrl_info.as_ref())
                 {
-                    let opts = CompileOptions {
-                        controller_port: *old_port,
-                        controller_secret: old_secret.as_str().to_string(),
-                        log_level: None,
-                        macos_uplink: self.runtime.lock().await.macos_uplink.clone(),
-                        allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
-                    };
-                    match compile_killswitch_config(tk, &opts)
-                        .map_err(|e| ServiceError::Internal(format!("{e}")))
-                        .and_then(|report| {
-                            atomic_write_protected_file(
-                                &self.config.runtime_yaml_path,
-                                report.runtime_yaml.as_bytes(),
-                            )
-                        }) {
-                        Ok(()) => {
-                            let reload_res = old_ctrl
-                                .reload_config(&self.config.runtime_yaml_path)
-                                .await;
-                            let close_res = old_ctrl.close_all_connections().await;
-                            match (reload_res, close_res) {
-                                (Ok(()), Ok(())) => pre_stop_notes.push_str(
-                                    "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接",
-                                ),
-                                (Err(e), _) => pre_stop_notes.push_str(&format!(
-                                    "；原地下发 Kill-Switch 配置失败（保护未确认）：{e}"
-                                )),
-                                (Ok(()), Err(e)) => pre_stop_notes.push_str(&format!(
-                                    "；原地下发 Kill-Switch 已生效但切断既有连接失败（保护未确认）：{e}"
-                                )),
-                            }
+                    match reload_inplace_killswitch(
+                        &self.config, &self.env_ops, tk, old_ctrl, *old_port, old_secret.as_str(),
+                    ).await {
+                        Ok(uplink) => {
+                            self.runtime.lock().await.macos_uplink = uplink;
+                            pre_stop_notes.push_str(
+                                "；已对存活旧内核原地下发 Kill-Switch REJECT 配置并切断既有连接",
+                            );
                         }
-                        Err(e) => pre_stop_notes.push_str(&format!(
-                            "；编译/写入原地 Kill-Switch 配置失败（保护未确认）：{e}"
-                        )),
+                        Err(err) => pre_stop_notes.push_str(&format!("；原地 Kill-Switch 失败（保护未确认）：{err}")),
                     }
                 }
 
@@ -2160,6 +2208,8 @@ impl GuardService {
             last_probe_host,
             last_error,
             stderr_lines,
+            tun_diagnostic,
+            tun_dropped,
             crash_handle,
         ) = {
             let mut rt = self.runtime.lock().await;
@@ -2191,6 +2241,8 @@ impl GuardService {
                 rt.probe_tracker.last_probe_host().map(str::to_string),
                 rt.last_error.clone(),
                 stderr_snap,
+                rt.last_tun_diagnostic.clone(),
+                rt.tun_diagnostic_writer.dropped.load(Ordering::Relaxed),
                 handle,
             )
         };
@@ -2277,6 +2329,13 @@ impl GuardService {
                 )
             },
         });
+        if let Some(detail) = tun_diagnostic {
+            checks.push(DiagnosticCheck {
+                name: "last_tun_confirmation_failure".into(),
+                ok: false,
+                detail: format!("{detail}；日志进程累计丢弃={tun_dropped}"),
+            });
+        }
         if stop_unconfirmed {
             checks.push(DiagnosticCheck {
                 name: "stop_confirmation".into(),
@@ -2787,7 +2846,7 @@ async fn engage_killswitch_inner(
         None => None,
     };
 
-    let (active_tk, had_running, macos_uplink, cancellation, cancellation_revision) = {
+    let (active_tk, had_running, cancellation, cancellation_revision) = {
         let mut rt = runtime.lock().await;
         if let Some(gen) = expected_gen {
             if rt.session_generation != gen {
@@ -2802,7 +2861,6 @@ async fn engage_killswitch_inner(
         (
             rt.active_teamkey.clone(),
             rt.running.is_some(),
-            rt.macos_uplink.clone(),
             rt.tun_cancel.clone(),
             revision,
         )
@@ -2882,43 +2940,15 @@ async fn engage_killswitch_inner(
             })
         };
 
-        let inplace_outcome: Result<u32, String> =
-            if let (Some(tk), Some((old_pid, old_ctrl, old_port, old_secret))) =
-                (active_tk.as_ref(), old_live_info)
-            {
-                let opts = CompileOptions {
-                    controller_port: old_port,
-                    controller_secret: old_secret.as_str().to_string(),
-                    log_level: None,
-                    macos_uplink: macos_uplink.clone(),
-                    allow_documentation_ips: config.allow_documentation_ips_in_compiler,
-                };
-                match compile_killswitch_config(tk, &opts)
-                    .map_err(|e| ServiceError::Internal(format!("{e}")))
-                    .and_then(|report| {
-                        atomic_write_protected_file(
-                            &config.runtime_yaml_path,
-                            report.runtime_yaml.as_bytes(),
-                        )
-                    }) {
-                    Ok(()) => {
-                        let reload_res = old_ctrl.reload_config(&config.runtime_yaml_path).await;
-                        let close_res = old_ctrl.close_all_connections().await;
-                        match (reload_res, close_res) {
-                            (Ok(()), Ok(())) => Ok(old_pid),
-                            (Err(e), _) => Err(format!(
-                                "原地 Kill-Switch PUT /configs 失败（旧内核不可控）：{e}"
-                            )),
-                            (Ok(()), Err(e)) => Err(format!(
-                                "原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}"
-                            )),
-                        }
-                    }
-                    Err(e) => Err(format!("原地 Kill-Switch 配置编译/写盘失败：{e}")),
-                }
-            } else {
-                Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
-            };
+        let inplace_outcome = if let (Some(tk), Some((old_pid, old_ctrl, old_port, old_secret))) =
+            (active_tk.as_ref(), old_live_info)
+        {
+            reload_inplace_killswitch(
+                &config, &env_ops, tk, &old_ctrl, old_port, old_secret.as_str(),
+            ).await.map(|uplink| (old_pid, uplink))
+        } else {
+            Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
+        };
 
         // Reap ONLY if old kernel died on its own (and immediately dispatch crash fallback inside
         // the SAME lock!); if still alive, NEVER actively tear down old TUN!
@@ -2941,12 +2971,19 @@ async fn engage_killswitch_inner(
             );
             if let Some(live_pid) = rt.running.as_ref().map(|r| r.pid()) {
                 rt.last_error = Some(match inplace_outcome {
-                    Ok(old_pid) => format!(
-                        "{reason}{pre_handover_term_note}（交接期无法确认终止受管应用，拒绝盲目撤旧 TUN；已对存活旧内核 pid={old_pid} 原地下发 Kill-Switch REJECT 配置并切断所有既有连接，维持现有 TUN 阻断保护并挂接 200ms 崩溃监视，需显式 tunnel.stop / 重新 tunnel.start 解除）"
-                    ),
-                    Err(inplace_err) => format!(
-                        "{reason}{pre_handover_term_note}；{inplace_err}（未确认保护告警：交接期受管应用终止未确认且原地阻断未完全确认，严禁主动撤掉存活旧 TUN pid={live_pid}；已锁死 Alert + killswitch_active + config_desync_locked 并挂接 200ms 后台崩溃监视，请立即排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
-                    ),
+                    Ok((old_pid, uplink)) => {
+                        rt.macos_uplink = uplink;
+                        format!(
+                            "{reason}{pre_handover_term_note}（交接期无法确认终止受管应用，拒绝盲目撤旧 TUN；已对存活旧内核 pid={old_pid} 原地下发 Kill-Switch REJECT 配置并切断所有既有连接，维持现有 TUN 阻断保护并挂接 200ms 崩溃监视，需显式 tunnel.stop / 重新 tunnel.start 解除）"
+                        )
+                    }
+                    Err(inplace_err) => {
+                        rt.tun_interface_confirmed = false;
+                        rt.exit_probe_generation = 0;
+                        format!(
+                            "{reason}{pre_handover_term_note}；{inplace_err}（未确认保护告警：交接期受管应用终止未确认且原地阻断未完全确认，严禁主动撤掉存活旧 TUN pid={live_pid}；已锁死 Alert + killswitch_active + config_desync_locked 并挂接 200ms 后台崩溃监视，请立即排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
+                        )
+                    }
                 });
                 Some(rt.session_generation)
             } else {
@@ -2986,39 +3023,29 @@ async fn engage_killswitch_inner(
 
     // Step 4: Compile & atomically write minimal Kill-Switch `runtime.yaml` with a brand-new
     // ephemeral loopback controller port & secret.
-    let mut failure_note: Option<String> = None;
+    let mut failure_note = None;
     let ks_spawn_creds = if let Some(ref tk) = active_tk {
-        match (allocate_random_loopback_port(), generate_controller_secret()) {
-            (Ok(port), Ok(secret)) => {
-                let opts = CompileOptions {
-                    controller_port: port,
-                    controller_secret: secret.as_str().to_string(),
-                    log_level: None,
-                    macos_uplink: macos_uplink.clone(),
-                    allow_documentation_ips: config.allow_documentation_ips_in_compiler,
-                };
-                match compile_killswitch_config(tk, &opts) {
-                    Ok(report) => {
-                        match atomic_write_protected_file(
-                            &config.runtime_yaml_path,
-                            report.runtime_yaml.as_bytes(),
-                        ) {
-                            Ok(()) => Some((port, secret)),
-                            Err(err) => {
-                                failure_note =
-                                    Some(format!("Kill-Switch runtime.yaml 写盘失败：{err}"));
-                                None
-                            }
-                        }
-                    }
+        match probe_macos_uplink(&env_ops).await {
+            Ok(uplink) => {
+                let prepared = (|| {
+                    let port = allocate_random_loopback_port()?;
+                    let secret = generate_controller_secret()?;
+                    write_killswitch_config(&config, tk, port, secret.as_str(), uplink.clone())?;
+                    Ok::<_, ServiceError>((port, secret, uplink))
+                })();
+                match prepared {
+                    Ok(creds) => Some(creds),
                     Err(err) => {
-                        failure_note = Some(format!("Kill-Switch 配置编译失败：{err}"));
+                        failure_note = Some(format!("Kill-Switch 配置准备失败：{err}"));
                         None
                     }
                 }
             }
-            (Err(err), _) | (_, Err(err)) => {
-                failure_note = Some(format!("Kill-Switch 控制器凭证分配失败：{err}"));
+            Err(err) => {
+                let mut rt = runtime.lock().await;
+                rt.tun_interface_confirmed = false;
+                rt.exit_probe_generation = 0;
+                failure_note = Some(format!("Kill-Switch 换核无法验证物理上联：{err}"));
                 None
             }
         }
@@ -3052,7 +3079,7 @@ async fn engage_killswitch_inner(
     // collect fail-closed full pre-spawn baseline -> spawn brand-new clean Kill-Switch `mihomo` ->
     // verify real OS dual-stack TUN + route takeover -> hand off background crash-watcher!
     if had_running && stop_ok {
-        if let Some((ks_port, ks_secret)) = ks_spawn_creds {
+        if let Some((ks_port, ks_secret, uplink)) = ks_spawn_creds {
             let baseline_res = {
                 let env_ops_snap = Arc::clone(&env_ops);
                 tokio::task::spawn_blocking(move || env_ops_snap.snapshot_pre_spawn_interfaces())
@@ -3095,13 +3122,10 @@ async fn engage_killswitch_inner(
                             )
                             .await;
                             if let Err(failure) = confirmation {
-                                let summary = log_tun_confirmation_failure(
-                                    "Kill-Switch 换核",
-                                    &ks_running,
-                                    &failure,
-                                );
                                 let mut rt = runtime.lock().await;
-                                rt.last_error = Some(summary.clone());
+                                let summary = record_tun_confirmation_failure(
+                                    &mut rt, "Kill-Switch 换核", &ks_running, &failure,
+                                );
                                 rt.running = Some(ks_running);
                                 let cleanup = stop_running_locked(
                                     &mut rt,
@@ -3126,6 +3150,7 @@ async fn engage_killswitch_inner(
                                     let mut rt = runtime.lock().await;
                                     rt.session_generation = rt.session_generation.wrapping_add(1);
                                     rt.running = Some(ks_running);
+                                    rt.macos_uplink = uplink;
                                     rt.killswitch_active = true;
                                     rt.state = ServiceState::Alert;
                                     rt.tun_up = true;
@@ -3544,10 +3569,11 @@ async fn stop_running_locked(
         // blocked until a follow-up `tunnel.stop` affirmatively confirms exit!
         rt.state = ServiceState::Alert;
         rt.stop_unconfirmed = true;
-        rt.last_error = Some(
-            "停止受管 mihomo 内核进行中或被取消，子进程退出尚未确认（stop_unconfirmed=true）；请再次调用 tunnel.stop 确认退出"
-                .into(),
-        );
+        let stop_note = "停止受管 mihomo 内核进行中或被取消，子进程退出尚未确认（stop_unconfirmed=true）；请再次调用 tunnel.stop 确认退出";
+        rt.last_error = Some(match (&rt.last_error, &rt.last_tun_diagnostic) {
+            (Some(error), Some(diagnostic)) if error == diagnostic => format!("{error}；{stop_note}"),
+            _ => stop_note.into(),
+        });
     }
     let outcome = if let Some(running) = rt.running.as_mut() {
         match running.stop(force, grace_period).await {
@@ -3683,7 +3709,59 @@ where
     })
 }
 
-fn log_tun_confirmation_failure(
+async fn probe_macos_uplink(env: &Arc<dyn EnvOperations>) -> Result<Option<String>, ServiceError> {
+    let env = Arc::clone(env);
+    tokio::task::spawn_blocking(move || env.macos_physical_uplink())
+        .await
+        .map_err(|_| ServiceError::Internal("macOS 物理上联检测任务异常".into()))?
+}
+
+fn write_killswitch_config(
+    config: &ServiceConfig,
+    teamkey: &TeamKey,
+    port: u16,
+    secret: &str,
+    uplink: Option<String>,
+) -> Result<(), ServiceError> {
+    let opts = CompileOptions {
+        controller_port: port,
+        controller_secret: secret.to_owned(),
+        log_level: None,
+        macos_uplink: uplink,
+        allow_documentation_ips: config.allow_documentation_ips_in_compiler,
+    };
+    let report = compile_killswitch_config(teamkey, &opts)?;
+    atomic_write_protected_file(&config.runtime_yaml_path, report.runtime_yaml.as_bytes())
+}
+
+async fn reload_inplace_killswitch(
+    config: &ServiceConfig,
+    env: &Arc<dyn EnvOperations>,
+    teamkey: &TeamKey,
+    controller: &MihomoControllerClient,
+    port: u16,
+    secret: &str,
+) -> Result<Option<String>, String> {
+    let uplink = match probe_macos_uplink(env).await {
+        Ok(uplink) => uplink,
+        Err(err) => {
+            // If applications could not be terminated, keep the old tunnel
+            // and try to close open connections without loading an unbound config.
+            let close = controller.close_all_connections().await;
+            return Err(format!("无法验证物理上联：{err}；切断既有连接={}", close.is_ok()));
+        }
+    };
+    write_killswitch_config(config, teamkey, port, secret, uplink.clone())
+        .map_err(|e| format!("原地 Kill-Switch 配置编译/写盘失败：{e}"))?;
+    let reload = controller.reload_config(&config.runtime_yaml_path).await;
+    let close = controller.close_all_connections().await;
+    reload.map_err(|e| format!("原地 Kill-Switch PUT /configs 失败（旧内核不可控）：{e}"))?;
+    close.map_err(|e| format!("原地 Kill-Switch DELETE /connections 失败（旧连接未确认切断）：{e}"))?;
+    Ok(uplink)
+}
+
+fn record_tun_confirmation_failure(
+    rt: &mut RuntimeState,
     operation: &str,
     running: &RunningMihomo,
     failure: &TunConfirmationFailure,
@@ -3698,15 +3776,32 @@ fn log_tun_confirmation_failure(
         failure.reason, running.pid(), failure.attempts, failure.elapsed.as_millis(), failure.last_snapshot.diagnostic(),
         errors, running.startup_events().join(", "),
     );
-    // A missing log sink must not prevent fail-closed teardown.
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr().lock(), "{diagnostic}");
+    rt.last_error = Some(diagnostic.clone());
+    rt.last_tun_diagnostic = Some(diagnostic.clone());
+    rt.tun_diagnostic_writer.enqueue(diagnostic.clone());
     diagnostic
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item80_r2_bounded_logger_counts_drops_while_sink_is_blocked() {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let writer = TunDiagnosticWriter::new(move |message| {
+            let _ = entered.send(message.to_owned());
+            let _ = blocked.recv();
+        });
+        writer.enqueue("first".into());
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1)).unwrap(), "first");
+        for _ in 0..20 {
+            writer.enqueue("bounded snapshot".into());
+        }
+        assert_eq!(writer.dropped.load(Ordering::Relaxed), 12);
+        drop(release);
+    }
 
     #[tokio::test]
     async fn item80_convergence_waits_for_delayed_routes_and_reports_exact_timeout() {
@@ -3741,6 +3836,7 @@ mod tests {
                         has_ipv6: true,
                         missing_ipv4: vec!["1.1.1.0/24".into()],
                         missing_ipv6: Vec::new(),
+                    route_conflicts: Vec::new(),
                     }],
                     ..TunEvidence::default()
                 })
