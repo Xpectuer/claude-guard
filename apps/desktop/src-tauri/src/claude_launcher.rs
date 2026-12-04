@@ -1294,7 +1294,9 @@ fn is_unix_claude_cli_runtime(name: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_macos_claude_cli_candidate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("claude") || is_unix_claude_cli_runtime(name)
+    name.eq_ignore_ascii_case("claude")
+        || is_unix_claude_cli_runtime(name)
+        || is_macos_claude_version_name(name.as_bytes())
 }
 
 #[cfg(target_os = "macos")]
@@ -1341,46 +1343,6 @@ fn macos_claude_version_home(
     }
     let home = home()?;
     Ok((parent == home.join(versions)).then_some(home))
-}
-
-/// A version-like BSD name alone cannot distinguish an unlinked Claude from another application's
-/// versioned binary. Inspect the mapped vnode before deciding whether ENOENT can be ignored.
-#[cfg(target_os = "macos")]
-fn inspect_unlinked_macos_claude_version(
-    pid: u32,
-    bsd: &os_proc::MacOsProcBsd,
-    home: &impl Fn() -> Result<PathBuf, String>,
-) -> Option<Result<os_proc::ProcInspectStatus<String>, String>> {
-    use os_proc::ProcInspectStatus::{Alive, ForeignOrNonTarget, Gone};
-
-    let name = bsd.complete_exec_name().map(str::as_bytes);
-    let prefix = bsd.truncated_exec_name_prefix();
-    if !name.is_some_and(is_macos_claude_version_name)
-        && !prefix.is_some_and(is_macos_claude_version_prefix)
-    {
-        return None;
-    }
-    Some(
-        (|| {
-            let image = match os_proc::query_macos_main_image(pid)? {
-                Alive(image) => image,
-                Gone => return Ok(Gone),
-                ForeignOrNonTarget => return Ok(ForeignOrNonTarget),
-            };
-            let basename = image.path.file_name().map(|name| name.as_encoded_bytes());
-            if basename.is_some_and(|basename| {
-                name.map_or_else(
-                    || prefix.is_some_and(|prefix| basename.starts_with(prefix)),
-                    |name| basename == name,
-                )
-            }) && macos_claude_version_home(&image.path, home)?.is_none()
-            {
-                return Ok(ForeignOrNonTarget);
-            }
-            Err("mapped image cannot rule out a native Claude CLI candidate".to_owned())
-        })()
-        .map_err(|error| format!("proc_pidpath returned ENOENT for live pid {pid}: {error}")),
-    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1917,12 +1879,13 @@ pub(crate) fn scan_macos_claude_cli_with_home(
         if pid == 0 || pid == self_pid {
             return Ok(None);
         }
-        let match_status = os_proc::inspect_macos_named_instance_with_unlinked(
+        // With an unreadable main image path, a version-like BSD name remains a candidate.
+        // A mapped vnode with the same basename cannot independently rule out the main image.
+        let match_status = os_proc::inspect_macos_named_instance(
             pid,
             my_uid,
             is_macos_claude_cli_candidate_name,
-            |_| false,
-            |bsd| inspect_unlinked_macos_claude_version(pid, bsd, &home),
+            is_macos_claude_version_prefix,
             |exe, stamp| {
                 let path = Path::new(&exe);
                 if let Some(home) = macos_claude_version_home(path, &home)? {

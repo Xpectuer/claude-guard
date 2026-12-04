@@ -2858,17 +2858,15 @@ mod tests {
             };
             let mut child = spawn_native_cli_exit_fixture(&path, &path, source, args);
             let pid = child.id();
-            if unlink {
-                fs::remove_file(&path).unwrap();
-            }
-            let scan =
-                claude_launcher::scan_macos_claude_cli_with_home(uid, &[pid], || Ok(home.clone()));
+            let scan = || {
+                claude_launcher::scan_macos_claude_cli_with_home(uid, &[pid], || Ok(home.clone()))
+            };
             let expected = if expected_cli {
                 NativeCliExit::Block(pid)
             } else {
                 NativeCliExit::Allow
             };
-            assert_native_cli_exit(scan, expected).await;
+            assert_native_cli_exit(scan(), expected).await;
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "{relative_path} {args:?}"
@@ -2877,11 +2875,24 @@ mod tests {
             if !expected_cli {
                 fs::create_dir_all(alias.parent().unwrap()).unwrap();
                 symlink(&alias, &alias).unwrap();
-                let scan = claude_launcher::scan_macos_claude_cli_with_home(uid, &[pid], || {
-                    Ok(home.clone())
-                });
-                assert_native_cli_exit(scan, NativeCliExit::Allow).await;
+                assert_native_cli_exit(scan(), NativeCliExit::Allow).await;
                 fs::remove_file(alias).unwrap();
+            }
+            if unlink {
+                let instance = os_proc::capture_proc_instance_id(pid).unwrap();
+                fs::remove_file(&path).unwrap();
+                let path_error =
+                    os_proc::query_macos_proc_path_checked(pid, uid, &instance.start_stamp)
+                        .unwrap_err();
+                assert!(path_error.contains("ENOENT"));
+                // Even with a same-name vnode mapped under the other app, the scanner has no
+                // independent main image path after ENOENT and must treat this as uncertain.
+                assert!(matches!(
+                    os_proc::query_macos_main_image(pid).unwrap(),
+                    os_proc::ProcInspectStatus::Alive(image) if image.path == path
+                ));
+                assert_native_cli_exit(scan(), NativeCliExit::Warn("ENOENT")).await;
+                assert!(child.try_wait().unwrap().is_none());
             }
             drop(child.stdin.take());
             assert!(child.wait().unwrap().success());

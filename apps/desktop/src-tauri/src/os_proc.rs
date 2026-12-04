@@ -131,10 +131,10 @@ pub fn classify_macos_proc_path_result_with<E>(
     buf_len: usize,
     errno: Option<i32>,
     raw_bytes: &[u8],
-    on_enoent: E,
+    mut on_enoent: E,
 ) -> Result<ProcInspectStatus<String>, String>
 where
-    E: FnOnce() -> Result<ProcInspectStatus<String>, String>,
+    E: FnMut() -> Result<ProcInspectStatus<String>, String>,
 {
     if plen <= 0 {
         tracing::debug!(pid, rc = plen, error = %macos_errno_detail(errno), "proc_pidpath(PROC_PIDPATHINFO) did not return a path");
@@ -224,7 +224,7 @@ impl MacOsProcBsd {
         format!("{}:{}", self.start_tvsec, self.start_tvusec)
     }
 
-    pub(crate) fn complete_exec_name(&self) -> Option<&str> {
+    fn complete_exec_name(&self) -> Option<&str> {
         let end = self.exec_name.iter().position(|&byte| byte == 0)?;
         if end == 0 || end == self.exec_name.len() - 1 {
             return None;
@@ -232,7 +232,7 @@ impl MacOsProcBsd {
         std::str::from_utf8(&self.exec_name[..end]).ok()
     }
 
-    pub(crate) fn truncated_exec_name_prefix(&self) -> Option<&[u8]> {
+    fn truncated_exec_name_prefix(&self) -> Option<&[u8]> {
         let (&terminator, prefix) = self.exec_name.split_last()?;
         (terminator == 0 && !prefix.contains(&0)).then_some(prefix)
     }
@@ -408,7 +408,7 @@ pub fn query_macos_proc_path_checked(
 #[cfg(target_os = "macos")]
 fn read_macos_proc_path(
     pid: u32,
-    on_enoent: impl FnOnce() -> Result<ProcInspectStatus<String>, String>,
+    on_enoent: impl FnMut() -> Result<ProcInspectStatus<String>, String>,
 ) -> Result<ProcInspectStatus<String>, String> {
     const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 
@@ -533,41 +533,11 @@ pub(crate) fn inspect_macos_named_instance<T>(
     is_candidate_prefix: impl Fn(&[u8]) -> bool,
     read: impl FnOnce(String, &str) -> Result<ProcInspectStatus<T>, String>,
 ) -> Result<ProcInspectStatus<(String, T)>, String> {
-    inspect_macos_named_instance_with_unlinked(
-        pid,
-        expected_uid,
-        is_candidate_name,
-        is_candidate_prefix,
-        |_| None,
-        read,
-    )
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn inspect_macos_named_instance_with_unlinked<T>(
-    pid: u32,
-    expected_uid: u32,
-    is_candidate_name: impl Fn(&str) -> bool,
-    is_candidate_prefix: impl Fn(&[u8]) -> bool,
-    inspect_unlinked: impl FnOnce(&MacOsProcBsd) -> Option<Result<ProcInspectStatus<String>, String>>,
-    read: impl FnOnce(String, &str) -> Result<ProcInspectStatus<T>, String>,
-) -> Result<ProcInspectStatus<(String, T)>, String> {
     inspect_macos_instance_with_bsd(pid, expected_uid, |before, stamp| {
         let path = read_macos_proc_path(pid, || {
             let recheck = query_macos_proc_bsd_checked(pid, expected_uid);
             if let Ok(ProcInspectStatus::Alive(after)) = &recheck {
                 if before == *after {
-                    if let Some(result) = inspect_unlinked(&before) {
-                        if matches!(result, Ok(ProcInspectStatus::ForeignOrNonTarget))
-                            && query_macos_proc_bsd_checked(pid, expected_uid)?
-                                != ProcInspectStatus::Alive(before)
-                        {
-                            return Err(format!(
-                                "proc_pidpath returned ENOENT for pid {pid} and BSD identity changed during mapped image inspection"
-                            ));
-                        }
-                        return result;
-                    }
                     if let Some(name) = before.complete_exec_name() {
                         if !is_candidate_name(name) {
                             return Ok(ProcInspectStatus::ForeignOrNonTarget);
