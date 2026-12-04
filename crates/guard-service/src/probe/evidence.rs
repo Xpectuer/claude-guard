@@ -21,10 +21,31 @@ tokio::task_local! {
     pub(super) static DNS_OBSERVATION: Arc<Mutex<DnsObservation>>;
 }
 
-#[derive(Debug, Default, Clone, Eq, PartialEq, Serialize)]
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub(super) struct DnsObservation {
+    pending: usize,
+    last_result: DnsState,
     lookups: Vec<Lookup>,
     lookups_truncated: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
+enum DnsState {
+    #[default]
+    Unknown,
+    Pending,
+    Returned,
+    Failed(&'static str),
+}
+
+impl DnsObservation {
+    fn state(&self) -> DnsState {
+        if self.pending == 0 {
+            self.last_result
+        } else {
+            DnsState::Pending
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
@@ -57,19 +78,42 @@ impl Resolve for ObservedGaiResolver {
         let mut underlying = self.0.clone();
         Box::pin(async move {
             let name: Name = name.as_str().parse()?;
+            let tracked = start_lookup(observation.as_deref());
             let result = underlying.call(name).await;
-            Ok(record_lookup(observation.as_deref(), result)?)
+            Ok(record_lookup(observation.as_deref(), tracked, result)?)
         })
     }
 }
 
+pub(super) fn start_lookup(observation: Option<&Mutex<DnsObservation>>) -> bool {
+    let Some(mut observed) = observation.and_then(|observation| observation.try_lock().ok()) else {
+        return false;
+    };
+    observed.pending = observed.pending.saturating_add(1);
+    true
+}
+
 pub(super) fn record_lookup(
     observation: Option<&Mutex<DnsObservation>>,
+    tracked: bool,
     result: io::Result<impl Iterator<Item = SocketAddr> + Send + 'static>,
 ) -> io::Result<Addrs> {
     let Some(mut observed) = observation.and_then(|observation| observation.try_lock().ok()) else {
         return result.map(|addresses| Box::new(addresses) as Addrs);
     };
+    let state = match &result {
+        Ok(_) => DnsState::Returned,
+        Err(err) => DnsState::Failed(match err.kind() {
+            io::ErrorKind::NotFound => "not_found",
+            io::ErrorKind::TimedOut => "timed_out",
+            io::ErrorKind::Interrupted => "interrupted",
+            io::ErrorKind::PermissionDenied => "permission_denied",
+            _ => "lookup_failed",
+        }),
+    };
+    // Track the most recent lookup independently of the bounded history.
+    observed.pending = observed.pending.saturating_sub(usize::from(tracked));
+    observed.last_result = state;
     if observed.lookups.len() == MAX_RECORDED_LOOKUPS {
         observed.lookups_truncated = true;
         return result.map(|addresses| Box::new(addresses) as Addrs);
@@ -91,15 +135,27 @@ pub(super) fn record_lookup(
             Ok(Box::new(prefix.into_iter().chain(addresses)))
         }
         Err(err) => {
-            let error_kind = match err.kind() {
-                io::ErrorKind::NotFound => "not_found",
-                io::ErrorKind::TimedOut => "timed_out",
-                io::ErrorKind::Interrupted => "interrupted",
-                io::ErrorKind::PermissionDenied => "permission_denied",
-                _ => "lookup_failed",
-            };
-            observed.lookups.push(Lookup::Failed { error_kind });
+            if let DnsState::Failed(error_kind) = state {
+                observed.lookups.push(Lookup::Failed { error_kind });
+            }
             Err(err)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiagnosticError {
+    Request(ProbeError),
+    DnsPendingTimeout,
+    AfterDnsTimeout,
+}
+
+impl DiagnosticError {
+    pub(super) fn kind(self) -> &'static str {
+        match self {
+            Self::Request(error) => error.kind(),
+            Self::DnsPendingTimeout => "dns_pending_timeout",
+            Self::AfterDnsTimeout => "after_dns_timeout",
         }
     }
 }
@@ -123,8 +179,8 @@ impl AttemptEvidence {
     }
 
     pub(super) fn finish_dns(&mut self, dns: Arc<Mutex<DnsObservation>>, raw_url: &str) {
-        if let Ok(mut observed) = dns.try_lock() {
-            self.dns = std::mem::take(&mut *observed);
+        if let Ok(observed) = dns.try_lock() {
+            self.dns = observed.clone();
         }
         self.ip_literal = url::Url::parse(raw_url)
             .is_ok_and(|url| matches!(url.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))));
@@ -142,25 +198,36 @@ impl AttemptEvidence {
         self.body_started = true;
     }
 
+    pub(super) fn diagnostic_error(&self, error: ProbeError) -> DiagnosticError {
+        use DiagnosticError::*;
+        if self.response_tls.is_some() {
+            return Request(error);
+        }
+        match (self.dns.state(), error) {
+            (DnsState::Failed(_), _) => Request(ProbeError::Dns),
+            (DnsState::Pending, ProbeError::Timeout) => DnsPendingTimeout,
+            (DnsState::Returned, ProbeError::Timeout) => AfterDnsTimeout,
+            (DnsState::Pending | DnsState::Returned, ProbeError::Dns) => {
+                Request(ProbeError::RequestError)
+            }
+            (_, error) => Request(error),
+        }
+    }
+
     pub(super) fn log_detail(&self, result: Result<Ipv4Addr, ProbeError>) -> Value {
-        let dns_failure = result == Err(ProbeError::Dns);
-        let dns_failure_source = if matches!(self.dns.lookups.last(), Some(Lookup::Failed { .. })) {
-            "system_getaddrinfo"
-        } else {
-            "request_error_chain"
-        };
-        let (dns, dns_source) = if !self.dns.lookups.is_empty() {
-            ("observed", "system_getaddrinfo")
-        } else if dns_failure {
-            ("classified_failure", "request_error_chain")
-        } else if self.ip_literal {
-            ("not_required", "ip_literal")
-        } else {
-            ("unknown", "unknown")
+        let error = result.err().map(|error| self.diagnostic_error(error));
+        let dns_failure = error == Some(DiagnosticError::Request(ProbeError::Dns));
+        let (dns, dns_source, dns_error) = match self.dns.state() {
+            DnsState::Failed(kind) => ("failed", "system_getaddrinfo", Some(kind)),
+            DnsState::Returned => ("returned", "system_getaddrinfo", None),
+            DnsState::Pending => ("pending", "system_getaddrinfo", None),
+            DnsState::Unknown if dns_failure => ("classified_failure", "request_error_chain", None),
+            DnsState::Unknown if self.ip_literal => ("not_required", "ip_literal", None),
+            DnsState::Unknown => ("unknown", "unknown", None),
         };
         let (connection, socket_source) = match self.socket {
             Some(_) => ("connected", "response_socket"),
-            None if dns_failure => ("not_reached", dns_failure_source),
+            None if dns_failure => ("not_reached", dns_source),
             None if result == Err(ProbeError::Connect) => {
                 ("classified_failure", "request_error_chain")
             }
@@ -169,7 +236,7 @@ impl AttemptEvidence {
         let (tls, tls_source) = match self.response_tls {
             Some(true) => ("verified", "https_response"),
             Some(false) => ("not_applicable", "http_response"),
-            None if dns_failure => ("not_reached", dns_failure_source),
+            None if dns_failure => ("not_reached", dns_source),
             None if result == Err(ProbeError::Tls) => ("classified_failure", "request_error_chain"),
             None => ("unknown", "unknown"),
         };
@@ -188,7 +255,7 @@ impl AttemptEvidence {
         json!({
             "started_at": self.started_at,
             "dns": {
-                "state": dns, "source": dns_source,
+                "state": dns, "source": dns_source, "error_kind": dns_error,
                 "lookups": self.dns.lookups, "lookups_truncated": self.dns.lookups_truncated,
             },
             "connection": {
@@ -212,12 +279,17 @@ mod tests {
         let observation = Mutex::new(DnsObservation::default());
         let addresses: Vec<SocketAddr> =
             (1..=8).map(|last| ([192, 0, 2, last], 0).into()).collect();
-        let forwarded = record_lookup(Some(&observation), Ok(addresses.clone().into_iter()))
+        let forwarded = record_lookup(
+            Some(&observation),
+            start_lookup(Some(&observation)),
+            Ok(addresses.clone().into_iter()),
+        )
             .unwrap()
             .collect::<Vec<_>>();
         assert_eq!(forwarded, addresses);
         let err = record_lookup(
             Some(&observation),
+            start_lookup(Some(&observation)),
             Err::<std::iter::Empty<SocketAddr>, _>(io::Error::new(
                 io::ErrorKind::NotFound,
                 "private-value",
@@ -226,7 +298,9 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.to_string(), "private-value");
-        drop(record_lookup(Some(&observation), Ok(std::iter::empty())).unwrap());
+        let third = start_lookup(Some(&observation));
+        assert_eq!(observation.lock().unwrap().state(), DnsState::Pending);
+        drop(record_lookup(Some(&observation), third, Ok(std::iter::empty())).unwrap());
         let observed = observation.into_inner().unwrap();
         assert_eq!(
             observed.lookups,
@@ -240,8 +314,17 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(observed.state(), DnsState::Returned);
+        let evidence = AttemptEvidence {
+            dns: observed.clone(),
+            ..AttemptEvidence::default()
+        };
+        assert!(
+            evidence.diagnostic_error(ProbeError::Connect)
+                == DiagnosticError::Request(ProbeError::Connect)
+        );
         assert!(observed.lookups_truncated);
-        assert!(!serde_json::to_string(&observed)
+        assert!(!serde_json::to_string(&observed.lookups)
             .unwrap()
             .contains("private-value"));
     }

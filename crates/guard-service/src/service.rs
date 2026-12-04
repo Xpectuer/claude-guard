@@ -1649,6 +1649,9 @@ impl GuardService {
                     break (state, false);
                 }
             };
+            let will_retry = !retry && matches!(outcome, ProbeRoundOutcome::AllFailed { .. });
+            let initial_diagnostic = outcome.initial_diagnostic(will_retry);
+            let legacy_failures = outcome.initial_legacy_failures();
             let mut rt = self.runtime.lock().await;
             if let Some(reason) =
                 self.check_initial_probe_locked(&mut rt, owner, cancellation_revision, session)
@@ -1689,35 +1692,34 @@ impl GuardService {
                     trigger_killswitch_reason = Some(detail);
                     Ok("alert")
                 } else {
-                    let decision = rt.probe_tracker.record_outcome(&outcome);
-                    Ok(
-                        if !retry && matches!(outcome, ProbeRoundOutcome::AllFailed { .. }) {
+                    let decision = rt
+                        .probe_tracker
+                        .record_outcome_with_failures(&outcome, || legacy_failures);
+                    Ok(match decision {
+                        _ if will_retry => {
                             rt.last_error = rt.probe_tracker.last_error().map(str::to_owned);
-                            rt.initial_probe_diagnostic = outcome.initial_diagnostic(true);
+                            rt.initial_probe_diagnostic = initial_diagnostic;
                             "retry"
-                        } else {
-                            match decision {
-                                ProbeDecision::Healthy => {
-                                    rt.state = ServiceState::Ready;
-                                    rt.exit_probe_generation = session_gen;
-                                    rt.last_error = None;
-                                    rt.initial_probe_diagnostic = None;
-                                    if let Some(previous) = prior_lock {
-                                        previous.cleared(&rt, "new_start_ready");
-                                    }
-                                    self.spawn_patrol_task_locked(&mut rt, session_gen);
-                                    "healthy"
-                                }
-                                ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
-                                    rt.initial_probe_diagnostic = outcome.initial_diagnostic(false);
-                                    rt.killswitch_active = true;
-                                    revoke_tun_proof(&mut rt, &msg);
-                                    trigger_killswitch_reason = Some(msg);
-                                    "alert"
-                                }
+                        }
+                        ProbeDecision::Healthy => {
+                            rt.state = ServiceState::Ready;
+                            rt.exit_probe_generation = session_gen;
+                            rt.last_error = None;
+                            rt.initial_probe_diagnostic = None;
+                            if let Some(previous) = prior_lock {
+                                previous.cleared(&rt, "new_start_ready");
                             }
-                        },
-                    )
+                            self.spawn_patrol_task_locked(&mut rt, session_gen);
+                            "healthy"
+                        }
+                        ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
+                            rt.initial_probe_diagnostic = initial_diagnostic;
+                            rt.killswitch_active = true;
+                            revoke_tun_proof(&mut rt, &msg);
+                            trigger_killswitch_reason = Some(msg);
+                            "alert"
+                        }
+                    })
                 }
             };
             lifecycle.exit_probe(

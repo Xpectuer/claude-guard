@@ -10,9 +10,12 @@ use shared_types::ipc::InitialProbeDiagnostic;
 use url::Url;
 
 mod evidence;
-use evidence::{AttemptEvidence, ObservedGaiResolver, DNS_OBSERVATION};
+use evidence::{AttemptEvidence, DiagnosticError, ObservedGaiResolver, DNS_OBSERVATION};
 
 const MAX_PROBE_BODY_BYTES: usize = 256;
+const MAX_INITIAL_DISPLAY_ATTEMPTS: usize = 8;
+const MAX_INITIAL_DETAIL_BYTES: usize = 1024;
+const INITIAL_DETAIL_SEPARATOR: &str = "；";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeError {
@@ -87,11 +90,52 @@ impl ProbeAttempt {
             "host": self.host,
             "outcome": outcome,
             "error_kind": self.result.err().map(ProbeError::kind),
+            "diagnostic_error_kind": self.diagnostic_error().map(DiagnosticError::kind),
             "http_status": self.result.err().and_then(ProbeError::http_status),
             "elapsed_ms": self.elapsed.as_millis(),
             "observed_ip": self.result.ok(),
             "evidence": self.evidence.log_detail(self.result),
         })
+    }
+
+    fn diagnostic_error(&self) -> Option<DiagnosticError> {
+        self.result
+            .err()
+            .map(|error| self.evidence.diagnostic_error(error))
+    }
+
+    fn initial_detail(&self) -> String {
+        use DiagnosticError::*;
+        let reason = match self
+            .result
+            .map_err(|error| self.evidence.diagnostic_error(error))
+        {
+            Ok(ip) => format!("取得 IPv4 {ip}"),
+            Err(DnsPendingTimeout) => "DNS 解析尚未完成，请求超时".into(),
+            Err(AfterDnsTimeout) => "DNS 解析已完成，后续请求超时".into(),
+            Err(Request(error)) => match error {
+                ProbeError::Dns => "DNS 解析失败".into(),
+                ProbeError::Connect => "连接失败".into(),
+                ProbeError::Tls => "TLS 握手失败".into(),
+                ProbeError::Timeout => "请求超时".into(),
+                ProbeError::HttpStatus(code) => format!("HTTP {code}"),
+                ProbeError::RedirectBlocked(code) => format!("HTTP {code} 重定向已拒绝"),
+                ProbeError::BodyTooLarge => "响应正文过大".into(),
+                ProbeError::InvalidIpv4Body => "正文未提供有效 IPv4".into(),
+                ProbeError::StreamReadError => "读取响应正文失败".into(),
+                ProbeError::RequestError => "请求失败".into(),
+            },
+        };
+        format!(
+            "{}（{}，{} ms）",
+            self.host,
+            reason,
+            self.elapsed.as_millis()
+        )
+    }
+
+    fn legacy_detail(&self, error: &str) -> String {
+        format!("{}: {error} ({}ms)", self.host, self.elapsed.as_millis())
     }
 }
 
@@ -123,21 +167,35 @@ impl ProbeRoundOutcome {
         }
     }
 
+    fn legacy_failure_entries(&self) -> impl Iterator<Item = String> + '_ {
+        self.attempts().iter().filter_map(|attempt| {
+            attempt
+                .result
+                .err()
+                .map(|error| attempt.legacy_detail(&error.detail()))
+        })
+    }
+
     fn failure_details(&self) -> String {
-        self.attempts()
+        self.legacy_failure_entries().collect::<Vec<_>>().join(", ")
+    }
+
+    pub(crate) fn initial_legacy_failures(&self) -> String {
+        if matches!(self, Self::Matched { .. }) {
+            return String::new();
+        }
+        let total = self
+            .attempts()
             .iter()
-            .filter_map(|attempt| {
-                attempt.result.err().map(|error| {
-                    format!(
-                        "{}: {} ({}ms)",
-                        attempt.host,
-                        error.detail(),
-                        attempt.elapsed.as_millis()
-                    )
-                })
+            .filter(|attempt| attempt.result.is_err())
+            .count();
+        let entries = self.attempts().iter().filter_map(|attempt| {
+            attempt.diagnostic_error().map(|error| match error {
+                DiagnosticError::Request(error) => attempt.legacy_detail(&error.detail()),
+                error => attempt.legacy_detail(error.kind()),
             })
-            .collect::<Vec<_>>()
-            .join(", ")
+        });
+        bounded_initial_details(entries, total, ", ", 0).0
     }
 
     pub(crate) fn observed_ip(&self) -> Option<Ipv4Addr> {
@@ -156,9 +214,10 @@ impl ProbeRoundOutcome {
             Self::IpMismatch { .. } => "探针返回的出口 IP 与预期不符",
             Self::AllFailed { .. }
                 if !attempts.is_empty()
-                    && attempts
-                        .iter()
-                        .all(|attempt| attempt.result == Err(ProbeError::Dns)) =>
+                    && attempts.iter().all(|attempt| {
+                        attempt.diagnostic_error()
+                            == Some(DiagnosticError::Request(ProbeError::Dns))
+                    }) =>
             {
                 if retrying {
                     "探针域名解析失败，尚未验证出口，正在重试"
@@ -168,42 +227,82 @@ impl ProbeRoundOutcome {
             }
             Self::AllFailed { .. } => "出口验证未完成",
         };
-        let mut details = attempts
-            .iter()
-            .map(|attempt| {
-                let reason = match attempt.result {
-                    Ok(ip) => format!("取得 IPv4 {ip}"),
-                    Err(ProbeError::Dns) => "DNS 解析失败".into(),
-                    Err(ProbeError::Connect) => "连接失败".into(),
-                    Err(ProbeError::Tls) => "TLS 握手失败".into(),
-                    Err(ProbeError::Timeout) => "请求超时".into(),
-                    Err(ProbeError::HttpStatus(code)) => format!("HTTP {code}"),
-                    Err(ProbeError::RedirectBlocked(code)) => format!("HTTP {code} 重定向已拒绝"),
-                    Err(ProbeError::BodyTooLarge) => "响应正文过大".into(),
-                    Err(ProbeError::InvalidIpv4Body) => "正文未提供有效 IPv4".into(),
-                    Err(ProbeError::StreamReadError) => "读取响应正文失败".into(),
-                    Err(ProbeError::RequestError) => "请求失败".into(),
-                };
-                format!(
-                    "{}（{}，{} ms）",
-                    attempt.host,
-                    reason,
-                    attempt.elapsed.as_millis()
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Self::IpMismatch { expected_ip, .. } = self {
-            details.push(format!("预期出口 {expected_ip}"));
+        // Reserve space for both IPs even if the decisive attempt is omitted.
+        let mismatch = match self {
+            Self::IpMismatch {
+                expected_ip,
+                observed_ip,
+                ..
+            } => Some((
+                format!("预期出口 {expected_ip}"),
+                format!("取得 IPv4 {observed_ip}"),
+                *observed_ip,
+            )),
+            _ => None,
+        };
+        let mismatch_reserve = mismatch.as_ref().map_or(0, |(expected, observed, _)| {
+            expected.len() + observed.len() + INITIAL_DETAIL_SEPARATOR.len() * 2
+        });
+        let (mut detail, omitted) = bounded_initial_details(
+            attempts.iter().map(ProbeAttempt::initial_detail),
+            attempts.len(),
+            INITIAL_DETAIL_SEPARATOR,
+            mismatch_reserve,
+        );
+        if let Some((expected, observed, ip)) = mismatch {
+            push_initial_detail(&mut detail, INITIAL_DETAIL_SEPARATOR, &expected);
+            if omitted > 0
+                || attempts
+                    .last()
+                    .is_none_or(|attempt| attempt.result != Ok(ip))
+            {
+                push_initial_detail(&mut detail, INITIAL_DETAIL_SEPARATOR, &observed);
+            }
         }
-        if details.is_empty() {
-            details.push("无探针尝试记录".into());
+        if detail.is_empty() {
+            detail = "无探针尝试记录".into();
         }
         Some(InitialProbeDiagnostic {
             retrying,
             summary: summary.into(),
-            detail: details.join("；"),
+            detail,
         })
     }
+}
+
+fn push_initial_detail(detail: &mut String, separator: &str, entry: &str) {
+    if !detail.is_empty() {
+        detail.push_str(separator);
+    }
+    detail.push_str(entry);
+}
+
+fn bounded_initial_details(
+    entries: impl Iterator<Item = String>,
+    total: usize,
+    separator: &str,
+    reserved: usize,
+) -> (String, usize) {
+    let mut displayed = 0;
+    let mut detail = String::new();
+    let omission_reserve = format!("{separator}另有 {total} 个端点已省略").len();
+    let entries_budget = MAX_INITIAL_DETAIL_BYTES - reserved - omission_reserve;
+    for entry in entries.take(MAX_INITIAL_DISPLAY_ATTEMPTS) {
+        if detail.len() + separator.len() + entry.len() > entries_budget {
+            break;
+        }
+        push_initial_detail(&mut detail, separator, &entry);
+        displayed += 1;
+    }
+    let omitted = total - displayed;
+    if omitted > 0 {
+        push_initial_detail(
+            &mut detail,
+            separator,
+            &format!("另有 {omitted} 个端点已省略"),
+        );
+    }
+    (detail, omitted)
 }
 
 /// Decision produced by `ProbeTracker` after folding in a `ProbeRoundOutcome`.
@@ -262,6 +361,14 @@ impl ProbeTracker {
     }
 
     pub fn record_outcome(&mut self, outcome: &ProbeRoundOutcome) -> ProbeDecision {
+        self.record_outcome_with_failures(outcome, || outcome.failure_details())
+    }
+
+    pub(crate) fn record_outcome_with_failures(
+        &mut self,
+        outcome: &ProbeRoundOutcome,
+        failures: impl FnOnce() -> String,
+    ) -> ProbeDecision {
         match outcome {
             ProbeRoundOutcome::Matched {
                 observed_ip, host, ..
@@ -284,7 +391,7 @@ impl ProbeTracker {
                 let mut msg = format!(
                     "新加坡固定出口 IP 校验不匹配（探针 {host}）：期望 {expected_ip}，实际 {observed_ip}"
                 );
-                let failures = outcome.failure_details();
+                let failures = failures();
                 if !failures.is_empty() {
                     msg.push_str("；前序探针失败：");
                     msg.push_str(&failures);
@@ -294,7 +401,7 @@ impl ProbeTracker {
             }
             ProbeRoundOutcome::AllFailed { .. } => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                let detail = outcome.failure_details();
+                let detail = failures();
                 let detail = if detail.is_empty() {
                     "无可用探针或 HTTP 客户端"
                 } else {
@@ -544,12 +651,11 @@ mod tests {
             fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
                 let observation = DNS_OBSERVATION.try_with(Arc::clone).ok();
                 Box::pin(async move {
-                    let failure = std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "failed to lookup address, secret-value",
-                    );
+                    let tracked = evidence::start_lookup(observation.as_deref());
+                    let failure = std::io::Error::new(std::io::ErrorKind::NotFound, "secret-value");
                     Ok(evidence::record_lookup(
                         observation.as_deref(),
+                        tracked,
                         Err::<std::iter::Empty<_>, _>(failure),
                     )?)
                 })
@@ -603,12 +709,31 @@ mod tests {
             );
             let observed = &detail["evidence"];
             if error == ProbeError::Dns {
+                assert_eq!(observed["dns"]["state"], "failed");
                 assert_eq!(observed["dns"]["source"], "system_getaddrinfo");
                 assert_eq!(observed["dns"]["lookups"][0]["error_kind"], "not_found");
                 assert_eq!(observed["connection"]["state"], "not_reached");
                 assert!(observed["connection"]["peer"].is_null());
                 assert_eq!(observed["tls"]["state"], "not_reached");
                 assert_eq!(observed["body"], "not_reached");
+
+                // Hyper can put its own DNS wording around the opaque I/O error.
+                // Also exercise a caller whose transport only classified it as Connect.
+                let mut legacy_connect = attempt.clone();
+                legacy_connect.result = Err(ProbeError::Connect);
+                let log = legacy_connect.log_detail(expected);
+                assert_eq!(log["error_kind"], "connect");
+                assert_eq!(log["diagnostic_error_kind"], "dns");
+                assert_eq!(log["evidence"]["connection"]["state"], "not_reached");
+                let diagnostic = ProbeRoundOutcome::AllFailed {
+                    attempts: vec![legacy_connect],
+                }
+                .initial_diagnostic(false)
+                .unwrap();
+                assert_eq!(diagnostic.summary, "探针域名解析失败，未能验证出口");
+                assert!(diagnostic
+                    .detail
+                    .contains("dns.example.test（DNS 解析失败，"));
             } else if error == ProbeError::Tls {
                 assert_eq!(observed["tls"]["state"], "classified_failure");
                 assert_eq!(observed["tls"]["source"], "request_error_chain");
@@ -635,6 +760,106 @@ mod tests {
             ),
             "probe.example.test"
         );
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_diagnostic_distinguishes_pending_dns_from_timeout_after_resolution() {
+        struct TimedDns(Option<std::net::SocketAddr>);
+        impl reqwest::dns::Resolve for TimedDns {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let observation = DNS_OBSERVATION.try_with(Arc::clone).ok();
+                let address = self.0;
+                Box::pin(async move {
+                    let tracked = evidence::start_lookup(observation.as_deref());
+                    let Some(address) = address else {
+                        return std::future::pending().await;
+                    };
+                    Ok(evidence::record_lookup(
+                        observation.as_deref(),
+                        tracked,
+                        Ok(std::iter::once(address)),
+                    )?)
+                })
+            }
+        }
+
+        // A listener with no TLS/HTTP response exercises the post-resolution timeout
+        // without relying on the OS route or on a remote network for a blackhole.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("https://probe.example.test:{}", address.port());
+        let expected = Ipv4Addr::new(192, 0, 2, 1);
+        for (resolver_address, dns_state, diagnostic_kind, copy) in [
+            (
+                None,
+                "pending",
+                "dns_pending_timeout",
+                "DNS 解析尚未完成，请求超时",
+            ),
+            (
+                Some(address),
+                "returned",
+                "after_dns_timeout",
+                "DNS 解析已完成，后续请求超时",
+            ),
+        ] {
+            let client = HttpExitProbeRunner::new(Duration::from_millis(300))
+                .client_builder()
+                .dns_resolver(Arc::new(TimedDns(resolver_address)))
+                .build()
+                .unwrap();
+            let outcome = HttpExitProbeRunner::execute_with_client(
+                &client,
+                std::slice::from_ref(&url),
+                expected,
+            )
+            .await;
+            let log = outcome.attempts()[0].log_detail(expected);
+            let observed = &log["evidence"];
+            assert_eq!(log["error_kind"], "timeout");
+            assert_eq!(log["diagnostic_error_kind"], diagnostic_kind);
+            assert_eq!(observed["dns"]["state"], dns_state);
+            assert_eq!(observed["dns"]["source"], "system_getaddrinfo");
+            assert_eq!(observed["connection"]["state"], "unknown");
+            assert_eq!(observed["tls"]["state"], "unknown");
+            assert_eq!(observed["body"], "unknown");
+            let diagnostic = outcome.initial_diagnostic(false).unwrap();
+            assert_eq!(diagnostic.summary, "出口验证未完成");
+            assert!(diagnostic.detail.contains(copy));
+        }
+    }
+
+    #[test]
+    fn initial_detail_caps_count_and_bytes_but_classifies_the_unshown_last_attempt() {
+        let label = "a".repeat(60);
+        let long_host = format!("{label}.{label}.{label}.{label}.test");
+        for host in ["probe.example.test", long_host.as_str()] {
+            let url = format!("https://{host}/private-path?token=secret-value");
+            let mut attempts =
+                vec![
+                    ProbeAttempt::new(&url, Err(ProbeError::Dns), Duration::from_millis(3));
+                    MAX_INITIAL_DISPLAY_ATTEMPTS + 4
+                ];
+            attempts.push(ProbeAttempt::new(
+                "https://last.example.test",
+                Err(ProbeError::Tls),
+                Duration::from_millis(5),
+            ));
+            let total = attempts.len();
+            let outcome = ProbeRoundOutcome::AllFailed { attempts };
+            let diagnostic = outcome.initial_diagnostic(false).unwrap();
+            let displayed = diagnostic.detail.matches("DNS 解析失败").count();
+            assert_eq!(diagnostic.summary, "出口验证未完成");
+            assert_eq!(displayed == MAX_INITIAL_DISPLAY_ATTEMPTS, host != long_host);
+            assert!(displayed > 0 && displayed <= MAX_INITIAL_DISPLAY_ATTEMPTS);
+            assert!(diagnostic.detail.len() <= MAX_INITIAL_DETAIL_BYTES);
+            assert!(diagnostic
+                .detail
+                .ends_with(&format!("另有 {} 个端点已省略", total - displayed)));
+            assert!(!diagnostic.detail.contains("last.example.test"));
+            assert!(!diagnostic.detail.contains("secret-value"));
+            assert!(outcome.initial_legacy_failures().len() <= MAX_INITIAL_DETAIL_BYTES);
+        }
     }
 
     #[tokio::test]

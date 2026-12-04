@@ -959,6 +959,50 @@ async fn initial_probe_reason_persists_across_killswitch_handover() {
 }
 
 #[tokio::test]
+async fn initial_status_bounds_attempt_details_without_ignoring_late_non_dns_failure() {
+    let dir = TempDir::new().unwrap();
+    let label = "a".repeat(60);
+    let host = format!("{label}.{label}.{label}.{label}.test");
+    let mut attempts = vec![
+        ProbeAttempt::new(
+            &format!("https://{host}/private-path?token=private-value"),
+            Err(ProbeError::Dns),
+            Duration::from_millis(3),
+        );
+        12
+    ];
+    attempts.push(ProbeAttempt::new(
+        "https://last.example.test",
+        Err(ProbeError::Connect),
+        Duration::from_millis(4),
+    ));
+    let outcome = ProbeRoundOutcome::AllFailed { attempts };
+    let (service, runner, _) = fixture(&dir, Duration::ZERO, outcome.clone(), outcome).await;
+    let (service, mut events) = capture_stdout(service);
+    assert!(!service.tunnel_start(start_params()).await.unwrap().ok);
+    let status = serde_json::to_value(service.service_status().await).unwrap();
+    let diagnostic = &status["initial_probe_diagnostic"];
+    let detail = diagnostic["detail"].as_str().unwrap();
+    let displayed = detail.matches(&host).count();
+    assert_eq!(diagnostic["summary"], "出口验证未完成");
+    assert!(displayed > 0 && displayed < 8);
+    assert!(detail.len() <= 1024);
+    assert!(detail.ends_with(&format!("另有 {} 个端点已省略", 13 - displayed)));
+    assert!(!detail.contains("private-value"));
+    let first = next_event(&mut events, "exit_probe").await;
+    assert_eq!(
+        first["detail"]["attempts"][12]["diagnostic_error_kind"],
+        "connect"
+    );
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(status["exit_probe_generation"], 0);
+    service
+        .tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn initial_retry_backoff_is_preempted_by_stop_shutdown_revocation_and_child_exit() {
     let expected = Ipv4Addr::new(198, 51, 100, 95);
     for reason in ["user_stop", "shutdown", "session_revoked", "mihomo_crashed"] {
