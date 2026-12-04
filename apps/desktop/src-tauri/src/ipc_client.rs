@@ -461,6 +461,13 @@ impl IpcClient {
         request: &RpcRequest,
     ) -> Result<T, IpcClientError> {
         let resp = self.send_request(request).await?;
+        Self::decode_response(request, &resp)
+    }
+
+    fn decode_response<T: DeserializeOwned>(
+        request: &RpcRequest,
+        resp: &RpcResponse,
+    ) -> Result<T, IpcClientError> {
         if resp.id() != Some(&request.id) {
             if let Some(err) = resp.error() {
                 return Err(IpcClientError::Rpc {
@@ -2045,6 +2052,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn service_status_ipc_legacy_payload_cannot_claim_network_blocking() {
+        for proof in [None, Some(false), Some(true)] {
+            let request = RpcRequest::new(RpcId::Number(17), methods::SERVICE_STATUS, None);
+            let (client, server) = tokio::io::duplex(4096);
+            let server = tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                let request: RpcRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(request.method, methods::SERVICE_STATUS);
+                let mut status = serde_json::json!({
+                    "state": "ALERT", "tun_up": true, "probe_urls": [],
+                    "killswitch_active": true, "process_alive": true, "tun_interface_confirmed": true,
+                });
+                if let Some(proof) = proof {
+                    status["killswitch_network_blocking"] = proof.into();
+                }
+                let mut frame =
+                    serde_json::to_vec(&RpcResponse::success(request.id, status)).unwrap();
+                frame.push(b'\n');
+                server.get_mut().write_all(&frame).await.unwrap();
+            });
+            let response = exchange_over_stream(
+                client,
+                "status-fixture",
+                None,
+                &request,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let status: ServiceStatusResult =
+                IpcClient::decode_response(&request, &response).unwrap();
+            assert!(
+                status.killswitch_active && status.process_alive && status.tun_interface_confirmed
+            );
+            assert_eq!(status.killswitch_network_blocking, proof == Some(true));
+            server.await.unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn t7_unix_rogue_same_user_server_holding_valid_token_rejected_with_zero_frames() {
@@ -2286,18 +2336,18 @@ mod tests {
                 reader.read_line(&mut line).await.unwrap();
                 let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
                 let status = serde_json::json!({
-                    "state": "STOPPED",
-                    "tun_up": false,
-                    "mihomo_pid": null,
+                    "state": "ALERT",
+                    "tun_up": true,
+                    "mihomo_pid": 4242,
                     "active_member": null,
                     "expected_exit_ip": null,
                     "dns_profile": null,
                     "probe_urls": [],
                     "last_error": null,
-                    "process_alive": false,
-                    "tun_interface_confirmed": false,
+                    "process_alive": true,
+                    "tun_interface_confirmed": true,
                     "exit_probe_generation": 0,
-                    "killswitch_active": false,
+                    "killswitch_active": true,
                     "stop_unconfirmed": false
                 });
                 let resp = RpcResponse::success(req.id, status);
@@ -2320,7 +2370,14 @@ mod tests {
                 },
             });
             let status = client.service_status().await.unwrap();
-            assert_eq!(status.state, shared_types::ipc::ServiceState::Stopped);
+            assert_eq!(status.state, shared_types::ipc::ServiceState::Alert);
+            assert!(
+                status.killswitch_active && status.process_alive && status.tun_interface_confirmed
+            );
+            assert!(
+                !status.killswitch_network_blocking,
+                "legacy status has no reject proof"
+            );
             srv.await.unwrap();
         }
     }

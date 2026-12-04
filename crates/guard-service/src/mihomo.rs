@@ -226,7 +226,7 @@ pub enum StopOutcome {
 pub struct RunningMihomo {
     pid: u32,
     controller: MihomoControllerClient,
-    child: ManagedChild,
+    child: Arc<tokio::sync::Mutex<ManagedChild>>,
     stderr_buffer: StderrRingBuffer,
     startup_events: StderrRingBuffer,
     /// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (F-5, R-05, R3-10)
@@ -276,7 +276,7 @@ impl RunningMihomo {
     pub(crate) async fn wait_for_exit(&mut self) -> &'static str {
         #[cfg(unix)]
         {
-            match self.child.wait().await {
+            match self.child.lock().await.wait().await {
                 Ok(_) => "mihomo 进程提前退出",
                 Err(_) => "无法等待 mihomo 进程状态",
             }
@@ -293,12 +293,10 @@ impl RunningMihomo {
 
     /// Non-blocking check whether the child process has exited unexpectedly.
     pub fn try_check_exited(&mut self) -> Result<Option<std::process::ExitStatus>, ServiceError> {
-        self.child.try_wait().map_err(|e| {
-            ServiceError::MihomoOperation(format!(
-                "failed polling mihomo child status: {}",
-                e.kind()
-            ))
-        })
+        let mut child = self.child.try_lock().map_err(|_| {
+            ServiceError::MihomoOperation("mihomo child stop is in progress".into())
+        })?;
+        poll_managed_child(&mut child)
     }
 
     /// Stop the managed `mihomo` child and affirmatively confirm process exit (R-05, R3-10):
@@ -312,27 +310,52 @@ impl RunningMihomo {
         force: bool,
         grace_period: Duration,
     ) -> Result<StopOutcome, ServiceError> {
-        // P0-D: Check if the child had ALREADY exited abnormally BEFORE sending any stop signal!
-        if let Some(status) = self.try_check_exited()? {
+        self.stop_handle().stop(force, grace_period).await
+    }
+
+    pub(crate) fn stop_handle(&self) -> MihomoStopHandle {
+        MihomoStopHandle {
+            pid: self.pid,
+            child: Arc::clone(&self.child),
+        }
+    }
+}
+
+fn poll_managed_child(
+    child: &mut ManagedChild,
+) -> Result<Option<std::process::ExitStatus>, ServiceError> {
+    child.try_wait().map_err(|e| {
+        ServiceError::MihomoOperation(format!("failed polling mihomo child status: {}", e.kind()))
+    })
+}
+
+/// A stop can hold the OS child without blocking readers of service runtime state.
+pub(crate) struct MihomoStopHandle {
+    pid: u32,
+    child: Arc<tokio::sync::Mutex<ManagedChild>>,
+}
+
+impl MihomoStopHandle {
+    pub(crate) async fn stop(
+        self,
+        force: bool,
+        grace_period: Duration,
+    ) -> Result<StopOutcome, ServiceError> {
+        let mut child = self.child.lock().await;
+        // Distinguish an exit that preceded this operation from our own stop signal.
+        if let Some(status) = poll_managed_child(&mut child)? {
             return Ok(StopOutcome::AlreadyExited(status.code()));
         }
 
         #[cfg(unix)]
         {
-            stop_unix_after_initial_liveness_check(
-                &mut self.child,
-                self.pid,
-                force,
-                grace_period,
-            )
-            .await
+            stop_unix_after_initial_liveness_check(&mut child, self.pid, force, grace_period).await
         }
 
         #[cfg(not(unix))]
         {
             let _ = (force, grace_period);
-            // N-07 + P0-D: Propagate exact `StopOutcome` directly from Windows child stop helper!
-            force_kill_and_confirm_exit(&mut self.child, self.pid, Duration::from_secs(3)).await
+            force_kill_and_confirm_exit(&mut child, self.pid, Duration::from_secs(3)).await
         }
     }
 }
@@ -658,7 +681,7 @@ pub(crate) async fn spawn_mihomo_with_observer(
             return Ok(RunningMihomo {
                 pid,
                 controller,
-                child,
+                child: Arc::new(tokio::sync::Mutex::new(child)),
                 stderr_buffer,
                 startup_events,
                 #[cfg(windows)]
@@ -2269,7 +2292,7 @@ mod tests {
         let mut exited_handle = RunningMihomo {
             pid: pid_exited,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
-            child: exited_child,
+            child: Arc::new(tokio::sync::Mutex::new(exited_child)),
             stderr_buffer: StderrRingBuffer::new(4, 256),
             startup_events: StderrRingBuffer::default(),
         };
@@ -2294,7 +2317,7 @@ mod tests {
         let mut live_handle_graceful = RunningMihomo {
             pid: pid_live_graceful,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
-            child: live_child_graceful,
+            child: Arc::new(tokio::sync::Mutex::new(live_child_graceful)),
             stderr_buffer: StderrRingBuffer::new(4, 256),
             startup_events: StderrRingBuffer::default(),
         };
@@ -2316,7 +2339,7 @@ mod tests {
         let mut live_handle_force = RunningMihomo {
             pid: pid_live_force,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
-            child: live_child_force,
+            child: Arc::new(tokio::sync::Mutex::new(live_child_force)),
             stderr_buffer: StderrRingBuffer::new(4, 256),
             startup_events: StderrRingBuffer::default(),
         };
@@ -2360,7 +2383,7 @@ mod tests {
         let mut force_handle = RunningMihomo {
             pid: pid_force_exited,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
-            child: force_exited,
+            child: Arc::new(tokio::sync::Mutex::new(force_exited)),
             stderr_buffer: StderrRingBuffer::new(4, 256),
             startup_events: StderrRingBuffer::default(),
         };
@@ -2501,7 +2524,7 @@ mod tests {
                 pid,
                 controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into()))
                     .unwrap(),
-                child,
+                child: Arc::new(tokio::sync::Mutex::new(child)),
                 stderr_buffer: StderrRingBuffer::new(4, 256),
                 startup_events: StderrRingBuffer::default(),
             };

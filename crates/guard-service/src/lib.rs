@@ -95,8 +95,8 @@ pub use peer_auth::{
 };
 pub use platform_user::{resolve_default_shell_profile_paths, shell_profile_paths_for_home};
 pub use probe::{
-    redact_probe_host, ExitProbeRunner, HttpExitProbeRunner, ProbeDecision, ProbeRoundOutcome,
-    ProbeTracker,
+    redact_probe_host, ExitProbeRunner, HttpExitProbeRunner, ProbeAttempt, ProbeDecision,
+    ProbeError, ProbeRoundOutcome, ProbeTracker,
 };
 pub use service::{
     build_system_proxy_diagnostic_check, build_system_proxy_diagnostic_check_with_state,

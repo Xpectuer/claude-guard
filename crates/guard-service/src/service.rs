@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::future::Future;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -147,6 +149,61 @@ impl TunLifecycleLog {
         }
     }
 
+    fn exit_probe(
+        &self,
+        phase: &'static str,
+        pid: u32,
+        outcome: &ProbeRoundOutcome,
+        expected_ip: Ipv4Addr,
+        decision: &'static str,
+        elapsed: Duration,
+    ) {
+        const MAX_LOGGED_ATTEMPTS: usize = 16;
+        self.emit("exit_probe", pid, || {
+            serde_json::json!({
+                "phase": phase,
+                "attempts": outcome.attempts().iter().take(MAX_LOGGED_ATTEMPTS)
+                    .map(|attempt| attempt.log_detail(expected_ip)).collect::<Vec<_>>(),
+                "attempts_truncated": outcome.attempts().len() > MAX_LOGGED_ATTEMPTS,
+                "observed_ip": outcome.observed_ip(),
+                "decision": decision,
+                "elapsed_ms": elapsed.as_millis(),
+            })
+        });
+    }
+
+    fn tunnel_stopped(
+        &self,
+        reason: &'static str,
+        pid: Option<u32>,
+        result: &Result<StopOutcome, ServiceError>,
+        stop_unconfirmed: bool,
+        dns_flush_ok: Option<bool>,
+    ) {
+        let (stop_outcome, route_cleanup) = match result {
+            Err(_) => ("unconfirmed", "not_attempted_exit_unconfirmed"),
+            Ok(StopOutcome::NotRunning) => ("not_running", "not_needed"),
+            Ok(outcome) => (
+                stop_outcome_label(*outcome),
+                if cfg!(windows) {
+                    "wintun_released_on_exit"
+                } else {
+                    "kernel_auto_reclaim_on_exit"
+                },
+            ),
+        };
+        self.emit("tunnel_stopped", pid.unwrap_or_default(), || {
+            serde_json::json!({
+                "reason": reason,
+                "old_pid": pid,
+                "stop_outcome": stop_outcome,
+                "stop_unconfirmed": stop_unconfirmed,
+                "route_cleanup": route_cleanup,
+                "dns_flush_ok": dns_flush_ok,
+            })
+        });
+    }
+
     fn mihomo(&self, event: MihomoStartupEvent) {
         use serde_json::json;
         match event {
@@ -218,6 +275,31 @@ impl ReloadOwner {
     }
 }
 
+enum InitialProbeInterruption {
+    StopRequested { force: bool },
+    Shutdown,
+    SessionRevoked,
+    OwnershipLost,
+    ChildExited(std::process::ExitStatus),
+    ChildStatusUnconfirmed,
+}
+
+impl InitialProbeInterruption {
+    fn cancellation(signal: TunCancellation, revision: u64, session_revoked: bool) -> Option<Self> {
+        if session_revoked {
+            Some(Self::SessionRevoked)
+        } else if signal.shutting_down {
+            Some(Self::Shutdown)
+        } else if signal.revision != revision {
+            Some(Self::StopRequested {
+                force: signal.force_stop,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 struct RuntimeState {
     state: ServiceState,
     tun_up: bool,
@@ -251,6 +333,8 @@ struct RuntimeState {
     /// Personal subscription stored in `Zeroizing<String>` to minimize lingering proxy secrets (F-20).
     personal_yaml: Option<Zeroizing<String>>,
     running: Option<RunningMihomo>,
+    /// Skip crash reaping while an unlocked stop owns this child's exit confirmation.
+    owned_stop: Option<Weak<()>>,
     probe_tracker: ProbeTracker,
     last_error: Option<String>,
     /// Bounded, redacted stderr snapshot preserved from the most recent crashed `mihomo` process (F-23).
@@ -264,6 +348,94 @@ struct RuntimeState {
     /// Interface identities from before the current child was spawned.
     tun_baseline: Arc<BTreeSet<String>>,
 }
+
+#[derive(Clone, Copy)]
+struct KillSwitchLog {
+    trigger_kind: &'static str,
+    old_pid: Option<u32>,
+    replacement_pid: Option<u32>,
+}
+
+impl KillSwitchLog {
+    fn new(trigger_kind: &'static str, old_pid: Option<u32>) -> Self {
+        Self {
+            trigger_kind,
+            old_pid,
+            replacement_pid: None,
+        }
+    }
+
+    fn engaged(&self, rt: &RuntimeState, mode: &'static str, terminated_count: Option<usize>) {
+        let new_pid = self.replacement_pid;
+        rt.logger().emit(
+            "killswitch_engaged",
+            new_pid.or(self.old_pid).unwrap_or_default(),
+            || {
+                serde_json::json!({
+                    "trigger_kind": self.trigger_kind,
+                    "mode": mode,
+                    "old_pid": self.old_pid,
+                    "new_pid": new_pid,
+                    "managed_apps_terminated": terminated_count.is_some(),
+                    "managed_apps_terminated_count": terminated_count,
+                    "process_alive": rt.running.is_some(),
+                    "tun_interface_confirmed": rt.tun_interface_confirmed,
+                    "killswitch_active": rt.killswitch_active,
+                    "killswitch_network_blocking": rt.killswitch_network_blocking(),
+                })
+            },
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KillSwitchSnapshot {
+    state: ServiceState,
+    pid: Option<u32>,
+    network_blocking: bool,
+}
+
+impl KillSwitchSnapshot {
+    fn capture(rt: &RuntimeState) -> Option<Self> {
+        rt.killswitch_active.then(|| Self {
+            state: rt.state,
+            pid: rt.pid(),
+            network_blocking: rt.killswitch_network_blocking(),
+        })
+    }
+
+    fn cleared(self, rt: &RuntimeState, reason: &'static str) {
+        rt.logger()
+            .emit("killswitch_cleared", self.pid.unwrap_or_default(), || {
+                serde_json::json!({
+                    "reason": reason,
+                    "old_pid": self.pid,
+                    "previous_state": self.state,
+                    "previous_killswitch_active": true,
+                    "previous_killswitch_network_blocking": self.network_blocking,
+                })
+            });
+    }
+}
+
+impl RuntimeState {
+    fn pid(&self) -> Option<u32> {
+        self.running.as_ref().map(RunningMihomo::pid)
+    }
+
+    fn killswitch_network_blocking(&self) -> bool {
+        self.killswitch_active && self.running.is_some() && self.tun_interface_confirmed
+    }
+
+    fn logger(&self) -> TunLifecycleLog {
+        TunLifecycleLog {
+            writer: self.tun_lifecycle_writer.clone(),
+            mode: "runtime",
+        }
+    }
+}
+
+type BeforeOwnedStop = dyn Fn(u32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 /// Core privileged Claude Guard daemon service implementing all SPEC Section 3.2 IPC methods.
 pub struct GuardService {
@@ -284,6 +456,8 @@ pub struct GuardService {
     runtime: Arc<Mutex<RuntimeState>>,
     fetcher: ConstrainedFetcher,
     probe_runner: Arc<dyn ExitProbeRunner>,
+    initial_probe_poll_check: Option<Box<dyn Fn() -> Result<(), ServiceError> + Send + Sync>>,
+    before_owned_stop: Option<Box<BeforeOwnedStop>>,
     env_ops: Arc<dyn EnvOperations>,
     process_terminator: Arc<dyn ManagedProcessTerminator>,
 }
@@ -386,6 +560,7 @@ impl GuardService {
                 active_teamkey,
                 personal_yaml: None,
                 running: None,
+                owned_stop: None,
                 probe_tracker,
                 last_error: initial_error,
                 last_mihomo_stderr: Vec::new(),
@@ -399,6 +574,8 @@ impl GuardService {
             })),
             fetcher,
             probe_runner,
+            initial_probe_poll_check: None,
+            before_owned_stop: None,
             env_ops,
             process_terminator,
         })
@@ -430,6 +607,27 @@ impl GuardService {
         sink: impl FnMut(&str) -> std::io::Result<()> + Send + 'static,
     ) -> Self {
         self.with_tun_lifecycle_writer(TunDiagnosticWriter::new(sink))
+    }
+
+    /// Inject an error before an initial liveness poll. Process termination still uses the OS.
+    #[doc(hidden)]
+    pub fn with_initial_probe_poll_check(
+        mut self,
+        check: impl Fn() -> Result<(), ServiceError> + Send + Sync + 'static,
+    ) -> Self {
+        self.initial_probe_poll_check = Some(Box::new(check));
+        self
+    }
+
+    /// Pause a test after the stop claims exit ownership and before it polls or signals the child.
+    #[doc(hidden)]
+    pub fn with_before_owned_stop<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(u32) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.before_owned_stop = Some(Box::new(move |pid| Box::pin(hook(pid))));
+        self
     }
 
     pub fn config(&self) -> &ServiceConfig {
@@ -653,20 +851,16 @@ impl GuardService {
 
     /// `service.status` (SPEC Section 3.2) — never exposes `controller_addr` or `controller_secret`.
     pub async fn service_status(&self) -> ServiceStatusResult {
-        let crash_handle = {
-            let mut rt = self.runtime.lock().await;
-            reap_crashed_mihomo_and_dispatch_fallback_locked(
-                &mut rt,
-                &mihomo_state_file_path(&self.config.data_dir),
-                &self.runtime,
-                &self.process_terminator,
-            )
-        };
-        if let Some(handle) = crash_handle {
-            let _ = handle.await;
-        }
+        let mut rt = self.runtime.lock().await;
+        // Crash termination is dispatched independently. A status read must
+        // expose the Alert immediately even if it is the first to find the exit.
+        reap_crashed_mihomo_and_dispatch_fallback_locked(
+            &mut rt,
+            &mihomo_state_file_path(&self.config.data_dir),
+            &self.runtime,
+            &self.process_terminator,
+        );
 
-        let rt = self.runtime.lock().await;
         let (active_member, expected_exit_ip, dns_profile, probe_urls) = match &rt.active_teamkey {
             Some(tk) => (
                 Some(tk.member_name.clone()),
@@ -684,6 +878,7 @@ impl GuardService {
             tun_interface_confirmed: rt.tun_interface_confirmed,
             exit_probe_generation: rt.exit_probe_generation,
             killswitch_active: rt.killswitch_active,
+            killswitch_network_blocking: rt.killswitch_network_blocking(),
             stop_unconfirmed: rt.stop_unconfirmed || rt.orphan_unconfirmed,
             mihomo_pid: rt.running.as_ref().map(RunningMihomo::pid),
             active_member,
@@ -817,6 +1012,8 @@ impl GuardService {
         let _op_guard = self.operation_lock.lock().await;
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
+        let cancellation = self.tun_cancel.subscribe();
+        let cancellation_revision = cancellation.borrow().revision;
 
         if let Some(ref yaml) = params.personal_yaml_opt {
             if yaml.len() > MAX_PERSONAL_YAML_BYTES {
@@ -827,7 +1024,13 @@ impl GuardService {
         }
 
         let state_path = mihomo_state_file_path(&self.config.data_dir);
-        let (teamkey, effective_personal_yaml, personal_yaml_override_provided, prior_already_exited) = {
+        let (
+            teamkey,
+            effective_personal_yaml,
+            personal_yaml_override_provided,
+            prior_already_exited,
+            prior_lock,
+        ) = {
             let mut rt = self.runtime.lock().await;
             // DEF-NP-02: Refuse starting a new tunnel while a prior stop has not confirmed exit.
             if rt.stop_unconfirmed {
@@ -863,6 +1066,7 @@ impl GuardService {
             // P0-D: Atomically stop any previously running instance inside this single lock and
             // distinguish `StopOutcome::AlreadyExited(_)` (crashed before any stop signal!) from
             // `StopOutcome::TerminatedByService` so ZERO crash window exists between precheck & stop!
+            let prior_lock = KillSwitchSnapshot::capture(&rt);
             let stop_outcome = stop_running_locked(
                 &mut rt,
                 false,
@@ -900,7 +1104,13 @@ impl GuardService {
             rt.state = ServiceState::Precheck;
             rt.last_error = None;
             rt.last_mihomo_stderr.clear();
-            (tk, candidate_personal, override_provided, prior_crashed)
+            (
+                tk,
+                candidate_personal,
+                override_provided,
+                prior_crashed,
+                prior_lock,
+            )
         };
 
         // P0-D: If the prior `mihomo` had ALREADY exited abnormally before `tunnel.start` signaled it,
@@ -911,9 +1121,6 @@ impl GuardService {
             let mut rt = self.runtime.lock().await;
             rt.crash_fallback_dispatched = false;
         }
-
-        let cancellation = self.tun_cancel.subscribe();
-        let cancellation_revision = cancellation.borrow().revision;
 
         // 1. Precheck conflicts & system proxy (F-14 + Review P1-#2: tri-state fail-closed).
         if self.config.enforce_precheck_conflicts {
@@ -1045,6 +1252,8 @@ impl GuardService {
                 rt.state = ServiceState::Alert;
                 rt.killswitch_active = true;
                 rt.last_error = Some(err.to_string());
+                KillSwitchLog::new("uplink_missing", None)
+                .engaged(&rt, "lock_only", None);
                 return Err(err);
             }
         };
@@ -1112,6 +1321,8 @@ impl GuardService {
                     rt.killswitch_active = true;
                     rt.exit_probe_generation = 0;
                     rt.last_error = Some(msg.clone());
+                    KillSwitchLog::new("tun_confirm_failed", None)
+                    .engaged(&rt, "lock_only", None);
                     warnings.push(msg);
                     return Ok(TunnelStartResult {
                         ok: false,
@@ -1128,6 +1339,8 @@ impl GuardService {
                     rt.killswitch_active = true;
                     rt.exit_probe_generation = 0;
                     rt.last_error = Some(msg.clone());
+                    KillSwitchLog::new("tun_confirm_failed", None)
+                    .engaged(&rt, "lock_only", None);
                     warnings.push(msg);
                     return Ok(TunnelStartResult {
                         ok: false,
@@ -1137,6 +1350,11 @@ impl GuardService {
                 }
             }
         };
+
+        let expected_ip: Ipv4Addr =
+            teamkey.constraints.expected_exit_ip.parse().map_err(|_| {
+                ServiceError::Internal("invalid expected_exit_ip in teamkey".into())
+            })?;
 
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
         let mut route_events = RouteEvents::open();
@@ -1211,6 +1429,17 @@ impl GuardService {
             rt.killswitch_active = true;
             rt.state = ServiceState::Alert;
             rt.exit_probe_generation = 0;
+            KillSwitchLog::new("tun_confirm_failed", Some(spawned_pid))
+                .engaged(&rt, "lock_only", None);
+            if let Some(reason) = self.interrupted_stop_reason(session) {
+                rt.logger().tunnel_stopped(
+                    reason,
+                    Some(spawned_pid),
+                    &stop_res,
+                    rt.stop_unconfirmed,
+                    None,
+                );
+            }
             rt.last_error = Some(match stop_res {
                 Ok(_) => missing_tun_msg.clone(),
                 Err(e) => {
@@ -1240,6 +1469,7 @@ impl GuardService {
             rt.tun_up = true;
             rt.tun_interface_confirmed = true;
             rt.state = ServiceState::Verifying;
+            rt.exit_probe_generation = 0;
             rt.probe_tracker.reset();
             if personal_yaml_override_provided {
                 rt.personal_yaml = effective_personal_yaml;
@@ -1247,145 +1477,134 @@ impl GuardService {
             rt.session_generation
         };
 
-        // 7. Initial exit-IP probe verification (SPEC Section 6.1: VERIFYING -> READY or ALERT).
-        // R-06: Before committing initial probe result, ALWAYS reap any exited child and verify
-        // `rt.session_generation == session_gen && rt.running.is_some()` under lock!
-        let mut trigger_killswitch_reason: Option<String> = None;
-        let (final_state, still_active) = if self.config.probe.enabled {
-            let expected_ip: Ipv4Addr = teamkey
-                .constraints
-                .expected_exit_ip
-                .parse()
-                .map_err(|_| ServiceError::Internal("invalid expected_exit_ip in teamkey".into()))?;
-            let outcome = self
-                .probe_runner
-                .run_round(&teamkey.constraints.probe_urls, expected_ip)
-                .await;
+        // 7. Stay in Verifying until an exit probe confirms the expected IP.
+        let owner = ReloadOwner {
+            generation: session_gen,
+            pid: spawned_pid,
+        };
+        let mut trigger_killswitch_reason = None;
+        let mut retry = false;
+        let (final_state, still_active) = loop {
+            let backoff_interruption = if retry {
+                tokio::select! {
+                    biased;
+                    reason = self.wait_for_initial_probe_interruption(owner, cancellation_revision, session.cloned()) => Some(reason),
+                    _ = tokio::time::sleep(self.config.probe.initial_retry_delay) => None,
+                }
+            } else {
+                None
+            };
+            let interruption = {
+                let mut rt = self.runtime.lock().await;
+                backoff_interruption.or_else(|| {
+                    self.check_initial_probe_locked(&mut rt, owner, cancellation_revision, session)
+                })
+            };
+            if let Some(reason) = interruption {
+                let state = self
+                    .finish_interrupted_initial_probe(owner, reason, &state_path)
+                    .await?;
+                break (state, false);
+            }
 
-            let (state_pair, crash_handle) = {
-                let mut rt = self.runtime.lock().await;
-                let crash_handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
-                    &mut rt,
-                    &state_path,
-                    &self.runtime,
-                    &self.process_terminator,
-                );
-                if let Err(rev_err) = Self::check_session_revocation(session) {
-                    // R3-04 + P1-B: Session switched during initial probe -> force-stop spawned mihomo.
-                    // NEVER ignore stop failure or unconditionally overwrite state to `Stopped`!
-                    match stop_running_locked(
-                        &mut rt,
-                        true,
-                        self.config.mihomo_stop_grace_period,
-                        &state_path,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            rt.state = ServiceState::Stopped;
-                            rt.killswitch_active = false;
-                            rt.config_desync_locked = false;
-                            rt.exit_probe_generation = 0;
-                            rt.last_error = None;
-                        }
-                        Err(stop_err) => {
-                            rt.stop_unconfirmed = true;
-                            rt.state = ServiceState::Alert;
-                            rt.last_error = Some(format!(
-                                "会话吊销时停止受管 mihomo 未确认（stop_unconfirmed=true）：{stop_err}"
-                            ));
-                        }
-                    }
-                    return Err(rev_err);
-                }
-                if rt.session_generation != session_gen
-                    || rt.running.is_none()
-                    || self.is_shutting_down()
-                {
-                    // Managed mihomo exited (or was stopped/reaped concurrently) during initial probe.
-                    // Discard stale probe outcome and preserve crash/stop state (R-06).
-                    ((rt.state, false), crash_handle)
-                } else {
-                    match rt.probe_tracker.record_outcome(&outcome) {
-                        ProbeDecision::Healthy => {
-                            rt.state = ServiceState::Ready;
-                            rt.exit_probe_generation = session_gen;
-                            rt.killswitch_active = false;
-                            rt.last_error = None;
-                            ((ServiceState::Ready, true), crash_handle)
-                        }
-                        ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
-                            // Initial startup verification fails closed AND engages Kill-Switch
-                            // so Claude traffic cannot leak while exit IP is unverified or mismatched!
-                            rt.state = ServiceState::Alert;
-                            rt.killswitch_active = true;
-                            rt.last_error = Some(msg.clone());
-                            trigger_killswitch_reason = Some(msg);
-                            ((ServiceState::Alert, true), crash_handle)
-                        }
-                    }
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                biased;
+                reason = self.wait_for_initial_probe_interruption(owner, cancellation_revision, session.cloned()) => Err(reason),
+                outcome = self.probe_runner.run_round(&teamkey.constraints.probe_urls, expected_ip) => Ok(outcome),
+            };
+            let phase = if retry {
+                "initial_retry"
+            } else {
+                "initial_attempt_1"
+            };
+            let elapsed = started.elapsed();
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(reason) => {
+                    let state = self
+                        .finish_interrupted_initial_probe(owner, reason, &state_path)
+                        .await?;
+                    break (state, false);
                 }
             };
-            if let Some(handle) = crash_handle {
-                let _ = handle.await;
+            let mut rt = self.runtime.lock().await;
+            if let Some(reason) =
+                self.check_initial_probe_locked(&mut rt, owner, cancellation_revision, session)
+            {
+                lifecycle.exit_probe(phase, spawned_pid, &outcome, expected_ip, "alert", elapsed);
+                drop(rt);
+                let state = self
+                    .finish_interrupted_initial_probe(owner, reason, &state_path)
+                    .await?;
+                break (state, false);
             }
-            state_pair
-        } else {
-            let (state_pair, crash_handle) = {
-                let mut rt = self.runtime.lock().await;
-                let crash_handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
-                    &mut rt,
-                    &state_path,
-                    &self.runtime,
-                    &self.process_terminator,
-                );
-                if let Err(rev_err) = Self::check_session_revocation(session) {
-                    // R3-04 + P1-B: Never ignore stop failure or unconditionally write `Stopped`!
-                    match stop_running_locked(
-                        &mut rt,
-                        true,
-                        self.config.mihomo_stop_grace_period,
-                        &state_path,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            rt.state = ServiceState::Stopped;
-                            rt.killswitch_active = false;
-                            rt.config_desync_locked = false;
-                            rt.exit_probe_generation = 0;
-                            rt.last_error = None;
-                        }
-                        Err(stop_err) => {
-                            rt.stop_unconfirmed = true;
-                            rt.state = ServiceState::Alert;
-                            rt.last_error = Some(format!(
-                                "会话吊销时停止受管 mihomo 未确认（stop_unconfirmed=true）：{stop_err}"
-                            ));
-                        }
-                    }
-                    return Err(rev_err);
-                }
-                if rt.session_generation != session_gen
-                    || rt.running.is_none()
-                    || self.is_shutting_down()
+
+            let label = {
+                // Hold the watch read guards through synchronous proof commit and patrol handoff.
+                let signal = self.tun_cancel.borrow();
+                let live_session = session.map(|ctx| ctx.session_rx.borrow());
+                let revoked = live_session
+                    .as_deref()
+                    .zip(session)
+                    .is_some_and(|(state, ctx)| {
+                        state.epoch != ctx.conn_epoch || ctx.session_rx.has_changed().is_err()
+                    });
+                if let Some(reason) =
+                    InitialProbeInterruption::cancellation(*signal, cancellation_revision, revoked)
                 {
-                    ((rt.state, false), crash_handle)
+                    Err(reason)
                 } else {
-                    rt.state = ServiceState::Ready;
-                    rt.exit_probe_generation = session_gen;
-                    rt.killswitch_active = false;
-                    rt.last_error = None;
-                    ((ServiceState::Ready, true), crash_handle)
+                    let decision = rt.probe_tracker.record_outcome(&outcome);
+                    Ok(
+                        if !retry && matches!(outcome, ProbeRoundOutcome::AllFailed { .. }) {
+                            rt.last_error = rt.probe_tracker.last_error().map(str::to_owned);
+                            "retry"
+                        } else {
+                            match decision {
+                                ProbeDecision::Healthy => {
+                                    rt.state = ServiceState::Ready;
+                                    rt.exit_probe_generation = session_gen;
+                                    rt.last_error = None;
+                                    if let Some(previous) = prior_lock {
+                                        previous.cleared(&rt, "new_start_ready");
+                                    }
+                                    self.spawn_patrol_task_locked(&mut rt, session_gen);
+                                    "healthy"
+                                }
+                                ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
+                                    rt.killswitch_active = true;
+                                    revoke_tun_proof(&mut rt, &msg);
+                                    trigger_killswitch_reason = Some(msg);
+                                    "alert"
+                                }
+                            }
+                        },
+                    )
                 }
             };
-            if let Some(handle) = crash_handle {
-                let _ = handle.await;
+            lifecycle.exit_probe(
+                phase,
+                spawned_pid,
+                &outcome,
+                expected_ip,
+                label.as_ref().copied().unwrap_or("alert"),
+                elapsed,
+            );
+            match label {
+                Ok("retry") => {}
+                Ok(_) => break (rt.state, true),
+                Err(reason) => {
+                    drop(rt);
+                    let state = self
+                        .finish_interrupted_initial_probe(owner, reason, &state_path)
+                        .await?;
+                    break (state, false);
+                }
             }
-            state_pair
+            retry = true;
         };
 
-        let killswitch_engaged = trigger_killswitch_reason.is_some();
         if let Some(reason) = trigger_killswitch_reason {
             // Note: `self.operation_lock` is already held by `tunnel_start_with_session`, so pass `None`.
             engage_killswitch_inner(
@@ -1394,7 +1613,7 @@ impl GuardService {
                 self.config.clone(),
                 Arc::clone(&self.env_ops),
                 Arc::clone(&self.process_terminator),
-                reason,
+                ("initial_probe_failed", reason),
                 Some(session_gen),
             )
             .await;
@@ -1414,19 +1633,273 @@ impl GuardService {
             }
         }
 
-        // 8. Spawn background crash-watcher & periodic exit-IP patrol task only if still active
-        //    (when Kill-Switch engaged above, `engage_killswitch_inner` already installed the
-        //    replacement crash-watcher for the new Kill-Switch kernel generation!).
-        if still_active && !killswitch_engaged {
-            let active_gen = self.runtime.lock().await.session_generation;
-            self.spawn_patrol_task(active_gen).await;
-        }
-
         Ok(TunnelStartResult {
             ok: still_active && final_state == ServiceState::Ready,
             state: final_state,
             warnings,
         })
+    }
+
+    async fn wait_for_initial_probe_interruption(
+        &self,
+        owner: ReloadOwner,
+        revision: u64,
+        mut session: Option<RpcSessionContext>,
+    ) -> InitialProbeInterruption {
+        let mut cancellation = self.tun_cancel.subscribe();
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_tun_cancellation(&mut cancellation, revision, &mut session) => {}
+                _ = poll.tick() => {}
+            }
+            let mut rt = self.runtime.lock().await;
+            if let Some(reason) =
+                self.check_initial_probe_locked(&mut rt, owner, revision, session.as_ref())
+            {
+                return reason;
+            }
+        }
+    }
+
+    fn check_initial_probe_locked(
+        &self,
+        rt: &mut RuntimeState,
+        owner: ReloadOwner,
+        revision: u64,
+        session: Option<&RpcSessionContext>,
+    ) -> Option<InitialProbeInterruption> {
+        let revoked = session.is_some_and(|ctx| {
+            ctx.session_rx.has_changed().is_err() || ctx.ensure_not_revoked().is_err()
+        });
+        if let Some(reason) =
+            InitialProbeInterruption::cancellation(*self.tun_cancel.borrow(), revision, revoked)
+        {
+            return Some(reason);
+        }
+        if !owner.matches(rt) {
+            return Some(InitialProbeInterruption::OwnershipLost);
+        }
+
+        let child = rt
+            .running
+            .as_mut()
+            .expect("owner matches the running child");
+        let mut poll = || {
+            if let Some(check) = &self.initial_probe_poll_check {
+                check()?;
+            }
+            child.try_check_exited()
+        };
+        // A transient polling error does not cancel the in-flight probe. The second
+        // nonblocking observation must prove liveness or exit before we proceed.
+        match poll().or_else(|_| poll()) {
+            Ok(None) => None,
+            Ok(Some(status)) => Some(InitialProbeInterruption::ChildExited(status)),
+            Err(_) => Some(InitialProbeInterruption::ChildStatusUnconfirmed),
+        }
+    }
+
+    async fn finish_interrupted_initial_probe(
+        &self,
+        owner: ReloadOwner,
+        interruption: InitialProbeInterruption,
+        state_path: &Path,
+    ) -> Result<ServiceState, ServiceError> {
+        let (reason, force) = match interruption {
+            InitialProbeInterruption::OwnershipLost => return Ok(self.runtime.lock().await.state),
+            InitialProbeInterruption::ChildExited(status) => {
+                let mut rt = self.runtime.lock().await;
+                if owner.matches(&rt) {
+                    let exit = record_crashed_mihomo_locked(&mut rt, state_path, status);
+                    dispatch_crash_fallback_locked(
+                        &mut rt,
+                        &self.runtime,
+                        &self.process_terminator,
+                        exit,
+                    );
+                }
+                return Ok(rt.state);
+            }
+            InitialProbeInterruption::ChildStatusUnconfirmed => {
+                // A polling error is neither a confirmed crash nor a stop request.
+                // Keep the old TUN until the managed applications are confirmed gone.
+                let _ = self
+                    .protect_owned_forwarder(
+                        owner,
+                        (
+                            "initial_probe_child_unconfirmed",
+                            "初始出口验证无法确认受管 mihomo 存活",
+                        ),
+                        OrdinaryPut::Settled,
+                        Some("initial_probe_child_unconfirmed"),
+                        None,
+                    )
+                    .await;
+                return Ok(self.runtime.lock().await.state);
+            }
+            InitialProbeInterruption::StopRequested { force: false } => ("user_stop", false),
+            InitialProbeInterruption::StopRequested { force: true } => ("force_stop", true),
+            InitialProbeInterruption::Shutdown => ("shutdown", false),
+            InitialProbeInterruption::SessionRevoked => ("session_revoked", true),
+        };
+
+        {
+            let mut rt = self.runtime.lock().await;
+            if owner.matches(&rt) {
+                reap_crashed_mihomo_and_dispatch_fallback_locked(
+                    &mut rt,
+                    state_path,
+                    &self.runtime,
+                    &self.process_terminator,
+                );
+            }
+        }
+        // The caller still owns operation_lock. An accepted explicit stop may be
+        // revoked while queued, so start completes the teardown of its own child.
+        // Shutdown and session revocation also tear down the interrupted startup.
+        if let Some((mut rt, result, crash)) = self
+            .stop_owned_running(owner, force, state_path, false)
+            .await
+        {
+            rt.logger()
+                .tunnel_stopped(reason, Some(owner.pid), &result, rt.stop_unconfirmed, None);
+            match result {
+                Ok(StopOutcome::TerminatedByService | StopOutcome::NotRunning) => {
+                    reset_stopped_state(&mut rt);
+                }
+                Ok(StopOutcome::AlreadyExited(_) | StopOutcome::ForceKilledUnconfirmedOrigin) => {
+                    // Alert and the one-time claim were set under the runtime lock.
+                    drop(rt);
+                    if let Some(crash) = crash {
+                        spawn_crash_fallback(
+                            Arc::clone(&self.runtime),
+                            Arc::clone(&self.process_terminator),
+                            crash,
+                        );
+                    }
+                }
+                Err(err) => {
+                    let stopped_owner = ReloadOwner {
+                        generation: rt.session_generation,
+                        pid: owner.pid,
+                    };
+                    rt.killswitch_active = true;
+                    revoke_tun_proof(
+                        &mut rt,
+                        &format!(
+                        "初始出口验证中断后停止受管 mihomo 未确认（stop_unconfirmed=true）：{err}"
+                    ),
+                    );
+                    spawn_killswitch_crash_watcher_locked(
+                        &mut rt,
+                        Arc::clone(&self.runtime),
+                        Arc::clone(&self.process_terminator),
+                        state_path.to_path_buf(),
+                        stopped_owner.generation,
+                    );
+                    drop(rt);
+                    let terminator = Arc::clone(&self.process_terminator);
+                    let termination = tokio::task::spawn_blocking(move || {
+                        terminator.terminate_managed_claude_apps()
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    let terminated_count = termination.as_ref().map(Vec::len);
+                    let rt = self.runtime.lock().await;
+                    if stopped_owner.matches(&rt) {
+                        KillSwitchLog::new("initial_probe_stop_unconfirmed", Some(owner.pid))
+                            .engaged(
+                                &rt,
+                                application_lock_mode(terminated_count),
+                                terminated_count,
+                            );
+                    }
+                }
+            }
+        }
+        if matches!(interruption, InitialProbeInterruption::SessionRevoked) {
+            return Err(ServiceError::UnauthorizedPeer(
+                "IPC session revoked during initial exit probe".into(),
+            ));
+        }
+        Ok(self.runtime.lock().await.state)
+    }
+
+    /// Keep the owned child in runtime state while waiting on its OS stop outside
+    /// the runtime mutex. An abandoned future releases the reap exclusion.
+    async fn stop_owned_running(
+        &self,
+        owner: ReloadOwner,
+        force: bool,
+        state_path: &Path,
+        managed_apps_exit_confirmed: bool,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'_, RuntimeState>,
+        Result<StopOutcome, ServiceError>,
+        Option<PendingCrashFallback>,
+    )> {
+        let stop_waiter = Arc::new(());
+        let (stop_owner, child) = {
+            let mut rt = self.runtime.lock().await;
+            if !owner.matches(&rt) {
+                return None;
+            }
+            let child = rt.running.as_ref()?.stop_handle();
+            begin_stop_locked(&mut rt);
+            rt.owned_stop = Some(Arc::downgrade(&stop_waiter));
+            (
+                ReloadOwner {
+                    generation: rt.session_generation,
+                    pid: owner.pid,
+                },
+                child,
+            )
+        };
+        if let Some(before_stop) = &self.before_owned_stop {
+            before_stop(owner.pid).await;
+        }
+        let result = child
+            .stop(force, self.config.mihomo_stop_grace_period)
+            .await;
+        let mut rt = self.runtime.lock().await;
+        if !stop_owner.matches(&rt) {
+            return None;
+        }
+        rt.owned_stop = None;
+        let crash = match result {
+            Ok(StopOutcome::TerminatedByService | StopOutcome::NotRunning) => {
+                finish_stop_locked(&mut rt, state_path);
+                None
+            }
+            Ok(
+                outcome @ (StopOutcome::AlreadyExited(_)
+                | StopOutcome::ForceKilledUnconfirmedOrigin),
+            ) => {
+                // This is the sole consumer of the stop result. The child exit
+                // is confirmed, but a stop signal did not prove its origin.
+                let status = rt
+                    .running
+                    .as_mut()
+                    .and_then(|running| running.try_check_exited().ok().flatten());
+                let exit = record_mihomo_exit_locked(
+                    &mut rt,
+                    state_path,
+                    owner.generation,
+                    status,
+                    Some(outcome),
+                );
+                if managed_apps_exit_confirmed {
+                    None
+                } else {
+                    claim_crash_fallback_locked(&mut rt, exit)
+                }
+            }
+            Err(_) => None,
+        };
+        Some((rt, result, crash))
     }
 
     /// `tunnel.stop` (SPEC Section 3.2): immediately revoke Ready, terminate mihomo with confirmed exit,
@@ -1445,70 +1918,60 @@ impl GuardService {
     ) -> Result<TunnelStopResult, ServiceError> {
         Self::check_session_revocation(session)?;
         // Signal in-progress TUN confirmation before waiting for its operation lock.
-        self.tun_cancel
-            .send_modify(|signal| signal.revision = signal.revision.wrapping_add(1));
+        self.tun_cancel.send_modify(|signal| {
+            signal.revision = signal.revision.wrapping_add(1);
+            signal.force_stop = params.force;
+        });
         let _op_guard = self.operation_lock.lock().await;
         Self::check_session_revocation(session)?;
         let state_path = mihomo_state_file_path(&self.config.data_dir);
-        {
+        let reason = if params.force {
+            "force_stop"
+        } else {
+            "user_stop"
+        };
+        let (logger, pid, result) = {
             let mut rt = self.runtime.lock().await;
-            // Review P1-#2: Immediately revoke `Ready` before awaiting exit confirmation so no
-            // concurrent observer sees green `Ready` while teardown is in progress.
-            if rt.state == ServiceState::Ready {
-                rt.state = ServiceState::Alert;
-            }
-            if let Err(stop_err) = stop_running_locked(
+            let logger = rt.logger();
+            let pid = rt.pid();
+            let prior_lock = KillSwitchSnapshot::capture(&rt);
+            let mut result = stop_running_locked(
                 &mut rt,
                 params.force,
                 self.config.mihomo_stop_grace_period,
                 &state_path,
             )
-            .await
-            {
-                rt.stop_unconfirmed = true;
-                rt.state = ServiceState::Alert;
+            .await;
+            if let Err(ref err) = result {
                 rt.last_error = Some(format!(
-                    "停止受管 mihomo 内核未确认（子进程可能仍在运行，stop_unconfirmed=true）：{stop_err}"
+                    "停止受管 mihomo 内核未确认（子进程可能仍在运行，stop_unconfirmed=true）：{err}"
                 ));
-                return Err(stop_err);
-            }
-            // P1-C: If an orphan mihomo from a prior daemon crash remained unconfirmed, re-check
-            // before claiming `Stopped` so `mihomo.state.json` is never lost prematurely!
-            if rt.orphan_unconfirmed {
-                if let Err(orphan_err) =
-                    reclaim_orphaned_mihomo_state(&state_path, &self.config.mihomo_bin)
-                {
-                    rt.state = ServiceState::Alert;
-                    rt.last_error = Some(format!(
-                        "孤儿 mihomo 进程退出仍未确认（orphan_unconfirmed=true，已保留 mihomo.state.json）：{orphan_err}"
-                    ));
-                    return Err(orphan_err);
+            } else if rt.orphan_unconfirmed {
+                match reclaim_orphaned_mihomo_state(&state_path, &self.config.mihomo_bin) {
+                    Ok(_) => rt.orphan_unconfirmed = false,
+                    Err(err) => {
+                        rt.state = ServiceState::Alert;
+                        rt.last_error = Some(format!(
+                            "孤儿 mihomo 进程退出仍未确认（orphan_unconfirmed=true，已保留 mihomo.state.json）：{err}"
+                        ));
+                        result = Err(err);
+                    }
                 }
-                rt.orphan_unconfirmed = false;
             }
-            rt.state = ServiceState::Stopped;
-            rt.tun_up = false;
-            rt.tun_interface_confirmed = false;
-            rt.killswitch_active = false;
-            rt.config_desync_locked = false;
-            rt.stop_unconfirmed = false;
-            rt.crash_fallback_dispatched = false;
-            rt.exit_probe_generation = 0;
-            rt.last_error = None;
-            rt.probe_tracker.reset();
-        }
+            if result.is_err() {
+                logger.tunnel_stopped(reason, pid, &result, true, None);
+            }
+            let outcome = result?;
+            reset_stopped_state(&mut rt);
+            if let Some(previous) = prior_lock {
+                previous.cleared(&rt, reason);
+            }
+            (logger, pid, Ok(outcome))
+        };
 
-        // P0-2: Flush OS DNS cache after stopping tunnel (clear stale fake-IP entries; log warning on error).
-        let env_ops_dns = Arc::clone(&self.env_ops);
-        match tokio::task::spawn_blocking(move || env_ops_dns.flush_dns_cache()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "DNS cache flush after tunnel.stop reported warning");
-            }
-            Err(_) => {
-                tracing::warn!("DNS cache flush task panicked after tunnel.stop");
-            }
-        }
+        // Preserve the explicit stop DNS flush and log only its boolean result.
+        let dns_flush_ok = self.flush_stop_dns().await;
+        logger.tunnel_stopped(reason, pid, &result, false, Some(dns_flush_ok));
 
         Ok(TunnelStopResult {
             ok: true,
@@ -1521,63 +1984,55 @@ impl GuardService {
     /// contended paths so daemon exit can NEVER hang indefinitely or leave an orphaned `mihomo`.
     pub async fn force_shutdown_stop(&self) -> Result<(), ServiceError> {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
-        match tokio::time::timeout(Duration::from_secs(3), self.operation_lock.lock()).await {
-            Ok(_op_guard) => {
-                let mut rt = tokio::time::timeout(Duration::from_secs(3), self.runtime.lock())
-                    .await
-                    .map_err(|_| {
-                        ServiceError::MihomoOperation(
-                            "timed out acquiring runtime lock during daemon shutdown".into(),
-                        )
-                    })?;
-                if rt.state == ServiceState::Ready {
-                    rt.state = ServiceState::Alert;
+        let op_guard =
+            tokio::time::timeout(Duration::from_secs(3), self.operation_lock.lock()).await;
+        let force = op_guard.is_err();
+        let (logger, pid, result) = {
+            let mut rt = tokio::time::timeout(Duration::from_secs(3), self.runtime.lock())
+                .await
+                .map_err(|_| {
+                    ServiceError::MihomoOperation(
+                        "timed out acquiring runtime lock during daemon shutdown".into(),
+                    )
+                })?;
+            let pid = rt.pid();
+            let prior_lock = KillSwitchSnapshot::capture(&rt);
+            let grace = if force {
+                Duration::from_secs(2)
+            } else {
+                self.config.mihomo_stop_grace_period
+            };
+            let mut result = stop_running_locked(&mut rt, force, grace, &state_path).await;
+            if result.is_ok() && rt.orphan_unconfirmed {
+                rt.state = ServiceState::Alert;
+                result = Err(ServiceError::MihomoOperation(
+                    "startup orphan mihomo process exit remains unconfirmed during shutdown; preserving state file fail-closed".into(),
+                ));
+            }
+            if result.is_ok() {
+                reset_stopped_state(&mut rt);
+                if let Some(previous) = prior_lock {
+                    previous.cleared(&rt, "shutdown");
                 }
-                stop_running_locked(
-                    &mut rt,
-                    false,
-                    self.config.mihomo_stop_grace_period,
-                    &state_path,
-                )
-                .await?;
-                if rt.orphan_unconfirmed {
-                    rt.state = ServiceState::Alert;
-                    return Err(ServiceError::MihomoOperation(
-                        "startup orphan mihomo process exit remains unconfirmed during shutdown; preserving state file fail-closed".into(),
-                    ));
-                }
-                rt.state = ServiceState::Stopped;
-                rt.tun_up = false;
-                rt.tun_interface_confirmed = false;
-                rt.killswitch_active = false;
-                rt.config_desync_locked = false;
-                rt.last_error = None;
-                rt.probe_tracker.reset();
-                Ok(())
+            }
+            (rt.logger(), pid, result)
+        };
+        // Explicit stop owns DNS flushing. Shutdown preserves its bounded cleanup budget.
+        logger.tunnel_stopped("shutdown", pid, &result, result.is_err(), None);
+        result.map(|_| ())
+    }
+
+    async fn flush_stop_dns(&self) -> bool {
+        let env_ops = Arc::clone(&self.env_ops);
+        match tokio::task::spawn_blocking(move || env_ops.flush_dns_cache()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "DNS cache flush after managed tunnel stop reported warning");
+                false
             }
             Err(_) => {
-                let mut rt = tokio::time::timeout(Duration::from_secs(3), self.runtime.lock())
-                    .await
-                    .map_err(|_| {
-                        ServiceError::MihomoOperation(
-                            "timed out acquiring runtime lock during forced daemon shutdown".into(),
-                        )
-                    })?;
-                if rt.state == ServiceState::Ready {
-                    rt.state = ServiceState::Alert;
-                }
-                stop_running_locked(&mut rt, true, Duration::from_secs(2), &state_path).await?;
-                if rt.orphan_unconfirmed {
-                    rt.state = ServiceState::Alert;
-                    return Err(ServiceError::MihomoOperation(
-                        "startup orphan mihomo process exit remains unconfirmed during forced shutdown; preserving state file fail-closed".into(),
-                    ));
-                }
-                rt.state = ServiceState::Stopped;
-                rt.tun_up = false;
-                rt.tun_interface_confirmed = false;
-                rt.killswitch_active = false;
-                Ok(())
+                tracing::warn!("DNS cache flush task panicked after managed tunnel stop");
+                false
             }
         }
     }
@@ -1647,7 +2102,7 @@ impl GuardService {
     ) -> Result<ProbeRoundOutcome, String> {
         let mut signal = self.tun_cancel.subscribe();
         let check = async {
-            verify_reloaded_tun(
+            let pid = verify_reloaded_tun(
                 &self.runtime,
                 &self.env_ops,
                 self.config.legacy_singbox_port,
@@ -1658,13 +2113,26 @@ impl GuardService {
                 .expected_exit_ip
                 .parse()
                 .map_err(|_| "活动团队凭证出口地址无效".to_owned())?;
+            let logger = self.runtime.lock().await.logger();
+            let started = Instant::now();
             let outcome = self
                 .probe_runner
                 .run_round(&teamkey.constraints.probe_urls, expected_ip)
                 .await;
-            if !matches!(outcome, ProbeRoundOutcome::Matched { observed_ip, .. } if observed_ip == expected_ip)
-            {
-                return Err("订阅热重载后未取得新出口探针证明".into());
+            let decision = ProbeTracker::new(1).record_outcome(&outcome);
+            logger.exit_probe(
+                "hot_reload",
+                pid,
+                &outcome,
+                expected_ip,
+                probe_decision_label(&decision),
+                started.elapsed(),
+            );
+            match decision {
+                ProbeDecision::Healthy => {}
+                ProbeDecision::Alert(detail) | ProbeDecision::DegradedWarning(detail) => {
+                    return Err(format!("订阅热重载后未取得新出口探针证明：{detail}"));
+                }
             }
             if uplink.is_some()
                 && probe_macos_uplink(&self.env_ops)
@@ -1980,7 +2448,13 @@ impl GuardService {
         if result.is_err() {
             if let Some(owner) = protection {
                 let _ = self
-                    .lock_config_desync_and_stop(owner, &failure_reason, ordinary_put)
+                    .protect_owned_forwarder(
+                        owner,
+                        ("hot_reload_failed", &failure_reason),
+                        ordinary_put,
+                        None,
+                        session,
+                    )
                     .await;
             }
         }
@@ -2103,12 +2577,15 @@ impl GuardService {
     ///   killswitch_active`, records explicit diagnostics in `last_error`, and attaches a 200ms
     ///   background crash-watcher for the preserved PID (reaping only if the old kernel crashes on
     ///   its own).
-    async fn lock_config_desync_and_stop(
+    async fn protect_owned_forwarder(
         &self,
         owner: ReloadOwner,
-        reason: &str,
+        (trigger_kind, reason): (&'static str, &str),
         ordinary_put: OrdinaryPut,
+        stop_reason: Option<&'static str>,
+        session: Option<&RpcSessionContext>,
     ) -> Result<(), ServiceError> {
+        let log = KillSwitchLog::new(trigger_kind, Some(owner.pid));
         let state_path = mihomo_state_file_path(&self.config.data_dir);
 
         // Step 1: Latch Alert + config_desync_locked (+ killswitch_active if TUN active or already latched)
@@ -2121,6 +2598,13 @@ impl GuardService {
             rt.config_desync_locked = true;
             rt.killswitch_active = true;
             revoke_tun_proof(&mut rt, reason);
+            spawn_killswitch_crash_watcher_locked(
+                &mut rt,
+                Arc::clone(&self.runtime),
+                Arc::clone(&self.process_terminator),
+                state_path.clone(),
+                owner.generation,
+            );
             let ctrl_info = rt.running.as_ref().map(|r| {
                 (
                     r.controller().clone(),
@@ -2137,23 +2621,23 @@ impl GuardService {
         let term = Arc::clone(&self.process_terminator);
         let term_res =
             tokio::task::spawn_blocking(move || term.terminate_managed_claude_apps()).await;
-        let term_ok = match term_res {
+        let terminated_count = match term_res {
             Ok(Ok(pids)) => {
                 pre_stop_notes.push_str(&format!(
                     "；撤旧 TUN 前已确认终止受管 Claude/隔离 Chrome 进程：{pids:?}"
                 ));
-                true
+                Some(pids.len())
             }
             Ok(Err(err)) => {
                 pre_stop_notes.push_str(&format!(
                     "；撤旧 TUN 前终止受管 Claude 进程失败（未确认受管应用阻断）：{err}"
                 ));
-                false
+                None
             }
             Err(_) => {
                 pre_stop_notes
                     .push_str("；撤旧 TUN 前终止受管 Claude 进程任务异常（未确认受管应用阻断）");
-                false
+                None
             }
         };
 
@@ -2162,7 +2646,7 @@ impl GuardService {
         // still-alive old TUN! Make a best-effort in-place Kill-Switch `PUT /configs` +
         // `DELETE /connections`, lock Alert + config_desync_locked + killswitch_active, and
         // attach a 200ms crash watcher to the preserved PID (only reaping if it died itself).
-        if !term_ok {
+        if terminated_count.is_none() {
             let prior_put_ordered = ordinary_put.precedes_reject().await;
             if !owner.matches(&*self.runtime.lock().await) {
                 return Ok(());
@@ -2227,6 +2711,7 @@ impl GuardService {
                     rt.last_error = Some(format!(
                         "{reason}{pre_stop_notes}（受管应用退出未确认，严禁主动撤掉存活旧 TUN pid={old_pid}；已锁死 config_desync_locked + killswitch_active + Alert 并挂接 200ms 后台崩溃监视，需排查受管应用后显式 tunnel.stop / 重新 tunnel.start）"
                     ));
+                    log.engaged(&rt, "inplace_reject", None);
                     Some(rt.session_generation)
                 } else {
                     rt.tun_up = false;
@@ -2240,10 +2725,17 @@ impl GuardService {
                         let rt_clone = Arc::clone(&self.runtime);
                         let term_clone = Arc::clone(&self.process_terminator);
                         tokio::spawn(async move {
-                            run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_gen)
-                                .await;
+                            run_crash_killswitch_fallback_inner(
+                                rt_clone,
+                                term_clone,
+                                crash_gen,
+                                log.old_pid,
+                                None,
+                            )
+                            .await;
                         });
                     }
+                    log.engaged(&rt, "lock_only", None);
                     None
                 }
             };
@@ -2261,22 +2753,51 @@ impl GuardService {
         }
         // Termination has been confirmed. Recheck ownership before stopping
         // the old child, including any indeterminate controller work.
-        let mut rt = self.runtime.lock().await;
-        if !owner.matches(&rt) {
+        let Some((mut rt, res, _)) = self
+            .stop_owned_running(owner, true, &state_path, true)
+            .await
+        else {
             return Ok(());
+        };
+        if res.is_err() {
+            let generation = rt.session_generation;
+            spawn_killswitch_crash_watcher_locked(
+                &mut rt,
+                Arc::clone(&self.runtime),
+                Arc::clone(&self.process_terminator),
+                state_path,
+                generation,
+            );
         }
-        let res = stop_running_locked(
-            &mut rt,
-            true,
-            self.config.mihomo_stop_grace_period,
-            &state_path,
-        )
-        .await;
         rt.last_error = Some(match &res {
-            Ok(_) => format!("{reason}{pre_stop_notes}（已确认停止受管内核）"),
+            Ok(StopOutcome::TerminatedByService | StopOutcome::NotRunning) => {
+                format!("{reason}{pre_stop_notes}（已确认停止受管内核）")
+            }
+            Ok(StopOutcome::AlreadyExited(_) | StopOutcome::ForceKilledUnconfirmedOrigin) => {
+                format!("{reason}{pre_stop_notes}（受管内核已退出，退出来源未确认）")
+            }
             Err(err) => format!("{reason}{pre_stop_notes}；停止受管内核未确认：{err}"),
         });
+        log.engaged(
+            &rt,
+            application_lock_mode(terminated_count),
+            terminated_count,
+        );
+        if let Some(reason) = stop_reason.or_else(|| self.interrupted_stop_reason(session)) {
+            rt.logger()
+                .tunnel_stopped(reason, Some(owner.pid), &res, rt.stop_unconfirmed, None);
+        }
         res.map(|_| ())
+    }
+
+    fn interrupted_stop_reason(&self, session: Option<&RpcSessionContext>) -> Option<&'static str> {
+        if Self::check_session_revocation(session).is_err() {
+            Some("session_revoked")
+        } else if self.is_shutting_down() {
+            Some("shutdown")
+        } else {
+            None
+        }
     }
 
     /// `proxies.list` (SPEC Section 3.2): query local mihomo controller with server-side hard filtering.
@@ -2430,6 +2951,7 @@ impl GuardService {
             tun_up,
             tun_interface_confirmed,
             killswitch_active,
+            killswitch_network_blocking,
             exit_probe_generation,
             stop_unconfirmed,
             orphan_unconfirmed,
@@ -2465,6 +2987,7 @@ impl GuardService {
                 rt.tun_up,
                 rt.tun_interface_confirmed,
                 rt.killswitch_active,
+                rt.killswitch_network_blocking(),
                 rt.exit_probe_generation,
                 rt.stop_unconfirmed,
                 rt.orphan_unconfirmed,
@@ -2544,7 +3067,7 @@ impl GuardService {
                 && !orphan_unconfirmed
                 && !killswitch_active,
             detail: format!(
-                "state={state:?}, tun_up={tun_up}, tun_interface_confirmed={tun_interface_confirmed}, killswitch_active={killswitch_active}, exit_probe_generation={exit_probe_generation}, stop_unconfirmed={stop_unconfirmed}, orphan_unconfirmed={orphan_unconfirmed}, mihomo_pid={:?}, personal_subscription={}",
+                "state={state:?}, tun_up={tun_up}, tun_interface_confirmed={tun_interface_confirmed}, killswitch_active={killswitch_active}, killswitch_network_blocking={killswitch_network_blocking}, exit_probe_generation={exit_probe_generation}, stop_unconfirmed={stop_unconfirmed}, orphan_unconfirmed={orphan_unconfirmed}, mihomo_pid={:?}, personal_subscription={}",
                 mihomo_pid,
                 if has_personal_sub {
                     "configured (redacted)"
@@ -2716,7 +3239,7 @@ impl GuardService {
             );
             if handle.is_some() || rt.running.is_none() {
                 (0, Vec::new(), Ipv4Addr::UNSPECIFIED, None, handle)
-            } else if !rt.tun_interface_confirmed {
+            } else if rt.state == ServiceState::Verifying || !rt.tun_interface_confirmed {
                 return Err(ServiceError::MihomoOperation("TUN 路由证明尚未确认".into()));
             } else {
                 let tk = rt
@@ -2743,11 +3266,11 @@ impl GuardService {
                 "managed mihomo crashed (kill-switch engaged)".into(),
             ));
         }
-        if managed_pid.is_none() {
+        let Some(pid) = managed_pid else {
             return Err(ServiceError::MihomoOperation(
                 "tunnel is not running".into(),
             ));
-        }
+        };
 
         // P0-1 Trigger #4: Detect OS system proxy enabled while tunnel is running.
         if self.config.enforce_precheck_conflicts {
@@ -2769,7 +3292,7 @@ impl GuardService {
                         self.config.clone(),
                         Arc::clone(&self.env_ops),
                         Arc::clone(&self.process_terminator),
-                        msg.clone(),
+                        ("system_proxy_detected", msg.clone()),
                         Some(expected_gen),
                     )
                     .await;
@@ -2778,8 +3301,11 @@ impl GuardService {
             }
         }
 
-        let outcome: ProbeRoundOutcome = self.probe_runner.run_round(&probe_urls, expected_ip).await;
+        let started = Instant::now();
+        let outcome: ProbeRoundOutcome =
+            self.probe_runner.run_round(&probe_urls, expected_ip).await;
 
+        let elapsed = started.elapsed();
         let (decision, trigger_killswitch_reason, crash_handle_after) = {
             let mut rt = self.runtime.lock().await;
             let handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
@@ -2789,6 +3315,8 @@ impl GuardService {
                 &self.process_terminator,
             );
             if handle.is_some() {
+                rt.logger()
+                    .exit_probe("patrol", pid, &outcome, expected_ip, "alert", elapsed);
                 (
                     ProbeDecision::Alert("managed mihomo crashed during probe".into()),
                     None,
@@ -2797,6 +3325,8 @@ impl GuardService {
             } else {
                 // F-6: Reject stale probe result if session was restarted or stopped while probe was in flight.
                 if rt.session_generation != expected_gen || rt.running.is_none() {
+                    rt.logger()
+                        .exit_probe("patrol", pid, &outcome, expected_ip, "alert", elapsed);
                     return Err(ServiceError::MihomoOperation(
                         "tunnel stopped or restarted during probe round (stale probe discarded)"
                             .into(),
@@ -2809,6 +3339,14 @@ impl GuardService {
                     _ => None,
                 };
                 apply_probe_decision_locked(&mut rt, &decision);
+                rt.logger().exit_probe(
+                    "patrol",
+                    pid,
+                    &outcome,
+                    expected_ip,
+                    probe_decision_label(&decision),
+                    elapsed,
+                );
                 (decision, ks_reason, None)
             }
         };
@@ -2827,7 +3365,7 @@ impl GuardService {
                 self.config.clone(),
                 Arc::clone(&self.env_ops),
                 Arc::clone(&self.process_terminator),
-                reason,
+                ("patrol_probe_alert", reason),
                 Some(expected_gen),
             )
             .await;
@@ -2854,13 +3392,6 @@ impl GuardService {
         ctrl_opt.ok_or_else(|| {
             ServiceError::MihomoOperation("mihomo tunnel is not currently running".into())
         })
-    }
-
-    async fn spawn_patrol_task(&self, expected_gen: u64) {
-        let mut rt = self.runtime.lock().await;
-        if rt.session_generation == expected_gen && rt.running.is_some() {
-            self.spawn_patrol_task_locked(&mut rt, expected_gen);
-        }
     }
 
     fn spawn_patrol_task_locked(&self, rt: &mut RuntimeState, expected_gen: u64) {
@@ -2969,8 +3500,10 @@ impl GuardService {
                                         config.clone(),
                                         Arc::clone(&env_ops),
                                         Arc::clone(&process_terminator),
-                                        "后台巡检检测到 OS 系统代理被开启，触发服务端 fail-closed Kill-Switch"
-                                            .to_string(),
+                                        (
+                                            "system_proxy_detected",
+                                            "后台巡检检测到 OS 系统代理被开启，触发服务端 fail-closed Kill-Switch".into(),
+                                        ),
                                         Some(expected_gen),
                                     )
                                     .await;
@@ -2981,6 +3514,7 @@ impl GuardService {
 
                         // F-6: Abort slow probe immediately if cancellation fires, AND verify
                         // `session_generation` under lock before applying any outcome.
+                        let started = Instant::now();
                         let outcome = tokio::select! {
                             changed = rx.changed() => {
                                 if changed.is_err() || *rx.borrow() {
@@ -2991,6 +3525,8 @@ impl GuardService {
                             res = probe_runner.run_round(&urls, expected_ip) => res,
                         };
 
+                        let elapsed = started.elapsed();
+                        let pid = managed_pid.unwrap_or_default();
                         let (ks_reason, should_break, crash_handle_after) = {
                             let mut rt = runtime.lock().await;
                             let handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
@@ -3000,6 +3536,7 @@ impl GuardService {
                                 &process_terminator,
                             );
                             if rt.session_generation != expected_gen || rt.running.is_none() {
+                                rt.logger().exit_probe("patrol", pid, &outcome, expected_ip, "alert", elapsed);
                                 (None, true, handle)
                             } else {
                                 let decision = rt.probe_tracker.record_outcome(&outcome);
@@ -3010,6 +3547,7 @@ impl GuardService {
                                     _ => None,
                                 };
                                 apply_probe_decision_locked(&mut rt, &decision);
+                                rt.logger().exit_probe("patrol", pid, &outcome, expected_ip, probe_decision_label(&decision), elapsed);
                                 (ks, false, None)
                             }
                         };
@@ -3026,7 +3564,7 @@ impl GuardService {
                                 config.clone(),
                                 Arc::clone(&env_ops),
                                 Arc::clone(&process_terminator),
-                                reason,
+                                ("patrol_probe_alert", reason),
                                 Some(expected_gen),
                             )
                             .await;
@@ -3073,7 +3611,7 @@ async fn engage_killswitch_inner(
     config: ServiceConfig,
     env_ops: Arc<dyn EnvOperations>,
     process_terminator: Arc<dyn ManagedProcessTerminator>,
-    reason: String,
+    (trigger_kind, reason): (&'static str, String),
     expected_gen: Option<u64>,
 ) {
     let state_path = mihomo_state_file_path(&config.data_dir);
@@ -3087,9 +3625,10 @@ async fn engage_killswitch_inner(
                 return;
             }
         }
-        rt.killswitch_active = true;
-        rt.state = ServiceState::Alert;
-        rt.last_error = Some(reason.clone());
+        if !rt.killswitch_active {
+            rt.killswitch_active = true;
+            revoke_tun_proof(&mut rt, &reason);
+        }
     }
 
     // P0-B Step 2: Serialize Kill-Switch disk write + old-kernel termination + clean Kill-Switch
@@ -3099,20 +3638,31 @@ async fn engage_killswitch_inner(
         None => None,
     };
 
-    let (active_tk, had_running, cancellation, cancellation_revision) = {
+    let (active_tk, mut log, had_running, cancellation, cancellation_revision) = {
         let mut rt = runtime.lock().await;
         if let Some(gen) = expected_gen {
             if rt.session_generation != gen {
                 return;
             }
         }
-        let _ = reap_crashed_mihomo_locked(&mut rt, &state_path);
+        let log = KillSwitchLog::new(trigger_kind, rt.pid());
+        if reap_crashed_mihomo_and_dispatch_fallback_locked(
+            &mut rt,
+            &state_path,
+            &runtime,
+            &process_terminator,
+        )
+        .is_some()
+        {
+            return;
+        }
         rt.killswitch_active = true;
         rt.state = ServiceState::Alert;
         rt.last_error = Some(reason.clone());
         let revision = rt.tun_cancel.borrow().revision;
         (
             rt.active_teamkey.clone(),
+            log,
             rt.running.is_some(),
             rt.tun_cancel.clone(),
             revision,
@@ -3122,19 +3672,19 @@ async fn engage_killswitch_inner(
     // P0-C Step 3 (Continuous handover protection): Terminate managed Claude Desktop / isolated
     // Chrome apps BEFORE stopping the old TUN forwarder so no traffic can escape over the physical
     // default route during the old-TUN -> new-Kill-Switch-TUN handover window!
-    let (handover_term_ok, pre_handover_term_note) = {
+    let (handover_terminated_count, pre_handover_term_note) = {
         let term = Arc::clone(&process_terminator);
         match tokio::task::spawn_blocking(move || term.terminate_managed_claude_apps()).await {
             Ok(Ok(pids)) => (
-                true,
+                Some(pids.len()),
                 format!("；交接期已确认终止受管 Claude/隔离 Chrome 进程：{pids:?}"),
             ),
             Ok(Err(err)) => (
-                false,
+                None,
                 format!("；交接期终止受管 Claude 进程失败（未确认受管应用已阻断）：{err}"),
             ),
             Err(_) => (
-                false,
+                None,
                 "；交接期终止受管 Claude 进程任务异常（未确认受管应用已阻断）".into(),
             ),
         }
@@ -3147,7 +3697,7 @@ async fn engage_killswitch_inner(
     // still alive we preserve it in `Alert + killswitch_active + config_desync_locked` and attach
     // the 200ms crash watcher (reaping ONLY if the old kernel crashes on its own, and NEVER
     // claiming clean replacement succeeded).
-    if !handover_term_ok && had_running {
+    if handover_terminated_count.is_none() && had_running {
         let old_live_info = {
             let mut rt = runtime.lock().await;
             if let Some(gen) = expected_gen {
@@ -3159,8 +3709,8 @@ async fn engage_killswitch_inner(
             // reap AND dispatch crash fallback INSIDE this same runtime lock (never drop the
             // crash by ignoring `reap_crashed_mihomo_locked`'s return value!).
             let crashed_now = reap_crashed_mihomo_locked(&mut rt, &state_path);
-            if crashed_now || rt.running.is_none() {
-                if !crashed_now {
+            if crashed_now.is_some() || rt.running.is_none() {
+                if crashed_now.is_none() {
                     rt.session_generation = rt.session_generation.wrapping_add(1);
                 }
                 if let Some(cancel) = rt.patrol_cancel.take() {
@@ -3179,8 +3729,16 @@ async fn engage_killswitch_inner(
                 let rt_clone = Arc::clone(&runtime);
                 let term_clone = Arc::clone(&process_terminator);
                 tokio::spawn(async move {
-                    run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_gen).await;
+                    run_crash_killswitch_fallback_inner(
+                        rt_clone,
+                        term_clone,
+                        crash_gen,
+                        log.old_pid,
+                        crashed_now,
+                    )
+                    .await;
                 });
+                log.engaged(&rt, "lock_only", None);
                 return;
             }
             rt.running.as_ref().map(|r| {
@@ -3239,6 +3797,7 @@ async fn engage_killswitch_inner(
                         )
                     }
                 });
+                log.engaged(&rt, "inplace_reject", None);
                 Some(rt.session_generation)
             } else {
                 rt.tun_up = false;
@@ -3256,9 +3815,17 @@ async fn engage_killswitch_inner(
                     let rt_clone = Arc::clone(&runtime);
                     let term_clone = Arc::clone(&process_terminator);
                     tokio::spawn(async move {
-                        run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_gen).await;
+                        run_crash_killswitch_fallback_inner(
+                            rt_clone,
+                            term_clone,
+                            crash_gen,
+                            log.old_pid,
+                            None,
+                        )
+                        .await;
                     });
                 }
+                log.engaged(&rt, "lock_only", None);
                 None
             }
         };
@@ -3359,6 +3926,7 @@ async fn engage_killswitch_inner(
                     {
                         Ok(mut ks_running) => {
                             let ks_pid = ks_running.pid();
+                            log.replacement_pid = Some(ks_pid);
                             let persisted = PersistedMihomoState {
                                 schema_version: MIHOMO_STATE_SCHEMA_VERSION,
                                 pid: ks_pid,
@@ -3421,6 +3989,11 @@ async fn engage_killswitch_inner(
                                     rt.last_error = Some(format!(
                                         "{reason}{pre_handover_term_note}（已触发服务端 fail-closed Kill-Switch：已确认终止旧 mihomo 内核、拉起干净 Kill-Switch 新内核 pid={ks_pid} 并确认双栈 TUN 路由接管生效，所有 Claude/探针/IPv6 流量已阻断为 REJECT，需显式 tunnel.stop / 重新 tunnel.start 解除）"
                                     ));
+                                    log.engaged(
+                                        &rt,
+                                        "replacement_kernel",
+                                        handover_terminated_count,
+                                    );
                                     rt.session_generation
                                 };
 
@@ -3461,6 +4034,11 @@ async fn engage_killswitch_inner(
     let term_res =
         tokio::task::spawn_blocking(move || process_terminator.terminate_managed_claude_apps())
             .await;
+    let terminated_count = term_res
+        .as_ref()
+        .ok()
+        .and_then(|result| result.as_ref().ok())
+        .map(Vec::len);
     let term_note = match term_res {
         Ok(Ok(pids)) => format!("；回退已再次确认终止受管 Claude/隔离 Chrome 进程：{pids:?}"),
         Ok(Err(err)) => format!("；回退终止受管 Claude 进程失败：{err}"),
@@ -3478,6 +4056,12 @@ async fn engage_killswitch_inner(
     rt.last_error = Some(format!(
         "{reason}{pre_handover_term_note}{fail_note}{stop_note}{term_note}（Kill-Switch 已锁定告警，需显式 tunnel.stop 后重启）"
     ));
+    let terminated_count = terminated_count.or(handover_terminated_count);
+    log.engaged(
+        &rt,
+        application_lock_mode(terminated_count),
+        terminated_count,
+    );
 }
 
 /// P0-C #3: Lightweight 200ms background crash-watcher attached to a replacement Kill-Switch
@@ -3489,16 +4073,28 @@ async fn spawn_killswitch_crash_watcher(
     state_path: std::path::PathBuf,
     expected_gen: u64,
 ) {
+    let mut rt = runtime.lock().await;
+    if rt.session_generation == expected_gen && rt.running.is_some() {
+        spawn_killswitch_crash_watcher_locked(
+            &mut rt,
+            Arc::clone(&runtime),
+            process_terminator,
+            state_path,
+            expected_gen,
+        );
+    }
+}
+
+fn spawn_killswitch_crash_watcher_locked(
+    rt: &mut RuntimeState,
+    runtime: Arc<Mutex<RuntimeState>>,
+    process_terminator: Arc<dyn ManagedProcessTerminator>,
+    state_path: std::path::PathBuf,
+    expected_gen: u64,
+) {
     let (tx, mut rx) = watch::channel(false);
-    {
-        let mut rt = runtime.lock().await;
-        if rt.session_generation != expected_gen || rt.running.is_none() {
-            return;
-        }
-        if let Some(prev) = rt.patrol_cancel.take() {
-            let _ = prev.send(true);
-        }
-        rt.patrol_cancel = Some(tx);
+    if let Some(prev) = rt.patrol_cancel.replace(tx) {
+        let _ = prev.send(true);
     }
 
     tokio::spawn(async move {
@@ -3539,20 +4135,112 @@ async fn spawn_killswitch_crash_watcher(
     });
 }
 
+fn stop_outcome_label(outcome: StopOutcome) -> &'static str {
+    match outcome {
+        StopOutcome::NotRunning => "not_running",
+        StopOutcome::AlreadyExited(_) => "already_exited",
+        StopOutcome::ForceKilledUnconfirmedOrigin => "force_killed_unconfirmed_origin",
+        StopOutcome::TerminatedByService => "terminated_by_service",
+    }
+}
+
+struct MihomoExitLog {
+    pid: u32,
+    generation: u64,
+    status: Option<std::process::ExitStatus>,
+    stop_outcome: Option<StopOutcome>,
+    stderr_tail: Vec<&'static str>,
+    stderr_tail_truncated: bool,
+}
+
+impl MihomoExitLog {
+    fn new(
+        pid: u32,
+        generation: u64,
+        status: Option<std::process::ExitStatus>,
+        stop_outcome: Option<StopOutcome>,
+        stderr: &[String],
+    ) -> Self {
+        // Child output is untrusted. Emit only allowlisted severity categories.
+        const MAX_STDERR_LINES: usize = 8;
+        let stderr_tail = stderr[stderr.len().saturating_sub(MAX_STDERR_LINES)..]
+            .iter()
+            .map(|line| {
+                let line = line.to_ascii_lowercase();
+                if line.contains("level=fatal") || line.contains("panic:") {
+                    "fatal"
+                } else if line.contains("level=error") {
+                    "error"
+                } else if line.contains("level=warning") || line.contains("level=warn") {
+                    "warning"
+                } else {
+                    "redacted"
+                }
+            })
+            .collect();
+        Self {
+            pid,
+            generation,
+            status,
+            stop_outcome,
+            stderr_tail,
+            stderr_tail_truncated: stderr.len() > MAX_STDERR_LINES,
+        }
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        match self.stop_outcome {
+            Some(StopOutcome::AlreadyExited(code)) => code,
+            _ => self.status.and_then(|status| status.code()),
+        }
+    }
+
+    fn emit(&self, rt: &RuntimeState, stage: &'static str, terminated_count: Option<usize>) {
+        #[cfg(unix)]
+        let signal = self
+            .status
+            .as_ref()
+            .and_then(std::os::unix::process::ExitStatusExt::signal);
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        rt.logger().emit("mihomo_exited", self.pid, || serde_json::json!({
+            "stage": stage,
+            "generation": self.generation,
+            "exit_code": self.exit_code(),
+            "stop_outcome": self.stop_outcome.map(stop_outcome_label),
+            "signal": signal,
+            "stderr_tail": self.stderr_tail,
+            "stderr_tail_truncated": self.stderr_tail_truncated,
+            "managed_apps_terminated": (stage == "fallback_completed").then_some(terminated_count.is_some()),
+            "managed_apps_terminated_count": terminated_count,
+        }));
+    }
+}
+
 async fn run_crash_killswitch_fallback_inner(
     runtime: Arc<Mutex<RuntimeState>>,
     process_terminator: Arc<dyn ManagedProcessTerminator>,
     crash_generation: u64,
+    old_pid: Option<u32>,
+    exit: Option<MihomoExitLog>,
 ) {
     let term_res =
         tokio::task::spawn_blocking(move || process_terminator.terminate_managed_claude_apps())
             .await;
+    let terminated_count = term_res
+        .as_ref()
+        .ok()
+        .and_then(|result| result.as_ref().ok())
+        .map(Vec::len);
     let term_note = match term_res {
         Ok(Ok(pids)) => format!("；已触发崩溃 Kill-Switch 并终止受管 Claude/隔离 Chrome 进程：{pids:?}"),
         Ok(Err(err)) => format!("；崩溃 Kill-Switch 终止受管 Claude 进程失败：{err}"),
         Err(_) => "；崩溃 Kill-Switch 终止受管 Claude 进程任务异常".into(),
     };
     let mut rt = runtime.lock().await;
+    if let Some(exit) = exit {
+        exit.emit(&rt, "fallback_completed", terminated_count);
+    }
     // P0-D: Guard late-arriving crash fallback writeback against session generation advancement
     // (explicit confirmed `tunnel.stop` or clean `tunnel.start`), so a slow terminator can NEVER
     // re-latch Kill-Switch or overwrite a newer session's state!
@@ -3566,6 +4254,28 @@ async fn run_crash_killswitch_fallback_inner(
         .take()
         .unwrap_or_else(|| "mihomo 内核异常退出".into());
     rt.last_error = Some(format!("{base}{term_note}"));
+    KillSwitchLog::new("mihomo_crashed", old_pid)
+    .engaged(
+        &rt,
+        application_lock_mode(terminated_count),
+        terminated_count,
+    );
+}
+
+fn application_lock_mode(terminated_count: Option<usize>) -> &'static str {
+    if terminated_count.is_some() {
+        "app_termination_only"
+    } else {
+        "lock_only"
+    }
+}
+
+fn probe_decision_label(decision: &ProbeDecision) -> &'static str {
+    match decision {
+        ProbeDecision::Healthy => "healthy",
+        ProbeDecision::DegradedWarning(_) => "degraded_warning",
+        ProbeDecision::Alert(_) => "alert",
+    }
 }
 
 /// Apply a patrol probe decision while respecting `config_desync_locked` (R-04),
@@ -3586,9 +4296,8 @@ fn apply_probe_decision_locked(rt: &mut RuntimeState, decision: &ProbeDecision) 
             rt.last_error = Some(msg.clone());
         }
         ProbeDecision::Alert(msg) => {
-            rt.state = ServiceState::Alert;
             rt.killswitch_active = true;
-            rt.last_error = Some(msg.clone());
+            revoke_tun_proof(rt, msg);
         }
     }
 }
@@ -3755,57 +4464,123 @@ fn reap_crashed_mihomo_and_dispatch_fallback_locked(
     runtime: &Arc<Mutex<RuntimeState>>,
     process_terminator: &Arc<dyn ManagedProcessTerminator>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let crashed = reap_crashed_mihomo_locked(rt, state_path);
-    if crashed && !rt.crash_fallback_dispatched {
-        rt.crash_fallback_dispatched = true;
-        let crash_generation = rt.session_generation;
-        let rt_clone = Arc::clone(runtime);
-        let term_clone = Arc::clone(process_terminator);
-        return Some(tokio::spawn(async move {
-            run_crash_killswitch_fallback_inner(rt_clone, term_clone, crash_generation).await;
-        }));
+    let exit = reap_crashed_mihomo_locked(rt, state_path)?;
+    dispatch_crash_fallback_locked(rt, runtime, process_terminator, exit)
+}
+
+fn dispatch_crash_fallback_locked(
+    rt: &mut RuntimeState,
+    runtime: &Arc<Mutex<RuntimeState>>,
+    process_terminator: &Arc<dyn ManagedProcessTerminator>,
+    exit: MihomoExitLog,
+) -> Option<tokio::task::JoinHandle<()>> {
+    claim_crash_fallback_locked(rt, exit).map(|crash| {
+        spawn_crash_fallback(Arc::clone(runtime), Arc::clone(process_terminator), crash)
+    })
+}
+
+struct PendingCrashFallback {
+    generation: u64,
+    exit: MihomoExitLog,
+}
+
+fn claim_crash_fallback_locked(
+    rt: &mut RuntimeState,
+    exit: MihomoExitLog,
+) -> Option<PendingCrashFallback> {
+    if rt.crash_fallback_dispatched {
+        return None;
     }
-    None
+    rt.crash_fallback_dispatched = true;
+    Some(PendingCrashFallback {
+        generation: rt.session_generation,
+        exit,
+    })
+}
+
+fn spawn_crash_fallback(
+    runtime: Arc<Mutex<RuntimeState>>,
+    process_terminator: Arc<dyn ManagedProcessTerminator>,
+    crash: PendingCrashFallback,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_crash_killswitch_fallback_inner(
+        runtime,
+        process_terminator,
+        crash.generation,
+        Some(crash.exit.pid),
+        Some(crash.exit),
+    ))
 }
 
 /// Check if the running `mihomo` child exited unexpectedly; if so, clean up state, latch
 /// `killswitch_active = true`, clear `mihomo.state.json`, and transition to `ALERT`.
-fn reap_crashed_mihomo_locked(rt: &mut RuntimeState, state_path: &Path) -> bool {
-    let exited = match rt.running.as_mut() {
-        Some(running) => running.try_check_exited().ok().flatten(),
-        None => None,
-    };
-
-    if let Some(status) = exited {
-        if let Some(running) = rt.running.take() {
-            rt.last_mihomo_stderr = running.stderr_snapshot();
-        }
-        if !rt.orphan_unconfirmed {
-            clear_mihomo_state(state_path);
-        }
-        rt.session_generation = rt.session_generation.wrapping_add(1);
-        rt.tun_up = false;
-        rt.tun_interface_confirmed = false;
-        rt.tun_baseline = Arc::default();
-        rt.exit_probe_generation = 0;
-        rt.stop_unconfirmed = false;
-        rt.killswitch_active = true;
-        rt.state = ServiceState::Alert;
-        let stderr_note = if rt.last_mihomo_stderr.is_empty() {
-            String::new()
-        } else {
-            format!("；stderr: {}", rt.last_mihomo_stderr.join(" | "))
-        };
-        rt.last_error = Some(format!(
-            "mihomo 内核异常退出（exit_code={:?}），已释放会话状态并进入告警{stderr_note}",
-            status.code()
-        ));
-        if let Some(cancel) = rt.patrol_cancel.take() {
-            let _ = cancel.send(true);
-        }
-        return true;
+fn reap_crashed_mihomo_locked(rt: &mut RuntimeState, state_path: &Path) -> Option<MihomoExitLog> {
+    if rt
+        .owned_stop
+        .as_ref()
+        .is_some_and(|stop| stop.strong_count() != 0)
+    {
+        return None;
     }
-    false
+    let status = rt.running.as_mut()?.try_check_exited().ok()??;
+    Some(record_crashed_mihomo_locked(rt, state_path, status))
+}
+
+fn record_crashed_mihomo_locked(
+    rt: &mut RuntimeState,
+    state_path: &Path,
+    status: std::process::ExitStatus,
+) -> MihomoExitLog {
+    record_mihomo_exit_locked(rt, state_path, rt.session_generation, Some(status), None)
+}
+
+fn record_mihomo_exit_locked(
+    rt: &mut RuntimeState,
+    state_path: &Path,
+    generation: u64,
+    status: Option<std::process::ExitStatus>,
+    stop_outcome: Option<StopOutcome>,
+) -> MihomoExitLog {
+    let running = rt
+        .running
+        .take()
+        .expect("exited child remains owned until reaped");
+    rt.last_mihomo_stderr = running.stderr_snapshot();
+    let exit = MihomoExitLog::new(
+        running.pid(),
+        generation,
+        status,
+        stop_outcome,
+        &rt.last_mihomo_stderr,
+    );
+    if !rt.orphan_unconfirmed {
+        clear_mihomo_state(state_path);
+    }
+    rt.session_generation = rt.session_generation.wrapping_add(1);
+    rt.tun_up = false;
+    rt.tun_interface_confirmed = false;
+    rt.tun_baseline = Arc::default();
+    rt.exit_probe_generation = 0;
+    rt.stop_unconfirmed = false;
+    rt.killswitch_active = true;
+    rt.state = ServiceState::Alert;
+    let stderr_note = if rt.last_mihomo_stderr.is_empty() {
+        String::new()
+    } else {
+        format!("；stderr: {}", rt.last_mihomo_stderr.join(" | "))
+    };
+    let stop_note = stop_outcome
+        .map(|outcome| format!("，停核结果={}", stop_outcome_label(outcome)))
+        .unwrap_or_default();
+    rt.last_error = Some(format!(
+        "mihomo 内核异常退出（exit_code={:?}{stop_note}），已释放会话状态并进入告警{stderr_note}",
+        exit.exit_code()
+    ));
+    if let Some(cancel) = rt.patrol_cancel.take() {
+        let _ = cancel.send(true);
+    }
+    exit.emit(rt, "reaped", None);
+    exit
 }
 
 /// Stop managed `mihomo` IN PLACE while keeping `RunningMihomo` ownership inside `RuntimeState`
@@ -3820,6 +4595,25 @@ async fn stop_running_locked(
     grace_period: Duration,
     state_path: &Path,
 ) -> Result<StopOutcome, ServiceError> {
+    begin_stop_locked(rt);
+    let outcome = if let Some(running) = rt.running.as_mut() {
+        match running.stop(force, grace_period).await {
+            Ok(outcome) => outcome,
+            Err(stop_err) => {
+                rt.stop_unconfirmed = true;
+                rt.state = ServiceState::Alert;
+                return Err(stop_err);
+            }
+        }
+    } else {
+        StopOutcome::NotRunning
+    };
+    finish_stop_locked(rt, state_path);
+    Ok(outcome)
+}
+
+fn begin_stop_locked(rt: &mut RuntimeState) {
+    rt.owned_stop = None;
     // Advance generation before stopping so any concurrent patrol result is immediately stale (F-6).
     rt.session_generation = rt.session_generation.wrapping_add(1);
     if let Some(cancel) = rt.patrol_cancel.take() {
@@ -3839,18 +4633,9 @@ async fn stop_running_locked(
             _ => stop_note.into(),
         });
     }
-    let outcome = if let Some(running) = rt.running.as_mut() {
-        match running.stop(force, grace_period).await {
-            Ok(outcome) => outcome,
-            Err(stop_err) => {
-                rt.stop_unconfirmed = true;
-                rt.state = ServiceState::Alert;
-                return Err(stop_err);
-            }
-        }
-    } else {
-        StopOutcome::NotRunning
-    };
+}
+
+fn finish_stop_locked(rt: &mut RuntimeState, state_path: &Path) {
     // Clear ownership, persisted state file, & `tun_up` ONLY AFTER process exit is affirmatively confirmed
     // AND no unconfirmed startup orphan remains (P1-C)!
     if !rt.orphan_unconfirmed {
@@ -3862,7 +4647,15 @@ async fn stop_running_locked(
     rt.tun_interface_confirmed = false;
     rt.tun_baseline = Arc::default();
     rt.exit_probe_generation = 0;
-    Ok(outcome)
+}
+
+fn reset_stopped_state(rt: &mut RuntimeState) {
+    rt.state = ServiceState::Stopped;
+    rt.killswitch_active = false;
+    rt.config_desync_locked = false;
+    rt.crash_fallback_dispatched = false;
+    rt.last_error = None;
+    rt.probe_tracker.reset();
 }
 
 #[derive(Debug)]
@@ -4038,7 +4831,7 @@ async fn verify_reloaded_tun(
     runtime: &Arc<Mutex<RuntimeState>>,
     env: &Arc<dyn EnvOperations>,
     legacy_port: u16,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let (pid, baseline, generation) = {
         let mut rt = runtime.lock().await;
         let pid = verify_reload_child_alive(&mut rt)?;
@@ -4062,7 +4855,7 @@ async fn verify_reloaded_tun(
     if rt.session_generation != generation || verify_reload_child_alive(&mut rt)? != pid {
         return Err("重载后双栈路由验证期间受管进程已变更".into());
     }
-    Ok(())
+    Ok(pid)
 }
 
 async fn reload_inplace_killswitch(
@@ -4282,10 +5075,12 @@ mod tests {
             TunCancellation {
                 revision: 1,
                 shutting_down: false,
+                ..TunCancellation::default()
             },
             TunCancellation {
                 revision: 0,
                 shutting_down: true,
+                ..TunCancellation::default()
             },
         ] {
             let stage =

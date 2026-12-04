@@ -338,6 +338,9 @@ pub fn detect_orphan_unconfirmed(status: &ServiceStatusResult) -> bool {
             .is_some_and(|e| e.contains("orphan_unconfirmed") || e.contains("孤儿"))
 }
 
+pub(crate) const KILLSWITCH_BLOCKING_UNCONFIRMED: &str =
+    "网络阻断未确认，不可依赖；本应用已禁止启动 Claude";
+
 pub fn build_alert_items(
     status: Option<&ServiceStatusResult>,
     env: Option<&EnvInspectResult>,
@@ -405,10 +408,21 @@ pub fn build_alert_items(
         }
 
         if st.killswitch_active {
+            let (title, detail) = if st.killswitch_network_blocking {
+                (
+                    "安全阻断生效中",
+                    "受管虚拟网卡正在拦截 Claude 流量。请排查后点击「停止并重置专线」。".to_owned(),
+                )
+            } else {
+                (
+                    "安全告警已锁定",
+                    format!("{KILLSWITCH_BLOCKING_UNCONFIRMED}。请先停止并重置专线后排查。"),
+                )
+            };
             alerts.push(AlertItem {
                 code: "killswitch_active".into(),
-                title: "安全阻断保护已激活（killswitch_active）".into(),
-                detail: "出口探测异常、系统代理冲突或核心中断已触发自动断网阻断，防止 Claude 走本地宽带直连。请排查告警后点击「停止并重置专线」。".into(),
+                title: title.into(),
+                detail,
                 action: Some("stop_reset".into()),
             });
         }
@@ -2133,6 +2147,56 @@ mod tests {
     }
 
     #[test]
+    fn killswitch_alert_copy_reports_network_blocking_separately_from_the_launch_lock() {
+        let mut status: ServiceStatusResult = serde_json::from_value(serde_json::json!({
+            "state": "ALERT", "tun_up": true, "probe_urls": [], "killswitch_active": true,
+        }))
+        .unwrap();
+        let win_proxy = WinProxyStatus {
+            applicable: false,
+            state: DetectionState::Disabled,
+            proxy_enable: None,
+            proxy_server_set: false,
+            auto_config_url_set: false,
+            detail: String::new(),
+        };
+        let early = ClaudeEarlyLaunchStatus {
+            needs_restart: false,
+            running_before_ready: false,
+            pre_ready_pids: Vec::new(),
+            scan_error: false,
+            scan_diagnostic: None,
+            message: None,
+        };
+        for (alive, tun, blocking) in [
+            (true, true, true),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            status.process_alive = alive;
+            status.tun_interface_confirmed = tun;
+            status.killswitch_network_blocking = blocking;
+            let alerts =
+                build_alert_items(Some(&status), None, None, &win_proxy, None, None, &early);
+            let alert = alerts
+                .iter()
+                .find(|alert| alert.code == "killswitch_active")
+                .unwrap();
+            assert_eq!(alert.action.as_deref(), Some("stop_reset"));
+            if blocking {
+                assert_eq!(alert.title, "安全阻断生效中");
+                assert!(alert.detail.contains("虚拟网卡正在拦截 Claude 流量"));
+            } else {
+                assert_eq!(alert.title, "安全告警已锁定");
+                assert!(alert
+                    .detail
+                    .contains("网络阻断未确认，不可依赖；本应用已禁止启动 Claude"));
+                assert!(!alert.detail.contains("未拦截流量"));
+            }
+        }
+    }
+
+    #[test]
     fn p2_7_runtime_snapshot_sanitizes_all_mixed_case_forbidden_terms() {
         let status = ServiceStatusResult {
             state: ServiceState::Alert,
@@ -2150,6 +2214,7 @@ mod tests {
             tun_interface_confirmed: false,
             exit_probe_generation: 0,
             killswitch_active: true,
+            killswitch_network_blocking: false,
             stop_unconfirmed: true,
         };
         let env = EnvInspectResult {
@@ -2273,6 +2338,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let clean_win = WinProxyStatus {
@@ -2394,6 +2460,7 @@ mod tests {
             tun_interface_confirmed: false,
             exit_probe_generation: 0,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         }
     }
@@ -2622,6 +2689,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
 
@@ -2932,6 +3000,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let cli_calls = Arc::new(AtomicU64::new(0));
@@ -3025,6 +3094,7 @@ mod tests {
                     tun_interface_confirmed: true,
                     exit_probe_generation: 1,
                     killswitch_active: false,
+                    killswitch_network_blocking: false,
                     stop_unconfirmed: false,
                 }),
                 None,
@@ -3100,6 +3170,7 @@ mod tests {
                     tun_interface_confirmed: service_ready,
                     exit_probe_generation: 1,
                     killswitch_active: false,
+                    killswitch_network_blocking: false,
                     stop_unconfirmed: false,
                 }),
                 ipc_identity_error: None,
@@ -3233,6 +3304,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let stopped_status = ServiceStatusResult {
@@ -3412,6 +3484,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let layout = claude_launcher::TrustedWindowsClaudeLayout::default();
@@ -3512,6 +3585,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let layout = claude_launcher::TrustedWindowsClaudeLayout::default();
@@ -3978,6 +4052,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
 
@@ -4055,6 +4130,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
 
@@ -4132,6 +4208,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let dir = TempDir::new().unwrap();
@@ -4230,6 +4307,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
 

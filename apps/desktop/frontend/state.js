@@ -205,19 +205,24 @@ export function describeTrafficLightView(snapshot) {
   }
 
   if (light === "red") {
+    let headline = "异常告警 · 新加坡固定出口";
     let subline = "检测到安全告警，请按下方提示处理";
     if (snapshot.orphan_unconfirmed) {
       subline = "orphan_unconfirmed=true：遗留进程未确认退出，需强制停止确认";
     } else if (st && st.stop_unconfirmed) {
       subline = "stop_unconfirmed=true：后台核心停止未确认，请点击强制停止确认";
     } else if (st && st.killswitch_active) {
-      subline = "killswitch_active=true：安全阻断已锁定，请先停止并重置专线";
+      const blocking = st.killswitch_network_blocking === true;
+      headline = blocking ? "安全阻断生效中" : "安全告警已锁定";
+      subline = blocking
+        ? "受管虚拟网卡正在拦截 Claude 流量。请排查后点击「停止并重置专线」。"
+        : "网络阻断未确认，不可依赖；本应用已禁止启动 Claude。请先停止并重置专线后排查。";
     } else if (st && st.tun_up && !st.tun_interface_confirmed) {
       subline = "tun_interface_confirmed=false：未确认虚拟网卡接管";
     }
     return {
       light: "red",
-      headline: "安全阻断 / 异常告警 · 新加坡固定出口",
+      headline,
       subline,
       canStart: false,
       canStop: true,
