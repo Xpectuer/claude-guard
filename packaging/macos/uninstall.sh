@@ -828,9 +828,9 @@ verify_pinned_official_assets_in_root() {
     local mihomo_arm64="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
     local mihomo_amd64="47e7907accf265c611d7a16ff1e922b25c080bb18f42de7d51f6714ac52065f9"
     local pinned_geoip="__PINNED_GEOIP_SHA256__"
-    [ "${pinned_geoip}" = "${pfx}PINNED_GEOIP_SHA256__" ] && pinned_geoip="a8b03070b656169be7d6441205c14baf6ebce39779565f64a79057aba97e9649"
+    [ "${pinned_geoip}" = "${pfx}PINNED_GEOIP_SHA256__" ] && pinned_geoip="4fdca2eb5c8a8f90734b606ec37e83fd4a08076a9cd2e29f9ac26a9f99078527"
     local pinned_geosite="__PINNED_GEOSITE_SHA256__"
-    [ "${pinned_geosite}" = "${pfx}PINNED_GEOSITE_SHA256__" ] && pinned_geosite="f5e6eb239ec40043d47d0c90fe87244d69ca16ae0ff4981b129126a48d266cea"
+    [ "${pinned_geosite}" = "${pfx}PINNED_GEOSITE_SHA256__" ] && pinned_geosite="65252ad08ae26b88b95e49b5fdf3f0dde7ff096eb39406372c8d8149cccf62e2"
     local actual_mihomo actual_geoip actual_geosite
     actual_mihomo="$(/usr/bin/shasum -a 256 "${mihomo_bin}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
     actual_geoip="$(/usr/bin/shasum -a 256 "${geoip_file}" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"

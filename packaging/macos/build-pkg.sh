@@ -360,10 +360,10 @@ tpl_path, out_path, mihomo_sha, geoip_sha, geosite_sha = sys.argv[1:6]
 text = Path(tpl_path).read_text(encoding="utf-8")
 text = text.replace("__MIHOMO_SHA256__", mihomo_sha)
 text = text.replace(
-    "a8b03070b656169be7d6441205c14baf6ebce39779565f64a79057aba97e9649", geoip_sha
+    "4fdca2eb5c8a8f90734b606ec37e83fd4a08076a9cd2e29f9ac26a9f99078527", geoip_sha
 )
 text = text.replace(
-    "f5e6eb239ec40043d47d0c90fe87244d69ca16ae0ff4981b129126a48d266cea", geosite_sha
+    "65252ad08ae26b88b95e49b5fdf3f0dde7ff096eb39406372c8d8149cccf62e2", geosite_sha
 )
 Path(out_path).write_text(text, encoding="utf-8")
 PY
