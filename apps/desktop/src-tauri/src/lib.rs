@@ -1,5 +1,6 @@
 pub mod chrome_launcher;
 pub mod claude_launcher;
+mod exit_request;
 pub mod fs_guard;
 pub mod ipc_client;
 pub mod os_proc;
@@ -29,6 +30,7 @@ use tokio::sync::Mutex;
 use crate::claude_launcher::{
     ClaudeEarlyLaunchStatus, CliScanOutcome, DesktopScanFailure, EarlyLaunchTracker,
 };
+use crate::exit_request::{ExitPrompt, ExitRequests};
 use crate::ipc_client::{IpcClient, IpcClientError};
 use crate::tray::{
     can_exit_without_tunnel_risk, evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState,
@@ -42,6 +44,8 @@ use crate::win_proxy::WinProxyStatus;
 const MAX_TEAMKEY_B64_BYTES: usize = 64 * 1024;
 const MAX_TEAMKEY_RAW_BYTES: usize = 48 * 1024;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(4);
+const EXIT_PROMPT_DISPLAY_TIMEOUT: Duration = Duration::from_secs(5);
+const MENU_ID_APP_QUIT: &str = "app_quit";
 const SUBSCRIPTION_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const SUBSCRIPTION_SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
 // Use the Mihomo version pinned in packaging/assets-manifest.json to request Clash Meta YAML.
@@ -135,6 +139,7 @@ pub struct AppState {
     pub ipc: Arc<IpcClient>,
     pub commit_state: Arc<Mutex<SnapshotCommitState>>,
     pub lifecycle_lock: Arc<Mutex<()>>,
+    exit_requests: ExitRequests,
     pub managed_chrome_instances: Arc<Mutex<Vec<os_proc::ProcInstanceId>>>,
     pub snapshot_seq: Arc<AtomicU64>,
     pub subscription_gen: Arc<AtomicU64>,
@@ -147,6 +152,7 @@ impl AppState {
             ipc: Arc::new(IpcClient::production()),
             commit_state: Arc::new(Mutex::new(SnapshotCommitState::default())),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            exit_requests: ExitRequests::default(),
             managed_chrome_instances: Arc::new(Mutex::new(Vec::new())),
             snapshot_seq: Arc::new(AtomicU64::new(0)),
             subscription_gen: Arc::new(AtomicU64::new(0)),
@@ -1879,20 +1885,38 @@ where
 }
 
 #[tauri::command]
-async fn request_exit_prompt(state: State<'_, AppState>) -> Result<ExitPromptPayload, String> {
-    let _guard = state.lifecycle_lock.lock().await;
-    Ok(build_exit_prompt_payload(&state).await)
+fn get_exit_prompt(state: State<'_, AppState>) -> Option<ExitPrompt> {
+    state.exit_requests.current_prompt()
 }
 
 #[tauri::command]
-async fn confirm_exit(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    _stop_tunnel: bool,
-    _close_apps: bool,
+fn exit_prompt_shown(state: State<'_, AppState>, id: u64) -> bool {
+    state.exit_requests.mark_shown(id)
+}
+
+#[tauri::command]
+fn cancel_exit(state: State<'_, AppState>, id: u64) {
+    state.exit_requests.cancel(id);
+}
+
+#[tauri::command]
+async fn confirm_exit(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    state
+        .exit_requests
+        .confirm_with(
+            id,
+            &state.lifecycle_lock,
+            |force_stop| confirm_exit_cleanup(&app, &state, force_stop),
+            || app.exit(0),
+        )
+        .await
+}
+
+async fn confirm_exit_cleanup(
+    app: &AppHandle,
+    state: &AppState,
     force_stop: bool,
 ) -> Result<(), String> {
-    let _guard = state.lifecycle_lock.lock().await;
     let ipc = Arc::clone(&state.ipc);
 
     let res = execute_confirmed_exit_with(
@@ -1944,19 +1968,74 @@ async fn confirm_exit(
     .await;
 
     if let Err(err) = res {
-        let _ = refresh_and_emit(&app, &state).await;
+        let _ = refresh_and_emit(app, state).await;
         return Err(err);
     }
 
-    {
-        let mut guard = state.managed_chrome_instances.lock().await;
-        guard.clear();
-    }
-    app.exit(0);
+    state.managed_chrome_instances.lock().await.clear();
     Ok(())
 }
 
-fn handle_tray_menu(app: &AppHandle, menu_id: &str) {
+fn request_safe_exit(app: &AppHandle) {
+    if !app.state::<AppState>().exit_requests.begin() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let prompt = {
+            let _guard = state.lifecycle_lock.lock().await;
+            let payload = build_exit_prompt_payload(&state).await;
+            let Some(prompt) = state.exit_requests.finish_scan(payload) else {
+                app.exit(0);
+                return;
+            };
+            prompt
+        };
+        let dispatched = app.get_webview_window("main").is_some_and(|window| {
+            if window.show().is_err() || window.unminimize().is_err() {
+                return false;
+            }
+            let _ = window.set_focus();
+            app.emit("claude-guard://exit-prompt", &prompt).is_ok()
+        });
+        if dispatched {
+            // An emit can succeed while the webview has no listener. Release only
+            // this unacknowledged prompt so another quit request can retry.
+            tokio::time::sleep(EXIT_PROMPT_DISPLAY_TIMEOUT).await;
+        }
+        if state.exit_requests.abandon_unshown(prompt.id) {
+            tracing::warn!("safe exit prompt was not displayed");
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+
+    let menu = Menu::default(app)?;
+    let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() else {
+        return Err(tauri::Error::UnexpectedMenuKind);
+    };
+    let quit_text = PredefinedMenuItem::quit(app, None)?.text()?;
+    for (position, item) in app_menu.items()?.into_iter().enumerate() {
+        if let MenuItemKind::Predefined(native) = item {
+            if native.text()? == quit_text {
+                // The predefined Quit calls AppKit's terminate: directly.
+                // A regular item dispatches one MenuEvent for clicks and Cmd+Q.
+                let quit =
+                    MenuItem::with_id(app, MENU_ID_APP_QUIT, &quit_text, true, Some("Cmd+Q"))?;
+                app_menu.remove(&native)?;
+                app_menu.insert(&quit, position)?;
+                return Ok(menu);
+            }
+        }
+    }
+    Err(tauri::Error::UnexpectedMenuKind)
+}
+
+fn handle_menu_event(app: &AppHandle, menu_id: &str) {
     match menu_id {
         MENU_ID_SHOW => {
             if let Some(window) = app.get_webview_window("main") {
@@ -1995,27 +2074,7 @@ fn handle_tray_menu(app: &AppHandle, menu_id: &str) {
                 let _ = refresh_and_emit(&app_clone, &state).await;
             });
         }
-        MENU_ID_QUIT => {
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let state = app_clone.state::<AppState>();
-                let _guard = state.lifecycle_lock.lock().await;
-                let prompt = build_exit_prompt_payload(&state).await;
-                if !prompt.requires_confirmation
-                    && !prompt.status_unknown
-                    && prompt.process_scan_errors.is_empty()
-                {
-                    app_clone.exit(0);
-                    return;
-                }
-                if let Some(window) = app_clone.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-                let _ = app_clone.emit("claude-guard://exit-prompt", &prompt);
-            });
-        }
+        MENU_ID_QUIT | MENU_ID_APP_QUIT => request_safe_exit(app),
         _ => {}
     }
 }
@@ -2030,13 +2089,16 @@ pub fn run() {
 
     let app_state = AppState::new();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(macos_app_menu);
+
+    builder
         .manage(app_state)
+        .on_menu_event(|app, event| handle_menu_event(app, event.id().as_ref()))
         .setup(|app| {
             let handle = app.handle().clone();
-            let controller = TrayController::build(&handle, |app_handle, menu_id| {
-                handle_tray_menu(app_handle, menu_id);
-            })?;
+            let controller = TrayController::build(&handle)?;
             {
                 let state = app.state::<AppState>();
                 if let Ok(mut guard) = state.tray.lock() {
@@ -2084,7 +2146,9 @@ pub fn run() {
             stop_legacy_singbox,
             collect_diagnostics,
             copy_to_clipboard,
-            request_exit_prompt,
+            get_exit_prompt,
+            exit_prompt_shown,
+            cancel_exit,
             confirm_exit,
         ])
         .run(tauri::generate_context!())
@@ -2463,6 +2527,166 @@ mod tests {
             killswitch_network_blocking: false,
             stop_unconfirmed: false,
         }
+    }
+
+    #[tokio::test]
+    async fn quit_requests_share_prompt_and_in_flight_confirmation() {
+        use std::cell::Cell;
+
+        let requests = ExitRequests::default();
+        let lifecycle = Mutex::new(());
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            ..stopped_exit_test_status()
+        };
+        let plan = evaluate_exit_plan(Ok(&ready), Ok(vec![99]), Ok(vec![]), Ok(vec![]));
+        assert!(requests.begin());
+        assert!(!requests.begin(), "repeated quit while checking");
+        let prompt = requests.finish_scan(plan).unwrap();
+        assert!(requests.mark_shown(prompt.id));
+        assert!(!requests.begin(), "Cmd+Q while the tray prompt is visible");
+        assert_eq!(requests.current_prompt().unwrap().id, prompt.id);
+
+        let closed = Cell::new(0);
+        let stopped = Cell::new(0);
+        let exits = Cell::new(0);
+        let stopping = tokio::sync::Notify::new();
+        let proceed = tokio::sync::Notify::new();
+        let confirm = requests.confirm_with(
+            prompt.id,
+            &lifecycle,
+            |force| {
+                execute_confirmed_exit_with(
+                    force,
+                    || async { Ok(ready.clone()) },
+                    || async { Ok(vec![]) },
+                    || async {
+                        let desktop_pids = if closed.get() == 0 { vec![99] } else { vec![] };
+                        Ok((desktop_pids, vec![]))
+                    },
+                    || async {
+                        closed.set(closed.get() + 1);
+                        Ok(())
+                    },
+                    |_| async {
+                        stopped.set(stopped.get() + 1);
+                        stopping.notify_one();
+                        proceed.notified().await;
+                        Ok(TunnelStopResult {
+                            ok: true,
+                            state: ServiceState::Stopped,
+                        })
+                    },
+                )
+            },
+            || exits.set(exits.get() + 1),
+        );
+        let duplicate = async {
+            stopping.notified().await;
+            assert!(lifecycle.try_lock().is_err());
+            assert!(!requests.begin(), "tray quit during confirmation");
+            requests.cancel(prompt.id);
+            assert!(requests
+                .confirm_with(
+                    prompt.id,
+                    &lifecycle,
+                    |_| async { panic!("duplicate confirmation ran cleanup") },
+                    || panic!("duplicate confirmation exited"),
+                )
+                .await
+                .is_err());
+            assert_eq!(exits.get(), 0);
+            proceed.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(confirm, duplicate)
+        })
+        .await
+        .expect("duplicate quit must return without waiting for the lifecycle lock");
+        result.unwrap();
+        assert_eq!((closed.get(), stopped.get(), exits.get()), (1, 1, 1));
+        assert!(!requests.begin(), "quit already authorized");
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_cli_blocked_quit_can_be_retried() {
+        let requests = ExitRequests::default();
+        let lifecycle = Mutex::new(());
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            ..stopped_exit_test_status()
+        };
+        assert!(requests.begin());
+        let plan = evaluate_exit_plan(Ok(&ready), Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        let active = requests.finish_scan(plan).unwrap();
+        assert!(requests.mark_shown(active.id));
+        requests.cancel(active.id);
+        assert!(requests
+            .confirm_with(
+                active.id,
+                &lifecycle,
+                |_| async { panic!("cancelled confirmation ran cleanup") },
+                || panic!("cancelled confirmation exited"),
+            )
+            .await
+            .is_err());
+
+        let stopped = stopped_exit_test_status();
+        assert!(requests.begin());
+        let plan = evaluate_exit_plan(Ok(&stopped), Ok(vec![]), Ok(vec![]), Ok(vec![99]));
+        let blocked = requests.finish_scan(plan).unwrap();
+        assert!(requests.mark_shown(blocked.id));
+        let error = requests
+            .confirm_with(
+                blocked.id,
+                &lifecycle,
+                |force| {
+                    execute_confirmed_exit_with(
+                        force,
+                        || async { Ok(stopped.clone()) },
+                        || async { Ok(vec![99]) },
+                        || async { panic!("live CLI must block app scans and cleanup") },
+                        || async { panic!("live CLI must block app termination") },
+                        |_| async { panic!("live CLI must block tunnel stop") },
+                    )
+                },
+                || panic!("live CLI must block exit"),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("99"));
+        assert_eq!(requests.current_prompt().unwrap().id, blocked.id);
+
+        assert!(
+            requests.begin(),
+            "another native quit can rescan after a block"
+        );
+        let plan = evaluate_exit_plan(Ok(&stopped), Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        assert!(
+            requests.finish_scan(plan).is_none(),
+            "a clean rescan authorizes immediate exit"
+        );
+        assert!(!requests.begin());
+    }
+
+    #[test]
+    fn undisplayed_quit_prompt_releases_the_request_and_ignores_stale_delivery() {
+        let requests = ExitRequests::default();
+        let unknown = evaluate_exit_plan(Err("offline"), Ok(vec![]), Ok(vec![]), Ok(vec![]));
+
+        assert!(requests.begin());
+        let lost = requests.finish_scan(unknown.clone()).unwrap();
+        assert!(requests.abandon_unshown(lost.id));
+        assert!(!requests.mark_shown(lost.id));
+
+        assert!(requests.begin());
+        let prompt = requests.finish_scan(unknown).unwrap();
+        assert!(!requests.abandon_unshown(lost.id));
+        assert!(requests.mark_shown(prompt.id));
+        assert!(!requests.abandon_unshown(prompt.id));
+        assert!(!requests.begin());
     }
 
     async fn assert_stopped_exit_blocks_confirmed_cli_in_incomplete_scan(

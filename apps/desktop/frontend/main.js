@@ -63,6 +63,7 @@ const el = {
 let currentSnapshot = null;
 let lastSnapshotSeq = 0;
 let currentExitPrompt = null;
+let latestExitPromptId = 0;
 let primaryBusy = false;
 let syncBusy = false;
 
@@ -534,8 +535,23 @@ el.copyDiagBtn.addEventListener("click", async () => {
   }
 });
 
-function showExitModal(prompt) {
+function setExitButtonsDisabled(disabled) {
+  el.exitCancelBtn.disabled = disabled;
+  el.exitConfirmBtn.disabled = disabled;
+}
+
+function hideExitModal() {
+  currentExitPrompt = null;
+  el.exitModal.hidden = true;
+}
+
+async function showExitModal(prompt) {
+  if (prompt.id <= latestExitPromptId) {
+    return;
+  }
+  latestExitPromptId = prompt.id;
   currentExitPrompt = prompt;
+  setExitButtonsDisabled(true);
   el.exitModalMsg.textContent = prompt.message;
   el.exitModalList.innerHTML = "";
   showFeedback(el.exitModalError, "");
@@ -576,33 +592,78 @@ function showExitModal(prompt) {
     ? "关闭关联应用并停止专线"
     : "关闭关联应用并退出";
   el.exitModal.hidden = false;
+  try {
+    const shown = await invokeCmd("exit_prompt_shown", { id: prompt.id });
+    if (currentExitPrompt === prompt) {
+      if (shown) {
+        setExitButtonsDisabled(false);
+      } else {
+        hideExitModal();
+      }
+    }
+  } catch (err) {
+    if (currentExitPrompt === prompt) {
+      hideExitModal();
+      showFeedback(el.actionFeedback, String(err), true);
+    }
+  }
 }
 
-el.exitCancelBtn.addEventListener("click", () => {
-  currentExitPrompt = null;
-  el.exitModal.hidden = true;
+el.exitCancelBtn.addEventListener("click", async () => {
+  const prompt = currentExitPrompt;
+  if (!prompt || el.exitCancelBtn.disabled) {
+    return;
+  }
+  setExitButtonsDisabled(true);
+  try {
+    await invokeCmd("cancel_exit", { id: prompt.id });
+    if (currentExitPrompt === prompt) {
+      hideExitModal();
+    }
+  } catch (err) {
+    if (currentExitPrompt === prompt) {
+      showFeedback(el.exitModalError, String(err), true);
+      setExitButtonsDisabled(false);
+    }
+  }
 });
 
 el.exitConfirmBtn.addEventListener("click", async () => {
-  if (!currentExitPrompt) {
+  const prompt = currentExitPrompt;
+  if (!prompt || el.exitConfirmBtn.disabled) {
     return;
   }
-  el.exitConfirmBtn.disabled = true;
+  setExitButtonsDisabled(true);
   showFeedback(el.exitModalError, "");
   try {
-    await invokeCmd("confirm_exit", {
-      stopTunnel: Boolean(currentExitPrompt.tunnel_active || currentExitPrompt.status_unknown),
-      closeApps: true,
-      forceStop: Boolean(currentExitPrompt.stop_unconfirmed),
-    });
+    await invokeCmd("confirm_exit", { id: prompt.id });
   } catch (err) {
-    showFeedback(el.exitModalError, String(err), true);
-  } finally {
-    el.exitConfirmBtn.disabled = false;
+    if (currentExitPrompt === prompt) {
+      showFeedback(el.exitModalError, String(err), true);
+      setExitButtonsDisabled(false);
+    }
   }
 });
 
 async function bootstrap() {
+  const evt = getTauriEvent();
+  if (evt) {
+    await evt.listen("claude-guard://exit-prompt", (event) => {
+      if (event?.payload) {
+        void showExitModal(event.payload);
+      }
+    });
+    const pendingPrompt = await invokeCmd("get_exit_prompt");
+    if (pendingPrompt) {
+      await showExitModal(pendingPrompt);
+    }
+    await evt.listen("claude-guard://snapshot", (event) => {
+      if (event && event.payload) {
+        renderSnapshot(event.payload);
+      }
+    });
+  }
+
   try {
     const savedYaml = await invokeCmd("load_personal_subscription_text");
     if (savedYaml) {
@@ -610,20 +671,6 @@ async function bootstrap() {
     }
   } catch {
     // Best-effort initial preload.
-  }
-
-  const evt = getTauriEvent();
-  if (evt) {
-    await evt.listen("claude-guard://snapshot", (event) => {
-      if (event && event.payload) {
-        renderSnapshot(event.payload);
-      }
-    });
-    await evt.listen("claude-guard://exit-prompt", (event) => {
-      if (event && event.payload) {
-        showExitModal(event.payload);
-      }
-    });
   }
 
   await refreshSnapshot();

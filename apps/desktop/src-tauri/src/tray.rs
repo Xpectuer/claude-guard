@@ -212,7 +212,7 @@ pub fn compute_traffic_light(
     .traffic_light
 }
 
-/// Payload emitted to the UI when user requests quitting Claude Guard from the tray.
+/// Payload shown in the safe-quit confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExitPromptPayload {
     pub requires_confirmation: bool,
@@ -472,10 +472,7 @@ pub struct TrayController<R: Runtime> {
 }
 
 impl<R: Runtime> TrayController<R> {
-    pub fn build<FMenu>(app: &AppHandle<R>, on_menu: FMenu) -> tauri::Result<Self>
-    where
-        FMenu: Fn(&AppHandle<R>, &str) + Send + Sync + 'static,
-    {
+    pub fn build(app: &AppHandle<R>) -> tauri::Result<Self> {
         let status_item = MenuItem::with_id(
             app,
             MENU_ID_STATUS,
@@ -525,9 +522,6 @@ impl<R: Runtime> TrayController<R> {
             .tooltip(TrafficLight::Gray.tray_tooltip())
             .menu(&menu)
             .show_menu_on_left_click(false)
-            .on_menu_event(move |app_handle, event| {
-                on_menu(app_handle, event.id().as_ref());
-            })
             .on_tray_icon_event(|tray_icon, event| {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
