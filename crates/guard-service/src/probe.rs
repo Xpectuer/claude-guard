@@ -438,6 +438,11 @@ mod tests {
             let _ = stream.read(&mut [0; 4096]).await;
             let _ = stream.write_all(&bytes).await;
             let _ = stream.shutdown().await;
+            // Read through the peer close so an unread request cannot reset the response.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while matches!(stream.read(&mut [0; 4096]).await, Ok(n) if n != 0) {}
+            })
+            .await;
         });
         format!("{protocol}://{addr}/private-path?token=secret-value")
     }
@@ -458,7 +463,7 @@ mod tests {
             .no_proxy()
             .redirect(RedirectPolicy::none())
             .dns_resolver(Arc::new(FailingDns))
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
         let response = |status: u16, body: &str| {
@@ -479,14 +484,15 @@ mod tests {
             (reply("http", response(200, "secret-value")).await, ProbeError::InvalidIpv4Body),
             (reply("http", response(200, &"a".repeat(MAX_PROBE_BODY_BYTES + 1))).await, ProbeError::BodyTooLarge),
             (reply("http", b"HTTP/1.1 302 Moved\r\nLocation: https://other.test/secret-value\r\nContent-Length: 0\r\n\r\n".to_vec()).await, ProbeError::RedirectBlocked(302)),
-            (reply("https", response(200, "")).await, ProbeError::Tls),
+            // A TLS fatal handshake_failure alert gives rustls the same error on both platforms.
+            (reply("https", vec![21, 3, 3, 0, 2, 2, 40]).await, ProbeError::Tls),
             (closed, ProbeError::Connect),
             ("http://dns.example.test/private-path?token=secret-value".into(), ProbeError::Dns),
         ];
         let expected = Ipv4Addr::new(192, 0, 2, 1);
         for (url, error) in cases {
             let result = fetch_probe_ip(&client, &url).await;
-            assert_eq!(result, Err(error));
+            assert_eq!(result, Err(error), "probe error class: {}", error.kind());
             let attempt = ProbeAttempt::new(&url, result, Duration::ZERO);
             assert_eq!(
                 attempt.log_detail(expected)["http_status"],

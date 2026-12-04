@@ -150,6 +150,11 @@ def tests(label, options, filters=(), env=None, expected=()):
             print(line)
         elif match := re.search(r"panicked at (?:.*[/\\])?([\w.-]+\.rs:\d+:\d+)", line):
             print("panic location:", match[1])
+        elif match := re.search(
+            r"probe error class: (timeout|dns|tls|connect|http_status|redirect_blocked|"
+            r"body_too_large|invalid_ipv4_body|stream_read_error|request_error)\b", line,
+        ):
+            print("expected probe error class:", match[1])
         elif match := re.search(r"(?:os error |code: )(-?\d+)", line):
             print("system error code:", match[1])
         elif match := re.search(r"\b(ProfileBoundary|SecurityBoundary|InvalidUtf8|PayloadTooLarge)\b", line):

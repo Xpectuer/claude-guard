@@ -6126,7 +6126,15 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
         enforce_precheck_conflicts: true,
     };
 
-    let svc = Arc::new(GuardService::new(cfg).unwrap());
+    let (logs_tx, mut logs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let svc = Arc::new(
+        GuardService::new(cfg)
+            .unwrap()
+            .with_tun_lifecycle_sink(move |line| {
+                let _ = logs_tx.send(line.to_owned());
+                Ok(())
+            }),
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server_handle = tokio::spawn({
         let svc = Arc::clone(&svc);
@@ -6200,6 +6208,15 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
     let stop_res: TunnelStopResult =
         serde_json::from_value(stop_resp.result().unwrap().clone()).unwrap();
     assert!(stop_res.ok);
+    let line = tokio::time::timeout(Duration::from_secs(2), logs_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let stopped: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(stopped["event"], "tunnel_stopped");
+    assert_eq!(stopped["detail"]["reason"], "user_stop");
+    assert_eq!(stopped["detail"]["stop_outcome"], "not_running");
+    assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
     assert_eq!(stop_res.state, ServiceState::Stopped);
 
     // 5. Wrong handshake token MUST be rejected by v2 mutual-auth handshake!
