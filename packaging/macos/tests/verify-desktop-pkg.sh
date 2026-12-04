@@ -71,11 +71,13 @@ tree.write(path, encoding="utf-8", xml_declaration=True)
 done
 echo "PASS pkgutil --expand negative: rejected relocation and incorrect install-location"
 
-# Apply the real payload in a disposable root. The sandbox supplies simulated
-# launchd, receipt and ownership state while running the package's rendered scripts.
 EXPANDED="${WORK}/desktop-expanded"
 pkgutil --expand-full "${PKG}" "${EXPANDED}"
 CORE="${EXPANDED}/${COMPONENT}"
+bash "${SCRIPT_DIR}/log-payload-sha256.sh" "macos-${ARCH}" "${CORE}/Payload"
+
+# Apply the real payload in a disposable root. The sandbox supplies simulated
+# launchd, receipt and ownership state while running the package's rendered scripts.
 BASE="${WORK}/half-installed"
 SUPPORT="${BASE}/Library/Application Support/ClaudeGuard"
 TARGET_APP="${BASE}/Applications/Claude Guard.app"
