@@ -64,7 +64,7 @@
 ### 1.3 一期非目标（Non-Goals）
 - 不自研内核态驱动（不做 Windows WFP/NDIS 驱动，不做 macOS `NETransparentProxyProvider` 系统扩展）。
 - 不做复杂代理面板（不暴露规则编辑器、自定义脚本、测速图表，仅提供日常个人订阅的节点切换下拉框）。
-- 本版不做用户系统代理设置的备份与自动恢复。用户按 §10 第 4 项手动恢复原有设置。
+- 本版的「关闭系统代理」不备份或自动恢复用户的原有设置。用户按 §10 第 4 项手动恢复。macOS 卸载对历史代理归属记录的处理见 §8.1。
 - 不做自动多落地故障切换（主备切换仍由管理员侧手动下发新 `.teamkey` 或在中转机侧手动切换）。
 
 ---
@@ -417,7 +417,7 @@ rules:
 2. **OS 系统代理冲突监控（每 5 秒）与分平台关闭**：
    - macOS 通过 `scutil --proxy` 检查 `HTTPEnable`、`HTTPSEnable`、`SOCKSEnable`、`ProxyAutoConfigEnable` 与 `ProxyAutoDiscoveryEnable`。root `guard-service` 的 `disable_system_proxy_os` 对 `networksetup -listallnetworkservices` 列出的已启用网络服务，将 HTTP、HTTPS、SOCKS、PAC 与代理自动发现置为 `off`。
    - Windows 由 `guard-service` **只读**查询当前交互控制台用户 `HKEY_USERS\<console_sid>\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 下的 `ProxyEnable` 与 `AutoConfigURL`，用于启动预检及运行期 Kill-Switch 巡检。桌面 UI 的 `disable_hkcu_system_proxy` 在当前用户 `HKCU` 下将 `ProxyEnable` 置 `0`、删除 `AutoConfigURL` 与 `ProxyServer`，调用 `InternetSetOptionW` 通知变更并刷新 WinINet，尝试广播 `WM_SETTINGCHANGE`，最后回读验证关闭。`LocalSystem` 服务不跨账户写入注册表。
-   - 两个平台的关闭操作均不保存或备份旧值，也不自动恢复。检测到系统代理开启时，状态灯切红并提示可能绕过专线，提供「一键关闭系统代理」按钮。关闭前须明确提示用户，原设置不会自动恢复，需要恢复时请在系统设置或第三方代理工具中手动重新开启，必要时重新填写代理地址或 PAC URL。
+   - 两个平台的关闭操作均不保存或备份旧值，也不提供自动恢复。检测到系统代理开启时，状态灯切红并提示可能绕过专线，提供「一键关闭系统代理」按钮。关闭前须明确提示该操作不提供自动恢复，并告知用户可在系统设置或第三方代理工具中手动重新开启，必要时重新填写代理地址或 PAC URL。
 3. **双 TUN 冲突进程 & 旧版 `team-rollout` 遗留检测**：
    - 启动前扫描常见代理软件进程（`clash-verge`、`mihomo-party`、`flclash`、`sing-box`、`ClashX` 等），若在运行则阻止启动并给出清晰中文提示。
    - **旧版 `team-rollout` 迁移检测**：检测本机是否运行旧版 `sing-box`（或监听 `127.0.0.1:17890`）、以及 `~/.zshrc` / PowerShell `$PROFILE` 中是否残留注入 `HTTP_PROXY=http://127.0.0.1:17890` 的 `claude()` 函数；支持一键停止旧 `sing-box` 进程，并给出明确的一步步清理提示（删除旧 shell wrapper 与旧桌面快捷方式）。
@@ -458,7 +458,7 @@ rules:
 - 使用 `.pkg` 封装（区分 Apple Silicon `arm64` 与 Intel `x86_64` 的 `mihomo` 二进制及各自 SHA-256；默认打包桌面端应用，仅服务调试包须显式传 `--service-only`）：
   1. 将 `Claude Guard.app` 安装至 `/Applications/`；
   2. 将 `claude-guard-service` 与锁定 SHA-256 的 `mihomo` 安装至 `/Library/Application Support/ClaudeGuard/bin/`，将离线 `geoip.metadb` 与 `geosite.dat` 安装至 `/Library/Application Support/ClaudeGuard/data/`（与 `mihomo v1.19.34` `IsSafePath`、`ServiceConfig::validate()` 及 `packaging/macos/build-pkg.sh` / `com.claudeguard.service.plist` 一致）；
-  3. 写入 `/Library/LaunchDaemons/com.claudeguard.service.plist`（服务标签 `system/com.claudeguard.service`，安装/卸载脚本同时兼容清理旧版遗留 `com.team.claude-guard`）并由 `launchctl bootstrap system` 启动。卸载脚本 `packaging/macos/uninstall.sh` 仅在 `/Library/Application Support/ClaudeGuard/data/managed-network-state.json` 存在经完整校验的历史代理归属记录，而且当前状态通过归属核对时，才按记录恢复相应前值。「关闭系统代理」不会生成该记录，卸载时不会恢复用户通过该按钮关闭的第三方系统代理。
+  3. 写入 `/Library/LaunchDaemons/com.claudeguard.service.plist`（服务标签 `system/com.claudeguard.service`，安装/卸载脚本同时兼容清理旧版遗留 `com.team.claude-guard`）并由 `launchctl bootstrap system` 启动。卸载脚本 `packaging/macos/uninstall.sh` 仅在 `/Library/Application Support/ClaudeGuard/data/managed-network-state.json` 存在经完整校验的历史代理归属记录，而且当前状态通过归属核对时，才按记录恢复相应前值。关闭按钮不创建恢复记录。无有效历史归属记录时，卸载不会恢复此次关闭前的设置；已有历史记录时，仅按上述归属核对规则处理。
 - **未签名提示处理**：内部 5 人阶段若暂不购买 Apple Developer 证书，首次安装由管理员指引右键打开或运行 `xattr -dr com.apple.quarantine` 一次即可；安装完成后日常开关 0 密码弹窗（Intel `x86_64` 包须先通过 §10 全部物理真机验收后方可对外放行）。
 
 ### 8.2 Windows 分发（NSIS `.exe` 安装包）
@@ -522,7 +522,7 @@ claude-guard/
 | 1 | **0 代理环境变量** | 终端跑 `env \| grep -i proxy`；检查 Claude Desktop 进程参数与环境变量 | 无 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `--proxy-server` |
 | 2 | **三端出口一致** | 隔离 Chrome、Claude Desktop、Claude Code CLI 访问/请求并对照 DMIT 日志 | 均经 `TEAM-CLAUDE-EXIT` 出口 `<SG_EXIT_IPV4>`，DMIT 日志显示正确 `[member-name]` |
 | 3 | **日常网站不走中转** | 大陆测试机同时打开百度/B站 + YouTube（含 `rule-providers` 个人订阅），观察 DMIT `journalctl -u sing-box -f` | 国内直连正常、YouTube 走个人机场正常，DMIT 日志**零**相关流量记录 |
-| 4 | **关闭系统代理与手动恢复** | 启用已知的第三方系统代理配置，查看关闭前提示并点击「关闭系统代理」，核对系统代理状态。使用无历史代理归属记录的环境，分别检查停止专线、退出及卸载后的代理状态，再手动恢复 | 产品把系统代理置为 `off`，并在关闭前明确提示本版不备份或自动恢复原设置。停止专线、退出或卸载不会恢复该配置。用户可在系统设置或第三方代理工具中手动重新开启，必要时重新填写代理地址或 PAC URL |
+| 4 | **关闭系统代理与手动恢复** | 在无历史代理归属记录的环境中启用已知的第三方系统代理配置，查看关闭前提示并点击「关闭系统代理」，核对系统代理状态。分别检查停止专线、退出及卸载后的代理状态，再手动恢复 | 产品把系统代理置为 `off`，并在关闭前明确提示该操作不备份或自动恢复原设置。停止专线或退出不恢复此次关闭前的设置，无有效历史归属记录时卸载也不恢复。macOS 已有历史记录时，卸载仅按 §8.1 的归属核对规则处理。用户可在系统设置或第三方代理工具中手动重新开启，必要时重新填写代理地址或 PAC URL |
 | 5 | **恶意/冲突订阅清洗** | 导入自带 `claude.ai,PROXY`、本地 `file` provider、`format: mrs`、`IP-ASN` 规则、纯 IPv6 代理节点、`mixed-port: 7890` 的测试订阅 | 编译/预拉取阶段自动剥离 Claude 规则、显式拒绝 `file`/`mrs`/`IP-ASN`/纯 IPv6 节点、保持 `ipv6: true` + `dns.ipv6: false` + 首两条 `SRC-IP-CIDR,::/0,REJECT` 与 `IP-CIDR6,::/0,REJECT,no-resolve` 且未监听 7890 |
 | 6 | **DNS 防漏与离线 Geo** | 断公网 GitHub 环境下首次启动 + 抓包/检查隔离 Chrome DoH 关闭状态 + 查 DNS 出口与 DNS 缓存冲刷 | 离线 `geoip.metadb` + `geosite.dat` 正常启动；启动/停止冲刷系统 DNS 缓存；Claude 全量域名解析不走本地运营商直出，无 DNS 污染 |
 | 7 | **IPv6 防漏** | 在开启双栈 IPv6 的网络下测试 `ipv6` 检测站与 `claude.ai` | TUN 接管 `::/1` + `8000::/1` 并在规则置顶由 `SRC-IP-CIDR,::/0,REJECT` 与 `IP-CIDR6,::/0,REJECT,no-resolve` 黑洞拦截（免疫 sniffer 改写 `DstIP`），Claude 仅走 IPv4 固定出口，无物理网卡 IPv6 逃逸泄漏 |
