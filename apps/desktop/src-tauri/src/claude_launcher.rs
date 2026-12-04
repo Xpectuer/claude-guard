@@ -1266,7 +1266,7 @@ pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) ->
     }
 
     // JS/TS runtime launchers: inspect ONLY the runtime's script entrypoint token, never later user args.
-    if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "bunx" | "deno") {
+    if is_unix_claude_cli_runtime(&exe_base) {
         let Some(entry) = find_js_runtime_entrypoint_arg(&exe_base, argv) else {
             return false;
         };
@@ -1274,6 +1274,17 @@ pub fn classify_unix_claude_cli_exe_and_argv(exe_path: &str, argv: &[String]) ->
     }
 
     false
+}
+
+fn is_unix_claude_cli_runtime(name: &str) -> bool {
+    ["node", "nodejs", "bun", "bunx", "deno"]
+        .iter()
+        .any(|runtime| name.eq_ignore_ascii_case(runtime))
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_claude_cli_candidate_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("claude") || is_unix_claude_cli_runtime(name)
 }
 
 fn is_trusted_linux_claude_exe(exe_path: &str) -> bool {
@@ -1697,20 +1708,11 @@ pub(crate) fn scan_macos_claude_cli_pids_in_pids(
         if pid == 0 || pid == self_pid {
             continue;
         }
-        let (_, (exe_path, argv)) = match os_proc::inspect_macos_same_instance(
+        let (_, (exe_path, argv)) = match os_proc::inspect_macos_named_instance(
             pid,
             my_uid,
-            None,
-            |p, stamp| {
-                let exe = match os_proc::query_macos_proc_path_checked(p, my_uid, stamp)? {
-                    os_proc::ProcInspectStatus::Alive(path) => path,
-                    os_proc::ProcInspectStatus::Gone => {
-                        return Ok(os_proc::ProcInspectStatus::Gone)
-                    }
-                    os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                        return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
-                    }
-                };
+            is_macos_claude_cli_candidate_name,
+            |exe, stamp| {
                 if is_trusted_macos_claude_exe(&exe)
                     || exe.to_ascii_lowercase().contains("claude-guard")
                 {
@@ -1719,13 +1721,12 @@ pub(crate) fn scan_macos_claude_cli_pids_in_pids(
                 let exe_base = Path::new(&exe)
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if exe_base == "claude" {
+                    .unwrap_or("");
+                if exe_base.eq_ignore_ascii_case("claude") {
                     return Ok(os_proc::ProcInspectStatus::Alive((exe, Vec::new())));
                 }
-                if matches!(exe_base.as_str(), "node" | "nodejs" | "bun" | "bunx" | "deno") {
-                    match query_macos_proc_argv_checked(p, my_uid, stamp)? {
+                if is_unix_claude_cli_runtime(exe_base) {
+                    match query_macos_proc_argv_checked(pid, my_uid, stamp)? {
                         os_proc::ProcInspectStatus::Alive(args) => {
                             return Ok(os_proc::ProcInspectStatus::Alive((exe, args)))
                         }
@@ -3051,6 +3052,52 @@ mod tests {
         assert_eq!(helper.len(), 1);
         assert_eq!(helper[0].pid, helper_pid);
         assert!(unrelated.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cli_scan_skips_live_unlinked_noncandidates_with_16_to_30_byte_names() {
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let uid = unsafe { libc::geteuid() };
+        let dir = TempDir::new().unwrap();
+        for name in ["a".repeat(16), "orca-provider-exec".into(), "b".repeat(30)] {
+            let exe = dir.path().join(name);
+            let child = spawn_macos_fixture(&exe);
+            let pid = child.id();
+            let instance = os_proc::capture_proc_instance_id(pid).unwrap();
+            fs::remove_file(exe).unwrap();
+            let path = os_proc::query_macos_proc_path_checked(pid, uid, &instance.start_stamp);
+            let scan = scan_macos_claude_cli_pids_in_pids(uid, &[pid]);
+            let after = os_proc::capture_proc_instance_id(pid);
+            finish_macos_fixture(child);
+            assert_eq!(after, Some(instance));
+            assert!(path.unwrap_err().contains("ENOENT"));
+            assert_eq!(scan.unwrap(), Vec::<u32>::new());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cli_scan_blocks_live_unlinked_candidates_case_insensitively() {
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let uid = unsafe { libc::geteuid() };
+        let dir = TempDir::new().unwrap();
+        for name in [
+            "claude", "node", "nodejs", "bun", "bunx", "deno", "ClAuDe", "NoDe", "NoDeJs",
+            "BuN", "BuNx", "DeNo",
+        ] {
+            let exe = dir.path().join(name);
+            let child = spawn_macos_fixture(&exe);
+            let pid = child.id();
+            fs::remove_file(exe).unwrap();
+            let result = scan_macos_claude_cli_pids_in_pids(uid, &[pid]);
+            finish_macos_fixture(child);
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("ENOENT") && error.contains("live process"),
+                "{name}: {error}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

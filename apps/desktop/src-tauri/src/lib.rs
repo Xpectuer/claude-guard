@@ -3773,6 +3773,106 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn macos_cli_scan_enoent_and_active_cli_control_exit_plan_and_tunnel_stop() {
+        use std::cell::Cell;
+        use std::process::{Command, Stdio};
+        use tempfile::TempDir;
+
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let uid = unsafe { libc::geteuid() };
+        let ready = ServiceStatusResult {
+            state: ServiceState::Ready,
+            tun_up: true,
+            mihomo_pid: Some(42),
+            active_member: Some("alice".into()),
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: true,
+            tun_interface_confirmed: true,
+            exit_probe_generation: 1,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        };
+        let dir = TempDir::new().unwrap();
+        for (name, unlink) in [
+            ("orca-provider-exec", true),
+            ("ClAuDe", true),
+            ("NoDe", true),
+            ("NoDeJs", true),
+            ("BuN", true),
+            ("BuNx", true),
+            ("DeNo", true),
+            ("claude", false),
+        ] {
+            let exe = dir.path().join(name);
+            std::fs::copy("/bin/cat", &exe).unwrap();
+            let mut child = Command::new(&exe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            if unlink {
+                std::fs::remove_file(&exe).unwrap();
+            }
+            let scan_cli = || {
+                claude_launcher::scan_macos_claude_cli_pids_in_pids(uid, &[pid])
+                    .map_err(|e| e.to_string())
+            };
+            let plan = evaluate_exit_plan(Ok(&ready), Ok(vec![]), Ok(vec![]), scan_cli());
+            let stop_calls = Cell::new(0);
+            let scan_calls = Cell::new(0);
+            let result = execute_confirmed_exit_with(
+                false,
+                || async { Ok(ready.clone()) },
+                || async {
+                    scan_calls.set(scan_calls.get() + 1);
+                    scan_cli()
+                },
+                || async { Ok((vec![], vec![])) },
+                || async { panic!("no managed applications to terminate") },
+                |_| async {
+                    stop_calls.set(stop_calls.get() + 1);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                },
+            )
+            .await;
+            let running = child.try_wait().unwrap().is_none();
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+            assert!(running);
+            assert!(plan.requires_confirmation && plan.tunnel_active);
+            if name == "orca-provider-exec" {
+                assert!(!plan.blocked_by_cli);
+                assert!(plan.process_scan_errors.is_empty());
+                result.unwrap();
+                assert_eq!(scan_calls.get(), 2);
+                assert_eq!(stop_calls.get(), 1);
+            } else {
+                if unlink {
+                    assert_eq!(plan.process_scan_errors.len(), 1);
+                    assert!(plan.process_scan_errors[0].contains("ENOENT"));
+                    assert!(result.unwrap_err().contains("ENOENT"));
+                } else {
+                    assert!(plan.process_scan_errors.is_empty());
+                    assert!(plan.blocked_by_cli);
+                    assert_eq!(plan.claude_cli_pids, [pid]);
+                    assert!(result.unwrap_err().contains(&format!("PID: [{pid}]")));
+                }
+                assert_eq!(scan_calls.get(), 1);
+                assert_eq!(stop_calls.get(), 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn macos_live_unlinked_child_blocks_exit_without_killing_and_gone_or_szomb_proceeds() {
         use std::process::{Command, Stdio};
         use tempfile::TempDir;
@@ -3796,7 +3896,7 @@ mod tests {
         };
 
         let dir = TempDir::new().unwrap();
-        let ephemeral = dir.path().join("ephemeral-exit-probe");
+        let ephemeral = dir.path().join("claude");
         std::fs::copy("/bin/sleep", &ephemeral).unwrap();
         let mut child = Command::new(&ephemeral)
             .arg("5")
@@ -3846,9 +3946,9 @@ mod tests {
         assert_eq!(
             stop_calls.load(Ordering::SeqCst),
             0,
-            "live unlinked binary MUST block stopping TUN"
+            "live unlinked CLI candidate must block stopping TUN"
         );
-        // Must NOT kill unrelated live process on scan failure.
+        // The CLI candidate remains alive on scan failure.
         assert!(matches!(child.try_wait(), Ok(None)));
 
         let _ = child.kill();

@@ -950,7 +950,11 @@ fn scan_macos_isolated_chrome_instances_in_pids(
         let (start_stamp, (exe_path, argv)) = match os_proc::inspect_macos_named_instance(
             pid,
             my_uid,
-            |name| is_trusted_chrome_executable_name(name, false),
+            |name| {
+                // An unreadable renderer path cannot rule out an isolated Chrome instance.
+                is_trusted_chrome_executable_name(name, false)
+                    || name.eq_ignore_ascii_case("Google Chrome Helper (Renderer)")
+            },
             |path, stamp| query_macos_chrome_argv_for_path(pid, my_uid, stamp, path),
         )
         .map_err(ChromeLaunchError::Scan)?
@@ -1585,6 +1589,46 @@ mod tests {
         // Scan error variant formats without misleading/duplicated launch prefix.
         let scan_err = ChromeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
         assert_eq!(scan_err.to_string(), "proc_pidpath failed for pid 42 (errno=Some(1))");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_chrome_scan_checks_live_truncated_kernel_exec_names_on_enoent() {
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.blocking_lock();
+        let uid = unsafe { libc::geteuid() };
+        let dir = TempDir::new().unwrap();
+        let profile = dir.path().join("chrome-profile");
+        for (name, candidate) in [
+            ("unrelated-provider-helper-executable", false),
+            ("Google Chrome Helper (Renderer)", true),
+        ] {
+            let exe = dir.path().join(name);
+            fs::copy("/bin/cat", &exe).unwrap();
+            let mut child = Command::new(&exe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let instance = os_proc::capture_proc_instance_id(pid).unwrap();
+            fs::remove_file(exe).unwrap();
+            let path = os_proc::query_macos_proc_path_checked(pid, uid, &instance.start_stamp);
+            let scan = scan_macos_isolated_chrome_instances_in_pids(&profile, uid, &[pid]);
+            let after = os_proc::capture_proc_instance_id(pid);
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+            assert_eq!(after, Some(instance));
+            assert!(path.unwrap_err().contains("ENOENT"));
+            if candidate {
+                assert!(scan
+                    .unwrap_err()
+                    .to_string()
+                    .contains("basename is a candidate"));
+            } else {
+                assert!(scan.unwrap().is_empty());
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

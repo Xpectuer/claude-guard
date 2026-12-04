@@ -158,9 +158,7 @@ where
     Ok(ProcInspectStatus::Alive(exe.to_string()))
 }
 
-/// Strictly parse a raw macOS `KERN_PROCARGS2` buffer, failing explicitly on truncation,
-/// out-of-range `argc`, unterminated arguments, or invalid UTF-8 (R2 P1-A).
-pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
+fn kern_procargs2_header(abuf: &[u8]) -> Result<(usize, std::ops::Range<usize>), String> {
     if abuf.len() < 8 {
         return Err("KERN_PROCARGS2 buffer shorter than 8 bytes".into());
     }
@@ -173,17 +171,24 @@ pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
         return Err(format!("KERN_PROCARGS2 invalid argc ({argc})"));
     }
 
-    let mut pos = 4usize;
-    let Some(exec_rel_end) = abuf[pos..].iter().position(|&b| b == 0) else {
+    let start = size_of::<i32>();
+    let Some(exec_rel_end) = abuf[start..].iter().position(|&b| b == 0) else {
         return Err("KERN_PROCARGS2 exec_path truncated without NUL terminator".into());
     };
-    pos += exec_rel_end + 1;
+    Ok((argc as usize, start..start + exec_rel_end))
+}
+
+/// Strictly parse a raw macOS `KERN_PROCARGS2` buffer, failing explicitly on truncation,
+/// out-of-range `argc`, unterminated arguments, or invalid UTF-8 (R2 P1-A).
+pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
+    let (argc, exec_path) = kern_procargs2_header(abuf)?;
+    let mut pos = exec_path.end + 1;
     while pos < abuf.len() && abuf[pos] == 0 {
         pos += 1;
     }
 
-    let mut argv = Vec::with_capacity(argc as usize);
-    for idx in 0..(argc as usize) {
+    let mut argv = Vec::with_capacity(argc);
+    for idx in 0..argc {
         if pos >= abuf.len() {
             return Err(format!(
                 "KERN_PROCARGS2 buffer truncated before argv[{idx}] of {argc}"
@@ -203,7 +208,7 @@ pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacOsProcBsd {
     pub uid: u32,
@@ -212,8 +217,9 @@ pub struct MacOsProcBsd {
     exec_name: [u8; 32],
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 impl MacOsProcBsd {
+    #[cfg(target_os = "macos")]
     pub fn start_stamp_string(&self) -> String {
         format!("{}:{}", self.start_tvsec, self.start_tvusec)
     }
@@ -224,6 +230,11 @@ impl MacOsProcBsd {
             return None;
         }
         std::str::from_utf8(&self.exec_name[..end]).ok()
+    }
+
+    fn truncated_exec_name_prefix(&self) -> Option<&[u8]> {
+        let (&terminator, prefix) = self.exec_name.split_last()?;
+        (terminator == 0 && !prefix.contains(&0)).then_some(prefix)
     }
 }
 
@@ -514,23 +525,6 @@ pub fn recheck_macos_einval_after_sysctl<T>(
     recheck_macos_proc_instance("sysctl(KERN_PROCARGS2)", "EINVAL", pid, expected_uid, prior_stamp)
 }
 
-/// Inspect a macOS process under `before_stamp -> read_fn(pid) -> after_stamp` instance binding
-/// so exe/argv reads cannot bridge across PID reuse (R3 P1-1).
-#[cfg(target_os = "macos")]
-pub fn inspect_macos_same_instance<T, F>(
-    pid: u32,
-    expected_uid: u32,
-    expected_stamp: Option<&str>,
-    read_fn: F,
-) -> Result<ProcInspectStatus<(String, T)>, String>
-where
-    F: FnOnce(u32, &str) -> Result<ProcInspectStatus<T>, String>,
-{
-    inspect_macos_instance_with_bsd(pid, expected_uid, expected_stamp, |_, stamp| {
-        read_fn(pid, stamp)
-    })
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn inspect_macos_named_instance<T>(
     pid: u32,
@@ -538,28 +532,49 @@ pub(crate) fn inspect_macos_named_instance<T>(
     is_candidate_name: impl Fn(&str) -> bool,
     read: impl FnOnce(String, &str) -> Result<ProcInspectStatus<T>, String>,
 ) -> Result<ProcInspectStatus<(String, T)>, String> {
-    inspect_macos_instance_with_bsd(pid, expected_uid, None, |before, stamp| {
+    inspect_macos_instance_with_bsd(pid, expected_uid, |before, stamp| {
         let path = read_macos_proc_path(pid, || {
-            let recheck = query_macos_proc_bsd_checked(pid, expected_uid).map(|status| match status {
-                ProcInspectStatus::Alive(after)
-                    if before == after
-                        && before
-                            .complete_exec_name()
-                            .is_some_and(|name| !is_candidate_name(name)) =>
-                {
-                    ProcInspectStatus::ForeignOrNonTarget
+            let recheck = query_macos_proc_bsd_checked(pid, expected_uid);
+            if let Ok(ProcInspectStatus::Alive(after)) = &recheck {
+                if before == *after {
+                    if let Some(name) = before.complete_exec_name() {
+                        if !is_candidate_name(name) {
+                            return Ok(ProcInspectStatus::ForeignOrNonTarget);
+                        }
+                    } else if let Some(prefix) = before.truncated_exec_name_prefix() {
+                        let exec_path = query_macos_kern_procargs2_checked(
+                            pid,
+                            expected_uid,
+                            stamp,
+                            parse_kern_procargs2_exec_path,
+                        );
+                        let after_procargs = query_macos_proc_bsd_checked(pid, expected_uid);
+                        return classify_macos_truncated_name_enoent(
+                            pid,
+                            before,
+                            prefix,
+                            exec_path,
+                            after_procargs,
+                            &is_candidate_name,
+                        );
+                    }
+                } else if before.truncated_exec_name_prefix().is_some() {
+                    return Err(format!(
+                        "proc_pidpath returned ENOENT for pid {pid} and BSD identity changed before KERN_PROCARGS2"
+                    ));
                 }
-                ProcInspectStatus::Alive(after) => {
-                    ProcInspectStatus::Alive(after.start_stamp_string())
-                }
-                ProcInspectStatus::Gone => ProcInspectStatus::Gone,
-                ProcInspectStatus::ForeignOrNonTarget => ProcInspectStatus::ForeignOrNonTarget,
-            });
+            }
             classify_macos_recheck_result(
                 "proc_pidpath(PROC_PIDPATHINFO)",
                 "ENOENT",
                 pid,
-                recheck,
+                recheck.map(|status| match status {
+                    ProcInspectStatus::Alive(after) => {
+                        ProcInspectStatus::Alive(after.start_stamp_string())
+                    }
+                    ProcInspectStatus::Gone => ProcInspectStatus::Gone,
+                    ProcInspectStatus::ForeignOrNonTarget => ProcInspectStatus::ForeignOrNonTarget,
+                }),
                 stamp,
             )
         })?;
@@ -571,11 +586,51 @@ pub(crate) fn inspect_macos_named_instance<T>(
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_kern_procargs2_exec_path(abuf: &[u8]) -> Result<String, String> {
+    let (_, exec_path) = kern_procargs2_header(abuf)?;
+    if exec_path.is_empty() {
+        return Err("KERN_PROCARGS2 returned an empty exec_path".into());
+    }
+    std::str::from_utf8(&abuf[exec_path])
+        .map(str::to_owned)
+        .map_err(|_| "KERN_PROCARGS2 returned a non-UTF-8 exec_path".into())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_truncated_name_enoent(
+    pid: u32,
+    before: MacOsProcBsd,
+    prefix: &[u8],
+    exec_path: Result<ProcInspectStatus<String>, String>,
+    after_procargs: Result<ProcInspectStatus<MacOsProcBsd>, String>,
+    is_candidate_name: impl Fn(&str) -> bool,
+) -> Result<ProcInspectStatus<String>, String> {
+    let fail = |reason: &str| {
+        format!("proc_pidpath returned ENOENT for pid {pid}; KERN_PROCARGS2 could not rule out a candidate: {reason}")
+    };
+    let ProcInspectStatus::Alive(path) = exec_path.map_err(|err| fail(&err))? else {
+        return Err(fail("no live exec_path"));
+    };
+    if after_procargs.map_err(|err| fail(&err))? != ProcInspectStatus::Alive(before) {
+        return Err(fail("BSD identity changed during exec_path read"));
+    }
+    // Compare raw bytes: pbi_name may truncate in the middle of a UTF-8 code point.
+    // exec_path can describe the launch path, so it must agree with the kernel name.
+    let basename = path.rsplit('/').next().unwrap_or("");
+    if !basename.as_bytes().starts_with(prefix) {
+        return Err(fail("exec_path basename does not match the BSD name prefix"));
+    }
+    if is_candidate_name(basename) {
+        return Err(fail("exec_path basename is a candidate"));
+    }
+    Ok(ProcInspectStatus::ForeignOrNonTarget)
+}
+
 #[cfg(target_os = "macos")]
 fn inspect_macos_instance_with_bsd<T>(
     pid: u32,
     expected_uid: u32,
-    expected_stamp: Option<&str>,
     read: impl FnOnce(MacOsProcBsd, &str) -> Result<ProcInspectStatus<T>, String>,
 ) -> Result<ProcInspectStatus<(String, T)>, String> {
     let before = match query_macos_proc_bsd_checked(pid, expected_uid)? {
@@ -586,14 +641,6 @@ fn inspect_macos_instance_with_bsd<T>(
         ProcInspectStatus::Alive(info) => info,
     };
     let before_stamp = before.start_stamp_string();
-    if let Some(exp) = expected_stamp {
-        if before_stamp != exp {
-            return Err(format!(
-                "pid {pid} start time `{before_stamp}` differs from expected `{exp}` (PID reused)"
-            ));
-        }
-    }
-
     let payload = match read(before, &before_stamp)? {
         ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
         ProcInspectStatus::ForeignOrNonTarget => {
@@ -737,16 +784,17 @@ pub fn list_macos_uid_pids(uid: u32) -> Result<Vec<u32>, String> {
 /// Pure testable retry loop for `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` handling `ESRCH` gone,
 /// `ENOENT`/`EINVAL` live-instance `PROC_PIDTBSDINFO` recheck, and `ENOMEM` / full-buffer growth.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub fn read_macos_kern_procargs2_with<R, E>(
+fn read_macos_kern_procargs2_with<T, R, E>(
     pid: u32,
     initial_cap: usize,
     max_cap: usize,
     mut read_fn: R,
     mut on_unreadable_recheck: E,
-) -> Result<ProcInspectStatus<Vec<String>>, String>
+    parse: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<ProcInspectStatus<T>, String>
 where
     R: FnMut(&mut [u8]) -> Result<usize, Option<i32>>,
-    E: FnMut(&str) -> Result<ProcInspectStatus<Vec<String>>, String>,
+    E: FnMut(&str) -> Result<ProcInspectStatus<T>, String>,
 {
     const EINVAL_ERRNO: i32 = 22;
     const ENOMEM_ERRNO: i32 = 12;
@@ -772,9 +820,9 @@ where
                 if actual_size == 0 {
                     return Err(format!("empty KERN_PROCARGS2 buffer for pid {pid}"));
                 }
-                let argv = parse_kern_procargs2_buffer(&abuf[..actual_size])
-                    .map_err(|e| format!("pid {pid}: {e}"))?;
-                return Ok(ProcInspectStatus::Alive(argv));
+                return parse(&abuf[..actual_size])
+                    .map(ProcInspectStatus::Alive)
+                    .map_err(|e| format!("pid {pid}: {e}"));
             }
             Err(errno) => {
                 tracing::debug!(pid, error = %macos_errno_detail(errno), "sysctl(KERN_PROCARGS2) read failed");
@@ -813,6 +861,16 @@ pub fn query_macos_kern_procargs2_argv_checked(
     expected_uid: u32,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<Vec<String>>, String> {
+    query_macos_kern_procargs2_checked(pid, expected_uid, prior_stamp, parse_kern_procargs2_buffer)
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_kern_procargs2_checked<T>(
+    pid: u32,
+    expected_uid: u32,
+    prior_stamp: &str,
+    parse: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<ProcInspectStatus<T>, String> {
     const KERN_PROCARGS2: libc::c_int = 49;
     const MAX_CAP: usize = 4 * 1024 * 1024;
 
@@ -905,6 +963,7 @@ pub fn query_macos_kern_procargs2_argv_checked(
         |reason| {
             recheck_macos_proc_instance("sysctl(KERN_PROCARGS2)", reason, pid, expected_uid, prior_stamp)
         },
+        parse,
     )
 }
 
@@ -1830,6 +1889,7 @@ mod tests {
                 Ok(raw_args.len())
             },
             |_| Err("unexpected recheck".into()),
+            parse_kern_procargs2_buffer,
         )
         .unwrap();
         assert_eq!(argv_attempts, 3);
@@ -1846,6 +1906,7 @@ mod tests {
                 4096,
                 |_| Err(Some(3)),
                 |_| Err("unexpected recheck on ESRCH".into()),
+                parse_kern_procargs2_buffer,
             )
             .unwrap(),
             ProcInspectStatus::Gone
@@ -1864,6 +1925,7 @@ mod tests {
                     "100:1",
                 )
             },
+            parse_kern_procargs2_buffer,
         )
         .unwrap_err();
         assert!(err_enoent_live.contains("ENOENT") && err_enoent_live.contains("live process"));
@@ -1884,6 +1946,7 @@ mod tests {
                         "100:1",
                     )
                 },
+                parse_kern_procargs2_buffer,
             )
             .unwrap(),
             ProcInspectStatus::Gone
@@ -1895,6 +1958,7 @@ mod tests {
             4096,
             |_| Err(Some(1)), // EPERM
             |_| Err("unexpected recheck".into()),
+            parse_kern_procargs2_buffer,
         )
         .is_err());
         assert!(read_macos_kern_procargs2_with(
@@ -1903,8 +1967,101 @@ mod tests {
             64,
             |_| Err(Some(12)), // ENOMEM at max_cap
             |_| Err("unexpected recheck".into()),
+            parse_kern_procargs2_buffer,
         )
         .is_err());
+    }
+
+    #[test]
+    fn macos_procargs2_exec_path_parser_uses_kernel_field_before_argv() {
+        let mut raw = 1i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/opt/bin/node\0\0/opt/bin/unrelated-long-name\0");
+        assert_eq!(parse_kern_procargs2_exec_path(&raw).unwrap(), "/opt/bin/node");
+        assert_eq!(
+            parse_kern_procargs2_buffer(&raw).unwrap(),
+            ["/opt/bin/unrelated-long-name"]
+        );
+        for exec_path in [
+            b"\0invalid-argv\0".as_slice(),
+            b"/missing-nul",
+            b"/bin/\xff\0",
+        ] {
+            let mut raw = 1i32.to_ne_bytes().to_vec();
+            raw.extend_from_slice(exec_path);
+            assert!(parse_kern_procargs2_exec_path(&raw).is_err());
+        }
+    }
+
+    #[test]
+    fn macos_truncated_proc_name_enoent_requires_matching_noncandidate_exec_path() {
+        const CHROME_CANDIDATE: &str = "Google Chrome Helper (Renderer)";
+        let is_candidate = |name: &str| name == CHROME_CANDIDATE || name == "node";
+        let with_name = |name: &str| {
+            let mut exec_name = [0; 32];
+            exec_name[..31].copy_from_slice(&name.as_bytes()[..31]);
+            MacOsProcBsd {
+                uid: 501,
+                start_tvsec: 100,
+                start_tvusec: 1,
+                exec_name,
+            }
+        };
+        let name = "unrelated-provider-helper-executable";
+        let before = with_name(name);
+        let filter = |before: MacOsProcBsd, path, after| {
+            assert_eq!(before.complete_exec_name(), None);
+            classify_macos_truncated_name_enoent(
+                88,
+                before,
+                before.truncated_exec_name_prefix().unwrap(),
+                path,
+                after,
+                is_candidate,
+            )
+        };
+        let exec_path = |name: &str, argv0: &str| {
+            let mut raw = 1i32.to_ne_bytes().to_vec();
+            raw.extend_from_slice(format!("/opt/bin/{name}\0\0{argv0}\0").as_bytes());
+            parse_kern_procargs2_exec_path(&raw).map(ProcInspectStatus::Alive)
+        };
+        let after = || Ok(ProcInspectStatus::Alive(before));
+        assert_eq!(
+            filter(before, exec_path(name, "node"), after()).unwrap(),
+            ProcInspectStatus::ForeignOrNonTarget
+        );
+        for errno in [2, 22] {
+            // Darwin ENOENT and EINVAL.
+            let unreadable = read_macos_kern_procargs2_with(
+                88,
+                64,
+                64,
+                |_| Err(Some(errno)),
+                |reason| Err(format!("{reason} ({})", macos_errno_detail(Some(errno)))),
+                parse_kern_procargs2_exec_path,
+            );
+            let error = filter(before, unreadable, after()).unwrap_err();
+            assert!(error.contains("ENOENT") && error.contains(&format!("errno={errno}")));
+        }
+        assert!(filter(before, exec_path("node", name), after())
+            .unwrap_err()
+            .contains("does not match"));
+        let drifted = MacOsProcBsd {
+            start_tvusec: 2,
+            ..before
+        };
+        assert!(filter(before, exec_path(name, name), Ok(ProcInspectStatus::Alive(drifted)))
+            .unwrap_err()
+            .contains("identity changed"));
+        assert!(filter(before, exec_path(name, name), Ok(ProcInspectStatus::Gone))
+            .unwrap_err()
+            .contains("identity changed"));
+        assert!(filter(
+            with_name(CHROME_CANDIDATE),
+            exec_path(CHROME_CANDIDATE, name),
+            Ok(ProcInspectStatus::Alive(with_name(CHROME_CANDIDATE))),
+        )
+        .unwrap_err()
+        .contains("basename is a candidate"));
     }
 
     #[cfg(target_os = "macos")]
