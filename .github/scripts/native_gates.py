@@ -39,6 +39,11 @@ REQUIRED_UI = (
     "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
     "tests::claude_scan_recovery_across_ready_blocks_live_instances_until_exit",
     "tests::claude_scan_recovery_across_ready_clears_uncertainty_on_empty",
+    "tests::stopped_exit_warns_on_cli_scan_error_and_closes_managed_apps_without_stopping",
+    "tests::exit_rejects_cli_scan_errors_with_any_tunnel_risk_and_confirmed_cli_when_stopped",
+    "tray::tests::can_exit_without_tunnel_risk_matches_every_status_flag_combination",
+    "tests::stopped_exit_blocks_confirmed_cli_with_scan_error_in_either_order",
+    "tests::degraded_exit_rechecks_status_after_app_cleanup_and_preserves_window_on_drift",
 )
 # Require named libtest passes from the normal workspace run. A cfg change,
 # ignored test or empty test binary cannot satisfy a platform's contract.
@@ -46,6 +51,9 @@ REQUIRED_REGRESSIONS = (
     "fs_trust::tests::service_storage_paths_keep_token_and_teamkey_outside_data",
     "os_proc::tests::macos_proc_errno_skips_esrch_rechecks_enoent_and_rejects_eperm_eacces_and_unknown",
     "os_proc::tests::macos_buffer_growth_and_proc_listpids_zero_or_missing_self_fail_closed",
+    "os_proc::tests::macos_procargs2_exec_path_parser_uses_kernel_field_before_argv",
+    "os_proc::tests::macos_truncated_proc_name_enoent_requires_matching_noncandidate_exec_path",
+    "os_proc::tests::macos_truncated_candidate_prefix_cannot_be_excluded_by_launch_suffix",
     "os_proc::tests::post_signal_exit_status_recognizes_zombie_gone_after_sigkill_and_blocks_persistent_alive",
     "ipc::tests::invalid_challenge_proof_writes_only_hello",
     "tests::item80_compiler_owns_routes_exceptions_and_physical_binding",
@@ -80,6 +88,11 @@ if sys.platform == "darwin":
         "claude_launcher::tests::macos_claude_scan_is_empty_with_real_foreign_pid_and_unlinked_non_candidate",
         "claude_launcher::tests::macos_claude_scans_fail_closed_on_live_unlinked_binary_and_skip_gone_or_szomb",
         "tests::macos_claude_scan_failure_keeps_restart_and_surfaces_safe_diagnostics",
+        "claude_launcher::tests::macos_cli_scan_skips_live_unlinked_noncandidates_with_16_to_30_byte_names",
+        "claude_launcher::tests::macos_cli_scan_blocks_live_unlinked_candidates_case_insensitively",
+        "chrome_launcher::tests::macos_chrome_scan_checks_live_truncated_kernel_exec_names_on_enoent",
+        "tests::macos_cli_scan_enoent_and_active_cli_control_exit_plan_and_tunnel_stop",
+        "tests::macos_stopped_exit_blocks_when_live_cli_and_unreadable_pid_share_scan",
     )
     REQUIRED_REGRESSIONS += (
         "chrome_launcher::tests::macos_chrome_scan_fails_closed_on_live_unlinked_binary_and_skips_gone_or_szomb",

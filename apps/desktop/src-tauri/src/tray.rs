@@ -5,7 +5,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::win_proxy::WinProxyStatus;
+use crate::{claude_launcher::CliScanOutcome, sanitize_display_text, win_proxy::WinProxyStatus};
 
 pub const MENU_ID_STATUS: &str = "status";
 pub const MENU_ID_SHOW: &str = "show";
@@ -228,12 +228,25 @@ pub struct ExitPromptPayload {
     pub message: String,
 }
 
+pub fn is_tunnel_active(status: &ServiceStatusResult) -> bool {
+    status.tun_up
+        || status.process_alive
+        || status.tun_interface_confirmed
+        || status.killswitch_active
+        || status.stop_unconfirmed
+        || status.state != ServiceState::Stopped
+}
+
+pub fn can_exit_without_tunnel_risk(status: &ServiceStatusResult) -> bool {
+    !is_tunnel_active(status)
+}
+
 /// Evaluate whether quitting requires confirmation or fails closed due to active CLI/unknown status/scan errors.
 pub fn evaluate_exit_plan(
     status_res: Result<&ServiceStatusResult, &str>,
     claude_desktop_pids: Result<Vec<u32>, String>,
     isolated_chrome_pids: Result<Vec<u32>, String>,
-    claude_cli_pids: Result<Vec<u32>, String>,
+    cli_scan: impl Into<CliScanOutcome>,
 ) -> ExitPromptPayload {
     let mut process_scan_errors = Vec::new();
     let claude_desktop_pids = match claude_desktop_pids {
@@ -250,14 +263,6 @@ pub fn evaluate_exit_plan(
             Vec::new()
         }
     };
-    let claude_cli_pids = match claude_cli_pids {
-        Ok(v) => v,
-        Err(e) => {
-            process_scan_errors.push(format!("Claude CLI 进程扫描失败：{e}"));
-            Vec::new()
-        }
-    };
-
     let (status_unknown, status_opt) = match status_res {
         Ok(st) => (false, Some(st)),
         Err(err) => {
@@ -266,22 +271,31 @@ pub fn evaluate_exit_plan(
         }
     };
 
-    let tunnel_active = status_opt.is_some_and(|s| {
-        s.tun_up
-            || s.process_alive
-            || s.killswitch_active
-            || s.stop_unconfirmed
-            || s.state != ServiceState::Stopped
-    });
+    let exit_without_tunnel_risk = status_opt.is_some_and(can_exit_without_tunnel_risk);
+    let tunnel_active = !status_unknown && !exit_without_tunnel_risk;
+    let CliScanOutcome {
+        matched_pids: claude_cli_pids,
+        scan_error,
+    } = cli_scan.into();
+    let blocked_by_cli = !claude_cli_pids.is_empty();
+    let cli_scan_warning = !blocked_by_cli && exit_without_tunnel_risk && scan_error.is_some();
+    if let Some(error) = scan_error.filter(|_| !cli_scan_warning) {
+        process_scan_errors.push(format!(
+            "Claude CLI 进程扫描失败：{}",
+            sanitize_display_text(&error)
+        ));
+    }
     let killswitch_active = status_opt.is_some_and(|s| s.killswitch_active);
     let stop_unconfirmed = status_opt.is_some_and(|s| s.stop_unconfirmed);
-    let blocked_by_cli = !claude_cli_pids.is_empty();
 
     let has_apps = !claude_desktop_pids.is_empty()
         || !isolated_chrome_pids.is_empty()
         || blocked_by_cli;
-    let requires_confirmation =
-        status_unknown || tunnel_active || has_apps || !process_scan_errors.is_empty();
+    let requires_confirmation = status_unknown
+        || tunnel_active
+        || has_apps
+        || cli_scan_warning
+        || !process_scan_errors.is_empty();
 
     let mut parts = Vec::new();
     if status_unknown {
@@ -294,10 +308,13 @@ pub fn evaluate_exit_plan(
         }
     }
     if !claude_desktop_pids.is_empty() || !isolated_chrome_pids.is_empty() {
-        parts.push("退出前将先关闭 Claude 桌面端与工作浏览器并确认进程退出，再停止专线（不会关闭日常个人浏览器）".to_string());
+        parts.push("退出前将关闭 Claude 桌面端与工作浏览器并确认进程退出（不会关闭日常个人浏览器）".to_string());
     }
     if blocked_by_cli {
         parts.push("检测到终端中仍有运行中的 claude CLI 会话：为防直连泄漏，请先手动关闭终端中的 claude CLI 后再确认退出".to_string());
+    }
+    if cli_scan_warning {
+        parts.push("未能确认 Claude CLI 进程状态。专线已停止，可以继续退出。".to_string());
     }
     for err in &process_scan_errors {
         parts.push(err.clone());
@@ -714,6 +731,41 @@ mod tests {
         assert_eq!(scan_err_with_early.traffic_light, TrafficLight::Yellow);
         assert!(!scan_err_with_early.ready_for_launch);
         assert!(scan_err_with_early.ready_for_restart);
+    }
+
+    #[test]
+    fn can_exit_without_tunnel_risk_matches_every_status_flag_combination() {
+        for state in [
+            ServiceState::Stopped,
+            ServiceState::Precheck,
+            ServiceState::Starting,
+            ServiceState::Verifying,
+            ServiceState::Ready,
+            ServiceState::Alert,
+        ] {
+            for flags in 0..32 {
+                let status = ServiceStatusResult {
+                    tun_up: flags & 1 != 0,
+                    process_alive: flags & 2 != 0,
+                    tun_interface_confirmed: flags & 4 != 0,
+                    killswitch_active: flags & 8 != 0,
+                    stop_unconfirmed: flags & 16 != 0,
+                    ..base_status(state)
+                };
+                let safe = state == ServiceState::Stopped && flags == 0;
+                assert_eq!(can_exit_without_tunnel_risk(&status), safe, "{status:?}");
+                assert_eq!(is_tunnel_active(&status), !safe, "{status:?}");
+                let plan = evaluate_exit_plan(
+                    Ok(&status),
+                    Ok(vec![]),
+                    Ok(vec![]),
+                    Err("ENOENT".into()),
+                );
+                assert_eq!(plan.tunnel_active, !safe, "{status:?}");
+                assert_eq!(plan.process_scan_errors.is_empty(), safe, "{status:?}");
+                assert!(plan.requires_confirmation);
+            }
+        }
     }
 
     #[test]

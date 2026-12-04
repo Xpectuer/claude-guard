@@ -572,7 +572,9 @@ function showExitModal(prompt) {
     ? "我已关闭 CLI，重试安全退出"
     : prompt.status_unknown || hasErrors
     ? "重新检查并安全退出"
-    : "关闭关联应用并停止专线";
+    : prompt.tunnel_active
+    ? "关闭关联应用并停止专线"
+    : "关闭关联应用并退出";
   el.exitModal.hidden = false;
 }
 
