@@ -74,6 +74,19 @@ async fn fixture(
     Arc<InitialProbeScript>,
     Arc<MockProcessTerminator>,
 ) {
+    let terminator = Arc::new(MockProcessTerminator::new());
+    let (service, runner) =
+        fixture_with_terminator(dir, retry_delay, first, second, terminator.clone()).await;
+    (service, runner, terminator)
+}
+
+async fn fixture_with_terminator(
+    dir: &TempDir,
+    retry_delay: Duration,
+    first: ProbeRoundOutcome,
+    second: ProbeRoundOutcome,
+    terminator: Arc<dyn guard_service::ManagedProcessTerminator>,
+) -> (GuardService, Arc<InitialProbeScript>) {
     let (sk, vk) = generate_keypair().unwrap();
     let sealed = seal_teamkey_to_json_with_policy(
         &sample_teamkey(),
@@ -89,12 +102,11 @@ async fn fixture(
         calls: AtomicUsize::new(0),
         first_probe_gate: std::sync::OnceLock::new(),
     });
-    let terminator = Arc::new(MockProcessTerminator::new());
     let service = GuardService::with_hooks_and_terminator(
         config,
         runner.clone(),
         Arc::new(MockEnvOps::clean()),
-        terminator.clone(),
+        terminator,
     )
     .unwrap();
     service
@@ -103,7 +115,7 @@ async fn fixture(
         })
         .await
         .unwrap();
-    (service, runner, terminator)
+    (service, runner)
 }
 
 pub(super) fn capture_stdout(service: GuardService) -> (Arc<GuardService>, mpsc::UnboundedReceiver<String>) {
@@ -230,12 +242,9 @@ async fn initial_probe_transient_child_poll_error_keeps_round_and_hands_off_patr
     assert_child_reaped(&service, pid);
 }
 
-#[tokio::test]
-async fn initial_probe_persistent_child_poll_error_stops_owned_forwarder() {
-    let dir = TempDir::new().unwrap();
-    let expected = Ipv4Addr::new(198, 51, 100, 95);
-    let (service, runner, _) =
-        fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
+fn with_persistent_initial_poll_error(
+    service: GuardService,
+) -> (GuardService, Arc<AtomicBool>, Arc<AtomicUsize>) {
     let arm = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(AtomicUsize::new(0));
     let service = service.with_initial_probe_poll_check({
@@ -251,6 +260,16 @@ async fn initial_probe_persistent_child_poll_error_stops_owned_forwarder() {
             Ok(())
         }
     });
+    (service, arm, errors)
+}
+
+#[tokio::test]
+async fn initial_probe_persistent_child_poll_error_stops_owned_forwarder() {
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (service, runner, terminator) =
+        fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
+    let (service, arm, errors) = with_persistent_initial_poll_error(service);
     let (service, mut events) = capture_stdout(service);
     let (start, pid) = start_with_pending_probe(&service, &runner).await;
     arm.store(true, Ordering::SeqCst);
@@ -260,7 +279,7 @@ async fn initial_probe_persistent_child_poll_error_stops_owned_forwarder() {
         .unwrap();
     assert!(errors.load(Ordering::SeqCst) >= 2);
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
-    assert!(!result.ok && result.state == ServiceState::Stopped);
+    assert!(!result.ok && result.state == ServiceState::Alert);
     let stopped = next_event(&mut events, "tunnel_stopped").await;
     assert_eq!(
         stopped["detail"]["reason"],
@@ -271,6 +290,226 @@ async fn initial_probe_persistent_child_poll_error_stops_owned_forwarder() {
     assert_child_reaped(&service, pid);
     let status = service.service_status().await;
     assert!(!status.process_alive && status.mihomo_pid.is_none());
+    assert!(status.killswitch_active && !status.killswitch_network_blocking);
+    assert_eq!(terminator.call_count(), 1);
+}
+
+struct BlockedInitialTermination {
+    entered: tokio::sync::Notify,
+    release: StdMutex<std::sync::mpsc::Receiver<()>>,
+    calls: AtomicUsize,
+    watched_pid: AtomicUsize,
+    pid_alive_at_confirmation: AtomicBool,
+}
+
+impl BlockedInitialTermination {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Arc::new(Self {
+                entered: tokio::sync::Notify::new(),
+                release: StdMutex::new(rx),
+                calls: AtomicUsize::new(0),
+                watched_pid: AtomicUsize::new(0),
+                pid_alive_at_confirmation: AtomicBool::new(false),
+            }),
+            tx,
+        )
+    }
+
+    async fn wait_until_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(2), self.entered.notified())
+            .await
+            .expect("initial probe protection must start managed-app termination");
+    }
+}
+
+impl guard_service::ManagedProcessTerminator for BlockedInitialTermination {
+    fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| {
+                    ServiceError::Internal("termination fixture gate did not open".into())
+                })?;
+            let pid = self.watched_pid.load(Ordering::SeqCst) as libc::pid_t;
+            self.pid_alive_at_confirmation
+                .store(unsafe { libc::kill(pid, 0) } == 0, Ordering::SeqCst);
+        }
+        Ok(vec![90001])
+    }
+}
+
+#[tokio::test]
+async fn initial_liveness_fault_confirms_managed_app_exit_before_stopping_forwarder() {
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (terminator, release) = BlockedInitialTermination::new();
+    let (service, runner) = fixture_with_terminator(
+        &dir,
+        Duration::ZERO,
+        outcome(Some(expected)),
+        outcome(None),
+        terminator.clone(),
+    )
+    .await;
+    let (service, arm, _) = with_persistent_initial_poll_error(service);
+    let (service, mut events) = capture_stdout(service);
+    let (start, pid) = start_with_pending_probe(&service, &runner).await;
+
+    terminator.watched_pid.store(pid as usize, Ordering::SeqCst);
+    arm.store(true, Ordering::SeqCst);
+    terminator.wait_until_entered().await;
+    // Verify the real child still answers controller requests while apps are
+    // pending. The terminator also samples its PID just before confirming exit.
+    tokio::time::timeout(Duration::from_secs(1), service.proxies_list())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!start.is_finished());
+    release.send(()).unwrap();
+
+    let result = tokio::time::timeout(Duration::from_secs(3), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(terminator.pid_alive_at_confirmation.load(Ordering::SeqCst));
+    assert!(!result.ok && result.state == ServiceState::Alert);
+    let engaged = next_event(&mut events, "killswitch_engaged").await;
+    assert_eq!(
+        engaged["detail"]["trigger_kind"],
+        "initial_probe_child_unconfirmed"
+    );
+    assert_eq!(engaged["detail"]["managed_apps_terminated"], true);
+    let stopped = next_event(&mut events, "tunnel_stopped").await;
+    assert_eq!(stopped["detail"]["old_pid"], pid);
+    assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
+    assert_child_reaped(&service, pid);
+    let status = service.service_status().await;
+    assert!(
+        status.killswitch_active && !status.killswitch_network_blocking && !status.process_alive
+    );
+}
+
+#[tokio::test]
+async fn initial_liveness_fault_preserves_forwarder_and_attempts_reject_when_apps_unconfirmed() {
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    for reject_confirmed in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let (service, runner) = fixture_with_terminator(
+            &dir,
+            Duration::ZERO,
+            outcome(Some(expected)),
+            outcome(None),
+            Arc::new(Item80R2FailingTerminator),
+        )
+        .await;
+        let runtime_yaml = service.config().runtime_yaml_path.clone();
+        if !reject_confirmed {
+            fs::write(
+                format!("{}.fail_close_connections", runtime_yaml.display()),
+                [],
+            )
+            .unwrap();
+        }
+        let (service, arm, _) = with_persistent_initial_poll_error(service);
+        let (service, mut events) = capture_stdout(service);
+        let (start, pid) = start_with_pending_probe(&service, &runner).await;
+        arm.store(true, Ordering::SeqCst);
+
+        let result = tokio::time::timeout(Duration::from_secs(3), start)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!result.ok && result.state == ServiceState::Alert);
+        let engaged = next_event(&mut events, "killswitch_engaged").await;
+        assert_eq!(engaged["detail"]["mode"], "inplace_reject");
+        assert_eq!(engaged["detail"]["managed_apps_terminated"], false);
+        assert_eq!(
+            engaged["detail"]["killswitch_network_blocking"],
+            reject_confirmed
+        );
+        assert!(
+            !fs::read_to_string(format!("{}.reloads.log", runtime_yaml.display()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read_to_string(format!("{}.connections.log", runtime_yaml.display()))
+                .unwrap()
+                .trim(),
+            "DELETE /connections"
+        );
+        assert!(fs::read_to_string(&runtime_yaml)
+            .unwrap()
+            .contains("DOMAIN-SUFFIX,claude.ai,REJECT"));
+        let status = service.service_status().await;
+        assert_eq!(status.state, ServiceState::Alert);
+        assert_eq!(status.mihomo_pid, Some(pid));
+        assert!(status.process_alive && status.killswitch_active && !status.stop_unconfirmed);
+        assert_eq!(status.tun_interface_confirmed, reject_confirmed);
+        assert_eq!(status.killswitch_network_blocking, reject_confirmed);
+        assert_eq!(status.exit_probe_generation, 0);
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+        service
+            .tunnel_stop(TunnelStopParams { force: true })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn initial_liveness_fault_blocked_terminator_keeps_status_and_crash_watcher_live() {
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (terminator, release) = BlockedInitialTermination::new();
+    let (service, runner) = fixture_with_terminator(
+        &dir,
+        Duration::ZERO,
+        outcome(Some(expected)),
+        outcome(None),
+        terminator.clone(),
+    )
+    .await;
+    let (service, arm, _) = with_persistent_initial_poll_error(service);
+    let (service, mut events) = capture_stdout(service);
+    let (start, pid) = start_with_pending_probe(&service, &runner).await;
+
+    terminator.watched_pid.store(pid as usize, Ordering::SeqCst);
+    arm.store(true, Ordering::SeqCst);
+    terminator.wait_until_entered().await;
+    let status = tokio::time::timeout(Duration::from_millis(500), service.service_status())
+        .await
+        .expect("service.status must not wait on application termination");
+    assert_eq!(status.state, ServiceState::Alert);
+    assert_eq!(status.mihomo_pid, Some(pid));
+    assert!(status.killswitch_active && !status.killswitch_network_blocking);
+    assert_eq!(status.exit_probe_generation, 0);
+
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    // No status call after SIGKILL: the watcher must actually observe the crash.
+    let reaped = next_event(&mut events, "mihomo_exited").await;
+    assert_eq!(reaped["pid"], pid);
+    assert_eq!(reaped["detail"]["stage"], "reaped");
+    let fallback = next_event(&mut events, "killswitch_engaged").await;
+    assert_eq!(fallback["detail"]["trigger_kind"], "mihomo_crashed");
+    assert_eq!(terminator.calls.load(Ordering::SeqCst), 2);
+    assert!(!start.is_finished());
+    let recovered = service.service_status().await;
+    assert_child_reaped(&service, pid);
+
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!result.ok && result.state == ServiceState::Alert);
+    let after_release = service.service_status().await;
+    assert_eq!(after_release, recovered);
+    assert!(!after_release.process_alive && !after_release.killswitch_network_blocking);
 }
 
 #[tokio::test]

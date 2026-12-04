@@ -4,7 +4,7 @@ use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -336,6 +336,8 @@ struct RuntimeState {
     /// Personal subscription stored in `Zeroizing<String>` to minimize lingering proxy secrets (F-20).
     personal_yaml: Option<Zeroizing<String>>,
     running: Option<RunningMihomo>,
+    /// Skip crash reaping while an unlocked stop owns this child's exit confirmation.
+    owned_stop: Option<Weak<()>>,
     probe_tracker: ProbeTracker,
     last_error: Option<String>,
     /// Bounded, redacted stderr snapshot preserved from the most recent crashed `mihomo` process (F-23).
@@ -558,6 +560,7 @@ impl GuardService {
                 active_teamkey,
                 personal_yaml: None,
                 running: None,
+                owned_stop: None,
                 probe_tracker,
                 last_error: initial_error,
                 last_mihomo_stderr: Vec::new(),
@@ -836,20 +839,16 @@ impl GuardService {
 
     /// `service.status` (SPEC Section 3.2) — never exposes `controller_addr` or `controller_secret`.
     pub async fn service_status(&self) -> ServiceStatusResult {
-        let crash_handle = {
-            let mut rt = self.runtime.lock().await;
-            reap_crashed_mihomo_and_dispatch_fallback_locked(
-                &mut rt,
-                &mihomo_state_file_path(&self.config.data_dir),
-                &self.runtime,
-                &self.process_terminator,
-            )
-        };
-        if let Some(handle) = crash_handle {
-            let _ = handle.await;
-        }
+        let mut rt = self.runtime.lock().await;
+        // Crash termination is dispatched independently. A status read must
+        // expose the Alert immediately even if it is the first to find the exit.
+        reap_crashed_mihomo_and_dispatch_fallback_locked(
+            &mut rt,
+            &mihomo_state_file_path(&self.config.data_dir),
+            &self.runtime,
+            &self.process_terminator,
+        );
 
-        let rt = self.runtime.lock().await;
         let (active_member, expected_exit_ip, dns_profile, probe_urls) = match &rt.active_teamkey {
             Some(tk) => (
                 Some(tk.member_name.clone()),
@@ -1483,21 +1482,17 @@ impl GuardService {
             } else {
                 None
             };
-            {
+            let interruption = {
                 let mut rt = self.runtime.lock().await;
-                if let Some(reason) = backoff_interruption.or_else(|| {
+                backoff_interruption.or_else(|| {
                     self.check_initial_probe_locked(&mut rt, owner, cancellation_revision, session)
-                }) {
-                    let state = self
-                        .finish_interrupted_initial_probe_locked(
-                            &mut rt,
-                            owner,
-                            reason,
-                            &state_path,
-                        )
-                        .await?;
-                    break (state, false);
-                }
+                })
+            };
+            if let Some(reason) = interruption {
+                let state = self
+                    .finish_interrupted_initial_probe(owner, reason, &state_path)
+                    .await?;
+                break (state, false);
             }
 
             let started = Instant::now();
@@ -1512,27 +1507,23 @@ impl GuardService {
                 "initial_attempt_1"
             };
             let elapsed = started.elapsed();
-            let mut rt = self.runtime.lock().await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(reason) => {
                     let state = self
-                        .finish_interrupted_initial_probe_locked(
-                            &mut rt,
-                            owner,
-                            reason,
-                            &state_path,
-                        )
+                        .finish_interrupted_initial_probe(owner, reason, &state_path)
                         .await?;
                     break (state, false);
                 }
             };
+            let mut rt = self.runtime.lock().await;
             if let Some(reason) =
                 self.check_initial_probe_locked(&mut rt, owner, cancellation_revision, session)
             {
                 lifecycle.exit_probe(phase, spawned_pid, &outcome, expected_ip, "alert", elapsed);
+                drop(rt);
                 let state = self
-                    .finish_interrupted_initial_probe_locked(&mut rt, owner, reason, &state_path)
+                    .finish_interrupted_initial_probe(owner, reason, &state_path)
                     .await?;
                 break (state, false);
             }
@@ -1592,13 +1583,9 @@ impl GuardService {
                 Ok("retry") => {}
                 Ok(_) => break (rt.state, true),
                 Err(reason) => {
+                    drop(rt);
                     let state = self
-                        .finish_interrupted_initial_probe_locked(
-                            &mut rt,
-                            owner,
-                            reason,
-                            &state_path,
-                        )
+                        .finish_interrupted_initial_probe(owner, reason, &state_path)
                         .await?;
                     break (state, false);
                 }
@@ -1702,20 +1689,20 @@ impl GuardService {
         }
     }
 
-    async fn finish_interrupted_initial_probe_locked(
+    async fn finish_interrupted_initial_probe(
         &self,
-        rt: &mut RuntimeState,
         owner: ReloadOwner,
         interruption: InitialProbeInterruption,
         state_path: &Path,
     ) -> Result<ServiceState, ServiceError> {
         let (reason, force) = match interruption {
-            InitialProbeInterruption::OwnershipLost => return Ok(rt.state),
+            InitialProbeInterruption::OwnershipLost => return Ok(self.runtime.lock().await.state),
             InitialProbeInterruption::ChildExited(status) => {
-                if owner.matches(rt) {
-                    let exit = record_crashed_mihomo_locked(rt, state_path, status);
+                let mut rt = self.runtime.lock().await;
+                if owner.matches(&rt) {
+                    let exit = record_crashed_mihomo_locked(&mut rt, state_path, status);
                     dispatch_crash_fallback_locked(
-                        rt,
+                        &mut rt,
                         &self.runtime,
                         &self.process_terminator,
                         exit,
@@ -1723,45 +1710,68 @@ impl GuardService {
                 }
                 return Ok(rt.state);
             }
+            InitialProbeInterruption::ChildStatusUnconfirmed => {
+                // A polling error is neither a confirmed crash nor a stop request.
+                // Keep the old TUN until the managed applications are confirmed gone.
+                let _ = self
+                    .protect_owned_forwarder(
+                        owner,
+                        (
+                            "initial_probe_child_unconfirmed",
+                            "初始出口验证无法确认受管 mihomo 存活",
+                        ),
+                        OrdinaryPut::Settled,
+                        Some("initial_probe_child_unconfirmed"),
+                        None,
+                    )
+                    .await;
+                return Ok(self.runtime.lock().await.state);
+            }
             InitialProbeInterruption::StopRequested { force: false } => ("user_stop", false),
             InitialProbeInterruption::StopRequested { force: true } => ("force_stop", true),
             InitialProbeInterruption::Shutdown => ("shutdown", false),
             InitialProbeInterruption::SessionRevoked => ("session_revoked", true),
-            InitialProbeInterruption::ChildStatusUnconfirmed => {
-                ("initial_probe_child_unconfirmed", true)
-            }
         };
 
-        // Preserve crash fallback if the ordinary forwarder already exited before cleanup.
-        if owner.matches(rt) {
-            reap_crashed_mihomo_and_dispatch_fallback_locked(
-                rt,
-                state_path,
-                &self.runtime,
-                &self.process_terminator,
-            );
+        {
+            let mut rt = self.runtime.lock().await;
+            if owner.matches(&rt) {
+                reap_crashed_mihomo_and_dispatch_fallback_locked(
+                    &mut rt,
+                    state_path,
+                    &self.runtime,
+                    &self.process_terminator,
+                );
+            }
         }
-        // The caller still owns operation_lock. A queued stop may be revoked or
-        // dropped, so the start that owns this unverified forwarder must stop it.
-        if owner.matches(rt) {
-            let result =
-                stop_running_locked(rt, force, self.config.mihomo_stop_grace_period, state_path)
-                    .await;
+        // The caller still owns operation_lock. An accepted explicit stop may be
+        // revoked while queued, so start completes the teardown of its own child.
+        // Shutdown and session revocation also tear down the interrupted startup.
+        if let Some((mut rt, result)) = self.stop_owned_running(owner, force, state_path).await {
             rt.logger()
                 .tunnel_stopped(reason, Some(owner.pid), &result, rt.stop_unconfirmed, None);
             match result {
-                Ok(_) => reset_stopped_state(rt),
+                Ok(_) => reset_stopped_state(&mut rt),
                 Err(err) => {
+                    let stopped_owner = ReloadOwner {
+                        generation: rt.session_generation,
+                        pid: owner.pid,
+                    };
                     rt.killswitch_active = true;
                     revoke_tun_proof(
-                        rt,
+                        &mut rt,
                         &format!(
                         "初始出口验证中断后停止受管 mihomo 未确认（stop_unconfirmed=true）：{err}"
                     ),
                     );
-                    // Retain crash supervision for a child whose exit could not be
-                    // confirmed. With its proof revoked, this watcher cannot enable Ready.
-                    self.spawn_patrol_task_locked(rt, rt.session_generation);
+                    spawn_killswitch_crash_watcher_locked(
+                        &mut rt,
+                        Arc::clone(&self.runtime),
+                        Arc::clone(&self.process_terminator),
+                        state_path.to_path_buf(),
+                        stopped_owner.generation,
+                    );
+                    drop(rt);
                     let terminator = Arc::clone(&self.process_terminator);
                     let termination = tokio::task::spawn_blocking(move || {
                         terminator.terminate_managed_claude_apps()
@@ -1770,11 +1780,15 @@ impl GuardService {
                     .ok()
                     .and_then(Result::ok);
                     let terminated_count = termination.as_ref().map(Vec::len);
-                    KillSwitchLog::new("initial_probe_stop_unconfirmed", Some(owner.pid)).engaged(
-                        rt,
-                        application_lock_mode(terminated_count),
-                        terminated_count,
-                    );
+                    let rt = self.runtime.lock().await;
+                    if stopped_owner.matches(&rt) {
+                        KillSwitchLog::new("initial_probe_stop_unconfirmed", Some(owner.pid))
+                            .engaged(
+                                &rt,
+                                application_lock_mode(terminated_count),
+                                terminated_count,
+                            );
+                    }
                 }
             }
         }
@@ -1783,7 +1797,49 @@ impl GuardService {
                 "IPC session revoked during initial exit probe".into(),
             ));
         }
-        Ok(rt.state)
+        Ok(self.runtime.lock().await.state)
+    }
+
+    /// Keep the owned child in runtime state while waiting on its OS stop outside
+    /// the runtime mutex. An abandoned future releases the reap exclusion.
+    async fn stop_owned_running(
+        &self,
+        owner: ReloadOwner,
+        force: bool,
+        state_path: &Path,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'_, RuntimeState>,
+        Result<StopOutcome, ServiceError>,
+    )> {
+        let stop_waiter = Arc::new(());
+        let (stop_owner, child) = {
+            let mut rt = self.runtime.lock().await;
+            if !owner.matches(&rt) {
+                return None;
+            }
+            let child = rt.running.as_ref()?.stop_handle();
+            begin_stop_locked(&mut rt);
+            rt.owned_stop = Some(Arc::downgrade(&stop_waiter));
+            (
+                ReloadOwner {
+                    generation: rt.session_generation,
+                    pid: owner.pid,
+                },
+                child,
+            )
+        };
+        let result = child
+            .stop(force, self.config.mihomo_stop_grace_period)
+            .await;
+        let mut rt = self.runtime.lock().await;
+        if !stop_owner.matches(&rt) {
+            return None;
+        }
+        rt.owned_stop = None;
+        if result.is_ok() {
+            finish_stop_locked(&mut rt, state_path);
+        }
+        Some((rt, result))
     }
 
     /// `tunnel.stop` (SPEC Section 3.2): immediately revoke Ready, terminate mihomo with confirmed exit,
@@ -2332,7 +2388,13 @@ impl GuardService {
         if result.is_err() {
             if let Some(owner) = protection {
                 let _ = self
-                    .lock_config_desync_and_stop(owner, &failure_reason, ordinary_put, session)
+                    .protect_owned_forwarder(
+                        owner,
+                        ("hot_reload_failed", &failure_reason),
+                        ordinary_put,
+                        None,
+                        session,
+                    )
                     .await;
             }
         }
@@ -2455,14 +2517,15 @@ impl GuardService {
     ///   killswitch_active`, records explicit diagnostics in `last_error`, and attaches a 200ms
     ///   background crash-watcher for the preserved PID (reaping only if the old kernel crashes on
     ///   its own).
-    async fn lock_config_desync_and_stop(
+    async fn protect_owned_forwarder(
         &self,
         owner: ReloadOwner,
-        reason: &str,
+        (trigger_kind, reason): (&'static str, &str),
         ordinary_put: OrdinaryPut,
+        stop_reason: Option<&'static str>,
         session: Option<&RpcSessionContext>,
     ) -> Result<(), ServiceError> {
-        let log = KillSwitchLog::new("hot_reload_failed", Some(owner.pid));
+        let log = KillSwitchLog::new(trigger_kind, Some(owner.pid));
         let state_path = mihomo_state_file_path(&self.config.data_dir);
 
         // Step 1: Latch Alert + config_desync_locked (+ killswitch_active if TUN active or already latched)
@@ -2475,6 +2538,13 @@ impl GuardService {
             rt.config_desync_locked = true;
             rt.killswitch_active = true;
             revoke_tun_proof(&mut rt, reason);
+            spawn_killswitch_crash_watcher_locked(
+                &mut rt,
+                Arc::clone(&self.runtime),
+                Arc::clone(&self.process_terminator),
+                state_path.clone(),
+                owner.generation,
+            );
             let ctrl_info = rt.running.as_ref().map(|r| {
                 (
                     r.controller().clone(),
@@ -2623,17 +2693,19 @@ impl GuardService {
         }
         // Termination has been confirmed. Recheck ownership before stopping
         // the old child, including any indeterminate controller work.
-        let mut rt = self.runtime.lock().await;
-        if !owner.matches(&rt) {
+        let Some((mut rt, res)) = self.stop_owned_running(owner, true, &state_path).await else {
             return Ok(());
+        };
+        if res.is_err() {
+            let generation = rt.session_generation;
+            spawn_killswitch_crash_watcher_locked(
+                &mut rt,
+                Arc::clone(&self.runtime),
+                Arc::clone(&self.process_terminator),
+                state_path,
+                generation,
+            );
         }
-        let res = stop_running_locked(
-            &mut rt,
-            true,
-            self.config.mihomo_stop_grace_period,
-            &state_path,
-        )
-        .await;
         rt.last_error = Some(match &res {
             Ok(_) => format!("{reason}{pre_stop_notes}（已确认停止受管内核）"),
             Err(err) => format!("{reason}{pre_stop_notes}；停止受管内核未确认：{err}"),
@@ -2643,10 +2715,9 @@ impl GuardService {
             application_lock_mode(terminated_count),
             terminated_count,
         );
-        if let Some(reason) = self.interrupted_stop_reason(session) {
-            rt.logger().tunnel_stopped(
-                reason, Some(owner.pid), &res, rt.stop_unconfirmed, None,
-            );
+        if let Some(reason) = stop_reason.or_else(|| self.interrupted_stop_reason(session)) {
+            rt.logger()
+                .tunnel_stopped(reason, Some(owner.pid), &res, rt.stop_unconfirmed, None);
         }
         res.map(|_| ())
     }
@@ -3934,16 +4005,28 @@ async fn spawn_killswitch_crash_watcher(
     state_path: std::path::PathBuf,
     expected_gen: u64,
 ) {
+    let mut rt = runtime.lock().await;
+    if rt.session_generation == expected_gen && rt.running.is_some() {
+        spawn_killswitch_crash_watcher_locked(
+            &mut rt,
+            Arc::clone(&runtime),
+            process_terminator,
+            state_path,
+            expected_gen,
+        );
+    }
+}
+
+fn spawn_killswitch_crash_watcher_locked(
+    rt: &mut RuntimeState,
+    runtime: Arc<Mutex<RuntimeState>>,
+    process_terminator: Arc<dyn ManagedProcessTerminator>,
+    state_path: std::path::PathBuf,
+    expected_gen: u64,
+) {
     let (tx, mut rx) = watch::channel(false);
-    {
-        let mut rt = runtime.lock().await;
-        if rt.session_generation != expected_gen || rt.running.is_none() {
-            return;
-        }
-        if let Some(prev) = rt.patrol_cancel.take() {
-            let _ = prev.send(true);
-        }
-        rt.patrol_cancel = Some(tx);
+    if let Some(prev) = rt.patrol_cancel.replace(tx) {
+        let _ = prev.send(true);
     }
 
     tokio::spawn(async move {
@@ -4314,6 +4397,13 @@ fn dispatch_crash_fallback_locked(
 /// Check if the running `mihomo` child exited unexpectedly; if so, clean up state, latch
 /// `killswitch_active = true`, clear `mihomo.state.json`, and transition to `ALERT`.
 fn reap_crashed_mihomo_locked(rt: &mut RuntimeState, state_path: &Path) -> Option<MihomoExitLog> {
+    if rt
+        .owned_stop
+        .as_ref()
+        .is_some_and(|stop| stop.strong_count() != 0)
+    {
+        return None;
+    }
     let status = rt.running.as_mut()?.try_check_exited().ok()??;
     Some(record_crashed_mihomo_locked(rt, state_path, status))
 }
@@ -4368,6 +4458,25 @@ async fn stop_running_locked(
     grace_period: Duration,
     state_path: &Path,
 ) -> Result<StopOutcome, ServiceError> {
+    begin_stop_locked(rt);
+    let outcome = if let Some(running) = rt.running.as_mut() {
+        match running.stop(force, grace_period).await {
+            Ok(outcome) => outcome,
+            Err(stop_err) => {
+                rt.stop_unconfirmed = true;
+                rt.state = ServiceState::Alert;
+                return Err(stop_err);
+            }
+        }
+    } else {
+        StopOutcome::NotRunning
+    };
+    finish_stop_locked(rt, state_path);
+    Ok(outcome)
+}
+
+fn begin_stop_locked(rt: &mut RuntimeState) {
+    rt.owned_stop = None;
     // Advance generation before stopping so any concurrent patrol result is immediately stale (F-6).
     rt.session_generation = rt.session_generation.wrapping_add(1);
     if let Some(cancel) = rt.patrol_cancel.take() {
@@ -4387,18 +4496,9 @@ async fn stop_running_locked(
             _ => stop_note.into(),
         });
     }
-    let outcome = if let Some(running) = rt.running.as_mut() {
-        match running.stop(force, grace_period).await {
-            Ok(outcome) => outcome,
-            Err(stop_err) => {
-                rt.stop_unconfirmed = true;
-                rt.state = ServiceState::Alert;
-                return Err(stop_err);
-            }
-        }
-    } else {
-        StopOutcome::NotRunning
-    };
+}
+
+fn finish_stop_locked(rt: &mut RuntimeState, state_path: &Path) {
     // Clear ownership, persisted state file, & `tun_up` ONLY AFTER process exit is affirmatively confirmed
     // AND no unconfirmed startup orphan remains (P1-C)!
     if !rt.orphan_unconfirmed {
@@ -4410,7 +4510,6 @@ async fn stop_running_locked(
     rt.tun_interface_confirmed = false;
     rt.tun_baseline = Arc::default();
     rt.exit_probe_generation = 0;
-    Ok(outcome)
 }
 
 fn reset_stopped_state(rt: &mut RuntimeState) {

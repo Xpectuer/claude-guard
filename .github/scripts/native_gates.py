@@ -74,6 +74,9 @@ REQUIRED_REGRESSIONS = (
 )
 if os.name == "posix":
     REQUIRED_REGRESSIONS += (
+        "probe_retry_logging::initial_liveness_fault_confirms_managed_app_exit_before_stopping_forwarder",
+        "probe_retry_logging::initial_liveness_fault_preserves_forwarder_and_attempts_reject_when_apps_unconfirmed",
+        "probe_retry_logging::initial_liveness_fault_blocked_terminator_keeps_status_and_crash_watcher_live",
         "probe_retry_logging::initial_probe_transient_child_poll_error_keeps_round_and_hands_off_patrol",
         "probe_retry_logging::initial_probe_persistent_child_poll_error_stops_owned_forwarder",
         "probe_retry_logging::initial_probe_owns_stop_after_queued_stop_session_is_revoked",
