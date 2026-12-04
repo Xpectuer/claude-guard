@@ -60,6 +60,40 @@ class PermissionEvidence(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     review(self.e)
 
+    def test_field_report_and_mirrors(self):
+        # 现场两键均缺失，仅复现形状；服务和事务 UUID 每次随机生成。
+        original = {"other": True}
+        for name in ("original.plist", "pre.plist", "after.plist"):
+            self.plist(name, original)
+        self.put("exit.txt", "14")
+        self.put("child-status.txt", "exit=14")
+        admin = "** Error: Command requires admin privileges."
+        policy = "Proxy settings are locked by policy."
+        for stdout, stderr, result in [
+                (admin, "", "需管理员授权"), ("", admin, "需管理员授权"),
+                (admin, admin, "需管理员授权"), (policy, "", "不可写"),
+                (admin, policy, "未验"), ("unknown", admin, "未验"),
+                ("", "", "未验"), ("Permission denied", "", "未验")]:
+            with self.subTest(stdout=stdout, stderr=stderr):
+                self.put("stdout", stdout)
+                self.put("stderr", stderr)
+                verdict = review(self.e, True)
+                self.assertTrue(verdict.startswith(result))
+                self.assertIn(f"exit=14，stdout={stdout!r}，stderr={stderr!r}", verdict)
+                with self.assertRaises(ValueError):
+                    review(self.e)
+        self.put("stdout", admin)
+        self.put("stderr", "")
+        self.put("after-effective.txt", "changed")
+        self.assertTrue(review(self.e, True).startswith("未验"))
+        self.put("after-effective.txt", "fixture")
+        self.plist("after.plist", dict(original, ProxyAutoConfigURLString=self.marker))
+        self.assertTrue(review(self.e, True).startswith("未验"))
+        self.plist("after.plist", original)
+        self.put("completion.txt", "timeout")
+        with self.assertRaises(ValueError):
+            review(self.e, True)
+
     def test_no_change(self):
         self.plist("after.plist", self.base)
         with self.assertRaises(ValueError):

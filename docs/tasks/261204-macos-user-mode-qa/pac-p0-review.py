@@ -11,6 +11,27 @@ def require(ok, why):
         raise ValueError(why)
 
 
+class WriteDenied(ValueError):
+    """权限判定已有结论，仍须拒绝签发写入凭据。"""
+
+
+DENIALS = {
+    "command requires admin privileges": "需管理员授权",
+    "administrator authorization is required": "需管理员授权",
+    "administrator privileges are required": "需管理员授权",
+    "you must be an administrator to run this tool": "需管理员授权",
+    "writing proxy settings is prohibited by policy": "不可写（明确策略限制）",
+    "proxy settings are locked by policy": "不可写（明确策略限制）",
+}
+
+
+def denial_kind(channel):
+    message = channel.strip().lower().rstrip(".")
+    if message.startswith("** error: "):
+        message = message[len("** error: "):]
+    return DENIALS.get(message)
+
+
 def review(e, classify=False):
     def val(name):
         return (e / name).read_text().strip()
@@ -30,6 +51,7 @@ def review(e, classify=False):
             val("child-status.txt") == "exit=" + str(code) and 0 <= code <= 255 and
             not val("read-error.txt"), "未验：未正常结束或读回失败")
     sid = val("service.txt")
+    UUID(sid)
     for n in ("services.txt", "pre-services.txt"):
         matches = [line.split()[0] for line in val(n).splitlines()
                    if line.split()[1:] == ["Guard-QA"]]
@@ -47,24 +69,18 @@ def review(e, classify=False):
             "命令不符")
     require(equal(before, load("pre.plist")), "调用前基线改变")
     if code:
-        stderr = val("stderr")
-        message = stderr.lower().rstrip(".")
-        if message.startswith("** error: "):
-            message = message[len("** error: "):]
-        # 仅接受整条含义明确的诊断；未识别文本由 QA 逐字复核，保留原始文件。
-        if equal(before, after) and message in {
-                "administrator authorization is required", "administrator privileges are required",
-                "you must be an administrator to run this tool"}:
-            result = "需管理员授权"
-        elif equal(before, after) and message in {
-                "writing proxy settings is prohibited by policy",
-                "proxy settings are locked by policy"}:
-            result = "不可写（明确策略限制）"
-        else:
-            result = "未验（错误原因不明确、未识别或有部分变更）"
-        diagnostic = f"{result}，exit={code}，stderr={stderr!r}"
+        stdout = (e / "stdout").read_text()
+        stderr = (e / "stderr").read_text()
+        kinds = {denial_kind(channel) for channel in (stdout, stderr) if channel.strip()}
+        unchanged = equal(before, after) and (
+            (e / "original-effective.txt").read_bytes() == (e / "after-effective.txt").read_bytes())
+        confirmed = unchanged and len(kinds) == 1 and None not in kinds
+        result = kinds.pop() if confirmed else "未验（诊断缺失、不明确、冲突或读回有变）"
+        diagnostic = f"{result}，exit={code}，stdout={stdout!r}，stderr={stderr!r}"
         if classify:
             return diagnostic
+        if confirmed:
+            raise WriteDenied(diagnostic)
         raise ValueError(diagnostic)
     require(not val("stderr") and not val("stdout"), "未验：零退出仍有诊断输出，请核对原文")
     expected = dict(before, ProxyAutoConfigURLString=marker)
@@ -76,7 +92,6 @@ def review(e, classify=False):
     require(resets and all(equal(before, load(p)) and
             (p.parent / "effective.txt").read_bytes() == (e / "original-effective.txt").read_bytes()
             for p in resets), "缺复位证据或复位后有差异")
-    UUID(val("service.txt"))
     UUID(val("volume.txt"))
     return "standard-write-verified"
 
@@ -88,5 +103,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         print(review(args.evidence, args.classify))
+    except WriteDenied as err:
+        sys.exit("未签发可写凭据：" + str(err))
     except (ValueError, OSError, IndexError) as err:
         sys.exit("未验，未签发凭据：" + str(err))
