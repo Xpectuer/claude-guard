@@ -518,7 +518,7 @@ async fn initial_probe_owns_stop_after_queued_stop_session_is_revoked() {
 
     let dir = TempDir::new().unwrap();
     let expected = Ipv4Addr::new(198, 51, 100, 95);
-    let (service, runner, _) =
+    let (service, runner, terminator) =
         fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
     let (service, mut events) = capture_stdout(service);
     let (start, pid) = start_with_pending_probe(&service, &runner).await;
@@ -534,7 +534,7 @@ async fn initial_probe_owns_stop_after_queued_stop_session_is_revoked() {
     let request = RpcRequest::with_typed_params(
         RpcId::Number(19),
         methods::TUNNEL_STOP,
-        &TunnelStopParams { force: true },
+        &TunnelStopParams { force: false },
     )
     .unwrap();
     let mut stop =
@@ -560,11 +560,148 @@ async fn initial_probe_owns_stop_after_queued_stop_session_is_revoked() {
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
     assert!(!result.ok && result.state == ServiceState::Stopped);
     let stopped = next_event(&mut events, "tunnel_stopped").await;
-    assert_eq!(stopped["detail"]["reason"], "force_stop");
+    assert_eq!(stopped["detail"]["reason"], "user_stop");
+    assert_eq!(stopped["detail"]["stop_outcome"], "terminated_by_service");
+    assert_eq!(terminator.call_count(), 0);
     assert_eq!(stopped["detail"]["old_pid"], pid);
     assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
     assert_child_reaped(&service, pid);
     assert_eq!(service.service_status().await.state, ServiceState::Stopped);
+}
+
+#[tokio::test]
+async fn initial_probe_owned_stop_reaps_presignal_exit_and_dispatches_crash_protection_once() {
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (service, runner, terminator) =
+        fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
+    let (entered, mut before_stop) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = service.with_before_owned_stop({
+        let release = release.clone();
+        move |pid| {
+            let entered = entered.clone();
+            let release = release.clone();
+            async move {
+                // The precheck already returned and the owned stop has not polled
+                // or signalled the child yet.
+                assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+                entered.send(pid).unwrap();
+                release.notified().await;
+            }
+        }
+    });
+    let (service, mut events) = capture_stdout(service);
+    runner
+        .first_probe_gate
+        .set(tokio::sync::Notify::new())
+        .unwrap();
+    let (session_tx, session_rx) = watch::channel(SessionEpochState {
+        epoch: 0,
+        active_unix_uid: Some(unsafe { libc::geteuid() }),
+        active_unix_console_stamp: None,
+        active_windows_sid: None,
+        active_windows_session_id: None,
+        active_windows_auth_id: None,
+    });
+    let start = tokio::spawn({
+        let service = service.clone();
+        async move {
+            let session = RpcSessionContext::new(0, session_rx);
+            let request = RpcRequest::with_typed_params(
+                RpcId::Number(23),
+                methods::TUNNEL_START,
+                &start_params(),
+            )
+            .unwrap();
+            service
+                .handle_rpc_request_with_session(request, Some(&session))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runner.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = service.service_status().await;
+    assert_eq!(before.state, ServiceState::Verifying);
+    let pid = before.mihomo_pid.unwrap();
+    session_tx.send_modify(|session| session.epoch += 1);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), before_stop.recv())
+            .await
+            .unwrap(),
+        Some(pid),
+    );
+
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    // Wait for actual exit without consuming the wait status needed by stop.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WNOHANG | libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(result, 0);
+            if info.si_code == libc::CLD_KILLED {
+                assert_eq!(info.si_status, libc::SIGKILL);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A concurrent read must leave the wait status for the owned stop.
+    let status = service.service_status().await;
+    assert!(status.stop_unconfirmed && status.mihomo_pid == Some(pid));
+    assert_eq!(terminator.call_count(), 0);
+    release.notify_one();
+
+    let response = tokio::time::timeout(Duration::from_secs(2), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response.error().unwrap().code,
+        error_codes::UNAUTHORIZED_PEER
+    );
+    let reaped = next_event(&mut events, "mihomo_exited").await;
+    assert_eq!(reaped["pid"], pid);
+    assert_eq!(reaped["detail"]["stage"], "reaped");
+    assert_eq!(reaped["detail"]["stop_outcome"], "already_exited");
+    assert_eq!(reaped["detail"]["signal"], libc::SIGKILL);
+    let stopped = next_event(&mut events, "tunnel_stopped").await;
+    assert_eq!(stopped["detail"]["reason"], "session_revoked");
+    assert_eq!(stopped["detail"]["stop_outcome"], "already_exited");
+    let fallback = next_event(&mut events, "mihomo_exited").await;
+    assert_eq!(fallback["pid"], pid);
+    assert_eq!(
+        fallback["detail"]["generation"],
+        reaped["detail"]["generation"]
+    );
+    assert_eq!(fallback["detail"]["stage"], "fallback_completed");
+    assert_eq!(fallback["detail"]["managed_apps_terminated"], true);
+    let engaged = next_event(&mut events, "killswitch_engaged").await;
+    assert_eq!(engaged["detail"]["trigger_kind"], "mihomo_crashed");
+    assert_eq!(engaged["detail"]["old_pid"], pid);
+
+    let status = service.service_status().await;
+    assert_eq!(status.state, ServiceState::Alert);
+    assert!(status.killswitch_active && !status.killswitch_network_blocking);
+    assert!(!status.process_alive && !status.stop_unconfirmed && status.mihomo_pid.is_none());
+    assert_eq!(status.exit_probe_generation, 0);
+    assert_eq!(terminator.call_count(), 1);
+    assert_child_reaped(&service, pid);
 }
 
 #[tokio::test]
@@ -791,8 +928,23 @@ async fn initial_retry_backoff_is_preempted_by_stop_shutdown_revocation_and_chil
             let stopped = next_event(&mut events, "tunnel_stopped").await;
             assert_eq!(stopped["detail"]["old_pid"], pid);
             assert_eq!(stopped["detail"]["reason"], reason);
+            let state = if reason == "session_revoked" {
+                assert_eq!(
+                    stopped["detail"]["stop_outcome"],
+                    "force_killed_unconfirmed_origin"
+                );
+                let engaged = next_event(&mut events, "killswitch_engaged").await;
+                assert_eq!(engaged["detail"]["trigger_kind"], "mihomo_crashed");
+                assert_eq!(engaged["detail"]["old_pid"], pid);
+                assert_eq!(terminator.call_count(), 1);
+                ServiceState::Alert
+            } else {
+                assert_eq!(stopped["detail"]["stop_outcome"], "terminated_by_service");
+                assert_eq!(terminator.call_count(), 0);
+                ServiceState::Stopped
+            };
             let status = service.service_status().await;
-            assert_eq!(status.state, ServiceState::Stopped);
+            assert_eq!(status.state, state);
             assert!(!status.process_alive && !status.killswitch_network_blocking);
         }
     }

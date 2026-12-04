@@ -3990,10 +3990,12 @@ async fn r3_04_inflight_rpc_revoked_before_commit_on_session_epoch_change() {
         error_codes::UNAUTHORIZED_PEER
     );
 
-    // Spawned mihomo MUST have been cleanly stopped and NOT committed as Ready!
+    // Unix SIGKILL confirms the exit but cannot prove the signal came from
+    // this stop. The revoked call must retain crash protection.
     let final_status = svc.service_status().await;
-    assert_eq!(final_status.state, ServiceState::Stopped);
-    assert_eq!(final_status.mihomo_pid, None);
+    assert_eq!(final_status.state, ServiceState::Alert);
+    assert!(final_status.killswitch_active);
+    assert!(!final_status.process_alive && final_status.mihomo_pid.is_none());
 
     let _ = shutdown_tx.send(true);
     let _ = srv.await;

@@ -80,6 +80,7 @@ if os.name == "posix":
         "probe_retry_logging::initial_probe_transient_child_poll_error_keeps_round_and_hands_off_patrol",
         "probe_retry_logging::initial_probe_persistent_child_poll_error_stops_owned_forwarder",
         "probe_retry_logging::initial_probe_owns_stop_after_queued_stop_session_is_revoked",
+        "probe_retry_logging::initial_probe_owned_stop_reaps_presignal_exit_and_dispatches_crash_protection_once",
         "probe_retry_logging::initial_retry_keeps_verifying_until_second_round_matches",
         "probe_retry_logging::initial_failed_retry_and_first_mismatch_fail_closed",
         "probe_retry_logging::initial_retry_backoff_is_preempted_by_stop_shutdown_revocation_and_child_exit",

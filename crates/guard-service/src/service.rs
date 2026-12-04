@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::future::Future;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -182,12 +184,7 @@ impl TunLifecycleLog {
             Err(_) => ("unconfirmed", "not_attempted_exit_unconfirmed"),
             Ok(StopOutcome::NotRunning) => ("not_running", "not_needed"),
             Ok(outcome) => (
-                match outcome {
-                    StopOutcome::NotRunning => unreachable!(),
-                    StopOutcome::AlreadyExited(_) => "already_exited",
-                    StopOutcome::ForceKilledUnconfirmedOrigin => "force_killed_unconfirmed_origin",
-                    StopOutcome::TerminatedByService => "terminated_by_service",
-                },
+                stop_outcome_label(*outcome),
                 if cfg!(windows) {
                     "wintun_released_on_exit"
                 } else {
@@ -438,6 +435,8 @@ impl RuntimeState {
     }
 }
 
+type BeforeOwnedStop = dyn Fn(u32) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+
 /// Core privileged Claude Guard daemon service implementing all SPEC Section 3.2 IPC methods.
 pub struct GuardService {
     config: ServiceConfig,
@@ -458,6 +457,7 @@ pub struct GuardService {
     fetcher: ConstrainedFetcher,
     probe_runner: Arc<dyn ExitProbeRunner>,
     initial_probe_poll_check: Option<Box<dyn Fn() -> Result<(), ServiceError> + Send + Sync>>,
+    before_owned_stop: Option<Box<BeforeOwnedStop>>,
     env_ops: Arc<dyn EnvOperations>,
     process_terminator: Arc<dyn ManagedProcessTerminator>,
 }
@@ -575,6 +575,7 @@ impl GuardService {
             fetcher,
             probe_runner,
             initial_probe_poll_check: None,
+            before_owned_stop: None,
             env_ops,
             process_terminator,
         })
@@ -615,6 +616,17 @@ impl GuardService {
         check: impl Fn() -> Result<(), ServiceError> + Send + Sync + 'static,
     ) -> Self {
         self.initial_probe_poll_check = Some(Box::new(check));
+        self
+    }
+
+    /// Pause a test after the stop claims exit ownership and before it polls or signals the child.
+    #[doc(hidden)]
+    pub fn with_before_owned_stop<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(u32) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.before_owned_stop = Some(Box::new(move |pid| Box::pin(hook(pid))));
         self
     }
 
@@ -1747,11 +1759,27 @@ impl GuardService {
         // The caller still owns operation_lock. An accepted explicit stop may be
         // revoked while queued, so start completes the teardown of its own child.
         // Shutdown and session revocation also tear down the interrupted startup.
-        if let Some((mut rt, result)) = self.stop_owned_running(owner, force, state_path).await {
+        if let Some((mut rt, result, crash)) = self
+            .stop_owned_running(owner, force, state_path, false)
+            .await
+        {
             rt.logger()
                 .tunnel_stopped(reason, Some(owner.pid), &result, rt.stop_unconfirmed, None);
             match result {
-                Ok(_) => reset_stopped_state(&mut rt),
+                Ok(StopOutcome::TerminatedByService | StopOutcome::NotRunning) => {
+                    reset_stopped_state(&mut rt);
+                }
+                Ok(StopOutcome::AlreadyExited(_) | StopOutcome::ForceKilledUnconfirmedOrigin) => {
+                    // Alert and the one-time claim were set under the runtime lock.
+                    drop(rt);
+                    if let Some(crash) = crash {
+                        spawn_crash_fallback(
+                            Arc::clone(&self.runtime),
+                            Arc::clone(&self.process_terminator),
+                            crash,
+                        );
+                    }
+                }
                 Err(err) => {
                     let stopped_owner = ReloadOwner {
                         generation: rt.session_generation,
@@ -1807,9 +1835,11 @@ impl GuardService {
         owner: ReloadOwner,
         force: bool,
         state_path: &Path,
+        managed_apps_exit_confirmed: bool,
     ) -> Option<(
         tokio::sync::MutexGuard<'_, RuntimeState>,
         Result<StopOutcome, ServiceError>,
+        Option<PendingCrashFallback>,
     )> {
         let stop_waiter = Arc::new(());
         let (stop_owner, child) = {
@@ -1828,6 +1858,9 @@ impl GuardService {
                 child,
             )
         };
+        if let Some(before_stop) = &self.before_owned_stop {
+            before_stop(owner.pid).await;
+        }
         let result = child
             .stop(force, self.config.mihomo_stop_grace_period)
             .await;
@@ -1836,10 +1869,37 @@ impl GuardService {
             return None;
         }
         rt.owned_stop = None;
-        if result.is_ok() {
-            finish_stop_locked(&mut rt, state_path);
-        }
-        Some((rt, result))
+        let crash = match result {
+            Ok(StopOutcome::TerminatedByService | StopOutcome::NotRunning) => {
+                finish_stop_locked(&mut rt, state_path);
+                None
+            }
+            Ok(
+                outcome @ (StopOutcome::AlreadyExited(_)
+                | StopOutcome::ForceKilledUnconfirmedOrigin),
+            ) => {
+                // This is the sole consumer of the stop result. The child exit
+                // is confirmed, but a stop signal did not prove its origin.
+                let status = rt
+                    .running
+                    .as_mut()
+                    .and_then(|running| running.try_check_exited().ok().flatten());
+                let exit = record_mihomo_exit_locked(
+                    &mut rt,
+                    state_path,
+                    owner.generation,
+                    status,
+                    Some(outcome),
+                );
+                if managed_apps_exit_confirmed {
+                    None
+                } else {
+                    claim_crash_fallback_locked(&mut rt, exit)
+                }
+            }
+            Err(_) => None,
+        };
+        Some((rt, result, crash))
     }
 
     /// `tunnel.stop` (SPEC Section 3.2): immediately revoke Ready, terminate mihomo with confirmed exit,
@@ -2693,7 +2753,10 @@ impl GuardService {
         }
         // Termination has been confirmed. Recheck ownership before stopping
         // the old child, including any indeterminate controller work.
-        let Some((mut rt, res)) = self.stop_owned_running(owner, true, &state_path).await else {
+        let Some((mut rt, res, _)) = self
+            .stop_owned_running(owner, true, &state_path, true)
+            .await
+        else {
             return Ok(());
         };
         if res.is_err() {
@@ -2707,7 +2770,12 @@ impl GuardService {
             );
         }
         rt.last_error = Some(match &res {
-            Ok(_) => format!("{reason}{pre_stop_notes}（已确认停止受管内核）"),
+            Ok(StopOutcome::TerminatedByService | StopOutcome::NotRunning) => {
+                format!("{reason}{pre_stop_notes}（已确认停止受管内核）")
+            }
+            Ok(StopOutcome::AlreadyExited(_) | StopOutcome::ForceKilledUnconfirmedOrigin) => {
+                format!("{reason}{pre_stop_notes}（受管内核已退出，退出来源未确认）")
+            }
             Err(err) => format!("{reason}{pre_stop_notes}；停止受管内核未确认：{err}"),
         });
         log.engaged(
@@ -4067,15 +4135,32 @@ fn spawn_killswitch_crash_watcher_locked(
     });
 }
 
+fn stop_outcome_label(outcome: StopOutcome) -> &'static str {
+    match outcome {
+        StopOutcome::NotRunning => "not_running",
+        StopOutcome::AlreadyExited(_) => "already_exited",
+        StopOutcome::ForceKilledUnconfirmedOrigin => "force_killed_unconfirmed_origin",
+        StopOutcome::TerminatedByService => "terminated_by_service",
+    }
+}
+
 struct MihomoExitLog {
     pid: u32,
-    status: std::process::ExitStatus,
+    generation: u64,
+    status: Option<std::process::ExitStatus>,
+    stop_outcome: Option<StopOutcome>,
     stderr_tail: Vec<&'static str>,
     stderr_tail_truncated: bool,
 }
 
 impl MihomoExitLog {
-    fn new(pid: u32, status: std::process::ExitStatus, stderr: &[String]) -> Self {
+    fn new(
+        pid: u32,
+        generation: u64,
+        status: Option<std::process::ExitStatus>,
+        stop_outcome: Option<StopOutcome>,
+        stderr: &[String],
+    ) -> Self {
         // Child output is untrusted. Emit only allowlisted severity categories.
         const MAX_STDERR_LINES: usize = 8;
         let stderr_tail = stderr[stderr.len().saturating_sub(MAX_STDERR_LINES)..]
@@ -4095,20 +4180,34 @@ impl MihomoExitLog {
             .collect();
         Self {
             pid,
+            generation,
             status,
+            stop_outcome,
             stderr_tail,
             stderr_tail_truncated: stderr.len() > MAX_STDERR_LINES,
         }
     }
 
+    fn exit_code(&self) -> Option<i32> {
+        match self.stop_outcome {
+            Some(StopOutcome::AlreadyExited(code)) => code,
+            _ => self.status.and_then(|status| status.code()),
+        }
+    }
+
     fn emit(&self, rt: &RuntimeState, stage: &'static str, terminated_count: Option<usize>) {
         #[cfg(unix)]
-        let signal = std::os::unix::process::ExitStatusExt::signal(&self.status);
+        let signal = self
+            .status
+            .as_ref()
+            .and_then(std::os::unix::process::ExitStatusExt::signal);
         #[cfg(not(unix))]
         let signal: Option<i32> = None;
         rt.logger().emit("mihomo_exited", self.pid, || serde_json::json!({
             "stage": stage,
-            "exit_code": self.status.code(),
+            "generation": self.generation,
+            "exit_code": self.exit_code(),
+            "stop_outcome": self.stop_outcome.map(stop_outcome_label),
             "signal": signal,
             "stderr_tail": self.stderr_tail,
             "stderr_tail_truncated": self.stderr_tail_truncated,
@@ -4375,23 +4474,42 @@ fn dispatch_crash_fallback_locked(
     process_terminator: &Arc<dyn ManagedProcessTerminator>,
     exit: MihomoExitLog,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !rt.crash_fallback_dispatched {
-        rt.crash_fallback_dispatched = true;
-        let crash_generation = rt.session_generation;
-        let rt_clone = Arc::clone(runtime);
-        let term_clone = Arc::clone(process_terminator);
-        return Some(tokio::spawn(async move {
-            run_crash_killswitch_fallback_inner(
-                rt_clone,
-                term_clone,
-                crash_generation,
-                Some(exit.pid),
-                Some(exit),
-            )
-            .await;
-        }));
+    claim_crash_fallback_locked(rt, exit).map(|crash| {
+        spawn_crash_fallback(Arc::clone(runtime), Arc::clone(process_terminator), crash)
+    })
+}
+
+struct PendingCrashFallback {
+    generation: u64,
+    exit: MihomoExitLog,
+}
+
+fn claim_crash_fallback_locked(
+    rt: &mut RuntimeState,
+    exit: MihomoExitLog,
+) -> Option<PendingCrashFallback> {
+    if rt.crash_fallback_dispatched {
+        return None;
     }
-    None
+    rt.crash_fallback_dispatched = true;
+    Some(PendingCrashFallback {
+        generation: rt.session_generation,
+        exit,
+    })
+}
+
+fn spawn_crash_fallback(
+    runtime: Arc<Mutex<RuntimeState>>,
+    process_terminator: Arc<dyn ManagedProcessTerminator>,
+    crash: PendingCrashFallback,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_crash_killswitch_fallback_inner(
+        runtime,
+        process_terminator,
+        crash.generation,
+        Some(crash.exit.pid),
+        Some(crash.exit),
+    ))
 }
 
 /// Check if the running `mihomo` child exited unexpectedly; if so, clean up state, latch
@@ -4413,12 +4531,28 @@ fn record_crashed_mihomo_locked(
     state_path: &Path,
     status: std::process::ExitStatus,
 ) -> MihomoExitLog {
+    record_mihomo_exit_locked(rt, state_path, rt.session_generation, Some(status), None)
+}
+
+fn record_mihomo_exit_locked(
+    rt: &mut RuntimeState,
+    state_path: &Path,
+    generation: u64,
+    status: Option<std::process::ExitStatus>,
+    stop_outcome: Option<StopOutcome>,
+) -> MihomoExitLog {
     let running = rt
         .running
         .take()
         .expect("exited child remains owned until reaped");
     rt.last_mihomo_stderr = running.stderr_snapshot();
-    let exit = MihomoExitLog::new(running.pid(), status, &rt.last_mihomo_stderr);
+    let exit = MihomoExitLog::new(
+        running.pid(),
+        generation,
+        status,
+        stop_outcome,
+        &rt.last_mihomo_stderr,
+    );
     if !rt.orphan_unconfirmed {
         clear_mihomo_state(state_path);
     }
@@ -4435,9 +4569,12 @@ fn record_crashed_mihomo_locked(
     } else {
         format!("；stderr: {}", rt.last_mihomo_stderr.join(" | "))
     };
+    let stop_note = stop_outcome
+        .map(|outcome| format!("，停核结果={}", stop_outcome_label(outcome)))
+        .unwrap_or_default();
     rt.last_error = Some(format!(
-        "mihomo 内核异常退出（exit_code={:?}），已释放会话状态并进入告警{stderr_note}",
-        status.code()
+        "mihomo 内核异常退出（exit_code={:?}{stop_note}），已释放会话状态并进入告警{stderr_note}",
+        exit.exit_code()
     ));
     if let Some(cancel) = rt.patrol_cancel.take() {
         let _ = cancel.send(true);
