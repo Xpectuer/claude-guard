@@ -336,6 +336,9 @@ pub fn detect_orphan_unconfirmed(status: &ServiceStatusResult) -> bool {
             .is_some_and(|e| e.contains("orphan_unconfirmed") || e.contains("孤儿"))
 }
 
+pub(crate) const KILLSWITCH_BLOCKING_UNCONFIRMED: &str =
+    "网络阻断未确认，不可依赖；本应用已禁止启动 Claude";
+
 pub fn build_alert_items(
     status: Option<&ServiceStatusResult>,
     env: Option<&EnvInspectResult>,
@@ -406,18 +409,18 @@ pub fn build_alert_items(
             let (title, detail) = if st.killswitch_network_blocking {
                 (
                     "安全阻断生效中",
-                    "受管虚拟网卡正在拦截 Claude 流量。请排查后点击「停止并重置专线」。",
+                    "受管虚拟网卡正在拦截 Claude 流量。请排查后点击「停止并重置专线」。".to_owned(),
                 )
             } else {
                 (
                     "安全告警已锁定",
-                    "阻断内核未运行或未接管虚拟网卡，网络层未拦截流量。已禁止本应用启动 Claude，请先停止并重置专线后排查。",
+                    format!("{KILLSWITCH_BLOCKING_UNCONFIRMED}。请先停止并重置专线后排查。"),
                 )
             };
             alerts.push(AlertItem {
                 code: "killswitch_active".into(),
                 title: title.into(),
-                detail: detail.into(),
+                detail,
                 action: Some("stop_reset".into()),
             });
         }
@@ -2129,8 +2132,10 @@ mod tests {
                 assert!(alert.detail.contains("虚拟网卡正在拦截 Claude 流量"));
             } else {
                 assert_eq!(alert.title, "安全告警已锁定");
-                assert!(alert.detail.contains("网络层未拦截流量"));
-                assert!(alert.detail.contains("已禁止本应用启动 Claude"));
+                assert!(alert
+                    .detail
+                    .contains("网络阻断未确认，不可依赖；本应用已禁止启动 Claude"));
+                assert!(!alert.detail.contains("未拦截流量"));
             }
         }
     }

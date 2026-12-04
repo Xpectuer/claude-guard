@@ -176,25 +176,27 @@ test("Kill-Switch distinguishes verified network blocking from an app-only lock"
     traffic_light: "red",
     status: { state: "ALERT", killswitch_active: true, ...status },
   });
-  for (const status of [
-    { process_alive: true, tun_interface_confirmed: true, killswitch_network_blocking: true },
-    { process_alive: true, tun_interface_confirmed: true },
-  ]) {
-    const view = describe(status);
-    assert.equal(view.headline, "安全阻断生效中");
-    assert.match(view.subline, /虚拟网卡正在拦截 Claude 流量/);
-    assert.equal(view.canStart, false);
-  }
+  const confirmed = describe({
+    process_alive: true,
+    tun_interface_confirmed: true,
+    killswitch_network_blocking: true,
+  });
+  assert.equal(confirmed.headline, "安全阻断生效中");
+  assert.match(confirmed.subline, /虚拟网卡正在拦截 Claude 流量/);
+  assert.equal(confirmed.canStart, false);
+
   for (const status of [
     { process_alive: false, tun_interface_confirmed: false, killswitch_network_blocking: false },
+    { process_alive: true, tun_interface_confirmed: true },
     { process_alive: true, tun_interface_confirmed: false },
+    { process_alive: true, tun_interface_confirmed: true, killswitch_network_blocking: "true" },
     { process_alive: true, tun_interface_confirmed: true, killswitch_network_blocking: false },
   ]) {
     const view = describe(status);
     assert.equal(view.light, "red");
     assert.equal(view.headline, "安全告警已锁定");
-    assert.match(view.subline, /网络层未拦截流量/);
-    assert.match(view.subline, /已禁止本应用启动 Claude/);
+    assert.match(view.subline, /网络阻断未确认，不可依赖；本应用已禁止启动 Claude/);
+    assert.doesNotMatch(view.subline, /正在拦截|未拦截流量/);
     assert.equal(view.primaryLabel, "停止并重置专线");
     assert.equal(view.canStart, false);
   }

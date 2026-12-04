@@ -212,11 +212,11 @@ export function describeTrafficLightView(snapshot) {
     } else if (st && st.stop_unconfirmed) {
       subline = "stop_unconfirmed=true：后台核心停止未确认，请点击强制停止确认";
     } else if (st && st.killswitch_active) {
-      const blocking = st.killswitch_network_blocking ?? (st.process_alive && st.tun_interface_confirmed);
+      const blocking = st.killswitch_network_blocking === true;
       headline = blocking ? "安全阻断生效中" : "安全告警已锁定";
       subline = blocking
         ? "受管虚拟网卡正在拦截 Claude 流量。请排查后点击「停止并重置专线」。"
-        : "阻断内核未运行或未接管虚拟网卡，网络层未拦截流量。已禁止本应用启动 Claude，请先停止并重置专线后排查。";
+        : "网络阻断未确认，不可依赖；本应用已禁止启动 Claude。请先停止并重置专线后排查。";
     } else if (st && st.tun_up && !st.tun_interface_confirmed) {
       subline = "tun_interface_confirmed=false：未确认虚拟网卡接管";
     }

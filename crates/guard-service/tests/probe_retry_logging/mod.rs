@@ -7,6 +7,7 @@ struct InitialProbeScript {
     second: ProbeRoundOutcome,
     first: ProbeRoundOutcome,
     calls: AtomicUsize,
+    first_probe_gate: std::sync::OnceLock<tokio::sync::Notify>,
 }
 
 impl ExitProbeRunner for InitialProbeScript {
@@ -17,7 +18,12 @@ impl ExitProbeRunner for InitialProbeScript {
     ) -> Pin<Box<dyn Future<Output = ProbeRoundOutcome> + Send + 'a>> {
         Box::pin(async {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
-                0 => self.first.clone(),
+                0 => {
+                    if let Some(gate) = self.first_probe_gate.get() {
+                        gate.notified().await;
+                    }
+                    self.first.clone()
+                }
                 1 => self.second.clone(),
                 _ => panic!("initial probe executed more than two rounds"),
             }
@@ -81,6 +87,7 @@ async fn fixture(
         first,
         second,
         calls: AtomicUsize::new(0),
+        first_probe_gate: std::sync::OnceLock::new(),
     });
     let terminator = Arc::new(MockProcessTerminator::new());
     let service = GuardService::with_hooks_and_terminator(
@@ -135,6 +142,190 @@ fn start_params() -> TunnelStartParams {
     TunnelStartParams {
         personal_yaml_opt: None,
     }
+}
+
+async fn start_with_pending_probe(
+    service: &Arc<GuardService>,
+    runner: &InitialProbeScript,
+) -> (tokio::task::JoinHandle<TunnelStartResult>, u32) {
+    runner
+        .first_probe_gate
+        .set(tokio::sync::Notify::new())
+        .unwrap();
+    let start = tokio::spawn({
+        let service = service.clone();
+        async move { service.tunnel_start(start_params()).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runner.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let status = service.service_status().await;
+    assert_eq!(status.state, ServiceState::Verifying);
+    assert_eq!(status.exit_probe_generation, 0);
+    (start, status.mihomo_pid.unwrap())
+}
+
+fn assert_child_reaped(service: &GuardService, pid: u32) {
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert!(!service.config().data_dir.join("mihomo.state.json").exists());
+}
+
+#[tokio::test]
+async fn initial_probe_transient_child_poll_error_keeps_round_and_hands_off_patrol() {
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (service, runner, terminator) =
+        fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
+    let (injected, poll_error_seen) = tokio::sync::oneshot::channel();
+    let injected = StdMutex::new(Some(injected));
+    let poll_runner = runner.clone();
+    let service = service.with_initial_probe_poll_check(move || {
+        if poll_runner.calls.load(Ordering::SeqCst) == 1 {
+            if let Some(injected) = injected.lock().unwrap().take() {
+                let _ = injected.send(());
+                return Err(ServiceError::MihomoOperation(
+                    "transient synthetic child poll error".into(),
+                ));
+            }
+        }
+        Ok(())
+    });
+    let (service, mut events) = capture_stdout(service);
+    let (start, pid) = start_with_pending_probe(&service, &runner).await;
+    tokio::time::timeout(Duration::from_secs(2), poll_error_seen)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!start.is_finished());
+    runner.first_probe_gate.get().unwrap().notify_one();
+
+    let finished = tokio::time::timeout(Duration::from_secs(2), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(finished.ok && finished.state == ServiceState::Ready);
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    let status = service.service_status().await;
+    assert_eq!(status.mihomo_pid, Some(pid));
+    assert!(status.exit_probe_generation > 0);
+    assert_eq!(
+        next_event(&mut events, "exit_probe").await["detail"]["decision"],
+        "healthy"
+    );
+
+    // Let the patrol detect the exit on its own. A service.status call could reap it instead.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+    let fallback = next_event(&mut events, "killswitch_engaged").await;
+    assert_eq!(fallback["detail"]["trigger_kind"], "mihomo_crashed");
+    assert_eq!(fallback["detail"]["old_pid"], pid);
+    assert_eq!(terminator.call_count(), 1);
+    assert_child_reaped(&service, pid);
+}
+
+#[tokio::test]
+async fn initial_probe_persistent_child_poll_error_stops_owned_forwarder() {
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (service, runner, _) =
+        fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
+    let arm = Arc::new(AtomicBool::new(false));
+    let errors = Arc::new(AtomicUsize::new(0));
+    let service = service.with_initial_probe_poll_check({
+        let arm = arm.clone();
+        let errors = errors.clone();
+        move || {
+            if arm.load(Ordering::SeqCst) {
+                errors.fetch_add(1, Ordering::SeqCst);
+                return Err(ServiceError::MihomoOperation(
+                    "persistent synthetic child poll error".into(),
+                ));
+            }
+            Ok(())
+        }
+    });
+    let (service, mut events) = capture_stdout(service);
+    let (start, pid) = start_with_pending_probe(&service, &runner).await;
+    arm.store(true, Ordering::SeqCst);
+    let result = tokio::time::timeout(Duration::from_secs(2), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(errors.load(Ordering::SeqCst) >= 2);
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    assert!(!result.ok && result.state == ServiceState::Stopped);
+    let stopped = next_event(&mut events, "tunnel_stopped").await;
+    assert_eq!(
+        stopped["detail"]["reason"],
+        "initial_probe_child_unconfirmed"
+    );
+    assert_eq!(stopped["detail"]["old_pid"], pid);
+    assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
+    assert_child_reaped(&service, pid);
+    let status = service.service_status().await;
+    assert!(!status.process_alive && status.mihomo_pid.is_none());
+}
+
+#[tokio::test]
+async fn initial_probe_owns_stop_after_queued_stop_session_is_revoked() {
+    use std::task::Poll;
+
+    let dir = TempDir::new().unwrap();
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let (service, runner, _) =
+        fixture(&dir, Duration::ZERO, outcome(Some(expected)), outcome(None)).await;
+    let (service, mut events) = capture_stdout(service);
+    let (start, pid) = start_with_pending_probe(&service, &runner).await;
+    let (session_tx, session_rx) = watch::channel(SessionEpochState {
+        epoch: 0,
+        active_unix_uid: Some(unsafe { libc::geteuid() }),
+        active_unix_console_stamp: None,
+        active_windows_sid: None,
+        active_windows_session_id: None,
+        active_windows_auth_id: None,
+    });
+    let stop_session = RpcSessionContext::new(0, session_rx);
+    let request = RpcRequest::with_typed_params(
+        RpcId::Number(19),
+        methods::TUNNEL_STOP,
+        &TunnelStopParams { force: true },
+    )
+    .unwrap();
+    let mut stop =
+        std::pin::pin!(service.handle_rpc_request_with_session(request, Some(&stop_session)));
+    // Poll exactly once on the current-thread runtime. The stop has signalled
+    // cancellation and is waiting for the operation lock still owned by start.
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    session_tx.send_modify(|state| state.epoch = 1);
+
+    let (result, response) = tokio::time::timeout(Duration::from_secs(2), async {
+        (start.await.unwrap(), stop.await)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        response.error().unwrap().code,
+        error_codes::UNAUTHORIZED_PEER
+    );
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    assert!(!result.ok && result.state == ServiceState::Stopped);
+    let stopped = next_event(&mut events, "tunnel_stopped").await;
+    assert_eq!(stopped["detail"]["reason"], "force_stop");
+    assert_eq!(stopped["detail"]["old_pid"], pid);
+    assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
+    assert_child_reaped(&service, pid);
+    assert_eq!(service.service_status().await.state, ServiceState::Stopped);
 }
 
 #[tokio::test]

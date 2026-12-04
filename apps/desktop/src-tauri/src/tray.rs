@@ -291,11 +291,14 @@ pub fn evaluate_exit_plan(
             parts.push("检测到后台专线内核停止尚未确认，退出前必须停止并确认内核退出".to_string());
         } else if killswitch_active {
             let detail = if status_opt.is_some_and(|s| s.killswitch_network_blocking) {
-                "安全阻断生效中，退出前将停止并确认阻断内核退出"
+                "安全阻断生效中，退出前将停止并确认阻断内核退出".to_owned()
             } else {
-                "安全告警已锁定，网络层未拦截流量。退出前将停止并重置专线"
+                format!(
+                    "安全告警已锁定。{}。退出前将停止并重置专线",
+                    crate::KILLSWITCH_BLOCKING_UNCONFIRMED
+                )
             };
-            parts.push(detail.to_string());
+            parts.push(detail);
         } else {
             parts.push("当前新加坡固定出口专线仍在运行，退出前将调用停止专线并确认退出".to_string());
         }
@@ -722,6 +725,24 @@ mod tests {
         assert_eq!(scan_err_with_early.traffic_light, TrafficLight::Yellow);
         assert!(!scan_err_with_early.ready_for_launch);
         assert!(scan_err_with_early.ready_for_restart);
+    }
+
+    #[test]
+    fn exit_plan_reports_unconfirmed_killswitch_blocking() {
+        let mut status = base_status(ServiceState::Alert);
+        status.killswitch_active = true;
+        status.process_alive = true;
+        status.tun_interface_confirmed = true;
+        let unconfirmed = evaluate_exit_plan(Ok(&status), Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        assert!(unconfirmed.requires_confirmation);
+        assert!(unconfirmed
+            .message
+            .contains("网络阻断未确认，不可依赖；本应用已禁止启动 Claude"));
+        assert!(!unconfirmed.message.contains("未拦截流量"));
+
+        status.killswitch_network_blocking = true;
+        let confirmed = evaluate_exit_plan(Ok(&status), Ok(vec![]), Ok(vec![]), Ok(vec![]));
+        assert!(confirmed.message.contains("安全阻断生效中"));
     }
 
     #[test]

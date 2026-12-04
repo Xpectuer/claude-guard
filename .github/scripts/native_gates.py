@@ -36,6 +36,8 @@ for excluded in EXCLUDED_TESTS:
     SKIP.extend(["--skip", excluded])
 REQUIRED_UI = (
     "ipc_client::tests::t7_in_memory_untrusted_peer_verifier_rejects_with_zero_bytes_written",
+    "ipc_client::tests::service_status_ipc_legacy_payload_cannot_claim_network_blocking",
+    "tray::tests::exit_plan_reports_unconfirmed_killswitch_blocking",
     "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
     "tests::claude_scan_recovery_across_ready_blocks_live_instances_until_exit",
     "tests::claude_scan_recovery_across_ready_clears_uncertainty_on_empty",
@@ -72,6 +74,9 @@ REQUIRED_REGRESSIONS = (
 )
 if os.name == "posix":
     REQUIRED_REGRESSIONS += (
+        "probe_retry_logging::initial_probe_transient_child_poll_error_keeps_round_and_hands_off_patrol",
+        "probe_retry_logging::initial_probe_persistent_child_poll_error_stops_owned_forwarder",
+        "probe_retry_logging::initial_probe_owns_stop_after_queued_stop_session_is_revoked",
         "probe_retry_logging::initial_retry_keeps_verifying_until_second_round_matches",
         "probe_retry_logging::initial_failed_retry_and_first_mismatch_fail_closed",
         "probe_retry_logging::initial_retry_backoff_is_preempted_by_stop_shutdown_revocation_and_child_exit",

@@ -550,6 +550,7 @@ pub(crate) fn macos_coverage(text: &str, interface: &str, v6: bool) -> Vec<Strin
 pub(crate) struct TunCancellation {
     pub shutting_down: bool,
     pub revision: u64,
+    pub force_stop: bool,
 }
 
 /// Darwin route messages wake the verifier; the actual snapshot remains the
