@@ -1,6 +1,7 @@
 #!/bin/bash
 # 从已校验的 Dev 附件解包目录运行。参数见 OWNER-CHECKLIST.md。
 set -eu
+set -o pipefail
 umask 077
 die() { echo "$*" >&2; exit 1; }
 [ "$#" = 3 ] || die '用法：bash pac-owner.sh R1|R2|R3|verify-reset 服务UUID 外部证据目录'
@@ -8,24 +9,44 @@ case_id=$1
 service=$2
 e=$3
 [[ "$service" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || die '须指定现场服务 UUID'
+[ -n "${SSH_CONNECTION:-}" ] && [[ "$(sysctl -n hw.model)" = VirtualMac* ]] || die '仅限 VirtualBuddy guest 的 SSH 会话'
 [ "$(id -u)" != 0 ] || die '须用普通测试账户'
 case "$e" in /*) ;; *) die '证据目录须为绝对路径' ;; esac
 [ -d "$(dirname "$e")" ] && [ "$(stat -f %d "$(dirname "$e")")" != "$(stat -f %d "$HOME")" ] || die '证据父目录须在独立挂载卷'
 R="$HOME/Library/Application Support/ClaudeGuard/PAC-Recovery"
 P="$R/pending.json"
 shasum -a 256 -c SHA256SUMS
+./pac-fixture list | awk -v id="$service" 'NF == 2 && $2 == "Guard-QA" {n++; if($1==id) hit++} END {exit !(n==1 && hit==1)}' || die '无唯一匹配的 Guard-QA UUID'
+read -r -p '填机主交接的本副本根卷 UUID：' expected_disk
+actual_disk=$(diskutil info -plist / | plutil -extract VolumeUUID raw -o - -)
+[ "$expected_disk" = "$actual_disk" ] || die '本副本系统卷不匹配'
 if [ "$case_id" = verify-reset ]; then
     [ "$(cat "$e/service.txt")" = "$service" ] || die '服务 UUID 与证据不同'
     r=$(mktemp -d "$e/reset-XXXXXX")
+    printf '%s\n' "$SSH_CONNECTION" > "$r/ssh.txt"
+    printf '%s\n' "$actual_disk" > "$r/volume.txt"
+    read -r -p '核对后填复原核验副本名及其母本：' reset_info
+    [ -n "$reset_info" ] || die '缺少复原副本交接信息'
+    printf '%s\n' "$reset_info" > "$r/copy.txt"
     ./pac-fixture none > "$r/none.txt"
     ./pac-fixture read "$service" > "$r/restored.plist"
     ./pac-fixture compare "$e/original.plist" "$r/restored.plist"
     scutil --proxy > "$r/effective.txt"
     cmp "$e/original-effective.txt" "$r/effective.txt"
-    echo "已读回还原点原值：$r"
+    echo "已在同一关机母本的新干净副本读回原值：$r"
     exit 0
 fi
 case "$case_id" in R1) mode=none ;; R2) mode=missing ;; R3) mode=off ;; *) die '用例参数无效' ;; esac
+[ "$(dsmemberutil checkmembership -U "$(id -un)" -G admin)" = 'user is not a member of the group' ] || die 'R1/R2/R3 须原生普通账户'
+if [ "$mode" != none ]; then
+    p0="$(dirname "$e")/P0-standard"
+    [ "$(cat "$p0/ordinary.pass")" = standard-write-verified ] &&
+        [ "$(cat "$p0/role.txt")" = standard ] &&
+        [ "$(cat "$p0/service.txt")" = "$service" ] &&
+        [ "$(cat "$p0/uid.txt")" = "$(id -u)" ] || die '缺本 guest 原生普通账户 P0 可写凭据'
+    [ "$(sw_vers)" = "$(cat "$p0/macos.txt")" ] || die '系统构建变化'
+    ./pac-fixture read "$service" | cmp - "$p0/original.plist" || die 'P0 原值未复原'
+fi
 mkdir -m 700 "$e"   # 已有证据目录即停止
 exec > >(tee -a "$e/commands.stdout") 2> >(tee -a "$e/stderr.log" >&2)
 on_exit() {
@@ -53,6 +74,11 @@ set -x
 printf '%s\n' "$service" > "$e/service.txt"
 printf '%s\n' "$case_id" > "$e/case.txt"
 date -u > "$e/start.txt"
+printf '%s\n' "$actual_disk" > "$e/volume.txt"
+printf '%s\n' "$SSH_CONNECTION" > "$e/ssh.txt"
+read -r -p '记录本轮关机母本、副本名、盘标识与机主观察窗口：' copy_info
+[ -n "$copy_info" ] || die '缺少副本交接信息'
+printf '%s\n' "$copy_info" > "$e/copy.txt"
 sw_vers > "$e/macos.txt"
 shasum -a 256 guard-pac-recover pac-fixture ../pac-recovery-qa-arm64-194.zip > "$e/candidate.sha256"
 ./pac-fixture list > "$e/services.txt"
