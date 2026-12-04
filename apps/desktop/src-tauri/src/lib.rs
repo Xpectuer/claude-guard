@@ -2558,6 +2558,336 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[derive(Debug)]
+    enum NativeCliExit {
+        Block(u32),
+        Warn(&'static str),
+        Allow,
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_native_cli_exit(scan: CliScanOutcome, expected: NativeCliExit) {
+        use std::cell::Cell;
+
+        let status = stopped_exit_test_status();
+        let plan = evaluate_exit_plan(Ok(&status), Ok(vec![]), Ok(vec![]), scan.clone());
+        assert!(plan.process_scan_errors.is_empty());
+        assert!(!plan.tunnel_active);
+
+        let status_reads = Cell::new(0);
+        let app_scans = Cell::new(0);
+        let result = execute_confirmed_exit_with(
+            false,
+            || async {
+                status_reads.set(status_reads.get() + 1);
+                Ok(status.clone())
+            },
+            || async { scan.clone() },
+            || async {
+                app_scans.set(app_scans.get() + 1);
+                Ok((vec![], vec![]))
+            },
+            || async { panic!("no managed applications to close") },
+            |_| async { panic!("tunnel is already stopped") },
+        )
+        .await;
+
+        match expected {
+            NativeCliExit::Block(pid) => {
+                assert_eq!(scan.matched_pids, [pid]);
+                assert!(scan.scan_error.is_none());
+                assert!(plan.requires_confirmation && plan.blocked_by_cli);
+                assert_eq!(plan.claude_cli_pids, [pid]);
+                assert!(plan.message.contains("请先手动关闭终端中的 claude CLI"));
+                let error = result.unwrap_err();
+                assert!(error.contains(&format!("PID: [{pid}]")));
+                assert!(error.contains("请先关闭 CLI"));
+                assert_eq!(status_reads.get(), 1);
+                assert_eq!(app_scans.get(), 0);
+            }
+            NativeCliExit::Warn(diagnostic) => {
+                assert!(scan.matched_pids.is_empty());
+                assert!(
+                    scan.scan_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains(diagnostic)),
+                    "{scan:?}"
+                );
+                assert!(plan.requires_confirmation && !plan.blocked_by_cli);
+                assert!(plan.message.contains("未能确认 Claude CLI"));
+                result.unwrap();
+                assert_eq!(status_reads.get(), 2);
+                assert_eq!(app_scans.get(), 1);
+
+                let active = ServiceStatusResult {
+                    state: ServiceState::Ready,
+                    ..stopped_exit_test_status()
+                };
+                let plan = evaluate_exit_plan(Ok(&active), Ok(vec![]), Ok(vec![]), scan.clone());
+                assert!(plan.tunnel_active && plan.requires_confirmation);
+                assert_eq!(plan.process_scan_errors.len(), 1);
+                let result = execute_confirmed_exit_with(
+                    false,
+                    || async { Ok(active.clone()) },
+                    || async { scan.clone() },
+                    || async { panic!("scan failure blocks managed app cleanup") },
+                    || async { panic!("scan failure blocks managed app cleanup") },
+                    |_| async { panic!("scan failure blocks tunnel stop") },
+                )
+                .await;
+                assert!(result.unwrap_err().contains("无法检测终端 claude CLI 状态"));
+            }
+            NativeCliExit::Allow => {
+                assert_eq!(scan, CliScanOutcome::default());
+                assert!(!plan.requires_confirmation && !plan.blocked_by_cli);
+                result.unwrap();
+                assert_eq!(status_reads.get(), 1);
+                assert_eq!(app_scans.get(), 1);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_native_cli_exit_fixture(
+        image: &std::path::Path,
+        via: &std::path::Path,
+        source: &str,
+        args: &[&str],
+    ) -> std::process::Child {
+        use std::process::{Command, Stdio};
+
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::copy(source, image).unwrap();
+        Command::new(via)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_native_claude_version_exit_uses_live_mapped_vnode_and_current_alias() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let versions = home.join(".local/share/claude/versions");
+        let version_a = versions.join("2.1.318");
+        let version_b = versions.join("2.1.319");
+        let alias = home.join(".local/bin/claude");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        symlink(&version_a, &alias).unwrap();
+        let mut cli = spawn_native_cli_exit_fixture(&version_a, &alias, "/bin/cat", &[]);
+        let cli_pid = cli.id();
+        let uid = unsafe { libc::geteuid() };
+        let scan_pids = |pids: &[u32]| {
+            claude_launcher::scan_macos_claude_cli_with_home(uid, pids, || Ok(home.clone()))
+        };
+        let scan = || scan_pids(&[cli_pid]);
+        assert_native_cli_exit(scan(), NativeCliExit::Block(cli_pid)).await;
+
+        let unreadable_path = home.join("node");
+        let mut unreadable =
+            spawn_native_cli_exit_fixture(&unreadable_path, &unreadable_path, "/bin/cat", &[]);
+        fs::remove_file(unreadable_path).unwrap();
+        for pids in [[unreadable.id(), cli_pid], [cli_pid, unreadable.id()]] {
+            assert_stopped_exit_blocks_confirmed_cli_in_incomplete_scan(scan_pids(&pids), cli_pid)
+                .await;
+        }
+        assert!(unreadable.try_wait().unwrap().is_none());
+        drop(unreadable.stdin.take());
+        assert!(unreadable.wait().unwrap().success());
+
+        fs::remove_file(&alias).unwrap();
+        assert_native_cli_exit(
+            scan(),
+            NativeCliExit::Warn("cannot open the launch alias target"),
+        )
+        .await;
+        symlink(&alias, &alias).unwrap();
+        assert_native_cli_exit(
+            scan(),
+            NativeCliExit::Warn("cannot open the launch alias target"),
+        )
+        .await;
+        fs::remove_file(&alias).unwrap();
+        symlink("/bin/cat", &alias).unwrap();
+        assert_native_cli_exit(scan(), NativeCliExit::Warn("differs from the mapped vnode")).await;
+        fs::copy("/bin/cat", &version_b).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&version_b, &alias).unwrap();
+        assert_native_cli_exit(scan(), NativeCliExit::Warn("differs from the mapped vnode")).await;
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&version_a, &alias).unwrap();
+        fs::rename(&version_b, &version_a).unwrap();
+        assert_native_cli_exit(scan(), NativeCliExit::Warn("differs from the mapped vnode")).await;
+        fs::remove_file(&version_a).unwrap();
+        assert_native_cli_exit(scan(), NativeCliExit::Warn("ENOENT")).await;
+        assert!(cli.try_wait().unwrap().is_none());
+        drop(cli.stdin.take());
+        assert!(cli.wait().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_native_claude_version_exit_rechecks_same_pid_after_exec() {
+        use std::fs;
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let versions = home.join(".local/share/claude/versions");
+        let version = versions.join("2.1.318");
+        let replacement = versions.join("replacement");
+        let original = versions.join("original");
+        let alias = home.join(".local/bin/claude");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        symlink(&version, &alias).unwrap();
+        let mut cli = spawn_native_cli_exit_fixture(
+            &version,
+            &alias,
+            "/bin/sh",
+            &["-c", "read ready && exec \"$0\"", version.to_str().unwrap()],
+        );
+        let pid = cli.id();
+        let uid = unsafe { libc::geteuid() };
+        let scan =
+            || claude_launcher::scan_macos_claude_cli_with_home(uid, &[pid], || Ok(home.clone()));
+        assert_native_cli_exit(scan(), NativeCliExit::Block(pid)).await;
+
+        fs::hard_link(&version, &original).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&original, &alias).unwrap();
+        fs::copy("/bin/cat", &replacement).unwrap();
+        fs::rename(&replacement, &version).unwrap();
+        let replacement_inode =
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&version).unwrap());
+        cli.stdin.as_mut().unwrap().write_all(b"exec\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if matches!(
+                os_proc::query_macos_main_image(pid),
+                Ok(os_proc::ProcInspectStatus::Alive(image)) if image.file_id.ino == replacement_inode
+            ) {
+                break;
+            }
+            assert!(cli.try_wait().unwrap().is_none());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture did not exec into replacement"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_native_cli_exit(scan(), NativeCliExit::Warn("differs from the mapped vnode")).await;
+        assert!(cli.try_wait().unwrap().is_none());
+        drop(cli.stdin.take());
+        assert!(cli.wait().unwrap().success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_native_claude_exit_keeps_existing_entrypoints_and_ignores_other_layouts() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let script = home.join("node_modules/@anthropic-ai/claude-code/cli.js");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, "read ready || :\n").unwrap();
+        for (relative_path, args, expected_cli, unlink) in [
+            ("claude", &[][..], true, false),
+            ("node", &[script.to_str().unwrap()][..], true, false),
+            (
+                "ordinary/node",
+                &["-e", "-c", "read ready || :"][..],
+                false,
+                false,
+            ),
+            ("orca-provider-exec", &[][..], false, false),
+            (".local/share/other/versions/2.1.318", &[][..], false, false),
+            (".local/share/other/versions/2.1.319", &[][..], false, true),
+            (
+                "other/.local/share/claude/versions/2.1.318",
+                &[][..],
+                false,
+                false,
+            ),
+            (
+                ".local/share/claude/versions-old/2.1.318",
+                &[][..],
+                false,
+                false,
+            ),
+            (
+                ".local/share/claude/versions/subdir/2.1.318",
+                &[][..],
+                false,
+                false,
+            ),
+            (
+                ".local/share/claude/versions/2.1.３１８",
+                &[][..],
+                false,
+                false,
+            ),
+            (
+                ".local/share/claude/versions/2.1.318.1",
+                &[][..],
+                false,
+                false,
+            ),
+        ] {
+            let path = home.join(relative_path);
+            // A shell image named node gives the scanner real procargs without a Node dependency.
+            let source = if path.ends_with("node") {
+                "/bin/sh"
+            } else {
+                "/bin/cat"
+            };
+            let mut child = spawn_native_cli_exit_fixture(&path, &path, source, args);
+            let pid = child.id();
+            if unlink {
+                fs::remove_file(&path).unwrap();
+            }
+            let scan =
+                claude_launcher::scan_macos_claude_cli_with_home(uid, &[pid], || Ok(home.clone()));
+            let expected = if expected_cli {
+                NativeCliExit::Block(pid)
+            } else {
+                NativeCliExit::Allow
+            };
+            assert_native_cli_exit(scan, expected).await;
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{relative_path} {args:?}"
+            );
+            let alias = home.join(".local/bin/claude");
+            if !expected_cli {
+                fs::create_dir_all(alias.parent().unwrap()).unwrap();
+                symlink(&alias, &alias).unwrap();
+                let scan = claude_launcher::scan_macos_claude_cli_with_home(uid, &[pid], || {
+                    Ok(home.clone())
+                });
+                assert_native_cli_exit(scan, NativeCliExit::Allow).await;
+                fs::remove_file(alias).unwrap();
+            }
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
     #[tokio::test]
     async fn degraded_exit_rechecks_status_after_app_cleanup_and_preserves_window_on_drift() {
         use std::cell::Cell;
