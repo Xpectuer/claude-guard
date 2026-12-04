@@ -1377,10 +1377,10 @@ impl GuardService {
             rt.state = ServiceState::Alert;
             rt.exit_probe_generation = 0;
             KillSwitchLog::new("tun_confirm_failed", Some(spawned_pid))
-            .engaged(&rt, "lock_only", None);
-            if Self::check_session_revocation(session).is_err() {
+                .engaged(&rt, "lock_only", None);
+            if let Some(reason) = self.interrupted_stop_reason(session) {
                 rt.logger().tunnel_stopped(
-                    "session_revoked",
+                    reason,
                     Some(spawned_pid),
                     &stop_res,
                     rt.stop_unconfirmed,
@@ -2234,7 +2234,7 @@ impl GuardService {
         if result.is_err() {
             if let Some(owner) = protection {
                 let _ = self
-                    .lock_config_desync_and_stop(owner, &failure_reason, ordinary_put)
+                    .lock_config_desync_and_stop(owner, &failure_reason, ordinary_put, session)
                     .await;
             }
         }
@@ -2362,6 +2362,7 @@ impl GuardService {
         owner: ReloadOwner,
         reason: &str,
         ordinary_put: OrdinaryPut,
+        session: Option<&RpcSessionContext>,
     ) -> Result<(), ServiceError> {
         let log = KillSwitchLog::new("hot_reload_failed", Some(owner.pid));
         let state_path = mihomo_state_file_path(&self.config.data_dir);
@@ -2544,7 +2545,22 @@ impl GuardService {
             application_lock_mode(terminated_count),
             terminated_count,
         );
+        if let Some(reason) = self.interrupted_stop_reason(session) {
+            rt.logger().tunnel_stopped(
+                reason, Some(owner.pid), &res, rt.stop_unconfirmed, None,
+            );
+        }
         res.map(|_| ())
+    }
+
+    fn interrupted_stop_reason(&self, session: Option<&RpcSessionContext>) -> Option<&'static str> {
+        if Self::check_session_revocation(session).is_err() {
+            Some("session_revoked")
+        } else if self.is_shutting_down() {
+            Some("shutdown")
+        } else {
+            None
+        }
     }
 
     /// `proxies.list` (SPEC Section 3.2): query local mihomo controller with server-side hard filtering.

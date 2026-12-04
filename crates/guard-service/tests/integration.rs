@@ -5145,7 +5145,7 @@ async fn item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_sta
         let env = Arc::new(MockEnvOps::clean());
         env.item80_uplink.store(1, Ordering::SeqCst);
         let terminator = Arc::new(MockProcessTerminator::new());
-        let svc = Arc::new(
+        let (svc, mut events) = probe_retry_logging::capture_stdout(
             item80_r2_service(
                 &dir,
                 env.clone(),
@@ -5226,6 +5226,12 @@ async fn item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_sta
             response.error().unwrap().code,
             error_codes::UNAUTHORIZED_PEER
         );
+        if scenario != "stale-child" {
+            let stopped = probe_retry_logging::next_event(&mut events, "tunnel_stopped").await;
+            assert_eq!(stopped["detail"]["reason"], "session_revoked");
+            assert_eq!(stopped["detail"]["old_pid"], pid);
+            assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
+        }
         let puts = fs::read_to_string(item80_r3_reload_log(&svc)).unwrap_or_default();
         assert_eq!(puts.lines().count(), usize::from(in_put), "{scenario}");
         let status = svc.service_status().await;

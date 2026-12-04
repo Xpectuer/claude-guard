@@ -99,7 +99,7 @@ async fn fixture(
     (service, runner, terminator)
 }
 
-fn capture_stdout(service: GuardService) -> (Arc<GuardService>, mpsc::UnboundedReceiver<String>) {
+pub(super) fn capture_stdout(service: GuardService) -> (Arc<GuardService>, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let service = service.with_tun_lifecycle_sink(move |line| {
         let _ = tx.send(line.to_owned());
@@ -108,7 +108,7 @@ fn capture_stdout(service: GuardService) -> (Arc<GuardService>, mpsc::UnboundedR
     (Arc::new(service), rx)
 }
 
-async fn next_event(receiver: &mut mpsc::UnboundedReceiver<String>, event: &str) -> Value {
+pub(super) async fn next_event(receiver: &mut mpsc::UnboundedReceiver<String>, event: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let line = receiver.recv().await.unwrap();
