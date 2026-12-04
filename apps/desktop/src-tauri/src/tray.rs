@@ -595,6 +595,7 @@ mod tests {
             last_error: None,
             process_alive: false,
             tun_interface_confirmed: false,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 0,
             killswitch_active: false,
             killswitch_network_blocking: false,

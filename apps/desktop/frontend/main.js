@@ -149,7 +149,8 @@ function renderAlerts(snapshot) {
   for (const item of alerts) {
     const box = document.createElement("div");
     const isWarn =
-      item.code === "early_claude_restart" || item.code === "env_inspect_failed";
+      item.code === "early_claude_restart" || item.code === "env_inspect_failed" ||
+      item.code === "initial_probe_retry";
     box.className = isWarn ? "alert-box warn" : "alert-box";
 
     const title = document.createElement("div");

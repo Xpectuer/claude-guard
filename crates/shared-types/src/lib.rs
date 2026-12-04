@@ -424,6 +424,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,

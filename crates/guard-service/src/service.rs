@@ -17,11 +17,11 @@ use config_compiler::{
     validate_and_atomic_write, CompileOptions, ProtectedFileAclPolicy, MAX_RUNTIME_YAML_BYTES,
 };
 use shared_types::ipc::{
-    DetectionState, DiagnosticCheck, DiagnosticsBundleResult, EnvInspectResult, OkResult,
-    ProxiesListResult, ProxiesSelectParams, RpcRequest, RpcResponse, ServiceState,
-    ServiceStatusResult, StopLegacySingboxResult, SubscriptionApplyParams, SubscriptionApplyResult,
-    TeamKeyImportParams, TeamKeyImportResult, TunnelStartParams, TunnelStartResult,
-    TunnelStopParams, TunnelStopResult, TypedRpcCall,
+    DetectionState, DiagnosticCheck, DiagnosticsBundleResult, EnvInspectResult,
+    InitialProbeDiagnostic, OkResult, ProxiesListResult, ProxiesSelectParams, RpcRequest,
+    RpcResponse, ServiceState, ServiceStatusResult, StopLegacySingboxResult,
+    SubscriptionApplyParams, SubscriptionApplyResult, TeamKeyImportParams, TeamKeyImportResult,
+    TunnelStartParams, TunnelStartResult, TunnelStopParams, TunnelStopResult, TypedRpcCall,
 };
 use shared_types::{open_teamkey_from_bytes_with_policy, TeamKey};
 use tokio::sync::{watch, Mutex};
@@ -130,6 +130,28 @@ struct TunLifecycleLog {
     mode: &'static str,
 }
 
+struct InitialProbeLog<'a> {
+    generation: u64,
+    uplink: Option<&'a MacosUplink>,
+}
+
+impl InitialProbeLog<'_> {
+    fn route_binding(&self) -> serde_json::Value {
+        let uplink = self.uplink;
+        serde_json::json!({
+            "source": match uplink {
+                Some(uplink) if uplink.is_scoped() => "macos_scoped_route_get",
+                Some(_) => "macos_ifconfig_netstat_ipv4",
+                None => "unknown",
+            },
+            "kind": if uplink.is_some() { "relay_route_inference" } else { "unknown" },
+            "selected_interface": uplink.map(MacosUplink::interface),
+            "next_hop": uplink.and_then(MacosUplink::next_hop),
+            "sampled_at": uplink.and_then(MacosUplink::binding_sampled_at),
+        })
+    }
+}
+
 impl TunLifecycleLog {
     fn emit(&self, event: &'static str, pid: u32, detail: impl FnOnce() -> serde_json::Value) {
         let Some(writer) = &self.writer else { return };
@@ -152,7 +174,7 @@ impl TunLifecycleLog {
 
     fn exit_probe(
         &self,
-        phase: &'static str,
+        (phase, initial): (&'static str, Option<&InitialProbeLog<'_>>),
         pid: u32,
         outcome: &ProbeRoundOutcome,
         expected_ip: Ipv4Addr,
@@ -161,15 +183,28 @@ impl TunLifecycleLog {
     ) {
         const MAX_LOGGED_ATTEMPTS: usize = 16;
         self.emit("exit_probe", pid, || {
-            serde_json::json!({
+            let mut detail = serde_json::json!({
                 "phase": phase,
                 "attempts": outcome.attempts().iter().take(MAX_LOGGED_ATTEMPTS)
-                    .map(|attempt| attempt.log_detail(expected_ip)).collect::<Vec<_>>(),
+                    .enumerate().map(|(index, attempt)| {
+                        let mut record = attempt.log_detail(expected_ip);
+                        record["attempt"] = serde_json::json!(index + 1);
+                        // Reserve space for all legacy fields and the round metadata.
+                        if record.to_string().len() > (MAX_TUN_LOG_BYTES - 1024) / MAX_LOGGED_ATTEMPTS {
+                            record["evidence"] = serde_json::json!({"state": "unknown", "reason": "log_size_limit"});
+                        }
+                        record
+                    }).collect::<Vec<_>>(),
                 "attempts_truncated": outcome.attempts().len() > MAX_LOGGED_ATTEMPTS,
                 "observed_ip": outcome.observed_ip(),
                 "decision": decision,
                 "elapsed_ms": elapsed.as_millis(),
-            })
+            });
+            if let Some(initial) = initial {
+                detail["session_generation"] = serde_json::json!(initial.generation);
+                detail["route_binding"] = initial.route_binding();
+            }
+            detail
         });
     }
 
@@ -338,6 +373,7 @@ struct RuntimeState {
     owned_stop: Option<Weak<()>>,
     probe_tracker: ProbeTracker,
     last_error: Option<String>,
+    initial_probe_diagnostic: Option<InitialProbeDiagnostic>,
     /// Bounded, redacted stderr snapshot preserved from the most recent crashed `mihomo` process (F-23).
     last_mihomo_stderr: Vec<String>,
     last_tun_diagnostic: Option<String>,
@@ -564,6 +600,7 @@ impl GuardService {
                 owned_stop: None,
                 probe_tracker,
                 last_error: initial_error,
+                initial_probe_diagnostic: None,
                 last_mihomo_stderr: Vec::new(),
                 last_tun_diagnostic: None,
                 tun_diagnostic_writer: TunDiagnosticWriter::stderr(),
@@ -887,6 +924,16 @@ impl GuardService {
             dns_profile,
             probe_urls,
             last_error: rt.last_error.clone(),
+            initial_probe_diagnostic: rt
+                .initial_probe_diagnostic
+                .as_ref()
+                .filter(|diagnostic| {
+                    matches!(
+                        (rt.state, diagnostic.retrying),
+                        (ServiceState::Verifying, true) | (ServiceState::Alert, false)
+                    )
+                })
+                .cloned(),
         }
     }
 
@@ -1104,6 +1151,7 @@ impl GuardService {
             };
             rt.state = ServiceState::Precheck;
             rt.last_error = None;
+            rt.initial_probe_diagnostic = None;
             rt.last_mihomo_stderr.clear();
             (
                 tk,
@@ -1543,6 +1591,10 @@ impl GuardService {
             generation: session_gen,
             pid: spawned_pid,
         };
+        let initial_log = InitialProbeLog {
+            generation: session_gen,
+            uplink: macos_uplink.as_ref(),
+        };
         let mut trigger_killswitch_reason = None;
         let mut retry = false;
         let (final_state, still_active) = loop {
@@ -1601,7 +1653,14 @@ impl GuardService {
             if let Some(reason) =
                 self.check_initial_probe_locked(&mut rt, owner, cancellation_revision, session)
             {
-                lifecycle.exit_probe(phase, spawned_pid, &outcome, expected_ip, "alert", elapsed);
+                lifecycle.exit_probe(
+                    (phase, Some(&initial_log)),
+                    spawned_pid,
+                    &outcome,
+                    expected_ip,
+                    "alert",
+                    elapsed,
+                );
                 drop(rt);
                 let state = self
                     .finish_interrupted_initial_probe(owner, reason, &state_path)
@@ -1634,6 +1693,7 @@ impl GuardService {
                     Ok(
                         if !retry && matches!(outcome, ProbeRoundOutcome::AllFailed { .. }) {
                             rt.last_error = rt.probe_tracker.last_error().map(str::to_owned);
+                            rt.initial_probe_diagnostic = outcome.initial_diagnostic(true);
                             "retry"
                         } else {
                             match decision {
@@ -1641,6 +1701,7 @@ impl GuardService {
                                     rt.state = ServiceState::Ready;
                                     rt.exit_probe_generation = session_gen;
                                     rt.last_error = None;
+                                    rt.initial_probe_diagnostic = None;
                                     if let Some(previous) = prior_lock {
                                         previous.cleared(&rt, "new_start_ready");
                                     }
@@ -1648,6 +1709,7 @@ impl GuardService {
                                     "healthy"
                                 }
                                 ProbeDecision::DegradedWarning(msg) | ProbeDecision::Alert(msg) => {
+                                    rt.initial_probe_diagnostic = outcome.initial_diagnostic(false);
                                     rt.killswitch_active = true;
                                     revoke_tun_proof(&mut rt, &msg);
                                     trigger_killswitch_reason = Some(msg);
@@ -1659,7 +1721,7 @@ impl GuardService {
                 }
             };
             lifecycle.exit_probe(
-                phase,
+                (phase, Some(&initial_log)),
                 spawned_pid,
                 &outcome,
                 expected_ip,
@@ -2202,7 +2264,7 @@ impl GuardService {
                 .await;
             let decision = ProbeTracker::new(1).record_outcome(&outcome);
             logger.exit_probe(
-                "hot_reload",
+                ("hot_reload", None),
                 pid,
                 &outcome,
                 expected_ip,
@@ -3399,8 +3461,14 @@ impl GuardService {
                 &self.process_terminator,
             );
             if handle.is_some() {
-                rt.logger()
-                    .exit_probe("patrol", pid, &outcome, expected_ip, "alert", elapsed);
+                rt.logger().exit_probe(
+                    ("patrol", None),
+                    pid,
+                    &outcome,
+                    expected_ip,
+                    "alert",
+                    elapsed,
+                );
                 (
                     ProbeDecision::Alert("managed mihomo crashed during probe".into()),
                     None,
@@ -3409,8 +3477,14 @@ impl GuardService {
             } else {
                 // F-6: Reject stale probe result if session was restarted or stopped while probe was in flight.
                 if rt.session_generation != expected_gen || rt.running.is_none() {
-                    rt.logger()
-                        .exit_probe("patrol", pid, &outcome, expected_ip, "alert", elapsed);
+                    rt.logger().exit_probe(
+                        ("patrol", None),
+                        pid,
+                        &outcome,
+                        expected_ip,
+                        "alert",
+                        elapsed,
+                    );
                     return Err(ServiceError::MihomoOperation(
                         "tunnel stopped or restarted during probe round (stale probe discarded)"
                             .into(),
@@ -3424,7 +3498,7 @@ impl GuardService {
                 };
                 apply_probe_decision_locked(&mut rt, &decision);
                 rt.logger().exit_probe(
-                    "patrol",
+                    ("patrol", None),
                     pid,
                     &outcome,
                     expected_ip,
@@ -3620,7 +3694,7 @@ impl GuardService {
                                 &process_terminator,
                             );
                             if rt.session_generation != expected_gen || rt.running.is_none() {
-                                rt.logger().exit_probe("patrol", pid, &outcome, expected_ip, "alert", elapsed);
+                                rt.logger().exit_probe(("patrol", None), pid, &outcome, expected_ip, "alert", elapsed);
                                 (None, true, handle)
                             } else {
                                 let decision = rt.probe_tracker.record_outcome(&outcome);
@@ -3631,7 +3705,7 @@ impl GuardService {
                                     _ => None,
                                 };
                                 apply_probe_decision_locked(&mut rt, &decision);
-                                rt.logger().exit_probe("patrol", pid, &outcome, expected_ip, probe_decision_label(&decision), elapsed);
+                                rt.logger().exit_probe(("patrol", None), pid, &outcome, expected_ip, probe_decision_label(&decision), elapsed);
                                 (ks, false, None)
                             }
                         };
@@ -4739,6 +4813,7 @@ fn reset_stopped_state(rt: &mut RuntimeState) {
     rt.config_desync_locked = false;
     rt.crash_fallback_dispatched = false;
     rt.last_error = None;
+    rt.initial_probe_diagnostic = None;
     rt.probe_tracker.reset();
 }
 

@@ -2,10 +2,15 @@ use std::error::Error as _;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::redirect::Policy as RedirectPolicy;
+use shared_types::ipc::InitialProbeDiagnostic;
 use url::Url;
+
+mod evidence;
+use evidence::{AttemptEvidence, ObservedGaiResolver, DNS_OBSERVATION};
 
 const MAX_PROBE_BODY_BYTES: usize = 256;
 
@@ -59,6 +64,7 @@ pub struct ProbeAttempt {
     host: String,
     result: Result<Ipv4Addr, ProbeError>,
     elapsed: Duration,
+    evidence: AttemptEvidence,
 }
 
 impl ProbeAttempt {
@@ -67,6 +73,7 @@ impl ProbeAttempt {
             host: redact_probe_host(raw_url),
             result,
             elapsed,
+            evidence: AttemptEvidence::default(),
         }
     }
 
@@ -83,6 +90,7 @@ impl ProbeAttempt {
             "http_status": self.result.err().and_then(ProbeError::http_status),
             "elapsed_ms": self.elapsed.as_millis(),
             "observed_ip": self.result.ok(),
+            "evidence": self.evidence.log_detail(self.result),
         })
     }
 }
@@ -139,6 +147,62 @@ impl ProbeRoundOutcome {
             }
             Self::AllFailed { .. } => None,
         }
+    }
+
+    pub(crate) fn initial_diagnostic(&self, retrying: bool) -> Option<InitialProbeDiagnostic> {
+        let attempts = self.attempts();
+        let summary = match self {
+            Self::Matched { .. } => return None,
+            Self::IpMismatch { .. } => "探针返回的出口 IP 与预期不符",
+            Self::AllFailed { .. }
+                if !attempts.is_empty()
+                    && attempts
+                        .iter()
+                        .all(|attempt| attempt.result == Err(ProbeError::Dns)) =>
+            {
+                if retrying {
+                    "探针域名解析失败，尚未验证出口，正在重试"
+                } else {
+                    "探针域名解析失败，未能验证出口"
+                }
+            }
+            Self::AllFailed { .. } => "出口验证未完成",
+        };
+        let mut details = attempts
+            .iter()
+            .map(|attempt| {
+                let reason = match attempt.result {
+                    Ok(ip) => format!("取得 IPv4 {ip}"),
+                    Err(ProbeError::Dns) => "DNS 解析失败".into(),
+                    Err(ProbeError::Connect) => "连接失败".into(),
+                    Err(ProbeError::Tls) => "TLS 握手失败".into(),
+                    Err(ProbeError::Timeout) => "请求超时".into(),
+                    Err(ProbeError::HttpStatus(code)) => format!("HTTP {code}"),
+                    Err(ProbeError::RedirectBlocked(code)) => format!("HTTP {code} 重定向已拒绝"),
+                    Err(ProbeError::BodyTooLarge) => "响应正文过大".into(),
+                    Err(ProbeError::InvalidIpv4Body) => "正文未提供有效 IPv4".into(),
+                    Err(ProbeError::StreamReadError) => "读取响应正文失败".into(),
+                    Err(ProbeError::RequestError) => "请求失败".into(),
+                };
+                format!(
+                    "{}（{}，{} ms）",
+                    attempt.host,
+                    reason,
+                    attempt.elapsed.as_millis()
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Self::IpMismatch { expected_ip, .. } = self {
+            details.push(format!("预期出口 {expected_ip}"));
+        }
+        if details.is_empty() {
+            details.push("无探针尝试记录".into());
+        }
+        Some(InitialProbeDiagnostic {
+            retrying,
+            summary: summary.into(),
+            detail: details.join("；"),
+        })
     }
 }
 
@@ -282,23 +346,42 @@ impl HttpExitProbeRunner {
         probe_urls: &[String],
         expected_exit_ip: Ipv4Addr,
     ) -> ProbeRoundOutcome {
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(RedirectPolicy::none())
-            .timeout(self.timeout)
-            .user_agent("claude-guard-probe/0.1")
-            .build()
-        else {
+        let Ok(client) = self.client_builder().build() else {
             return ProbeRoundOutcome::AllFailed {
                 attempts: Vec::new(),
             };
         };
+        Self::execute_with_client(&client, probe_urls, expected_exit_ip).await
+    }
 
+    fn client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(RedirectPolicy::none())
+            .timeout(self.timeout)
+            .user_agent("claude-guard-probe/0.1")
+            .dns_resolver(Arc::new(ObservedGaiResolver::new()))
+    }
+
+    async fn execute_with_client(
+        client: &reqwest::Client,
+        probe_urls: &[String],
+        expected_exit_ip: Ipv4Addr,
+    ) -> ProbeRoundOutcome {
         let mut attempts = Vec::new();
         for raw_url in probe_urls {
             let started = Instant::now();
-            let result = fetch_probe_ip(&client, raw_url).await;
-            let attempt = ProbeAttempt::new(raw_url, result, started.elapsed());
+            let mut evidence = AttemptEvidence::start();
+            let dns = Arc::default();
+            let result = DNS_OBSERVATION
+                .scope(
+                    Arc::clone(&dns),
+                    fetch_probe_ip(client, raw_url, &mut evidence),
+                )
+                .await;
+            let mut attempt = ProbeAttempt::new(raw_url, result, started.elapsed());
+            evidence.finish_dns(dns, raw_url);
+            attempt.evidence = evidence;
             let host = attempt.host.clone();
             attempts.push(attempt);
             if let Ok(observed_ip) = result {
@@ -388,7 +471,11 @@ fn classify_request_error(err: &reqwest::Error) -> ProbeError {
     }
 }
 
-async fn fetch_probe_ip(client: &reqwest::Client, raw_url: &str) -> Result<Ipv4Addr, ProbeError> {
+async fn fetch_probe_ip(
+    client: &reqwest::Client,
+    raw_url: &str,
+    evidence: &mut AttemptEvidence,
+) -> Result<Ipv4Addr, ProbeError> {
     let mut resp = client
         .get(raw_url)
         .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
@@ -397,6 +484,7 @@ async fn fetch_probe_ip(client: &reqwest::Client, raw_url: &str) -> Result<Ipv4A
         .await
         .map_err(|err| classify_request_error(&err))?;
 
+    evidence.observe_response(&resp);
     let status = resp.status();
     if status.is_redirection() && resp.headers().contains_key(reqwest::header::LOCATION) {
         return Err(ProbeError::RedirectBlocked(status.as_u16()));
@@ -405,6 +493,7 @@ async fn fetch_probe_ip(client: &reqwest::Client, raw_url: &str) -> Result<Ipv4A
         return Err(ProbeError::HttpStatus(status.as_u16()));
     }
 
+    evidence.start_body();
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|err| {
         if err.is_timeout() {
@@ -426,9 +515,9 @@ async fn fetch_probe_ip(client: &reqwest::Client, raw_url: &str) -> Result<Ipv4A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
     async fn reply(protocol: &str, bytes: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -453,8 +542,16 @@ mod tests {
 
         impl reqwest::dns::Resolve for FailingDns {
             fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                Box::pin(async {
-                    Err(std::io::Error::other("failed to lookup address, secret-value").into())
+                let observation = DNS_OBSERVATION.try_with(Arc::clone).ok();
+                Box::pin(async move {
+                    let failure = std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "failed to lookup address, secret-value",
+                    );
+                    Ok(evidence::record_lookup(
+                        observation.as_deref(),
+                        Err::<std::iter::Empty<_>, _>(failure),
+                    )?)
                 })
             }
         }
@@ -491,14 +588,34 @@ mod tests {
         ];
         let expected = Ipv4Addr::new(192, 0, 2, 1);
         for (url, error) in cases {
-            let result = fetch_probe_ip(&client, &url).await;
-            assert_eq!(result, Err(error), "probe error class: {}", error.kind());
-            let attempt = ProbeAttempt::new(&url, result, Duration::ZERO);
+            let outcome = HttpExitProbeRunner::execute_with_client(&client, &[url], expected).await;
+            let attempt = &outcome.attempts()[0];
             assert_eq!(
-                attempt.log_detail(expected)["http_status"],
+                attempt.result,
+                Err(error),
+                "probe error class: {}",
+                error.kind()
+            );
+            let detail = attempt.log_detail(expected);
+            assert_eq!(
+                detail["http_status"],
                 serde_json::json!(error.http_status())
             );
-            let log = attempt.log_detail(expected).to_string();
+            let observed = &detail["evidence"];
+            if error == ProbeError::Dns {
+                assert_eq!(observed["dns"]["source"], "system_getaddrinfo");
+                assert_eq!(observed["dns"]["lookups"][0]["error_kind"], "not_found");
+                assert_eq!(observed["connection"]["state"], "not_reached");
+                assert!(observed["connection"]["peer"].is_null());
+                assert_eq!(observed["tls"]["state"], "not_reached");
+                assert_eq!(observed["body"], "not_reached");
+            } else if error == ProbeError::Tls {
+                assert_eq!(observed["tls"]["state"], "classified_failure");
+                assert_eq!(observed["tls"]["source"], "request_error_chain");
+                assert!(observed["connection"]["peer"].is_null());
+                assert_eq!(observed["body"], "not_reached");
+            }
+            let log = detail.to_string();
             assert!(!log.contains("secret-value") && !log.contains("private-path"));
         }
         // Keep a loopback listener open without ever producing a response.
@@ -518,5 +635,67 @@ mod tests {
             ),
             "probe.example.test"
         );
+    }
+
+    #[tokio::test]
+    async fn https_probe_records_system_addresses_and_the_selected_socket_for_mismatch_and_match() {
+        // Public test-only certificate and key. Trust is added solely to this loopback client.
+        let cert = include_bytes!("../tests/fixtures/probe-localhost-test-cert.der").as_slice();
+        let key = include_bytes!("../tests/fixtures/probe-localhost-test-key.der").as_slice();
+        let server = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivatePkcs8KeyDer::from(key).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let client = HttpExitProbeRunner::new(Duration::from_secs(5))
+            .client_builder()
+            .add_root_certificate(reqwest::Certificate::from_der(cert).unwrap())
+            .build()
+            .unwrap();
+        let expected = Ipv4Addr::new(192, 0, 2, 1);
+        for (body, label) in [("192.0.2.2", "ip_mismatch"), ("192.0.2.1", "matched")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = acceptor.clone();
+            let server = tokio::spawn(async move {
+                let (stream, source) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(stream).await.unwrap();
+                let mut received = vec![];
+                while !received.ends_with(b"\r\n\r\n") {
+                    received.push(tls.read_u8().await.unwrap());
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n  {body}\n",
+                    body.len() + 3
+                );
+                tls.write_all(response.as_bytes()).await.unwrap();
+                tls.shutdown().await.unwrap();
+                source
+            });
+            let url = format!(
+                "https://localhost:{}/private-path?token=secret-value",
+                addr.port()
+            );
+            let outcome = HttpExitProbeRunner::execute_with_client(&client, &[url], expected).await;
+            let detail = outcome.attempts()[0].log_detail(expected);
+            let observed = &detail["evidence"];
+            let source = server.await.unwrap();
+            assert_eq!(detail["outcome"], label);
+            assert_eq!(detail["observed_ip"], body);
+            assert_eq!(observed["dns"]["source"], "system_getaddrinfo");
+            assert!(observed["dns"]["lookups"][0]["addresses"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("127.0.0.1")));
+            assert_eq!(observed["connection"]["peer"], addr.to_string());
+            assert_eq!(observed["connection"]["local"], source.to_string());
+            assert_eq!(observed["connection"]["egress_interface"], "unknown");
+            assert_eq!(observed["tls"]["state"], "verified");
+            assert_eq!(observed["body"], "ipv4_extracted");
+            assert!(!detail.to_string().contains("secret-value"));
+        }
     }
 }

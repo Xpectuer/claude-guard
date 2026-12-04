@@ -5131,6 +5131,16 @@ async fn scoped_uplink_start_reaches_initial_probe_and_preserves_probe_gate() {
         .await
         .unwrap();
         assert_eq!(tun, probe["pid"]);
+        let binding = &probe["detail"]["route_binding"];
+        assert_eq!(binding["kind"], "relay_route_inference");
+        assert_eq!(binding["source"], "macos_scoped_route_get");
+        assert_eq!(binding["selected_interface"], "en0");
+        assert_eq!(binding["next_hop"], "192.168.74.1");
+        assert!(binding["sampled_at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(
+            probe["detail"]["attempts"][0]["evidence"]["connection"]["egress_interface"],
+            "unknown"
+        );
         assert_eq!(probe["detail"]["decision"], decision);
         assert_eq!(probe["detail"]["attempts"][0]["outcome"], attempt_outcome);
         if decision == "retry" {

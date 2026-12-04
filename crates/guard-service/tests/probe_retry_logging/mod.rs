@@ -727,10 +727,27 @@ async fn initial_retry_keeps_verifying_until_second_round_matches() {
     assert_eq!(first["detail"]["attempts"][0]["host"], "probe.example.test");
     assert_eq!(first["detail"]["attempts"][0]["error_kind"], "dns");
     assert_eq!(first["detail"]["attempts"][0]["elapsed_ms"], 3);
+    assert_eq!(first["detail"]["attempts"][0]["attempt"], 1);
+    assert_eq!(
+        first["detail"]["attempts"][0]["evidence"]["dns"]["source"],
+        "request_error_chain"
+    );
+    assert_eq!(first["detail"]["route_binding"]["source"], "unknown");
+    assert!(first["detail"]["route_binding"]["next_hop"].is_null());
     let status = service.service_status().await;
     assert_eq!(status.state, ServiceState::Verifying);
     assert_eq!(status.exit_probe_generation, 0);
     assert!(!status.killswitch_active);
+    let diagnostic = status.initial_probe_diagnostic.as_ref().unwrap();
+    assert!(diagnostic.retrying);
+    assert_eq!(
+        diagnostic.summary,
+        "探针域名解析失败，尚未验证出口，正在重试"
+    );
+    assert_eq!(
+        diagnostic.detail,
+        "probe.example.test（DNS 解析失败，3 ms）"
+    );
     assert!(status
         .last_error
         .unwrap()
@@ -741,9 +758,20 @@ async fn initial_retry_keeps_verifying_until_second_round_matches() {
     assert_eq!(retry["detail"]["phase"], "initial_retry");
     assert_eq!(retry["detail"]["observed_ip"], expected.to_string());
     assert_eq!(retry["detail"]["decision"], "healthy");
+    assert_eq!(retry["pid"], first["pid"]);
+    assert_eq!(
+        retry["detail"]["session_generation"],
+        first["detail"]["session_generation"]
+    );
     assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
     assert_eq!(terminator.call_count(), 0);
-    assert!(service.service_status().await.exit_probe_generation > 0);
+    let status = service.service_status().await;
+    assert_eq!(
+        retry["detail"]["session_generation"],
+        status.exit_probe_generation
+    );
+    assert!(status.exit_probe_generation > 0);
+    assert!(status.initial_probe_diagnostic.is_none());
     service
         .tunnel_stop(TunnelStopParams { force: false })
         .await
@@ -781,6 +809,21 @@ async fn initial_failed_retry_and_first_mismatch_fail_closed() {
         assert!(status.killswitch_active && status.killswitch_network_blocking);
         assert!(status.process_alive && status.tun_interface_confirmed);
         assert_eq!(status.exit_probe_generation, 0);
+        let diagnostic = status.initial_probe_diagnostic.unwrap();
+        assert!(!diagnostic.retrying);
+        if first.is_none() && second.is_none() {
+            assert_eq!(diagnostic.summary, "探针域名解析失败，未能验证出口");
+            assert_eq!(
+                diagnostic.detail,
+                "probe.example.test（DNS 解析失败，3 ms）"
+            );
+        } else {
+            assert_eq!(diagnostic.summary, "探针返回的出口 IP 与预期不符");
+            assert_eq!(
+                diagnostic.detail,
+                "probe.example.test（取得 IPv4 192.0.2.74，5 ms）；预期出口 198.51.100.95"
+            );
+        }
         let first = next_event(&mut events, "exit_probe").await;
         let decisive = if rounds == 2 {
             assert_eq!(first["detail"]["decision"], "retry");
@@ -803,6 +846,11 @@ async fn initial_failed_retry_and_first_mismatch_fail_closed() {
             .tunnel_stop(TunnelStopParams { force: false })
             .await
             .unwrap();
+        assert!(service
+            .service_status()
+            .await
+            .initial_probe_diagnostic
+            .is_none());
         let cleared = next_event(&mut events, "killswitch_cleared").await;
         assert_eq!(cleared["detail"]["reason"], "user_stop");
         assert_eq!(
@@ -816,6 +864,98 @@ async fn initial_failed_retry_and_first_mismatch_fail_closed() {
         assert_eq!(stopped["detail"]["stop_unconfirmed"], false);
         assert_eq!(stopped["detail"]["dns_flush_ok"], true);
     }
+}
+
+#[tokio::test]
+async fn initial_mixed_empty_and_backup_match_follow_the_existing_start_gate() {
+    let expected = Ipv4Addr::new(198, 51, 100, 95);
+    let mixed = [
+        ("dns.example.test", ProbeError::Dns),
+        ("connect.example.test", ProbeError::Connect),
+        ("tls.example.test", ProbeError::Tls),
+        ("http.example.test", ProbeError::HttpStatus(503)),
+    ]
+    .map(|(host, error)| {
+        ProbeAttempt::new(
+            &format!("https://{host}/private-path?token=private-value"),
+            Err(error),
+            Duration::from_millis(7),
+        )
+    })
+    .to_vec();
+    let mut backup = mixed.clone();
+    backup.push(ProbeAttempt::new(
+        "https://backup.example.test",
+        Ok(expected),
+        Duration::from_millis(9),
+    ));
+    for (sample, detail) in [
+        (ProbeRoundOutcome::AllFailed { attempts: mixed }, Some("dns.example.test（DNS 解析失败，7 ms）；connect.example.test（连接失败，7 ms）；tls.example.test（TLS 握手失败，7 ms）；http.example.test（HTTP 503，7 ms）")),
+        (ProbeRoundOutcome::AllFailed { attempts: vec![] }, Some("无探针尝试记录")),
+        (ProbeRoundOutcome::Matched {
+            observed_ip: expected, host: "backup.example.test".into(), attempts: backup,
+        }, None),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (service, runner, _) = fixture(&dir, Duration::ZERO, sample.clone(), sample).await;
+        let (service, mut events) = capture_stdout(service);
+        let start = service.tunnel_start(start_params()).await.unwrap();
+        let status = service.service_status().await;
+        let first = next_event(&mut events, "exit_probe").await;
+        if let Some(detail) = detail {
+            assert!(!start.ok);
+            assert_eq!(status.state, ServiceState::Alert);
+            assert_eq!(status.exit_probe_generation, 0);
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+            let diagnostic = status.initial_probe_diagnostic.unwrap();
+            assert_eq!(diagnostic.summary, "出口验证未完成");
+            assert_eq!(diagnostic.detail, detail);
+        } else {
+            assert!(start.ok);
+            assert_eq!(status.state, ServiceState::Ready);
+            assert!(status.initial_probe_diagnostic.is_none());
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(first["detail"]["attempts"][4]["attempt"], 5);
+            assert_eq!(first["detail"]["attempts"][4]["outcome"], "matched");
+            assert_eq!(first["detail"]["decision"], "healthy");
+        }
+        service.tunnel_stop(TunnelStopParams { force: false }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn initial_probe_reason_persists_across_killswitch_handover() {
+    let dir = TempDir::new().unwrap();
+    let (terminator, release) = BlockedInitialTermination::new();
+    let (service, _) = fixture_with_terminator(
+        &dir,
+        Duration::ZERO,
+        outcome(None),
+        outcome(None),
+        terminator.clone(),
+    )
+    .await;
+    let service = Arc::new(service);
+    let start = tokio::spawn({
+        let service = service.clone();
+        async move { service.tunnel_start(start_params()).await.unwrap() }
+    });
+    terminator.wait_until_entered().await;
+    let before = service.service_status().await;
+    assert_eq!(before.state, ServiceState::Alert);
+    assert!(before.killswitch_active && !before.killswitch_network_blocking);
+    let diagnostic = before.initial_probe_diagnostic.unwrap();
+    assert_eq!(diagnostic.summary, "探针域名解析失败，未能验证出口");
+    release.send(()).unwrap();
+    assert!(!start.await.unwrap().ok);
+    let after = service.service_status().await;
+    assert!(after.killswitch_network_blocking);
+    assert_ne!(before.last_error, after.last_error);
+    assert_eq!(after.initial_probe_diagnostic, Some(diagnostic));
+    service
+        .tunnel_stop(TunnelStopParams { force: false })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
