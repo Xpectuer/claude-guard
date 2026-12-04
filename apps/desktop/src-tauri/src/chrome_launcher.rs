@@ -955,6 +955,7 @@ fn scan_macos_isolated_chrome_instances_in_pids(
                 is_trusted_chrome_executable_name(name, false)
                     || name.eq_ignore_ascii_case("Google Chrome Helper (Renderer)")
             },
+            |_| false,
             |path, stamp| query_macos_chrome_argv_for_path(pid, my_uid, stamp, path),
         )
         .map_err(ChromeLaunchError::Scan)?
@@ -1601,6 +1602,7 @@ mod tests {
         for (name, candidate) in [
             ("unrelated-provider-helper-executable", false),
             ("Google Chrome Helper (Renderer)", true),
+            ("Google Chrome Helper (Renderer)-launch-suffix", true),
         ] {
             let exe = dir.path().join(name);
             fs::copy("/bin/cat", &exe).unwrap();
@@ -1624,7 +1626,7 @@ mod tests {
                 assert!(scan
                     .unwrap_err()
                     .to_string()
-                    .contains("basename is a candidate"));
+                    .contains("BSD name prefix is compatible with a candidate"));
             } else {
                 assert!(scan.unwrap().is_empty());
             }

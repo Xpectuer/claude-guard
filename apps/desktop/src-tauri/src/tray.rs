@@ -5,7 +5,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::win_proxy::WinProxyStatus;
+use crate::{claude_launcher::CliScanOutcome, sanitize_display_text, win_proxy::WinProxyStatus};
 
 pub const MENU_ID_STATUS: &str = "status";
 pub const MENU_ID_SHOW: &str = "show";
@@ -246,7 +246,7 @@ pub fn evaluate_exit_plan(
     status_res: Result<&ServiceStatusResult, &str>,
     claude_desktop_pids: Result<Vec<u32>, String>,
     isolated_chrome_pids: Result<Vec<u32>, String>,
-    claude_cli_pids: Result<Vec<u32>, String>,
+    cli_scan: impl Into<CliScanOutcome>,
 ) -> ExitPromptPayload {
     let mut process_scan_errors = Vec::new();
     let claude_desktop_pids = match claude_desktop_pids {
@@ -273,19 +273,20 @@ pub fn evaluate_exit_plan(
 
     let exit_without_tunnel_risk = status_opt.is_some_and(can_exit_without_tunnel_risk);
     let tunnel_active = !status_unknown && !exit_without_tunnel_risk;
-    let cli_scan_warning = exit_without_tunnel_risk && claude_cli_pids.is_err();
-    let claude_cli_pids = match claude_cli_pids {
-        Ok(v) => v,
-        Err(e) => {
-            if !cli_scan_warning {
-                process_scan_errors.push(format!("Claude CLI 进程扫描失败：{e}"));
-            }
-            Vec::new()
-        }
-    };
+    let CliScanOutcome {
+        matched_pids: claude_cli_pids,
+        scan_error,
+    } = cli_scan.into();
+    let blocked_by_cli = !claude_cli_pids.is_empty();
+    let cli_scan_warning = !blocked_by_cli && exit_without_tunnel_risk && scan_error.is_some();
+    if let Some(error) = scan_error.filter(|_| !cli_scan_warning) {
+        process_scan_errors.push(format!(
+            "Claude CLI 进程扫描失败：{}",
+            sanitize_display_text(&error)
+        ));
+    }
     let killswitch_active = status_opt.is_some_and(|s| s.killswitch_active);
     let stop_unconfirmed = status_opt.is_some_and(|s| s.stop_unconfirmed);
-    let blocked_by_cli = !claude_cli_pids.is_empty();
 
     let has_apps = !claude_desktop_pids.is_empty()
         || !isolated_chrome_pids.is_empty()

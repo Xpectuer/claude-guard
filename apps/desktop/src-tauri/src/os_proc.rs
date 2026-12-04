@@ -530,6 +530,7 @@ pub(crate) fn inspect_macos_named_instance<T>(
     pid: u32,
     expected_uid: u32,
     is_candidate_name: impl Fn(&str) -> bool,
+    is_candidate_prefix: impl Fn(&[u8]) -> bool,
     read: impl FnOnce(String, &str) -> Result<ProcInspectStatus<T>, String>,
 ) -> Result<ProcInspectStatus<(String, T)>, String> {
     inspect_macos_instance_with_bsd(pid, expected_uid, |before, stamp| {
@@ -556,6 +557,7 @@ pub(crate) fn inspect_macos_named_instance<T>(
                             exec_basename,
                             after_procargs,
                             &is_candidate_name,
+                            &is_candidate_prefix,
                         );
                     }
                 } else if before.truncated_exec_name_prefix().is_some() {
@@ -609,6 +611,7 @@ fn classify_macos_truncated_name_enoent(
     exec_basename: Result<ProcInspectStatus<String>, String>,
     after_procargs: Result<ProcInspectStatus<MacOsProcBsd>, String>,
     is_candidate_name: impl Fn(&str) -> bool,
+    is_candidate_prefix: impl Fn(&[u8]) -> bool,
 ) -> Result<ProcInspectStatus<String>, String> {
     let fail = |reason: &str| {
         format!("proc_pidpath returned ENOENT for pid {pid}; KERN_PROCARGS2 could not rule out a candidate: {reason}")
@@ -623,6 +626,10 @@ fn classify_macos_truncated_name_enoent(
     // exec_path can describe the launch path, so it must agree with the kernel name.
     if !basename.as_bytes().starts_with(prefix) {
         return Err(fail("exec_path basename does not match the BSD name prefix"));
+    }
+    // The launch path's suffix cannot disprove a candidate in the truncated kernel name.
+    if std::str::from_utf8(prefix).is_ok_and(&is_candidate_name) || is_candidate_prefix(prefix) {
+        return Err(fail("BSD name prefix is compatible with a candidate"));
     }
     if is_candidate_name(&basename) {
         return Err(fail("exec_path basename is a candidate"));
@@ -2021,6 +2028,7 @@ mod tests {
                 path,
                 after,
                 is_candidate,
+                |_| false,
             )
         };
         let exec_path = |name: &str, argv0: &str| {
@@ -2076,7 +2084,40 @@ mod tests {
             Ok(ProcInspectStatus::Alive(with_name(CHROME_CANDIDATE))),
         )
         .unwrap_err()
-        .contains("basename is a candidate"));
+        .contains("BSD name prefix is compatible with a candidate"));
+    }
+
+    #[test]
+    fn macos_truncated_candidate_prefix_cannot_be_excluded_by_launch_suffix() {
+        const RENDERER: &str = "Google Chrome Helper (Renderer)";
+        for (name, candidate, helper_prefix) in [
+            (RENDERER, true, false),
+            ("Claude Helper (UnfinishedRenderer", true, true),
+            ("unrelated-provider-helper-executable", false, false),
+        ] {
+            let mut exec_name = [0; 32];
+            exec_name[..31].copy_from_slice(&name.as_bytes()[..31]);
+            let before = MacOsProcBsd {
+                uid: 501,
+                start_tvsec: 100,
+                start_tvusec: 1,
+                exec_name,
+            };
+            let outcome = classify_macos_truncated_name_enoent(
+                88,
+                before,
+                before.truncated_exec_name_prefix().unwrap(),
+                Ok(ProcInspectStatus::Alive(format!("{name}-launch-suffix"))),
+                Ok(ProcInspectStatus::Alive(before)),
+                |name| name.eq_ignore_ascii_case(RENDERER),
+                |prefix| helper_prefix && prefix.starts_with(b"Claude Helper ("),
+            );
+            if candidate {
+                assert!(outcome.unwrap_err().contains("BSD name prefix is compatible"));
+            } else {
+                assert_eq!(outcome.unwrap(), ProcInspectStatus::ForeignOrNonTarget);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

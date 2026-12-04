@@ -26,7 +26,9 @@ use shared_types::ipc::{
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
 
-use crate::claude_launcher::{ClaudeEarlyLaunchStatus, DesktopScanFailure, EarlyLaunchTracker};
+use crate::claude_launcher::{
+    ClaudeEarlyLaunchStatus, CliScanOutcome, DesktopScanFailure, EarlyLaunchTracker,
+};
 use crate::ipc_client::{IpcClient, IpcClientError};
 use crate::tray::{
     can_exit_without_tunnel_risk, evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState,
@@ -1710,8 +1712,7 @@ async fn build_exit_prompt_payload(state: &AppState) -> ExitPromptPayload {
                 .map_err(|e| sanitize_display_text(&e.to_string())),
             chrome_launcher::detect_isolated_chrome_pids()
                 .map_err(|e| sanitize_display_text(&e.to_string())),
-            claude_launcher::detect_running_claude_cli_pids()
-                .map_err(|e| sanitize_display_text(&e.to_string())),
+            claude_launcher::scan_running_claude_cli_processes(),
         )
     })
     .await
@@ -1719,7 +1720,7 @@ async fn build_exit_prompt_payload(state: &AppState) -> ExitPromptPayload {
         (
             Err("扫描 Claude 桌面端进程任务异常".into()),
             Err("扫描工作浏览器进程任务异常".into()),
-            Err("扫描 Claude CLI 进程任务异常".into()),
+            CliScanOutcome::from(Err("扫描 Claude CLI 进程任务异常".into())),
         )
     });
 
@@ -1730,7 +1731,7 @@ async fn build_exit_prompt_payload(state: &AppState) -> ExitPromptPayload {
 /// Guarantees managed apps exit and ZERO terminal `claude` CLI sessions are running BEFORE stopping TUN,
 /// and permits an unreadable CLI scan only after confirming the tunnel is stopped.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_confirmed_exit_with<FStatus, FCli, FScanApps, FTerminateApps, FStop, FStatusFut, FCliFut, FScanFut, FTermFut, FStopFut>(
+pub async fn execute_confirmed_exit_with<FStatus, FCli, FScanApps, FTerminateApps, FStop, FStatusFut, FCliFut, FScanFut, FTermFut, FStopFut, CliResult>(
     force_stop: bool,
     mut query_status: FStatus,
     mut scan_cli: FCli,
@@ -1742,7 +1743,8 @@ where
     FStatus: FnMut() -> FStatusFut,
     FStatusFut: Future<Output = Result<ServiceStatusResult, String>>,
     FCli: FnMut() -> FCliFut,
-    FCliFut: Future<Output = Result<Vec<u32>, String>>,
+    FCliFut: Future<Output = CliResult>,
+    CliResult: Into<CliScanOutcome>,
     FScanApps: FnMut() -> FScanFut,
     FScanFut: Future<Output = Result<(Vec<u32>, Vec<u32>), String>>,
     FTerminateApps: FnMut() -> FTermFut,
@@ -1756,10 +1758,21 @@ where
         .map_err(|e| format!("无法确认守护服务状态，已阻止退出并保持当前保护状态：{e}"))?;
     let exit_without_tunnel_risk = can_exit_without_tunnel_risk(&status);
 
-    // 2. An unreadable scan can only be tolerated if there is no tunnel left to stop.
-    let cli_pids = match scan_cli().await {
-        Ok(pids) => pids,
-        Err(error) if exit_without_tunnel_risk => {
+    // 2. Confirmed CLI matches take priority over incomplete scan diagnostics.
+    let CliScanOutcome {
+        matched_pids: cli_pids,
+        scan_error,
+    } = scan_cli().await.into();
+    if !cli_pids.is_empty() {
+        return Err(format!(
+            "检测到 {} 个终端 claude CLI 会话正在运行（PID: {:?}），为防切回直连，已阻断退出；请先关闭 CLI 后再重试。",
+            cli_pids.len(),
+            cli_pids
+        ));
+    }
+    let cli_scan_degraded = match scan_error {
+        None => false,
+        Some(error) if exit_without_tunnel_risk => {
             // Log a fixed error category to keep arbitrary process and path data out of the log.
             let scan_error = ["ENOENT", "EINVAL", "ESRCH", "EPERM", "EACCES"]
                 .into_iter()
@@ -1775,17 +1788,15 @@ where
                 scan_error,
                 "confirmed exit will continue after CLI scan failure with tunnel stopped"
             );
-            Vec::new()
+            true
         }
-        Err(error) => return Err(format!("无法检测终端 claude CLI 状态，已阻止退出：{error}")),
+        Some(error) => {
+            return Err(format!(
+                "无法检测终端 claude CLI 状态，已阻止退出：{}",
+                sanitize_display_text(&error)
+            ));
+        }
     };
-    if !cli_pids.is_empty() {
-        return Err(format!(
-            "检测到 {} 个终端 claude CLI 会话正在运行（PID: {:?}），为防切回直连，已阻断退出；请先关闭 CLI 后再重试。",
-            cli_pids.len(),
-            cli_pids
-        ));
-    }
 
     // 3. Scan & gracefully terminate any running Claude Desktop / isolated Chrome BEFORE stopping TUN,
     //    then re-verify zero remaining instances.
@@ -1804,17 +1815,34 @@ where
         }
     }
 
+    if cli_scan_degraded {
+        let rechecked_status = query_status().await.map_err(|error| {
+            format!("退出前无法重新确认守护服务状态，已保留主窗口：{error}")
+        })?;
+        if !can_exit_without_tunnel_risk(&rechecked_status) {
+            return Err("退出前检测到专线状态变化，请重新检查后再退出。已保留主窗口。".into());
+        }
+        return Ok(());
+    }
+
     // 4. Stop tunnel if still active/killswitched/unconfirmed, ONLY after a mandatory final full rescan
     //    (CLI + managed apps) strictly preceding `stop_tunnel` so races during app exit are blocked (R2 P1-B).
     if !exit_without_tunnel_risk {
-        let final_cli = scan_cli()
-            .await
-            .map_err(|e| format!("停止专线前终端 claude CLI 复检失败，已阻止退出：{e}"))?;
+        let CliScanOutcome {
+            matched_pids: final_cli,
+            scan_error,
+        } = scan_cli().await.into();
         if !final_cli.is_empty() {
             return Err(format!(
                 "停止专线前检测到 {} 个终端 claude CLI 会话正在运行（PID: {:?}），为防切回直连，已阻断退出；请先关闭 CLI 后再重试。",
                 final_cli.len(),
                 final_cli
+            ));
+        }
+        if let Some(error) = scan_error {
+            return Err(format!(
+                "停止专线前终端 claude CLI 复检失败，已阻止退出：{}",
+                sanitize_display_text(&error)
             ));
         }
         let (final_desktop, final_chrome) = scan_apps()
@@ -1864,10 +1892,9 @@ async fn confirm_exit(
             }
         },
         || async move {
-            tokio::task::spawn_blocking(claude_launcher::detect_running_claude_cli_pids)
+            tokio::task::spawn_blocking(claude_launcher::scan_running_claude_cli_processes)
                 .await
-                .map_err(|_| "Claude CLI 扫描任务异常".to_string())?
-                .map_err(|e| sanitize_display_text(&e.to_string()))
+                .unwrap_or_else(|_| CliScanOutcome::from(Err("Claude CLI 扫描任务异常".into())))
         },
         || async move {
             tokio::task::spawn_blocking(|| -> Result<(Vec<u32>, Vec<u32>), String> {
@@ -2305,10 +2332,15 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let scans = Cell::new(0);
+        let status_reads = Cell::new(0);
         let closed = Cell::new(false);
         execute_confirmed_exit_with(
             true,
-            || async { Ok(status.clone()) },
+            || async {
+                assert_eq!(scans.get(), 2 * status_reads.get());
+                status_reads.set(status_reads.get() + 1);
+                Ok(status.clone())
+            },
             || async { Err(error.into()) },
             || async {
                 scans.set(scans.get() + 1);
@@ -2330,6 +2362,7 @@ mod tests {
         .unwrap();
         assert!(closed.get());
         assert_eq!(scans.get(), 2);
+        assert_eq!(status_reads.get(), 2);
         let log = log.0.lock().unwrap();
         let log = std::str::from_utf8(&log).unwrap();
         assert_eq!(log.matches("WARN").count(), 1);
@@ -2362,6 +2395,157 @@ mod tests {
             exit_probe_generation: 0,
             killswitch_active: false,
             stop_unconfirmed: false,
+        }
+    }
+
+    async fn assert_stopped_exit_blocks_confirmed_cli_in_incomplete_scan(
+        scan: CliScanOutcome,
+        cli_pid: u32,
+    ) {
+        use std::cell::Cell;
+
+        let status = stopped_exit_test_status();
+        assert_eq!(scan.matched_pids, [cli_pid]);
+        assert!(scan
+            .scan_error
+            .as_deref()
+            .is_some_and(|error| error.contains("ENOENT")));
+        let plan = evaluate_exit_plan(Ok(&status), Ok(vec![101]), Ok(vec![202]), scan.clone());
+        assert!(plan.requires_confirmation && plan.blocked_by_cli);
+        assert!(!plan.tunnel_active);
+        assert_eq!(plan.claude_cli_pids, [cli_pid]);
+        assert_eq!(plan.process_scan_errors.len(), 1);
+        assert!(!plan.message.contains("可以继续退出"));
+
+        let close_calls = Cell::new(0);
+        let stop_calls = Cell::new(0);
+        let error = execute_confirmed_exit_with(
+            false,
+            || async { Ok(status.clone()) },
+            || async { scan.clone() },
+            || async { Ok((vec![101], vec![202])) },
+            || async {
+                close_calls.set(close_calls.get() + 1);
+                Ok(())
+            },
+            |_| async {
+                stop_calls.set(stop_calls.get() + 1);
+                Ok(TunnelStopResult {
+                    ok: true,
+                    state: ServiceState::Stopped,
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains(&format!("PID: [{cli_pid}]")));
+        assert_eq!(close_calls.get(), 0);
+        assert_eq!(stop_calls.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn stopped_exit_blocks_confirmed_cli_with_scan_error_in_either_order() {
+        for pids in [[101, 202], [202, 101]] {
+            let scan = CliScanOutcome::from_inspections(pids.into_iter().map(|pid| {
+                if pid == 101 {
+                    Err("proc_pidpath returned ENOENT".into())
+                } else {
+                    Ok(Some(pid))
+                }
+            }));
+            assert_stopped_exit_blocks_confirmed_cli_in_incomplete_scan(scan, 202).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_stopped_exit_blocks_when_live_cli_and_unreadable_pid_share_scan() {
+        use std::process::{Command, Stdio};
+
+        let _lock = os_proc::MACOS_LIVE_PROC_TEST_LOCK.lock().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let spawn = |name| {
+            let path = dir.path().join(name);
+            std::fs::copy("/bin/cat", &path).unwrap();
+            let child = Command::new(&path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            (child, path)
+        };
+        let (mut cli, _) = spawn("claude");
+        let (mut unreadable, path) = spawn("node");
+        std::fs::remove_file(path).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let cli_pid = cli.id();
+        for pids in [[unreadable.id(), cli_pid], [cli_pid, unreadable.id()]] {
+            let scan = claude_launcher::scan_macos_claude_cli_pids_in_pids(uid, &pids);
+            assert_stopped_exit_blocks_confirmed_cli_in_incomplete_scan(scan, cli_pid).await;
+        }
+        for child in [&mut cli, &mut unreadable] {
+            assert!(child.try_wait().unwrap().is_none());
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_exit_rechecks_status_after_app_cleanup_and_preserves_window_on_drift() {
+        use std::cell::Cell;
+
+        for (recheck, diagnostic) in [
+            (
+                Ok(ServiceStatusResult {
+                    state: ServiceState::Ready,
+                    ..stopped_exit_test_status()
+                }),
+                "专线状态变化",
+            ),
+            (Err("守护服务不可达".to_owned()), "守护服务不可达"),
+        ] {
+            let status_reads = Cell::new(0);
+            let app_scans = Cell::new(0);
+            let closed = Cell::new(false);
+            let stop_calls = Cell::new(0);
+            let result = execute_confirmed_exit_with(
+                false,
+                || async {
+                    if status_reads.replace(status_reads.get() + 1) == 0 {
+                        Ok(stopped_exit_test_status())
+                    } else {
+                        assert!(closed.get());
+                        assert_eq!(app_scans.get(), 2);
+                        recheck.clone()
+                    }
+                },
+                || async { Err("CLI scan ENOENT".to_owned()) },
+                || async {
+                    app_scans.set(app_scans.get() + 1);
+                    Ok(if closed.get() {
+                        (vec![], vec![])
+                    } else {
+                        (vec![101], vec![])
+                    })
+                },
+                || async {
+                    closed.set(true);
+                    Ok(())
+                },
+                |_| async {
+                    stop_calls.set(stop_calls.get() + 1);
+                    Ok(TunnelStopResult {
+                        ok: true,
+                        state: ServiceState::Stopped,
+                    })
+                },
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.contains(diagnostic) && error.contains("已保留主窗口"), "{error}");
+            assert_eq!(status_reads.get(), 2);
+            assert_eq!(stop_calls.get(), 0);
         }
     }
 
@@ -3975,7 +4159,6 @@ mod tests {
             }
             let scan_cli = || {
                 claude_launcher::scan_macos_claude_cli_pids_in_pids(uid, &[pid])
-                    .map_err(|e| e.to_string())
             };
             let plan = evaluate_exit_plan(Ok(&ready), Ok(vec![]), Ok(vec![]), scan_cli());
             let stop_calls = Cell::new(0);
@@ -4070,7 +4253,6 @@ mod tests {
             || async { Ok(ready.clone()) },
             || async move {
                 claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[child_pid])
-                    .map_err(|e| e.to_string())
             },
             || async move {
                 let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
@@ -4126,7 +4308,6 @@ mod tests {
             || async { Ok(ready.clone()) },
             || async move {
                 claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[zombie_pid])
-                    .map_err(|e| e.to_string())
             },
             || async move {
                 let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
