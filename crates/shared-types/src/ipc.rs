@@ -543,6 +543,14 @@ pub enum DetectionState {
     Unknown,
 }
 
+/// Sanitized result of the latest failed initial exit verification round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialProbeDiagnostic {
+    pub retrying: bool,
+    pub summary: String,
+    pub detail: String,
+}
+
 /// Response for `service.status` (SPEC Section 3.2, Review P1-#2).
 ///
 /// Intentionally omits `controller_addr` and `controller_secret` to enforce the
@@ -557,6 +565,9 @@ pub struct ServiceStatusResult {
     pub dns_profile: Option<DnsProfile>,
     pub probe_urls: Vec<String>,
     pub last_error: Option<String>,
+    /// Kept separate from protection and handover diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_probe_diagnostic: Option<InitialProbeDiagnostic>,
     /// Whether the managed `mihomo` child process is currently alive (separate from TUN confirmation).
     #[serde(default)]
     pub process_alive: bool,

@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use super::{
     macos_interfaces, macos_tun_evidence_with_uplink, select_macos_physical_uplink, TunEvidence,
     EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
@@ -10,10 +12,11 @@ use crate::error::ServiceError;
 use crate::tun_routes::macos_routes;
 
 /// Binding proven for the team relay. Only its interface name is serialized to mihomo.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct MacosUplink {
     interface: String,
     scoped: Option<ScopedMacosUplink>,
+    binding_sampled_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -22,6 +25,15 @@ struct ScopedMacosUplink {
     gateway: Ipv4Addr,
     addresses: BTreeSet<Ipv4Addr>,
 }
+
+impl PartialEq for MacosUplink {
+    fn eq(&self, other: &Self) -> bool {
+        // The time of observation is diagnostic metadata, not part of the binding.
+        self.interface == other.interface && self.scoped == other.scoped
+    }
+}
+
+impl Eq for MacosUplink {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacosUplinkError {
@@ -124,6 +136,7 @@ impl MacosRouteSample {
         }
         Ok(MacosUplink {
             interface: route.interface.to_owned(),
+            binding_sampled_at: None,
             scoped: Some(ScopedMacosUplink {
                 relay,
                 gateway,
@@ -142,6 +155,14 @@ impl MacosUplink {
         self.scoped.is_some()
     }
 
+    pub(crate) fn next_hop(&self) -> Option<Ipv4Addr> {
+        self.scoped.as_ref().map(|scoped| scoped.gateway)
+    }
+
+    pub(crate) fn binding_sampled_at(&self) -> Option<DateTime<Utc>> {
+        self.binding_sampled_at
+    }
+
     #[doc(hidden)]
     pub fn inspect(
         relay_server: &str,
@@ -153,13 +174,15 @@ impl MacosUplink {
             return Ok(Self {
                 interface,
                 scoped: None,
+                binding_sampled_at: Some(Utc::now()),
             });
         }
         // Production accepts only IPv4 literals in relay.server. If a hostname
         // reaches here, a DNS snapshot cannot constrain mihomo's independent dial.
         let relay = usable_unicast_ipv4(relay_server).ok_or(MacosUplinkError::RelayUnconfirmed)?;
-        let uplink = sample.scoped(relay)?;
+        let mut uplink = sample.scoped(relay)?;
         uplink.refresh_scoped_sample(&mut read)?;
+        uplink.binding_sampled_at = Some(Utc::now());
         Ok(uplink)
     }
 
@@ -353,6 +376,8 @@ mod tests {
         let binding = outcome.unwrap();
         assert_eq!(binding.interface(), "en0");
         assert!(!binding.is_scoped());
+        assert_eq!(binding.next_hop(), None);
+        assert!(binding.binding_sampled_at().is_some());
         assert_eq!(lookups, 0);
     }
 
@@ -362,6 +387,8 @@ mod tests {
         let binding = outcome.unwrap();
         assert_eq!(binding.interface(), "en0");
         assert!(binding.is_scoped());
+        assert_eq!(binding.next_hop(), Some(Ipv4Addr::new(192, 168, 74, 1)));
+        assert!(binding.binding_sampled_at().is_some());
         assert_eq!(lookups, 2);
     }
 

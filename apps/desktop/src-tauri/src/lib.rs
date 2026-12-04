@@ -407,6 +407,20 @@ pub fn build_alert_items(
             });
         }
 
+        if let Some(ref probe) = st.initial_probe_diagnostic {
+            alerts.push(AlertItem {
+                code: if probe.retrying {
+                    "initial_probe_retry"
+                } else {
+                    "initial_probe_failed"
+                }
+                .into(),
+                title: probe.summary.clone(),
+                detail: probe.detail.clone(),
+                action: None,
+            });
+        }
+
         if st.killswitch_active {
             let (title, detail) = if st.killswitch_network_blocking {
                 (
@@ -2150,6 +2164,11 @@ mod tests {
     fn killswitch_alert_copy_reports_network_blocking_separately_from_the_launch_lock() {
         let mut status: ServiceStatusResult = serde_json::from_value(serde_json::json!({
             "state": "ALERT", "tun_up": true, "probe_urls": [], "killswitch_active": true,
+            "initial_probe_diagnostic": {
+                "retrying": false,
+                "summary": "探针域名解析失败，未能验证出口",
+                "detail": "probe.example.test（DNS 解析失败，3 ms）",
+            },
         }))
         .unwrap();
         let win_proxy = WinProxyStatus {
@@ -2178,6 +2197,12 @@ mod tests {
             status.killswitch_network_blocking = blocking;
             let alerts =
                 build_alert_items(Some(&status), None, None, &win_proxy, None, None, &early);
+            let probe = alerts
+                .iter()
+                .find(|alert| alert.code == "initial_probe_failed")
+                .unwrap();
+            assert_eq!(probe.title, "探针域名解析失败，未能验证出口");
+            assert_eq!(probe.detail, "probe.example.test（DNS 解析失败，3 ms）");
             let alert = alerts
                 .iter()
                 .find(|alert| alert.code == "killswitch_active")
@@ -2194,6 +2219,17 @@ mod tests {
                 assert!(!alert.detail.contains("未拦截流量"));
             }
         }
+
+        status.state = ServiceState::Verifying;
+        status.tun_interface_confirmed = true;
+        status.killswitch_active = false;
+        let probe = status.initial_probe_diagnostic.as_mut().unwrap();
+        probe.retrying = true;
+        probe.summary = "探针域名解析失败，尚未验证出口，正在重试".into();
+        let alerts = build_alert_items(Some(&status), None, None, &win_proxy, None, None, &early);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].code, "initial_probe_retry");
+        assert_eq!(alerts[0].title, "探针域名解析失败，尚未验证出口，正在重试");
     }
 
     #[test]
@@ -2212,6 +2248,7 @@ mod tests {
             ),
             process_alive: true,
             tun_interface_confirmed: false,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 0,
             killswitch_active: true,
             killswitch_network_blocking: false,
@@ -2336,6 +2373,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -2458,6 +2496,7 @@ mod tests {
             last_error: None,
             process_alive: false,
             tun_interface_confirmed: false,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 0,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -3028,6 +3067,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -3339,6 +3379,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -3433,6 +3474,7 @@ mod tests {
                     last_error: None,
                     process_alive: true,
                     tun_interface_confirmed: true,
+                    initial_probe_diagnostic: None,
                     exit_probe_generation: 1,
                     killswitch_active: false,
                     killswitch_network_blocking: false,
@@ -3509,6 +3551,7 @@ mod tests {
                     last_error: None,
                     process_alive: service_ready,
                     tun_interface_confirmed: service_ready,
+                    initial_probe_diagnostic: None,
                     exit_probe_generation: 1,
                     killswitch_active: false,
                     killswitch_network_blocking: false,
@@ -3643,6 +3686,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -3823,6 +3867,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -3924,6 +3969,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -4391,6 +4437,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -4469,6 +4516,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -4547,6 +4595,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
@@ -4646,6 +4695,7 @@ mod tests {
             last_error: None,
             process_alive: true,
             tun_interface_confirmed: true,
+            initial_probe_diagnostic: None,
             exit_probe_generation: 1,
             killswitch_active: false,
             killswitch_network_blocking: false,
