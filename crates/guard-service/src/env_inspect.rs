@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -16,6 +16,11 @@ use crate::tun_routes::{forwarding_coverage, macos_coverage, macos_forwarding_ta
 #[cfg(any(target_os = "linux", test))]
 use crate::tun_routes::is_system_local_route;
 pub use crate::tun_routes::{RouteConflict, TunCandidate, TunEvidence};
+
+#[path = "macos_uplink.rs"]
+mod macos_uplink;
+use macos_uplink::usable_unicast_ipv4;
+pub use macos_uplink::{MacosUplink, MacosUplinkError};
 
 const MAX_SHELL_PROFILE_BYTES: usize = 512 * 1024;
 const DEFAULT_ENV_CMD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -225,11 +230,20 @@ pub trait EnvOperations: Send + Sync {
     }
 
     /// Only production Darwin requires a physical uplink. Test hooks stay isolated.
-    fn macos_physical_uplink(&self) -> Result<Option<String>, ServiceError> {
+    fn macos_physical_uplink(
+        &self,
+        _relay_server: &str,
+    ) -> Result<Option<MacosUplink>, ServiceError> {
         Ok(None)
     }
 
-    fn tun_evidence(&self, pid: u32, legacy_port: u16, baseline: &BTreeSet<String>) -> TunEvidence {
+    fn tun_evidence(
+        &self,
+        pid: u32,
+        legacy_port: u16,
+        baseline: &BTreeSet<String>,
+        _uplink: Option<&MacosUplink>,
+    ) -> TunEvidence {
         TunEvidence {
             legacy_confirmed: self.verify_tun_and_route_evidence_with_baseline(
                 Some(pid),
@@ -406,31 +420,35 @@ impl EnvOperations for SystemEnvOperations {
         _pid: u32,
         _legacy_port: u16,
         baseline: &BTreeSet<String>,
+        uplink: Option<&MacosUplink>,
     ) -> TunEvidence {
-        verify_managed_tun_and_dual_stack_routes_os(baseline)
-    }
-
-    fn macos_physical_uplink(&self) -> Result<Option<String>, ServiceError> {
         #[cfg(target_os = "macos")]
         {
-            let interfaces = run_tun_command("ifconfig", &[]).map_err(|(_, kind)| {
-                ServiceError::Internal(format!("macOS 物理上联检测 ifconfig: {kind}"))
-            })?;
-            let routes =
-                run_tun_command("netstat", &["-rn", "-f", "inet"]).map_err(|(_, kind)| {
-                    ServiceError::Internal(format!("macOS 物理上联检测 netstat: {kind}"))
-                })?;
-            select_macos_physical_uplink(&interfaces, &routes)
-                .map(Some)
-                .ok_or_else(|| {
-                    ServiceError::Internal(
-                        "macOS 未找到有效的物理 IPv4 默认上联，拒绝将 mihomo 出站绑定到 VPN 接口"
-                            .into(),
-                    )
-                })
+            let Some(uplink) = uplink else {
+                return TunEvidence::error("macOS 物理上联", "missing binding");
+            };
+            uplink.tun_evidence(baseline, read_macos_uplink_command)
         }
         #[cfg(not(target_os = "macos"))]
-        Ok(None)
+        {
+            let _ = uplink;
+            verify_managed_tun_and_dual_stack_routes_os(baseline)
+        }
+    }
+
+    fn macos_physical_uplink(
+        &self,
+        relay_server: &str,
+    ) -> Result<Option<MacosUplink>, ServiceError> {
+        #[cfg(target_os = "macos")]
+        return MacosUplink::inspect(relay_server, read_macos_uplink_command)
+            .map(Some)
+            .map_err(ServiceError::from);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = relay_server;
+            Ok(None)
+        }
     }
 }
 
@@ -1595,6 +1613,7 @@ struct MacosInterface<'a> {
     name: &'a str,
     up_running: bool,
     link_active: bool,
+    unicast_ipv4: BTreeSet<Ipv4Addr>,
     flags: Vec<&'a str>,
     ipv4: bool,
     ipv6: bool,
@@ -1611,7 +1630,15 @@ fn macos_interfaces<'a>(
             if let Some(entry) = entries.last_mut() {
                 let mut fields = line.split_whitespace();
                 match (fields.next(), fields.next()) {
-                    (Some("inet"), Some(ip)) => entry.ipv4 |= ip_token_matches(ip, expected_ipv4),
+                    (Some("inet"), Some(ip)) => {
+                        entry.ipv4 |= ip_token_matches(ip, expected_ipv4);
+                        if let Some(address) = usable_unicast_ipv4(ip) {
+                            let broadcast = fields.skip_while(|field| *field != "broadcast").nth(1);
+                            if broadcast.and_then(usable_unicast_ipv4) != Some(address) {
+                                entry.unicast_ipv4.insert(address);
+                            }
+                        }
+                    }
                     (Some("inet6"), Some(ip)) => entry.ipv6 |= ip_token_matches(ip, expected_ipv6),
                     (Some("status:"), Some("active")) => entry.link_active = true,
                     _ => {}
@@ -1961,8 +1988,22 @@ pub fn macos_tun_evidence(
     expected_ipv6: &str,
 ) -> TunEvidence {
     let uplink = select_macos_physical_uplink(ifconfig_out, netstat_v4_out);
-    let routes_v4 = macos_forwarding_table(netstat_v4_out, false, uplink.as_deref());
-    let routes_v6 = macos_forwarding_table(netstat_v6_out, true, uplink.as_deref());
+    macos_tun_evidence_with_uplink(
+        (ifconfig_out, netstat_v4_out, netstat_v6_out),
+        baseline,
+        (expected_ipv4, expected_ipv6),
+        uplink.as_deref(),
+    )
+}
+
+fn macos_tun_evidence_with_uplink(
+    (ifconfig_out, netstat_v4_out, netstat_v6_out): (&str, &str, &str),
+    baseline: &BTreeSet<String>,
+    (expected_ipv4, expected_ipv6): (&str, &str),
+    uplink: Option<&str>,
+) -> TunEvidence {
+    let routes_v4 = macos_forwarding_table(netstat_v4_out, false, uplink);
+    let routes_v6 = macos_forwarding_table(netstat_v6_out, true, uplink);
     let mut interfaces: Vec<_> = macos_interfaces(ifconfig_out, expected_ipv4, expected_ipv6)
         .into_iter()
         .filter(|i| is_tun_name(i.name) && (!baseline.contains(i.name) || i.ipv4 || i.ipv6))
@@ -2705,26 +2746,39 @@ fn run_tun_command(
     command: &'static str,
     args: &[&str],
 ) -> Result<String, (&'static str, &'static str)> {
-    let output = run_command_with_timeout(
-        command,
-        args,
-        Duration::from_millis(1500),
-        MAX_ENV_CMD_OUTPUT_BYTES,
-    )
-    .map_err(|e| {
-        let kind = match e {
+    read_tun_command(command, args, Duration::from_millis(1500)).map_err(|kind| (command, kind))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_uplink_command(
+    command: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, MacosUplinkError> {
+    read_tun_command(command, args, timeout).map_err(|kind| match kind {
+        "timeout" => MacosUplinkError::Timeout,
+        _ => MacosUplinkError::CommandFailed,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn read_tun_command(
+    command: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, &'static str> {
+    let output = run_command_with_timeout(command, args, timeout, MAX_ENV_CMD_OUTPUT_BYTES)
+        .map_err(|e| match e {
             ServiceError::Internal(message) if message.contains("timed out") => "timeout",
             _ => "execute/read failed",
-        };
-        (command, kind)
-    })?;
+        })?;
     if !output.status.success() {
-        return Err((command, "nonzero exit"));
+        return Err("nonzero exit");
     }
     if output.stdout.is_empty() || output.stdout.len() >= MAX_ENV_CMD_OUTPUT_BYTES {
-        return Err((command, "empty or truncated output"));
+        return Err("empty or truncated output");
     }
-    String::from_utf8(output.stdout).map_err(|_| (command, "malformed output"))
+    String::from_utf8(output.stdout).map_err(|_| "malformed output")
 }
 
 fn verify_managed_tun_and_dual_stack_routes_os(baseline: &BTreeSet<String>) -> TunEvidence {

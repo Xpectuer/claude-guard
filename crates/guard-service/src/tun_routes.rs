@@ -455,7 +455,7 @@ pub(crate) fn macos_prefix(token: &str, v6: bool) -> Option<String> {
 pub(crate) struct MacosRoute<'a> {
     pub destination: &'a str,
     pub flags: &'a str,
-    gateway: &'a str,
+    pub gateway: &'a str,
     pub interface: &'a str,
 }
 

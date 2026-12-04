@@ -1,0 +1,8 @@
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.74.20 netmask 0xffffff00 broadcast 192.168.74.255
+	status: active
+utun12: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+	inet 100.64.0.20 --> 100.64.0.20 netmask 0xffffffff
+	inet6 fd7a:115c:a1e0::20 prefixlen 48
+utun13: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000
+	inet 198.18.0.20 --> 198.18.0.20 netmask 0xfffffffc

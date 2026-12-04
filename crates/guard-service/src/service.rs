@@ -30,8 +30,8 @@ use zeroize::Zeroizing;
 use crate::config::ServiceConfig;
 use crate::controller::{MihomoControllerClient, ReloadCompletion};
 use crate::env_inspect::{
-    EnvOperations, ManagedProcessTerminator, NoopProcessTerminator, SystemEnvOperations,
-    SystemProcessTerminator, TunEvidence,
+    EnvOperations, MacosUplink, MacosUplinkError, ManagedProcessTerminator, NoopProcessTerminator,
+    SystemEnvOperations, SystemProcessTerminator, TunEvidence,
 };
 use crate::error::ServiceError;
 use crate::fetcher::ConstrainedFetcher;
@@ -40,7 +40,8 @@ use crate::mihomo::{
     allocate_random_loopback_port, atomic_write_protected_file, clear_mihomo_state,
     generate_controller_secret, mihomo_state_file_path, query_process_start_time_raw,
     reclaim_orphaned_mihomo_state, save_mihomo_state, spawn_mihomo_with_observer,
-    MihomoStartupEvent, PersistedMihomoState, RunningMihomo, StopOutcome, MIHOMO_STATE_SCHEMA_VERSION,
+    spawn_mihomo_with_permit, MihomoStartupEvent, PersistedMihomoState, RunningMihomo, StopOutcome,
+    MIHOMO_STATE_SCHEMA_VERSION,
 };
 use crate::peer_auth::RpcSessionContext;
 use crate::probe::{
@@ -344,7 +345,7 @@ struct RuntimeState {
     tun_lifecycle_writer: Option<TunDiagnosticWriter>,
     patrol_cancel: Option<watch::Sender<bool>>,
     tun_cancel: watch::Receiver<TunCancellation>,
-    macos_uplink: Option<String>,
+    macos_uplink: Option<MacosUplink>,
     /// Interface identities from before the current child was spawned.
     tun_baseline: Arc<BTreeSet<String>>,
 }
@@ -1245,7 +1246,7 @@ impl GuardService {
         let controller_port = allocate_random_loopback_port()?;
         let controller_secret = generate_controller_secret()?;
 
-        let macos_uplink = match probe_macos_uplink(&self.env_ops).await {
+        let macos_uplink = match probe_macos_uplink(&self.env_ops, &teamkey).await {
             Ok(interface) => interface,
             Err(err) => {
                 let mut rt = self.runtime.lock().await;
@@ -1262,7 +1263,9 @@ impl GuardService {
             controller_port,
             controller_secret: controller_secret.as_str().to_string(),
             log_level: None,
-            macos_uplink: macos_uplink.clone(),
+            macos_uplink: macos_uplink
+                .as_ref()
+                .map(|uplink| uplink.interface().to_owned()),
             allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
         };
 
@@ -1356,24 +1359,75 @@ impl GuardService {
                 ServiceError::Internal("invalid expected_exit_ip in teamkey".into())
             })?;
 
+        let scoped = macos_uplink.as_ref().is_some_and(MacosUplink::is_scoped);
+        let spawn_permit = || {
+            if !scoped {
+                return Ok(None);
+            }
+            // Serialize the actual spawn against stop, shutdown and session changes.
+            let signal = cancellation.borrow();
+            let live_session = session.map(|ctx| ctx.session_rx.borrow());
+            if live_session
+                .as_deref()
+                .zip(session)
+                .is_some_and(|(live, ctx)| {
+                    live.epoch != ctx.conn_epoch || ctx.session_rx.has_changed().is_err()
+                })
+            {
+                return Err(ServiceError::UnauthorizedPeer(
+                    "IPC session revoked before mihomo spawn".into(),
+                ));
+            }
+            if signal.shutting_down || signal.revision != cancellation_revision {
+                return Err(ServiceError::ConflictDetected("专线启动已取消".into()));
+            }
+            Ok(Some((signal, live_session)))
+        };
+        if scoped {
+            let mut signal = cancellation.clone();
+            let mut request_session = session.cloned();
+            let recheck = tokio::select! {
+                biased;
+                reason = wait_for_tun_cancellation(&mut signal, cancellation_revision, &mut request_session) => {
+                    let err = spawn_permit().err().unwrap_or_else(|| ServiceError::ConflictDetected(reason.into()));
+                    return Err(self.cancel_unspawned_start(err).await);
+                }
+                result = recheck_scoped_uplink(&self.env_ops, &teamkey, macos_uplink.as_ref()) => result,
+            };
+            if let Some(err) = spawn_permit().err() {
+                return Err(self.cancel_unspawned_start(err).await);
+            }
+            if let Err(err) = recheck {
+                let mut rt = self.runtime.lock().await;
+                rt.state = ServiceState::Alert;
+                rt.killswitch_active = true;
+                rt.last_error = Some(err.to_string());
+                KillSwitchLog::new("uplink_missing", None).engaged(&rt, "lock_only", None);
+                return Err(err);
+            }
+        }
+
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
         let mut route_events = RouteEvents::open();
         let lifecycle = TunLifecycleLog {
             writer: self.runtime.lock().await.tun_lifecycle_writer.clone(),
             mode: "start",
         };
-        let mut running = match spawn_mihomo_with_observer(
+        let mut running = match spawn_mihomo_with_permit(
             &self.config.mihomo_bin,
             &self.config.data_dir,
             &self.config.runtime_yaml_path,
             controller_port,
             controller_secret,
             self.config.mihomo_startup_timeout,
-            |event| lifecycle.mihomo(event),
+            (spawn_permit, |event| lifecycle.mihomo(event)),
         )
         .await
         {
             Ok(r) => r,
+            Err(err @ (ServiceError::UnauthorizedPeer(_) | ServiceError::ConflictDetected(_))) => {
+                return Err(self.cancel_unspawned_start(err).await);
+            }
             Err(err) => {
                 let mut rt = self.runtime.lock().await;
                 rt.state = ServiceState::Alert;
@@ -1387,6 +1441,13 @@ impl GuardService {
         // P1-2 + P1-C: Persist `mihomo.state.json` atomically with schema v2 & full-precision OS
         // creation timestamp (`None` if unreadable — NEVER persisted as `0`!).
         let spawned_pid = running.pid();
+        if let Some(uplink) = &macos_uplink {
+            lifecycle.emit("macos_uplink_verified", spawned_pid, || {
+                serde_json::json!({
+                    "interface": uplink.interface(), "scoped": uplink.is_scoped(),
+                })
+            });
+        }
         let persisted_state = PersistedMihomoState {
             schema_version: MIHOMO_STATE_SCHEMA_VERSION,
             pid: spawned_pid,
@@ -1406,7 +1467,7 @@ impl GuardService {
             &mut running,
             Arc::clone(&self.env_ops),
             self.config.legacy_singbox_port,
-            Arc::clone(&pre_existing_interfaces),
+            (Arc::clone(&pre_existing_interfaces), macos_uplink.clone()),
             (&mut route_events, &lifecycle),
             (cancellation, cancellation_revision),
             session.cloned(),
@@ -1465,7 +1526,7 @@ impl GuardService {
             rt.killswitch_active = false;
             rt.running = Some(running);
             rt.tun_baseline = pre_existing_interfaces;
-            rt.macos_uplink = macos_uplink;
+            rt.macos_uplink = macos_uplink.clone();
             rt.tun_up = true;
             rt.tun_interface_confirmed = true;
             rt.state = ServiceState::Verifying;
@@ -1511,16 +1572,24 @@ impl GuardService {
             let outcome = tokio::select! {
                 biased;
                 reason = self.wait_for_initial_probe_interruption(owner, cancellation_revision, session.cloned()) => Err(reason),
-                outcome = self.probe_runner.run_round(&teamkey.constraints.probe_urls, expected_ip) => Ok(outcome),
+                verified = async {
+                    let outcome = self.probe_runner.run_round(&teamkey.constraints.probe_urls, expected_ip).await;
+                    let elapsed = started.elapsed();
+                    let binding_error = if matches!(outcome, ProbeRoundOutcome::Matched { .. }) {
+                        recheck_scoped_uplink(&self.env_ops, &teamkey, macos_uplink.as_ref()).await.err()
+                    } else {
+                        None
+                    };
+                    (outcome, elapsed, binding_error)
+                } => Ok(verified),
             };
             let phase = if retry {
                 "initial_retry"
             } else {
                 "initial_attempt_1"
             };
-            let elapsed = started.elapsed();
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
+            let (outcome, elapsed, binding_error) = match outcome {
+                Ok(verified) => verified,
                 Err(reason) => {
                     let state = self
                         .finish_interrupted_initial_probe(owner, reason, &state_path)
@@ -1554,6 +1623,12 @@ impl GuardService {
                     InitialProbeInterruption::cancellation(*signal, cancellation_revision, revoked)
                 {
                     Err(reason)
+                } else if let Some(err) = binding_error {
+                    let detail = format!("初始探针后无法确认物理上联：{err}");
+                    rt.killswitch_active = true;
+                    revoke_tun_proof(&mut rt, &detail);
+                    trigger_killswitch_reason = Some(detail);
+                    Ok("alert")
                 } else {
                     let decision = rt.probe_tracker.record_outcome(&outcome);
                     Ok(
@@ -1661,6 +1736,11 @@ impl GuardService {
                 return reason;
             }
         }
+    }
+
+    async fn cancel_unspawned_start(&self, error: ServiceError) -> ServiceError {
+        reset_stopped_state(&mut *self.runtime.lock().await);
+        error
     }
 
     fn check_initial_probe_locked(
@@ -2096,7 +2176,7 @@ impl GuardService {
     async fn verify_hot_reload(
         &self,
         teamkey: &TeamKey,
-        uplink: Option<&str>,
+        uplink: Option<&MacosUplink>,
         mut session: Option<RpcSessionContext>,
         revision: u64,
     ) -> Result<ProbeRoundOutcome, String> {
@@ -2106,6 +2186,7 @@ impl GuardService {
                 &self.runtime,
                 &self.env_ops,
                 self.config.legacy_singbox_port,
+                uplink,
             )
             .await?;
             let expected_ip = teamkey
@@ -2135,10 +2216,10 @@ impl GuardService {
                 }
             }
             if uplink.is_some()
-                && probe_macos_uplink(&self.env_ops)
+                && probe_macos_uplink(&self.env_ops, teamkey)
                     .await
                     .map_err(|err| format!("订阅热重载后无法再验证物理上联：{err}"))?
-                    .as_deref()
+                    .as_ref()
                     != uplink
             {
                 return Err("订阅热重载验证期间物理上联再次变化".into());
@@ -2244,7 +2325,7 @@ impl GuardService {
             let mut uplink_changed = false;
             let mut uplink = None;
             if let Some((_, owner)) = &controller {
-                let detected = match probe_macos_uplink(&self.env_ops).await {
+                let detected = match probe_macos_uplink(&self.env_ops, &teamkey).await {
                     Ok(detected) => detected,
                     Err(err) => {
                         protection = Some(*owner);
@@ -2273,7 +2354,7 @@ impl GuardService {
                 controller_port: port,
                 controller_secret: secret.as_str().to_string(),
                 log_level: None,
-                macos_uplink: uplink.clone(),
+                macos_uplink: uplink.as_ref().map(|uplink| uplink.interface().to_owned()),
                 allow_documentation_ips: self.config.allow_documentation_ips_in_compiler,
             };
             let compiled = (|| {
@@ -2344,6 +2425,9 @@ impl GuardService {
                 };
                 failure_reason = "订阅热重载写盘后会话、代次或取消检查失败".into();
                 self.check_reload_permitted(owner, session, cancellation_revision).await?;
+                failure_reason = "订阅热重载前无法重新验证物理上联".into();
+                recheck_scoped_uplink(&self.env_ops, &teamkey, uplink.as_ref()).await?;
+                self.check_reload_permitted(owner, session, cancellation_revision).await?;
 
                 failure_reason = "mihomo 热重载 PUT 失败，无法确认当前内核配置".into();
                 if let Err(reload_err) = self.reload_controller(&controller, session, cancellation_revision, &mut ordinary_put).await {
@@ -2377,7 +2461,7 @@ impl GuardService {
                 failure_reason = "订阅热重载后会话、代次或取消检查失败".into();
                 self.check_reload_permitted(owner, session, cancellation_revision).await?;
                 fresh_probe = Some(self.verify_hot_reload(
-                    &teamkey, uplink.as_deref(), session.cloned(), cancellation_revision,
+                    &teamkey, uplink.as_ref(), session.cloned(), cancellation_revision,
                 ).await.map_err(|reason| {
                     failure_reason = reason.clone();
                     ServiceError::MihomoOperation(reason)
@@ -3846,12 +3930,12 @@ async fn engage_killswitch_inner(
     // ephemeral loopback controller port & secret.
     let mut failure_note = None;
     let ks_spawn_creds = if let Some(ref tk) = active_tk {
-        match probe_macos_uplink(&env_ops).await {
+        match probe_macos_uplink(&env_ops, tk).await {
             Ok(uplink) => {
                 let prepared = (|| {
                     let port = allocate_random_loopback_port()?;
                     let secret = generate_controller_secret()?;
-                    write_killswitch_config(&config, tk, port, secret.as_str(), uplink.clone())?;
+                    write_killswitch_config(&config, tk, port, secret.as_str(), uplink.as_ref())?;
                     Ok::<_, ServiceError>((port, secret, uplink))
                 })();
                 match prepared {
@@ -3943,7 +4027,7 @@ async fn engage_killswitch_inner(
                                 &mut ks_running,
                                 Arc::clone(&env_ops),
                                 config.legacy_singbox_port,
-                                Arc::clone(&pre_spawn_baseline),
+                                (Arc::clone(&pre_spawn_baseline), uplink.clone()),
                                 (&mut route_events, &lifecycle),
                                 (cancellation, cancellation_revision),
                                 None,
@@ -4688,7 +4772,7 @@ async fn confirm_tun(
     running: &mut RunningMihomo,
     env_ops: Arc<dyn EnvOperations>,
     legacy_port: u16,
-    baseline: Arc<BTreeSet<String>>,
+    (baseline, uplink): (Arc<BTreeSet<String>>, Option<MacosUplink>),
     (events, lifecycle): (&mut RouteEvents, &TunLifecycleLog),
     (mut signal, revision): (watch::Receiver<TunCancellation>, u64),
     mut session: Option<RpcSessionContext>,
@@ -4699,8 +4783,9 @@ async fn confirm_tun(
         || {
             let env = Arc::clone(&env_ops);
             let baseline = Arc::clone(&baseline);
+            let uplink = uplink.clone();
             async move {
-                tokio::task::spawn_blocking(move || env.tun_evidence(pid, legacy_port, &baseline))
+                tokio::task::spawn_blocking(move || env.tun_evidence(pid, legacy_port, &baseline, uplink.as_ref()))
                     .await
                     .unwrap_or_else(|_| TunEvidence::error("TUN inspection", "worker failed"))
             }
@@ -4786,11 +4871,28 @@ where
     })
 }
 
-async fn probe_macos_uplink(env: &Arc<dyn EnvOperations>) -> Result<Option<String>, ServiceError> {
+async fn probe_macos_uplink(
+    env: &Arc<dyn EnvOperations>,
+    teamkey: &TeamKey,
+) -> Result<Option<MacosUplink>, ServiceError> {
     let env = Arc::clone(env);
-    tokio::task::spawn_blocking(move || env.macos_physical_uplink())
+    let relay_server = teamkey.relay.server.clone();
+    tokio::task::spawn_blocking(move || env.macos_physical_uplink(&relay_server))
         .await
         .map_err(|_| ServiceError::Internal("macOS 物理上联检测任务异常".into()))?
+}
+
+async fn recheck_scoped_uplink(
+    env: &Arc<dyn EnvOperations>,
+    teamkey: &TeamKey,
+    uplink: Option<&MacosUplink>,
+) -> Result<(), ServiceError> {
+    if uplink.is_some_and(MacosUplink::is_scoped)
+        && probe_macos_uplink(env, teamkey).await?.as_ref() != uplink
+    {
+        return Err(MacosUplinkError::Changed.into());
+    }
+    Ok(())
 }
 
 fn write_killswitch_config(
@@ -4798,13 +4900,13 @@ fn write_killswitch_config(
     teamkey: &TeamKey,
     port: u16,
     secret: &str,
-    uplink: Option<String>,
+    uplink: Option<&MacosUplink>,
 ) -> Result<(), ServiceError> {
     let opts = CompileOptions {
         controller_port: port,
         controller_secret: secret.to_owned(),
         log_level: None,
-        macos_uplink: uplink,
+        macos_uplink: uplink.map(|uplink| uplink.interface().to_owned()),
         allow_documentation_ips: config.allow_documentation_ips_in_compiler,
     };
     let report = compile_killswitch_config(teamkey, &opts)?;
@@ -4831,6 +4933,7 @@ async fn verify_reloaded_tun(
     runtime: &Arc<Mutex<RuntimeState>>,
     env: &Arc<dyn EnvOperations>,
     legacy_port: u16,
+    uplink: Option<&MacosUplink>,
 ) -> Result<u32, String> {
     let (pid, baseline, generation) = {
         let mut rt = runtime.lock().await;
@@ -4838,9 +4941,12 @@ async fn verify_reloaded_tun(
         (pid, Arc::clone(&rt.tun_baseline), rt.session_generation)
     };
     let env = Arc::clone(env);
+    let uplink = uplink.cloned();
     let snapshot = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || env.tun_evidence(pid, legacy_port, &baseline)),
+        tokio::task::spawn_blocking(move || {
+            env.tun_evidence(pid, legacy_port, &baseline, uplink.as_ref())
+        }),
     )
     .await
     .map_err(|_| "重载后双栈路由重新采样超时")?
@@ -4866,7 +4972,7 @@ async fn reload_inplace_killswitch(
     owner: ReloadOwner,
     prior_put_ordered: bool,
     (controller, port, secret): (&MihomoControllerClient, u16, &str),
-) -> Result<Option<String>, String> {
+) -> Result<Option<MacosUplink>, String> {
     {
         let mut rt = runtime.lock().await;
         if !owner.matches(&rt) {
@@ -4874,7 +4980,7 @@ async fn reload_inplace_killswitch(
         }
         revoke_tun_proof(&mut rt, "正在原地重载 Kill-Switch，双栈路由保护待重验");
     }
-    let uplink = match probe_macos_uplink(env).await {
+    let uplink = match probe_macos_uplink(env, teamkey).await {
         Ok(uplink) => uplink,
         Err(err) => {
             // If applications could not be terminated, keep the old tunnel
@@ -4889,7 +4995,7 @@ async fn reload_inplace_killswitch(
     if !owner.matches(&*runtime.lock().await) {
         return Err("探测上联期间受管内核已变更".into());
     }
-    if let Err(err) = write_killswitch_config(config, teamkey, port, secret, uplink.clone()) {
+    if let Err(err) = write_killswitch_config(config, teamkey, port, secret, uplink.as_ref()) {
         let close = controller.close_all_connections().await;
         return Err(format!(
             "原地 Kill-Switch 配置编译/写盘失败：{err}；切断既有连接={}",
@@ -4905,7 +5011,7 @@ async fn reload_inplace_killswitch(
     if !prior_put_ordered {
         return Err("已尝试原地 REJECT 并切断既有连接，在途普通 PUT 的执行顺序仍未确认".into());
     }
-    verify_reloaded_tun(runtime, env, config.legacy_singbox_port).await?;
+    verify_reloaded_tun(runtime, env, config.legacy_singbox_port, uplink.as_ref()).await?;
     Ok(uplink)
 }
 

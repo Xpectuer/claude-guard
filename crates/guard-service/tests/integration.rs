@@ -60,6 +60,8 @@ use guard_service::{
     GuardService, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
     DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
 };
+#[cfg(unix)]
+use guard_service::env_inspect::{MacosUplink, MacosUplinkError, TunEvidence};
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 use guard_service::{
     bind_unix_listener, send_unix_rpc, send_unix_rpc_with_handshake, serve_unix_listener,
@@ -176,6 +178,7 @@ struct MockEnvOps {
     item80_observed_pid: AtomicUsize,
     item80_competing_route: AtomicBool,
     item80_uplink: AtomicUsize,
+    air_uplink: Option<AirUplinkFixture>,
 }
 
 #[cfg(unix)]
@@ -196,6 +199,7 @@ impl MockEnvOps {
             item80_observed_pid: AtomicUsize::new(0),
             item80_competing_route: AtomicBool::new(false),
             item80_uplink: AtomicUsize::new(0),
+            air_uplink: None,
         }
     }
 
@@ -284,11 +288,24 @@ impl EnvOperations for MockEnvOps {
                 "simulated pre-spawn baseline command failure".into(),
             ));
         }
+        if self.air_uplink.is_some() {
+            return Ok(["en0", "utun12", "utun13"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect());
+        }
         Ok(std::collections::BTreeSet::new())
     }
 
-    fn macos_physical_uplink(&self) -> Result<Option<String>, ServiceError> {
-        use guard_service::env_inspect::select_macos_physical_uplink;
+    fn macos_physical_uplink(
+        &self,
+        relay_server: &str,
+    ) -> Result<Option<MacosUplink>, ServiceError> {
+        if let Some(air) = &self.air_uplink {
+            return MacosUplink::inspect(relay_server, |cmd, args, _| air.read(cmd, args, false))
+                .map(Some)
+                .map_err(ServiceError::from);
+        }
         let index = self.item80_uplink.load(Ordering::SeqCst);
         if index == 0 {
             return Ok(None);
@@ -298,9 +315,13 @@ impl EnvOperations for MockEnvOps {
         if index != usize::MAX {
             routes.push_str(&format!("default 192.168.12.1 UGSc en{}\n", index - 1));
         }
-        select_macos_physical_uplink(interfaces, &routes)
-            .map(Some)
-            .ok_or_else(|| ServiceError::ConflictDetected("未找到活跃物理上联".into()))
+        MacosUplink::inspect(relay_server, |command, _, _| match command {
+            "/sbin/ifconfig" => Ok(interfaces.into()),
+            "/usr/sbin/netstat" => Ok(routes.clone()),
+            _ => panic!("preferred uplink must not use a scoped lookup"),
+        })
+        .map(Some)
+        .map_err(ServiceError::from)
     }
 
     fn tun_evidence(
@@ -308,8 +329,14 @@ impl EnvOperations for MockEnvOps {
         pid: u32,
         legacy_port: u16,
         baseline: &std::collections::BTreeSet<String>,
-    ) -> guard_service::env_inspect::TunEvidence {
-        use guard_service::env_inspect::{TunCandidate, TunEvidence};
+        uplink: Option<&MacosUplink>,
+    ) -> TunEvidence {
+        use guard_service::env_inspect::TunCandidate;
+        if let Some(air) = &self.air_uplink {
+            return uplink
+                .expect("Air evidence requires the compiled binding")
+                .tun_evidence(baseline, |cmd, args, _| air.read(cmd, args, true));
+        }
         let confirmed =
             self.verify_tun_and_route_evidence_with_baseline(Some(pid), legacy_port, baseline);
         if !self.item80_structured {
@@ -359,6 +386,68 @@ impl EnvOperations for MockEnvOps {
         !self.tun_interfaces.is_empty()
             && self.tun_route_confirmed
             && self.tun_route_confirmed_override.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct AirUplinkFixture {
+    links: Option<String>,
+    routes: Option<String>,
+    lookup: Option<String>,
+    changed_during_tun: AtomicBool,
+    lookups: AtomicUsize,
+    pause: Option<AirLookupPause>,
+}
+
+#[cfg(unix)]
+struct AirLookupPause {
+    lookup_number: usize,
+    entered: Arc<tokio::sync::Notify>,
+    release: StdMutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(unix)]
+impl AirUplinkFixture {
+    fn read(
+        &self,
+        command: &str,
+        args: &[&str],
+        running: bool,
+    ) -> Result<String, MacosUplinkError> {
+        const LINKS: &str = include_str!("fixtures/air_scoped_ifconfig.txt");
+        const ROUTES: &str = include_str!("fixtures/air_scoped_ipv4.txt");
+        const TUN: &str = "utun14: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000\n\
+            \tinet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc\n\
+            \tinet6 fdfe:dcba:9876::1 prefixlen 126\n";
+        match (command, args) {
+            ("/sbin/ifconfig", []) => Ok(format!("{}{}",
+                self.links.as_deref().unwrap_or(LINKS), if running { TUN } else { "" },
+            )),
+            ("/usr/sbin/netstat", ["-rn", "-f", "inet"]) => Ok(format!("{}{}",
+                self.routes.as_deref().unwrap_or(ROUTES),
+                if running { "0/1 link#26 US utun14\n128.0/1 link#26 US utun14\n" } else { "" },
+            )),
+            ("/usr/sbin/netstat", ["-rn", "-f", "inet6"]) if running => Ok(
+                "::/1 link#26 US utun14\n8000::/1 link#26 US utun14\nfd7a:115c:a1e0::/48 link#24 US utun12\n".into(),
+            ),
+            ("/sbin/route", ["-n", "get", "-inet", "-ifscope", "en0", "203.0.113.10"]) => {
+                let lookup = self.lookups.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(pause) = self.pause.as_ref().filter(|pause| pause.lookup_number == lookup) {
+                    pause.entered.notify_one();
+                    pause.release.lock().unwrap().recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| MacosUplinkError::Timeout)?;
+                }
+                let path = self.lookup.as_deref().unwrap_or("gateway: 192.168.74.1\ninterface: en0");
+                let path = if running && self.changed_during_tun.load(Ordering::SeqCst) {
+                    "gateway: 192.168.74.2\ninterface: en0"
+                } else {
+                    path
+                };
+                Ok(format!("route to: 203.0.113.10\n{path}\nflags: <UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE>\n"))
+            }
+            _ => panic!("unexpected Air fixture command"),
+        }
     }
 }
 
@@ -4701,6 +4790,441 @@ async fn item80_r2_service(
         raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
     }).await.unwrap();
     service
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn scoped_uplink_start_refuses_unverified_paths_before_launch() {
+    let links = include_str!("fixtures/air_scoped_ifconfig.txt");
+    let routes = include_str!("fixtures/air_scoped_ipv4.txt");
+    for (fixture, reason) in [
+        (
+            AirUplinkFixture {
+                links: Some(links.replace("status: active", "status: inactive")),
+                ..Default::default()
+            },
+            MacosUplinkError::LinkInactive,
+        ),
+        (
+            AirUplinkFixture {
+                links: Some(links.replace("inet 192.168.74.20", "inet6 fe80::20")),
+                ..Default::default()
+            },
+            MacosUplinkError::NoIpv4,
+        ),
+        (
+            AirUplinkFixture {
+                lookup: Some("gateway: 192.168.74.2\ninterface: en0".into()),
+                ..Default::default()
+            },
+            MacosUplinkError::GatewayMismatch,
+        ),
+        (
+            AirUplinkFixture {
+                lookup: Some("gateway: 192.168.74.1\ninterface: utun13".into()),
+                ..Default::default()
+            },
+            MacosUplinkError::InterfaceMismatch,
+        ),
+        (
+            AirUplinkFixture {
+                routes: Some(format!("{routes}default 192.168.74.2 UGScI en0\n")),
+                ..Default::default()
+            },
+            MacosUplinkError::ConflictingDefaults,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps {
+            air_uplink: Some(fixture),
+            ..MockEnvOps::clean()
+        });
+        let svc = item80_r2_service(
+            &dir,
+            env,
+            Arc::new(MockProcessTerminator::new()),
+            ScriptedProbeRunner::always_match("198.51.100.95".parse().unwrap()),
+            |_| {},
+        )
+        .await;
+        let error = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), ServiceError::from(reason).to_string());
+        assert!(!svc.config().runtime_yaml_path.exists());
+        let status = svc.service_status().await;
+        assert_eq!(status.state, ServiceState::Alert);
+        assert_eq!(status.mihomo_pid, None);
+        assert!(
+            !status.process_alive && !status.tun_interface_confirmed && status.killswitch_active
+        );
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+struct AirCountedProbe {
+    calls: Arc<AtomicUsize>,
+    scripted: ScriptedProbeRunner,
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+impl ExitProbeRunner for AirCountedProbe {
+    fn run_round<'a>(
+        &'a self,
+        urls: &'a [String],
+        expected_ip: Ipv4Addr,
+    ) -> Pin<Box<dyn Future<Output = ProbeRoundOutcome> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.scripted.run_round(urls, expected_ip)
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn scoped_uplink_start_cancellation_does_not_wait_for_stalled_recheck() {
+    use guard_service::peer_auth::RpcSessionContext;
+
+    for after_probe in [false, true] {
+        for interruption in ["stop", "shutdown", "revocation"] {
+            let dir = TempDir::new().unwrap();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let (release, paused) = std::sync::mpsc::channel();
+            // Each full proof queries the route twice. TUN confirmation also refreshes it.
+            let lookup_number = if after_probe { 7 } else { 3 };
+            let env = Arc::new(MockEnvOps {
+                air_uplink: Some(AirUplinkFixture {
+                    pause: Some(AirLookupPause {
+                        lookup_number,
+                        entered: entered.clone(),
+                        release: StdMutex::new(paused),
+                    }),
+                    ..Default::default()
+                }),
+                ..MockEnvOps::clean()
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (events, mut logged) = tokio::sync::mpsc::unbounded_channel();
+            let svc = Arc::new(
+                item80_r2_service(
+                    &dir,
+                    env.clone(),
+                    Arc::new(MockProcessTerminator::new()),
+                    AirCountedProbe {
+                        calls: calls.clone(),
+                        scripted: ScriptedProbeRunner::always_match(
+                            "198.51.100.95".parse().unwrap(),
+                        ),
+                    },
+                    |_| {},
+                )
+                .await
+                .with_tun_lifecycle_sink(move |record| {
+                    let _ = events.send(record.to_owned());
+                    Ok(())
+                }),
+            );
+            let (session_tx, session_rx) = watch::channel(SessionEpochState::snapshot_live(0));
+            let start = tokio::spawn({
+                let svc = svc.clone();
+                async move {
+                    let ctx = RpcSessionContext::new(0, session_rx);
+                    svc.handle_rpc_request_with_session(
+                        RpcRequest::new(RpcId::Number(1), methods::TUNNEL_START, None),
+                        Some(&ctx),
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            let pending = svc.service_status().await;
+            assert_eq!(
+                pending.state,
+                if after_probe {
+                    ServiceState::Verifying
+                } else {
+                    ServiceState::Starting
+                }
+            );
+            assert_eq!(pending.process_alive, after_probe);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(after_probe));
+
+            match interruption {
+                "stop" => {
+                    let stop = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        svc.tunnel_stop(TunnelStopParams { force: false }),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(stop.state, ServiceState::Stopped);
+                }
+                "shutdown" => svc.begin_shutdown(),
+                "revocation" => {
+                    session_tx.send_modify(|state| state.epoch = 1);
+                }
+                _ => unreachable!(),
+            }
+            let response = tokio::time::timeout(Duration::from_secs(2), start)
+                .await
+                .unwrap()
+                .unwrap();
+            if interruption == "revocation" {
+                assert_eq!(
+                    response.error().unwrap().code,
+                    error_codes::UNAUTHORIZED_PEER
+                );
+            } else if after_probe {
+                let result: TunnelStartResult =
+                    serde_json::from_value(response.result().unwrap().clone()).unwrap();
+                assert!(!result.ok);
+                assert_eq!(result.state, ServiceState::Stopped);
+            } else {
+                assert!(response.error().is_some());
+            }
+            let stopped = svc.service_status().await;
+            let expected_state = stopped.state;
+            assert!(
+                expected_state == ServiceState::Stopped
+                    || (after_probe
+                        && interruption == "revocation"
+                        && expected_state == ServiceState::Alert),
+                "{interruption} after_probe={after_probe}: {:?}",
+                stopped.last_error
+            );
+            assert!(
+                stopped.mihomo_pid.is_none()
+                    && !stopped.process_alive
+                    && !stopped.tun_interface_confirmed
+            );
+            assert_eq!(stopped.exit_probe_generation, 0);
+
+            // A late successful result must never restore the canceled start.
+            release.send(()).unwrap();
+            let fixture = env.air_uplink.as_ref().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while fixture.lookups.load(Ordering::SeqCst) <= lookup_number {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(svc.service_status().await.state, expected_state);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(after_probe));
+            if !after_probe {
+                while let Ok(line) = logged.try_recv() {
+                    assert_ne!(
+                        serde_json::from_str::<serde_json::Value>(&line).unwrap()["event"],
+                        "mihomo_spawn"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn scoped_uplink_start_reaches_initial_probe_and_preserves_probe_gate() {
+    let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
+    let wrong = "192.0.2.48".parse().unwrap();
+    let host = "probe-primary.example.test";
+    let url = format!("https://{host}/ip");
+    let attempt = |result| vec![ProbeAttempt::new(&url, result, Duration::ZERO)];
+    for (outcome, decision, attempt_outcome, ready) in [
+        (
+            ProbeRoundOutcome::Matched {
+                observed_ip: expected,
+                host: host.into(),
+                attempts: attempt(Ok(expected)),
+            },
+            "healthy",
+            "matched",
+            true,
+        ),
+        (
+            ProbeRoundOutcome::IpMismatch {
+                observed_ip: wrong,
+                expected_ip: expected,
+                host: host.into(),
+                attempts: attempt(Ok(wrong)),
+            },
+            "alert",
+            "ip_mismatch",
+            false,
+        ),
+        (
+            ProbeRoundOutcome::AllFailed {
+                attempts: attempt(Err(ProbeError::Dns)),
+            },
+            "retry",
+            "failed",
+            false,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let env = Arc::new(MockEnvOps {
+            air_uplink: Some(AirUplinkFixture::default()),
+            ..MockEnvOps::clean()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let svc = item80_r2_service(
+            &dir,
+            env.clone(),
+            Arc::new(MockProcessTerminator::new()),
+            ScriptedProbeRunner::sequence(vec![outcome]),
+            |_| {},
+        )
+        .await
+        .with_tun_lifecycle_sink(move |record| {
+            let _ = tx.send(record.to_owned());
+            Ok(())
+        });
+        let result = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.ok, ready);
+        assert_eq!(
+            result.state,
+            if ready {
+                ServiceState::Ready
+            } else {
+                ServiceState::Alert
+            }
+        );
+        let (tun, probe) = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut tun = None;
+            let mut binding = None;
+            while let Some(line) = rx.recv().await {
+                let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if record["mode"] != "start" {
+                    continue;
+                }
+                if record["event"] == "macos_uplink_verified" {
+                    assert_eq!(record["detail"]["interface"], "en0");
+                    assert_eq!(record["detail"]["scoped"], true);
+                    binding = Some(record["pid"].clone());
+                }
+                if record["event"] == "tun_confirmed" {
+                    assert_eq!(record["detail"]["interface"], "utun14");
+                    tun = Some(record["pid"].clone());
+                    assert_eq!(tun, binding);
+                }
+                if record["event"] == "exit_probe"
+                    && record["detail"]["phase"] == "initial_attempt_1"
+                {
+                    return (tun.expect("TUN proof before probe"), record);
+                }
+            }
+            panic!("missing initial probe event");
+        })
+        .await
+        .unwrap();
+        assert_eq!(tun, probe["pid"]);
+        assert_eq!(probe["detail"]["decision"], decision);
+        assert_eq!(probe["detail"]["attempts"][0]["outcome"], attempt_outcome);
+        if decision == "retry" {
+            assert_eq!(probe["detail"]["attempts"][0]["error_kind"], "dns");
+        }
+        if ready {
+            assert_eq!(probe["detail"]["observed_ip"], expected.to_string());
+            assert_eq!(
+                svc.service_status().await.mihomo_pid.map(u64::from),
+                tun.as_u64()
+            );
+            let yaml = fs::read_to_string(&svc.config().runtime_yaml_path).unwrap();
+            let config: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(
+                config["proxies"][0]["server"].as_str(),
+                Some("203.0.113.10")
+            );
+            assert_eq!(config["interface-name"].as_str(), Some("en0"));
+            assert_eq!(
+                config["tun"]["auto-detect-interface"].as_bool(),
+                Some(false)
+            );
+            let before = env
+                .air_uplink
+                .as_ref()
+                .unwrap()
+                .lookups
+                .load(Ordering::SeqCst);
+            svc.subscription_apply(SubscriptionApplyParams {
+                personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(svc.service_status().await.state, ServiceState::Ready);
+            assert!(
+                env.air_uplink
+                    .as_ref()
+                    .unwrap()
+                    .lookups
+                    .load(Ordering::SeqCst)
+                    > before
+            );
+        } else {
+            let status = svc.service_status().await;
+            assert!(status.killswitch_active && status.tun_interface_confirmed);
+            assert_ne!(status.mihomo_pid.map(u64::from), tun.as_u64());
+            let yaml = fs::read_to_string(&svc.config().runtime_yaml_path).unwrap();
+            assert!(yaml.contains("interface-name: en0") && yaml.contains("proxies: []"));
+        }
+        svc.tunnel_stop(TunnelStopParams { force: true })
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn scoped_uplink_tun_confirmation_rejects_changed_route_or_public_conflict() {
+    for changed in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let routes = include_str!("fixtures/air_scoped_ipv4.txt");
+        let env = Arc::new(MockEnvOps {
+            air_uplink: Some(AirUplinkFixture {
+                changed_during_tun: AtomicBool::new(changed),
+                routes: (!changed).then(|| format!("{routes}1.1.1/24 link#25 US utun13\n")),
+                ..Default::default()
+            }),
+            ..MockEnvOps::clean()
+        });
+        let svc = item80_r2_service(
+            &dir,
+            env,
+            Arc::new(MockProcessTerminator::new()),
+            ScriptedProbeRunner::always_match("198.51.100.95".parse().unwrap()),
+            |_| {},
+        )
+        .await;
+        let result = svc
+            .tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.state, ServiceState::Alert);
+        let status = svc.service_status().await;
+        assert!(!status.process_alive && !status.tun_interface_confirmed);
+        let detail = status.last_error.unwrap();
+        let reason = if changed {
+            "作用域路由返回的网关不符"
+        } else {
+            "竞争路由 1.1.1.0/24 经 utun13"
+        };
+        assert!(detail.contains(reason), "{detail}");
+    }
 }
 
 #[cfg(all(unix, not(feature = "release-trust-root")))]
