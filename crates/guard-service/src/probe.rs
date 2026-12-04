@@ -589,7 +589,10 @@ async fn fetch_probe_ip(
         .header(reqwest::header::PRAGMA, "no-cache")
         .send()
         .await
-        .map_err(|err| classify_request_error(&err))?;
+        .map_err(|err| {
+            evidence.observe_send_error(&err);
+            classify_request_error(&err)
+        })?;
 
     evidence.observe_response(&resp);
     let status = resp.status();
@@ -736,7 +739,7 @@ mod tests {
                     .contains("dns.example.test（DNS 解析失败，"));
             } else if error == ProbeError::Tls {
                 assert_eq!(observed["tls"]["state"], "classified_failure");
-                assert_eq!(observed["tls"]["source"], "request_error_chain");
+                assert_eq!(observed["tls"]["source"], "rustls_error_chain");
                 assert!(observed["connection"]["peer"].is_null());
                 assert_eq!(observed["body"], "not_reached");
             }
@@ -921,6 +924,69 @@ mod tests {
             assert_eq!(observed["tls"]["state"], "verified");
             assert_eq!(observed["body"], "ipv4_extracted");
             assert!(!detail.to_string().contains("secret-value"));
+        }
+    }
+
+    #[tokio::test]
+    async fn certificate_name_mismatch_does_not_report_all_dns_failed() {
+        struct LocalhostDns;
+        impl reqwest::dns::Resolve for LocalhostDns {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                ObservedGaiResolver::new().resolve("localhost".parse().unwrap())
+            }
+        }
+
+        let cert = include_bytes!("../tests/fixtures/probe-localhost-test-cert.der").as_slice();
+        let key = include_bytes!("../tests/fixtures/probe-localhost-test-key.der").as_slice();
+        let server = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivatePkcs8KeyDer::from(key).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let expected = Ipv4Addr::new(192, 0, 2, 1);
+        for (host, dns_state) in [
+            ("probe.example.test", "unknown"),
+            ("probe.example.test", "returned"),
+            ("127.0.0.1", "not_required"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let acceptor = acceptor.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                assert!(acceptor.accept(stream).await.is_err());
+            });
+            let builder = HttpExitProbeRunner::new(Duration::from_secs(3))
+                .client_builder()
+                .add_root_certificate(reqwest::Certificate::from_der(cert).unwrap());
+            let client = match dns_state {
+                "unknown" => builder.resolve(host, address),
+                "returned" => builder.dns_resolver(Arc::new(LocalhostDns)),
+                _ => builder,
+            }
+            .build()
+            .unwrap();
+            let url = format!(
+                "https://{host}:{}/private-path?token=secret-value",
+                address.port()
+            );
+            let outcome = HttpExitProbeRunner::execute_with_client(&client, &[url], expected).await;
+            let log = outcome.attempts()[0].log_detail(expected);
+            server.await.unwrap();
+            assert_eq!(log["error_kind"], "dns", "legacy transport classification");
+            assert_eq!(log["diagnostic_error_kind"], "tls", "{dns_state}");
+            assert_eq!(log["evidence"]["dns"]["state"], dns_state);
+            assert_eq!(log["evidence"]["connection"]["state"], "unknown");
+            assert_eq!(log["evidence"]["tls"]["state"], "classified_failure");
+            assert_eq!(log["evidence"]["tls"]["source"], "rustls_error_chain");
+            assert_eq!(log["evidence"]["body"], "not_reached");
+            let diagnostic = outcome.initial_diagnostic(false).unwrap();
+            assert_eq!(diagnostic.summary, "出口验证未完成");
+            assert!(diagnostic.detail.contains("TLS 握手失败"));
+            assert!(!log.to_string().contains("secret-value"));
         }
     }
 }

@@ -1,6 +1,6 @@
-use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::{error::Error, io};
 
 use chrono::{DateTime, Utc};
 use hyper_util::client::legacy::connect::{
@@ -166,6 +166,7 @@ pub(super) struct AttemptEvidence {
     dns: DnsObservation,
     ip_literal: bool,
     response_tls: Option<bool>,
+    rustls_failure: bool,
     socket: Option<(SocketAddr, SocketAddr)>,
     body_started: bool,
 }
@@ -198,16 +199,42 @@ impl AttemptEvidence {
         self.body_started = true;
     }
 
+    pub(super) fn observe_send_error(&mut self, error: &reqwest::Error) {
+        // Inspect the typed TLS cause. Certificate errors can contain "DnsName"
+        // in their display text even when the request did no DNS lookup.
+        let mut source = error.source();
+        for _ in 0..16 {
+            let Some(cause) = source else { return };
+            if cause.is::<rustls::Error>() {
+                self.rustls_failure = true;
+                return;
+            }
+            // Hyper-rustls wraps tokio-rustls's I/O error in another I/O error.
+            // Error::source can omit an I/O wrapper's own inner value.
+            source = cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .map(|inner| inner as &(dyn Error + 'static))
+                .or_else(|| cause.source());
+        }
+    }
+
     pub(super) fn diagnostic_error(&self, error: ProbeError) -> DiagnosticError {
         use DiagnosticError::*;
         if self.response_tls.is_some() {
             return Request(error);
+        }
+        if self.rustls_failure {
+            return Request(ProbeError::Tls);
         }
         match (self.dns.state(), error) {
             (DnsState::Failed(_), _) => Request(ProbeError::Dns),
             (DnsState::Pending, ProbeError::Timeout) => DnsPendingTimeout,
             (DnsState::Returned, ProbeError::Timeout) => AfterDnsTimeout,
             (DnsState::Pending | DnsState::Returned, ProbeError::Dns) => {
+                Request(ProbeError::RequestError)
+            }
+            (DnsState::Unknown, ProbeError::Dns) if self.ip_literal => {
                 Request(ProbeError::RequestError)
             }
             (_, error) => Request(error),
@@ -217,6 +244,7 @@ impl AttemptEvidence {
     pub(super) fn log_detail(&self, result: Result<Ipv4Addr, ProbeError>) -> Value {
         let error = result.err().map(|error| self.diagnostic_error(error));
         let dns_failure = error == Some(DiagnosticError::Request(ProbeError::Dns));
+        let tls_failure = error == Some(DiagnosticError::Request(ProbeError::Tls));
         let (dns, dns_source, dns_error) = match self.dns.state() {
             DnsState::Failed(kind) => ("failed", "system_getaddrinfo", Some(kind)),
             DnsState::Returned => ("returned", "system_getaddrinfo", None),
@@ -228,7 +256,7 @@ impl AttemptEvidence {
         let (connection, socket_source) = match self.socket {
             Some(_) => ("connected", "response_socket"),
             None if dns_failure => ("not_reached", dns_source),
-            None if result == Err(ProbeError::Connect) => {
+            None if error == Some(DiagnosticError::Request(ProbeError::Connect)) => {
                 ("classified_failure", "request_error_chain")
             }
             None => ("unknown", "unknown"),
@@ -237,21 +265,20 @@ impl AttemptEvidence {
             Some(true) => ("verified", "https_response"),
             Some(false) => ("not_applicable", "http_response"),
             None if dns_failure => ("not_reached", dns_source),
-            None if result == Err(ProbeError::Tls) => ("classified_failure", "request_error_chain"),
+            None if self.rustls_failure => ("classified_failure", "rustls_error_chain"),
+            None if tls_failure => ("classified_failure", "request_error_chain"),
             None => ("unknown", "unknown"),
         };
-        let body = if dns_failure
-            || result == Err(ProbeError::Tls)
-            || (!self.body_started && self.response_tls.is_some())
-        {
-            "not_reached"
-        } else if result.is_ok() && self.body_started {
-            "ipv4_extracted"
-        } else if self.body_started {
-            "failed"
-        } else {
-            "unknown"
-        };
+        let body =
+            if dns_failure || tls_failure || (!self.body_started && self.response_tls.is_some()) {
+                "not_reached"
+            } else if result.is_ok() && self.body_started {
+                "ipv4_extracted"
+            } else if self.body_started {
+                "failed"
+            } else {
+                "unknown"
+            };
         json!({
             "started_at": self.started_at,
             "dns": {
@@ -284,8 +311,8 @@ mod tests {
             start_lookup(Some(&observation)),
             Ok(addresses.clone().into_iter()),
         )
-            .unwrap()
-            .collect::<Vec<_>>();
+        .unwrap()
+        .collect::<Vec<_>>();
         assert_eq!(forwarded, addresses);
         let err = record_lookup(
             Some(&observation),
