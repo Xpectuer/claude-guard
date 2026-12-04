@@ -40,7 +40,8 @@ use crate::mihomo::{
     allocate_random_loopback_port, atomic_write_protected_file, clear_mihomo_state,
     generate_controller_secret, mihomo_state_file_path, query_process_start_time_raw,
     reclaim_orphaned_mihomo_state, save_mihomo_state, spawn_mihomo_with_observer,
-    MihomoStartupEvent, PersistedMihomoState, RunningMihomo, StopOutcome, MIHOMO_STATE_SCHEMA_VERSION,
+    spawn_mihomo_with_permit, MihomoStartupEvent, PersistedMihomoState, RunningMihomo, StopOutcome,
+    MIHOMO_STATE_SCHEMA_VERSION,
 };
 use crate::peer_auth::RpcSessionContext;
 use crate::probe::{
@@ -1358,19 +1359,52 @@ impl GuardService {
                 ServiceError::Internal("invalid expected_exit_ip in teamkey".into())
             })?;
 
-        if let Err(err) =
-            recheck_scoped_uplink(&self.env_ops, &teamkey, macos_uplink.as_ref()).await
-        {
-            let mut rt = self.runtime.lock().await;
-            rt.state = ServiceState::Alert;
-            rt.killswitch_active = true;
-            rt.last_error = Some(err.to_string());
-            KillSwitchLog::new("uplink_missing", None).engaged(&rt, "lock_only", None);
-            return Err(err);
-        }
-        if macos_uplink.as_ref().is_some_and(MacosUplink::is_scoped) {
-            self.reject_if_shutting_down()?;
-            Self::check_session_revocation(session)?;
+        let scoped = macos_uplink.as_ref().is_some_and(MacosUplink::is_scoped);
+        let spawn_permit = || {
+            if !scoped {
+                return Ok(None);
+            }
+            // Serialize the actual spawn against stop, shutdown and session changes.
+            let signal = cancellation.borrow();
+            let live_session = session.map(|ctx| ctx.session_rx.borrow());
+            if live_session
+                .as_deref()
+                .zip(session)
+                .is_some_and(|(live, ctx)| {
+                    live.epoch != ctx.conn_epoch || ctx.session_rx.has_changed().is_err()
+                })
+            {
+                return Err(ServiceError::UnauthorizedPeer(
+                    "IPC session revoked before mihomo spawn".into(),
+                ));
+            }
+            if signal.shutting_down || signal.revision != cancellation_revision {
+                return Err(ServiceError::ConflictDetected("专线启动已取消".into()));
+            }
+            Ok(Some((signal, live_session)))
+        };
+        if scoped {
+            let mut signal = cancellation.clone();
+            let mut request_session = session.cloned();
+            let recheck = tokio::select! {
+                biased;
+                reason = wait_for_tun_cancellation(&mut signal, cancellation_revision, &mut request_session) => {
+                    let err = spawn_permit().err().unwrap_or_else(|| ServiceError::ConflictDetected(reason.into()));
+                    return Err(self.cancel_unspawned_start(err).await);
+                }
+                result = recheck_scoped_uplink(&self.env_ops, &teamkey, macos_uplink.as_ref()) => result,
+            };
+            if let Some(err) = spawn_permit().err() {
+                return Err(self.cancel_unspawned_start(err).await);
+            }
+            if let Err(err) = recheck {
+                let mut rt = self.runtime.lock().await;
+                rt.state = ServiceState::Alert;
+                rt.killswitch_active = true;
+                rt.last_error = Some(err.to_string());
+                KillSwitchLog::new("uplink_missing", None).engaged(&rt, "lock_only", None);
+                return Err(err);
+            }
         }
 
         // 6. Spawn mihomo child and wait for PID-verified loopback controller readiness (R-07).
@@ -1379,18 +1413,21 @@ impl GuardService {
             writer: self.runtime.lock().await.tun_lifecycle_writer.clone(),
             mode: "start",
         };
-        let mut running = match spawn_mihomo_with_observer(
+        let mut running = match spawn_mihomo_with_permit(
             &self.config.mihomo_bin,
             &self.config.data_dir,
             &self.config.runtime_yaml_path,
             controller_port,
             controller_secret,
             self.config.mihomo_startup_timeout,
-            |event| lifecycle.mihomo(event),
+            (spawn_permit, |event| lifecycle.mihomo(event)),
         )
         .await
         {
             Ok(r) => r,
+            Err(err @ (ServiceError::UnauthorizedPeer(_) | ServiceError::ConflictDetected(_))) => {
+                return Err(self.cancel_unspawned_start(err).await);
+            }
             Err(err) => {
                 let mut rt = self.runtime.lock().await;
                 rt.state = ServiceState::Alert;
@@ -1535,29 +1572,30 @@ impl GuardService {
             let outcome = tokio::select! {
                 biased;
                 reason = self.wait_for_initial_probe_interruption(owner, cancellation_revision, session.cloned()) => Err(reason),
-                outcome = self.probe_runner.run_round(&teamkey.constraints.probe_urls, expected_ip) => Ok(outcome),
+                verified = async {
+                    let outcome = self.probe_runner.run_round(&teamkey.constraints.probe_urls, expected_ip).await;
+                    let elapsed = started.elapsed();
+                    let binding_error = if matches!(outcome, ProbeRoundOutcome::Matched { .. }) {
+                        recheck_scoped_uplink(&self.env_ops, &teamkey, macos_uplink.as_ref()).await.err()
+                    } else {
+                        None
+                    };
+                    (outcome, elapsed, binding_error)
+                } => Ok(verified),
             };
             let phase = if retry {
                 "initial_retry"
             } else {
                 "initial_attempt_1"
             };
-            let elapsed = started.elapsed();
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
+            let (outcome, elapsed, binding_error) = match outcome {
+                Ok(verified) => verified,
                 Err(reason) => {
                     let state = self
                         .finish_interrupted_initial_probe(owner, reason, &state_path)
                         .await?;
                     break (state, false);
                 }
-            };
-            let binding_error = if matches!(outcome, ProbeRoundOutcome::Matched { .. }) {
-                recheck_scoped_uplink(&self.env_ops, &teamkey, macos_uplink.as_ref())
-                    .await
-                    .err()
-            } else {
-                None
             };
             let mut rt = self.runtime.lock().await;
             if let Some(reason) =
@@ -1698,6 +1736,11 @@ impl GuardService {
                 return reason;
             }
         }
+    }
+
+    async fn cancel_unspawned_start(&self, error: ServiceError) -> ServiceError {
+        reset_stopped_state(&mut *self.runtime.lock().await);
+        error
     }
 
     fn check_initial_probe_locked(

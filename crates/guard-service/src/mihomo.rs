@@ -594,7 +594,31 @@ pub(crate) async fn spawn_mihomo_with_observer(
     controller_port: u16,
     controller_secret: Zeroizing<String>,
     startup_timeout: Duration,
-    mut observe: impl FnMut(MihomoStartupEvent),
+    observe: impl FnMut(MihomoStartupEvent),
+) -> Result<RunningMihomo, ServiceError> {
+    spawn_mihomo_with_permit(
+        mihomo_bin,
+        data_dir,
+        runtime_yaml_path,
+        controller_port,
+        controller_secret,
+        startup_timeout,
+        (|| Ok(()), observe),
+    )
+    .await
+}
+
+pub(crate) async fn spawn_mihomo_with_permit<Permit>(
+    mihomo_bin: &Path,
+    data_dir: &Path,
+    runtime_yaml_path: &Path,
+    controller_port: u16,
+    controller_secret: Zeroizing<String>,
+    startup_timeout: Duration,
+    (permit, mut observe): (
+        impl FnOnce() -> Result<Permit, ServiceError>,
+        impl FnMut(MihomoStartupEvent),
+    ),
 ) -> Result<RunningMihomo, ServiceError> {
     let stderr_buffer = StderrRingBuffer::default();
     let startup_events = StderrRingBuffer::new(12, 1024);
@@ -611,9 +635,15 @@ pub(crate) async fn spawn_mihomo_with_observer(
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| {
-            ServiceError::MihomoOperation(format!("failed to spawn mihomo process: {}", e.kind()))
-        })?;
+        let mut child = {
+            let _permit = permit()?;
+            cmd.spawn().map_err(|e| {
+                ServiceError::MihomoOperation(format!(
+                    "failed to spawn mihomo process: {}",
+                    e.kind()
+                ))
+            })?
+        };
 
         let pid = match child.id() {
             Some(p) => p,
@@ -639,13 +669,16 @@ pub(crate) async fn spawn_mihomo_with_observer(
     // calling `ResumeThread(pi.hThread)`, strictly verify `ResumeThread == 1` (else terminate +
     // wait + close both handles + fail closed), and close `pi.hThread` immediately after resume.
     #[cfg(windows)]
-    let (mut child, pid, job_object) = windows_proc::spawn_suspended_with_job_object(
-        mihomo_bin,
-        data_dir,
-        runtime_yaml_path,
-        stderr_buffer.clone(),
-        startup_events.clone(),
-    )?;
+    let (mut child, pid, job_object) = {
+        let _permit = permit()?;
+        windows_proc::spawn_suspended_with_job_object(
+            mihomo_bin,
+            data_dir,
+            runtime_yaml_path,
+            stderr_buffer.clone(),
+            startup_events.clone(),
+        )?
+    };
 
     observe(MihomoStartupEvent::Spawned(pid));
     // R-07: Bind controller client to the exact spawned child PID so ZERO Bearer secrets are

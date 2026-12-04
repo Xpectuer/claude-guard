@@ -397,6 +397,14 @@ struct AirUplinkFixture {
     lookup: Option<String>,
     changed_during_tun: AtomicBool,
     lookups: AtomicUsize,
+    pause: Option<AirLookupPause>,
+}
+
+#[cfg(unix)]
+struct AirLookupPause {
+    lookup_number: usize,
+    entered: Arc<tokio::sync::Notify>,
+    release: StdMutex<std::sync::mpsc::Receiver<()>>,
 }
 
 #[cfg(unix)]
@@ -424,7 +432,12 @@ impl AirUplinkFixture {
                 "::/1 link#26 US utun14\n8000::/1 link#26 US utun14\nfd7a:115c:a1e0::/48 link#24 US utun12\n".into(),
             ),
             ("/sbin/route", ["-n", "get", "-inet", "-ifscope", "en0", "203.0.113.10"]) => {
-                self.lookups.fetch_add(1, Ordering::SeqCst);
+                let lookup = self.lookups.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(pause) = self.pause.as_ref().filter(|pause| pause.lookup_number == lookup) {
+                    pause.entered.notify_one();
+                    pause.release.lock().unwrap().recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| MacosUplinkError::Timeout)?;
+                }
                 let path = self.lookup.as_deref().unwrap_or("gateway: 192.168.74.1\ninterface: en0");
                 let path = if running && self.changed_during_tun.load(Ordering::SeqCst) {
                     "gateway: 192.168.74.2\ninterface: en0"
@@ -4848,6 +4861,170 @@ async fn scoped_uplink_start_refuses_unverified_paths_before_launch() {
         assert!(
             !status.process_alive && !status.tun_interface_confirmed && status.killswitch_active
         );
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+struct AirCountedProbe {
+    calls: Arc<AtomicUsize>,
+    scripted: ScriptedProbeRunner,
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+impl ExitProbeRunner for AirCountedProbe {
+    fn run_round<'a>(
+        &'a self,
+        urls: &'a [String],
+        expected_ip: Ipv4Addr,
+    ) -> Pin<Box<dyn Future<Output = ProbeRoundOutcome> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.scripted.run_round(urls, expected_ip)
+    }
+}
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn scoped_uplink_start_cancellation_does_not_wait_for_stalled_recheck() {
+    use guard_service::peer_auth::RpcSessionContext;
+
+    for after_probe in [false, true] {
+        for interruption in ["stop", "shutdown", "revocation"] {
+            let dir = TempDir::new().unwrap();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let (release, paused) = std::sync::mpsc::channel();
+            // Each full proof queries the route twice. TUN confirmation also refreshes it.
+            let lookup_number = if after_probe { 7 } else { 3 };
+            let env = Arc::new(MockEnvOps {
+                air_uplink: Some(AirUplinkFixture {
+                    pause: Some(AirLookupPause {
+                        lookup_number,
+                        entered: entered.clone(),
+                        release: StdMutex::new(paused),
+                    }),
+                    ..Default::default()
+                }),
+                ..MockEnvOps::clean()
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (events, mut logged) = tokio::sync::mpsc::unbounded_channel();
+            let svc = Arc::new(
+                item80_r2_service(
+                    &dir,
+                    env.clone(),
+                    Arc::new(MockProcessTerminator::new()),
+                    AirCountedProbe {
+                        calls: calls.clone(),
+                        scripted: ScriptedProbeRunner::always_match(
+                            "198.51.100.95".parse().unwrap(),
+                        ),
+                    },
+                    |_| {},
+                )
+                .await
+                .with_tun_lifecycle_sink(move |record| {
+                    let _ = events.send(record.to_owned());
+                    Ok(())
+                }),
+            );
+            let (session_tx, session_rx) = watch::channel(SessionEpochState::snapshot_live(0));
+            let start = tokio::spawn({
+                let svc = svc.clone();
+                async move {
+                    let ctx = RpcSessionContext::new(0, session_rx);
+                    svc.handle_rpc_request_with_session(
+                        RpcRequest::new(RpcId::Number(1), methods::TUNNEL_START, None),
+                        Some(&ctx),
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            let pending = svc.service_status().await;
+            assert_eq!(
+                pending.state,
+                if after_probe {
+                    ServiceState::Verifying
+                } else {
+                    ServiceState::Starting
+                }
+            );
+            assert_eq!(pending.process_alive, after_probe);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(after_probe));
+
+            match interruption {
+                "stop" => {
+                    let stop = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        svc.tunnel_stop(TunnelStopParams { force: false }),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(stop.state, ServiceState::Stopped);
+                }
+                "shutdown" => svc.begin_shutdown(),
+                "revocation" => {
+                    session_tx.send_modify(|state| state.epoch = 1);
+                }
+                _ => unreachable!(),
+            }
+            let response = tokio::time::timeout(Duration::from_secs(2), start)
+                .await
+                .unwrap()
+                .unwrap();
+            if interruption == "revocation" {
+                assert_eq!(
+                    response.error().unwrap().code,
+                    error_codes::UNAUTHORIZED_PEER
+                );
+            } else if after_probe {
+                let result: TunnelStartResult =
+                    serde_json::from_value(response.result().unwrap().clone()).unwrap();
+                assert!(!result.ok);
+                assert_eq!(result.state, ServiceState::Stopped);
+            } else {
+                assert!(response.error().is_some());
+            }
+            let stopped = svc.service_status().await;
+            let expected_state = stopped.state;
+            assert!(
+                expected_state == ServiceState::Stopped
+                    || (after_probe
+                        && interruption == "revocation"
+                        && expected_state == ServiceState::Alert),
+                "{interruption} after_probe={after_probe}: {:?}",
+                stopped.last_error
+            );
+            assert!(
+                stopped.mihomo_pid.is_none()
+                    && !stopped.process_alive
+                    && !stopped.tun_interface_confirmed
+            );
+            assert_eq!(stopped.exit_probe_generation, 0);
+
+            // A late successful result must never restore the canceled start.
+            release.send(()).unwrap();
+            let fixture = env.air_uplink.as_ref().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while fixture.lookups.load(Ordering::SeqCst) <= lookup_number {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(svc.service_status().await.state, expected_state);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(after_probe));
+            if !after_probe {
+                while let Ok(line) = logged.try_recv() {
+                    assert_ne!(
+                        serde_json::from_str::<serde_json::Value>(&line).unwrap()["event"],
+                        "mihomo_spawn"
+                    );
+                }
+            }
+        }
     }
 }
 
