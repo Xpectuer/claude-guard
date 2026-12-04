@@ -542,18 +542,18 @@ pub(crate) fn inspect_macos_named_instance<T>(
                             return Ok(ProcInspectStatus::ForeignOrNonTarget);
                         }
                     } else if let Some(prefix) = before.truncated_exec_name_prefix() {
-                        let exec_path = query_macos_kern_procargs2_checked(
+                        let exec_basename = query_macos_kern_procargs2_checked(
                             pid,
                             expected_uid,
                             stamp,
-                            parse_kern_procargs2_exec_path,
+                            parse_kern_procargs2_exec_basename,
                         );
                         let after_procargs = query_macos_proc_bsd_checked(pid, expected_uid);
                         return classify_macos_truncated_name_enoent(
                             pid,
                             before,
                             prefix,
-                            exec_path,
+                            exec_basename,
                             after_procargs,
                             &is_candidate_name,
                         );
@@ -587,14 +587,18 @@ pub(crate) fn inspect_macos_named_instance<T>(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_kern_procargs2_exec_path(abuf: &[u8]) -> Result<String, String> {
+fn parse_kern_procargs2_exec_basename(abuf: &[u8]) -> Result<String, String> {
     let (_, exec_path) = kern_procargs2_header(abuf)?;
-    if exec_path.is_empty() {
-        return Err("KERN_PROCARGS2 returned an empty exec_path".into());
+    let basename = abuf[exec_path]
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .unwrap_or_default();
+    if basename.is_empty() {
+        return Err("KERN_PROCARGS2 returned an empty exec_path basename".into());
     }
-    std::str::from_utf8(&abuf[exec_path])
+    std::str::from_utf8(basename)
         .map(str::to_owned)
-        .map_err(|_| "KERN_PROCARGS2 returned a non-UTF-8 exec_path".into())
+        .map_err(|_| "KERN_PROCARGS2 returned a non-UTF-8 exec_path basename".into())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -602,14 +606,14 @@ fn classify_macos_truncated_name_enoent(
     pid: u32,
     before: MacOsProcBsd,
     prefix: &[u8],
-    exec_path: Result<ProcInspectStatus<String>, String>,
+    exec_basename: Result<ProcInspectStatus<String>, String>,
     after_procargs: Result<ProcInspectStatus<MacOsProcBsd>, String>,
     is_candidate_name: impl Fn(&str) -> bool,
 ) -> Result<ProcInspectStatus<String>, String> {
     let fail = |reason: &str| {
         format!("proc_pidpath returned ENOENT for pid {pid}; KERN_PROCARGS2 could not rule out a candidate: {reason}")
     };
-    let ProcInspectStatus::Alive(path) = exec_path.map_err(|err| fail(&err))? else {
+    let ProcInspectStatus::Alive(basename) = exec_basename.map_err(|err| fail(&err))? else {
         return Err(fail("no live exec_path"));
     };
     if after_procargs.map_err(|err| fail(&err))? != ProcInspectStatus::Alive(before) {
@@ -617,11 +621,10 @@ fn classify_macos_truncated_name_enoent(
     }
     // Compare raw bytes: pbi_name may truncate in the middle of a UTF-8 code point.
     // exec_path can describe the launch path, so it must agree with the kernel name.
-    let basename = path.rsplit('/').next().unwrap_or("");
     if !basename.as_bytes().starts_with(prefix) {
         return Err(fail("exec_path basename does not match the BSD name prefix"));
     }
-    if is_candidate_name(basename) {
+    if is_candidate_name(&basename) {
         return Err(fail("exec_path basename is a candidate"));
     }
     Ok(ProcInspectStatus::ForeignOrNonTarget)
@@ -1975,20 +1978,21 @@ mod tests {
     #[test]
     fn macos_procargs2_exec_path_parser_uses_kernel_field_before_argv() {
         let mut raw = 1i32.to_ne_bytes().to_vec();
-        raw.extend_from_slice(b"/opt/bin/node\0\0/opt/bin/unrelated-long-name\0");
-        assert_eq!(parse_kern_procargs2_exec_path(&raw).unwrap(), "/opt/bin/node");
+        raw.extend_from_slice(b"/opt/\xff/node\0\0/opt/bin/unrelated-long-name\0");
+        assert_eq!(parse_kern_procargs2_exec_basename(&raw).unwrap(), "node");
         assert_eq!(
             parse_kern_procargs2_buffer(&raw).unwrap(),
             ["/opt/bin/unrelated-long-name"]
         );
         for exec_path in [
             b"\0invalid-argv\0".as_slice(),
+            b"/bin/\0argv0\0",
             b"/missing-nul",
             b"/bin/\xff\0",
         ] {
             let mut raw = 1i32.to_ne_bytes().to_vec();
             raw.extend_from_slice(exec_path);
-            assert!(parse_kern_procargs2_exec_path(&raw).is_err());
+            assert!(parse_kern_procargs2_exec_basename(&raw).is_err());
         }
     }
 
@@ -2022,11 +2026,22 @@ mod tests {
         let exec_path = |name: &str, argv0: &str| {
             let mut raw = 1i32.to_ne_bytes().to_vec();
             raw.extend_from_slice(format!("/opt/bin/{name}\0\0{argv0}\0").as_bytes());
-            parse_kern_procargs2_exec_path(&raw).map(ProcInspectStatus::Alive)
+            parse_kern_procargs2_exec_basename(&raw).map(ProcInspectStatus::Alive)
         };
         let after = || Ok(ProcInspectStatus::Alive(before));
         assert_eq!(
             filter(before, exec_path(name, "node"), after()).unwrap(),
+            ProcInspectStatus::ForeignOrNonTarget
+        );
+        let utf8_name = format!("{}进程", "x".repeat(30));
+        let utf8_before = with_name(&utf8_name);
+        assert_eq!(
+            filter(
+                utf8_before,
+                exec_path(&utf8_name, "node"),
+                Ok(ProcInspectStatus::Alive(utf8_before)),
+            )
+            .unwrap(),
             ProcInspectStatus::ForeignOrNonTarget
         );
         for errno in [2, 22] {
@@ -2037,7 +2052,7 @@ mod tests {
                 64,
                 |_| Err(Some(errno)),
                 |reason| Err(format!("{reason} ({})", macos_errno_detail(Some(errno)))),
-                parse_kern_procargs2_exec_path,
+                parse_kern_procargs2_exec_basename,
             );
             let error = filter(before, unreadable, after()).unwrap_err();
             assert!(error.contains("ENOENT") && error.contains(&format!("errno={errno}")));
