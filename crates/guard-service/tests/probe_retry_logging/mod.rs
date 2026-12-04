@@ -652,7 +652,7 @@ async fn initial_probe_owned_stop_reaps_presignal_exit_and_dispatches_crash_prot
             };
             assert_eq!(result, 0);
             if info.si_code == libc::CLD_KILLED {
-                assert_eq!(info.si_status, libc::SIGKILL);
+                assert_eq!(unsafe { info.si_status() }, libc::SIGKILL);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
