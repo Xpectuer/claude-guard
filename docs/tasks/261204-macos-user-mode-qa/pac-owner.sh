@@ -76,7 +76,7 @@ printf '%s\n' "$case_id" > "$e/case.txt"
 date -u > "$e/start.txt"
 printf '%s\n' "$actual_disk" > "$e/volume.txt"
 printf '%s\n' "$SSH_CONNECTION" > "$e/ssh.txt"
-read -r -p '记录本轮关机母本、副本名、盘标识与机主观察窗口：' copy_info
+read -r -p '记录本轮关机母本、副本名、盘标识及执行授权时段：' copy_info
 [ -n "$copy_info" ] || die '缺少副本交接信息'
 printf '%s\n' "$copy_info" > "$e/copy.txt"
 sw_vers > "$e/macos.txt"
@@ -121,10 +121,17 @@ else
     ./pac-fixture none
 fi
 rc=0
-"$R/guard-pac-recover" > "$e/product.stdout" 2> "$e/product.stderr" || rc=$?
+if [ "$mode" = none ]; then
+    /usr/bin/perl ../pac-bounded.pl 30 "$e" "$R/guard-pac-recover" > "$e/product.stdout" 2> "$e/product.stderr" || rc=$?
+else
+    "$R/guard-pac-recover" > "$e/product.stdout" 2> "$e/product.stderr" || rc=$?
+fi
 printf '%s\n' "$rc" > "$e/product.exit"
 ./pac-fixture read "$service" > "$e/after.plist"
 scutil --proxy > "$e/after-effective.txt"
+if [ "$mode" = none ]; then
+    [ "$(cat "$e/completion.txt")" = exited ] || die '恢复 none 超时或中断，保留现场'
+fi
 [ "$rc" = 0 ] || die '候选退出非零，保留证据'
 if [ "$mode" = none ]; then
     ./pac-fixture none

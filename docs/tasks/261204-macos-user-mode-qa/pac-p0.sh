@@ -61,21 +61,18 @@ if plutil -extract ProxyAutoConfigURLString raw -o - "$e/original.plist" > "$e/o
 fi
 printf '%s\n' "/usr/sbin/networksetup -setautoproxyurl Guard-QA $url" > "$e/command.txt"
 cat "$e/command.txt"
-read -r -p '确认本轮独立授权、正确副本、机主正观察 VirtualBuddy 窗口，输入 P0：' confirmation
+read -r -p '确认本轮独立授权、正确副本、普通轮只进行一次 SSH 权限写入，输入 P0：' confirmation
 [ "$confirmation" = P0 ] || stop '未执行'
 unique "$e/pre-services.txt"
 "$f" read "$s" > "$e/pre.plist"
 cmp "$e/pre.plist" "$e/original.plist" || stop '基线变化'
 "$f" none
 code=0
-/usr/sbin/networksetup -setautoproxyurl Guard-QA "$url" > "$e/stdout" 2> "$e/stderr" || code=$?
+/usr/bin/perl ../pac-bounded.pl 30 "$e" /usr/sbin/networksetup -setautoproxyurl Guard-QA "$url" > "$e/stdout" 2> "$e/stderr" || code=$?
 printf '%s\n' "$code" > "$e/exit.txt"
-# 仅收证：取消弹框后也不再发出任何网络写入。
+# 写入结束后仅作独立读回。
 if ! "$f" read "$s" > "$e/after.plist" 2> "$e/read-error.txt"; then echo '读回失败，阻塞' >&2; fi
 scutil --proxy > "$e/after-effective.txt" || true
 date -u > "$e/end.txt"
-read -r -p '机主窗口看到授权框并取消=yes，机主全程确认无框=no，无窗口/断线/无法确认=unknown：' ui
-case "$ui" in yes|no|unknown) ;; *) ui=unknown ;; esac
-printf '%s\n' "$ui" > "$e/ui.txt"
 cat "$e/stdout" "$e/stderr"
 echo '本轮结束。仅做证据保全、保留副本及新干净副本的只读核验。'

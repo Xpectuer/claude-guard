@@ -1,4 +1,5 @@
 """在取证端复核普通轮的正向凭据；其余情况交现场判定，不自动归类。"""
+import argparse
 import plistlib
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ def require(ok, why):
         raise ValueError(why)
 
 
-def review(e):
+def review(e, classify=False):
     def val(name):
         return (e / name).read_text().strip()
 
@@ -24,9 +25,10 @@ def review(e):
     require(val("role.txt") == "standard" and val("uid.txt").isdigit() and
             int(val("uid.txt")) > 0 and val("admin-group.txt") == "user is not a member of the group",
             "需要原生普通账户证据")
-    require(val("ui.txt") == "no" and val("exit.txt") == "0" and
-            not val("stdout") and not val("stderr") and not val("read-error.txt"),
-            "有提示、非零退出、诊断输出或读回失败，转人工判定")
+    code = int(val("exit.txt"))
+    require(val("completion.txt") == "exited" and
+            val("child-status.txt") == "exit=" + str(code) and 0 <= code <= 255 and
+            not val("read-error.txt"), "未验：未正常结束或读回失败")
     sid = val("service.txt")
     for n in ("services.txt", "pre-services.txt"):
         matches = [line.split()[0] for line in val(n).splitlines()
@@ -44,9 +46,32 @@ def review(e):
     require(val("command.txt") == "/usr/sbin/networksetup -setautoproxyurl Guard-QA " + marker,
             "命令不符")
     require(equal(before, load("pre.plist")), "调用前基线改变")
+    if code:
+        stderr = val("stderr")
+        message = stderr.lower().rstrip(".")
+        if message.startswith("** error: "):
+            message = message[len("** error: "):]
+        # 仅接受整条含义明确的诊断；未识别文本由 QA 逐字复核，保留原始文件。
+        if equal(before, after) and message in {
+                "administrator authorization is required", "administrator privileges are required",
+                "you must be an administrator to run this tool"}:
+            result = "需管理员授权"
+        elif equal(before, after) and message in {
+                "writing proxy settings is prohibited by policy",
+                "proxy settings are locked by policy"}:
+            result = "不可写（明确策略限制）"
+        else:
+            result = "未验（错误原因不明确、未识别或有部分变更）"
+        diagnostic = f"{result}，exit={code}，stderr={stderr!r}"
+        if classify:
+            return diagnostic
+        raise ValueError(diagnostic)
+    require(not val("stderr") and not val("stdout"), "未验：零退出仍有诊断输出，请核对原文")
     expected = dict(before, ProxyAutoConfigURLString=marker)
     require(equal(after, expected) or equal(after, dict(expected, ProxyAutoConfigEnable=1)),
             "实际 URL、启用位类型/值或无关字段不符合预期")
+    if classify:
+        return "可写"
     resets = sorted(e.glob("reset-*/restored.plist"))
     require(resets and all(equal(before, load(p)) and
             (p.parent / "effective.txt").read_bytes() == (e / "original-effective.txt").read_bytes()
@@ -57,7 +82,11 @@ def review(e):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--classify", action="store_true")
+    parser.add_argument("evidence", type=Path)
+    args = parser.parse_args()
     try:
-        print(review(Path(sys.argv[1])))
+        print(review(args.evidence, args.classify))
     except (ValueError, OSError, IndexError) as err:
-        sys.exit(str(err))
+        sys.exit("未验，未签发凭据：" + str(err))

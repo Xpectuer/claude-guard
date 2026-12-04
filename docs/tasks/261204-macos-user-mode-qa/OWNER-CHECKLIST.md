@@ -1,18 +1,18 @@
 # 二局 · VirtualBuddy guest 权限与恢复交机单
 
-二局仅在 M4 Air 宿主 shell 发起 SSH。网络命令全部在本轮授权的 macOS guest 中运行。机主操作 VirtualBuddy 窗口，开启 guest 的 Remote Login，全程观察并取消授权框，SSH 断线时负责保全现场。Desktop 纳入本版；系统 PAC 跟随仍未测。
+二局仅在 M4 Air 宿主 shell 发起 SSH。网络命令全部在本轮授权的 macOS guest 中运行。机主操作 VirtualBuddy 窗口，开启 guest 的 Remote Login，交接 SSH 入口，断线时协助保全现场。Desktop 纳入本版；系统 PAC 跟随仍未测。
 
 ### 机主交接
 
 - [ ] 正常关机并封存的干净母本名/版本 ______，macOS 构建 ______，Desktop 版本 ______，普通本地账号/UID ______，独立管理员账号/UID 或缺项 ______，Remote Login 可用 ______。
-- [ ] 机主对**每轮**使用 VirtualBuddy **Duplicate/APFS 克隆**创建独立新副本，仅启动对应副本。登记轮次 ______、母本 ______、副本名 ______、持久盘标识/根卷 UUID ______、guest SSH 地址及主机指纹 ______、观察窗口与机主 ______。普通 P0、管理员对照、R1、R2、R3 各用独立副本。
+- [ ] 机主对**每轮**使用 VirtualBuddy **Duplicate/APFS 克隆**创建独立新副本，仅启动对应副本。登记轮次 ______、母本 ______、副本名 ______、持久盘标识/根卷 UUID ______、guest SSH 地址及主机指纹 ______、本轮执行授权时段与机主 ______。普通 P0、管理员对照、R1、R2、R3 各用独立副本。
 - [ ] 专用活动服务名称 Guard-QA，交接 UUID ______，接口 ______；独占 guest，无其他 PAC 写入者、Guard 已退出、无真实 pending。Ethernet 可能是显示值。UUID 只接受机主交接值和夹具枚举交叉核对；不从 Ethernet、enX 或其他名字推断，也不自动改名。
 - [ ] 普通 P0 授权人/窗口 ______；允许的唯一尝试为本单的 networksetup 命令。管理员对照单独授权/窗口 ______；夹具 R2/R3 的后续授权 ______。机主确认两轮在相同策略、系统版本和母本上比较，拒绝为通过测试临时赋权。
 - [ ] 独立证据卷及访问人 ______、副本外导出核验人 ______。仅在导出、核验后删除测试副本，保留关机母本。异常强停若另获授权，仅从**同一副本、同一盘**重启，签“虚机异常停止”。物理断电、真实 Wi-Fi、宿主机恢复未验。
 
 ### 预置附件（机主，封存关机母本前）
 
-从交付回执复制完整提交 SHA 到下方提示。由机主在建母本时执行，目标目录须不存在。此步骤只取件、核摘要和解包，不运行夹具。若 guest 无仓库访问，可在有读权限的交付机执行取件和解包，再将整个目录原样复制到 guest 的同一路径，在 guest 复核两份清单。机主预置 Remote Login、两个测试身份和独立外部卷入口，复核完成后正常关机、封存母本。两种账户应可读预置附件并执行包内程序。
+从交付回执复制完整提交 SHA 到下方提示。由机主在建母本时执行，目标目录须不存在。此步骤只取件、核摘要和解包，不运行夹具。若 guest 无仓库访问，可在有读权限的交付机执行取件和解包，再将整个目录原样复制到 guest 的同一路径，在 guest 复核两份清单。机主预置 Remote Login、普通测试身份（若另做管理员对照，再准备管理员身份）和独立外部卷入口，复核完成后正常关机、封存母本。两种账户应可读预置附件并执行包内程序。
 
 ```bash
 bash -e <<'FETCH'
@@ -25,7 +25,7 @@ cd "$BASE"
 git init -q repo
 git -C repo fetch --depth=1 https://github.com/Xpectuer/claude-guard.git "$SHA"
 src=docs/tasks/261204-macos-user-mode-qa
-for f in SHA256SUMS.owner OWNER-CHECKLIST.md pac-p0.sh pac-p0-review.py pac-owner.sh pac-evidence.py pac-recovery-qa-arm64-194.zip TEST-PLAN.md MATRIX.md; do
+for f in SHA256SUMS.owner OWNER-CHECKLIST.md pac-bounded.pl pac-p0.sh pac-p0-review.py test-pac-p0-review.py pac-owner.sh pac-evidence.py pac-recovery-qa-arm64-194.zip TEST-PLAN.md MATRIX.md; do
     git -C repo show "$SHA:$src/$f" > "$f"
 done
 shasum -a 256 -c SHA256SUMS.owner
@@ -39,7 +39,7 @@ Dev 压缩包 SHA-256 为 `fbbfedd3cba5b424bc87f2b1bd689ee138560254a08e17f6a31a0
 
 ### 每轮入口与只读取证
 
-**Air 宿主 shell**：用本轮身份直接 Remote Login。先用机主提供的副本名、IP、SSH 主机指纹及唯一已开机窗口确认目标。管理员对照直接以另一个获准的本地管理员账号 SSH 登录。全程禁止 sudo、su、输入管理员密码或在普通会话内切换身份。
+**Air 宿主 shell**：用本轮身份直接 Remote Login。先用机主提供的副本名、IP、SSH 主机指纹及唯一已开机副本确认目标。管理员对照直接以另一个获准的本地管理员账号 SSH 登录。全程禁止 sudo、su、输入管理员密码或在普通会话内切换身份。
 
 ```sh
 printf '本轮测试账号@已确认的guest地址：'; read -r TARGET
@@ -63,16 +63,18 @@ networksetup -listnetworkserviceorder
 diskutil info /
 ```
 
-### P0 首写与对照
+### R1 权限判定（脚本原名 P0）
 
-1. **普通账户副本，guest SSH**：执行下行。脚本首先留存 UID、本地账户记录、组与 admin 成员身份、排除 root、SSH 入口、UTC 时间、系统版本、盘、母本/副本及还原基线、按 UUID 的完整原始 plist 和有效配置。机主须从 VirtualBuddy 窗口观察至工具退出。在写前提示处核对上述证据以及 original.plist 中两个 PAC 键的有无、类型和值。旧 URL 必须与 marker.txt 不同。确认后脚本再次核对服务唯一性及原值，只调用一次 `/usr/sbin/networksetup -setautoproxyurl Guard-QA "$url"`，其中 url 为本轮唯一的本地回环事务标记；无其他网络写入。
+现场所称 **R1 权限判定**对应 `pac-p0.sh standard`，证据目录沿用 P0-standard，测普通账户能否写入本轮 URL。恢复矩阵原 **R1/none** 对应 `pac-owner.sh R1`，只测无待恢复记录时的行为。两项各用独立副本，均可在获准时段仅经 SSH 完成。**GUI 授权弹窗的存在与否不由 R1 判定**。
+
+1. **普通账户副本，guest SSH**：执行下行。脚本首先留存 UID、本地账户记录、组与 admin 成员身份、排除 root、SSH 入口、UTC 时间、系统版本、盘、母本/副本及还原基线、按 UUID 的完整原始 plist 和有效配置。在写前提示处核对上述证据以及 original.plist 中两个 PAC 键的有无、类型和值。旧 URL 必须与 marker.txt 不同。确认后脚本再次核对服务唯一性及原值，只调用一次 `/usr/sbin/networksetup -setautoproxyurl Guard-QA "$url"`，其中 url 为本轮唯一的本地回环事务标记；无其他网络写入。
 
    ```sh
    bash ../pac-p0.sh standard "$S" "$E/P0-standard"
    ```
 
-2. 弹框即由机主取消，本轮立即停止，只做只读取证。机主全程看见窗口且确认无框才能记 no；无窗口、SSH 断线或中断记 unknown/阻塞，切勿靠 SSH 静默推断。不要重试或续跑其他用例。命令返回后立即按 UUID 读回 after.plist、scutil --proxy，保留 stdout、stderr、原始退出码、观察时间、UI 原文/截图与取消动作。SSH 中断时机主保留当前副本，只读补采字典、有效代理及现场时间，缺失的退出码或 UI 记未知。
-3. **管理员对照**：前轮触发停止或没有独立管理员时，本轮填“对照待测”。需要时由现场协调另开授权轮，从同一关机母本 Duplicate，按本单的 SSH 首步重新核对。管理员使用自己的独立证据目录，机主将普通轮 marker.txt 的完整 URL 原样交给对照轮，不传普通账户凭据。确认 command.txt、服务 UUID、原始 plist、系统、策略及母本相同，才能比较。脚本只发出与普通轮相同的命令和参数；弹框仍取消并停止。
+2. 采集器在 30 秒到期后终止本次命令，保留退出码或信号、结束原因、两路原文，再立即按 UUID 读取 after.plist 及有效配置。超时、中断、SSH 断线或缺读回记未验；保留本副本，只读补采，禁止重试、输入密码、sudo 或绕过。原始证据见 stdout、stderr、exit.txt、child-status.txt、completion.txt。
+3. **可选管理员对照**：在单独获准的独立副本、原生管理员 SSH 会话中使用普通轮的相同 URL 和参数采集，对照结果单列。普通 R1 独立判定，不等待管理员轮。
 
    ```sh
    bash ../pac-p0.sh admin "$S" "$E/P0-admin"
@@ -80,16 +82,16 @@ diskutil info /
 
 | P0 判定 | 必须具备的现场证据 |
 | --- | --- |
-| 可写 | 非 root、非 admin 的本地普通 SSH 身份，机主确认无提示，退出 0，两个输出均无报错。同一 UUID 的持久字典从不同旧值变为本轮 URL 字符串，启用位保持原键/类型/值或变为整数 1，其余字段完全相同。另列有效配置；仅凭退出 0 或有效配置不足以签。 |
-| 需管理员授权 | 普通轮明确出现系统管理员授权框并被取消，记录原文及是否零写入；或普通轮有明确权限拒绝、独立管理员对照同命令同标记无提示成功且读回吻合。仅管理员成功时，普通账号结论仍待测。 |
-| 不可写 | 两轮输入、服务、基线、窗口、账户和观察链完整，有明确且可归因的禁止写入策略或两种获准身份均受同一明确写入限制，两轮持久字典都未变。限定此次配置和调用路径。 |
-| 待测/阻塞 | 缺设备、缺对照、无回读、参数/环境错误、意外取消、中断、不可观测、部分变更或只有退出码。出现授权框并取消时可按上行权限提示判定授权需求，另核对零写入。退出 0 同时报告错误须保留两路原文并按原因判定。 |
+| 可写 | 正常退出 0、无错误或未解释诊断；非 root、非 admin 的普通账户，在同一 UUID 的完整持久字典中，URL 从不同原值变成本轮指定字符串。核对启用位及无关字段，保存操作前后原始 plist。 |
+| 需管理员授权 | 非零正常退出、原始 stderr 明确指出需要管理员权限，独立读回确认未变。记录实际码和逐字原文。 |
+| 不可写 | 非零正常退出、原始 stderr 明确指出当前策略禁止写入，独立读回确认未变。结论限本身份、服务、系统与命令。 |
+| 未验/阻塞 | 仅有通用退出码、Permission denied 等不足以区分原因的文字、未知 stderr、零退出而 URL 未改、意外字段变化、挂起/中断、读回不全等。保留实际码与全部原文，不推断管理员是否有权。 |
 
-**机主记录**：普通轮证据/窗口观察 ______，原/新 URL 与 enable 的存在性、类型和值 ______，无关字段及有效配置差异 ______，管理员对照证据/待测原因 ______，调用路径结论/签署人 ______。出现意外或部分变更即记缺陷并保全。管理员身份无提示成功不能放行 R2/R3。networksetup 的结论只适用于该命令、该账户和服务；夹具与产品的 SystemConfiguration 路径仍需分别验证。
+**执行记录**：普通轮证据 ______，原/新 URL 与 enable 的存在性、类型和值 ______，无关字段及有效配置差异 ______，实际退出码/错误原文 ______，可选管理员对照 ______，结论/签署人 ______。在取证端运行 `python3 pac-p0-review.py --classify "$E/P0-standard"`。脚本仅识别含义明确的完整诊断，对其他措辞保留原文供复核。管理员结果不能代签普通用户，networksetup 的结果只覆盖该调用路径。
 
 ### 每轮证据导出与原值核验
 
-**guest SSH**：将本轮的时间、版本、UUID、盘/副本及 SSH 入口、命令/输出/退出码、UI 观察、原始和读回 plist、scutil --proxy 留在副本外的受控卷。R2/R3 还保留 before、installed、失败现场、属于本轮的 pending.json 和元数据。失败、部分写入或无法读回时，保留副本并逐项记缺，不手删事务、不用命令反写原值。SSH 不可用由机主从 VirtualBuddy 窗口保全并导出。封存前记录 UI 目击结果，不保存密码或令牌。
+**guest SSH**：将本轮的时间、版本、UUID、盘/副本及 SSH 入口、命令/输出/退出码或信号、原始和读回 plist、scutil --proxy 留在副本外的受控卷。R2/R3 还保留 before、installed、失败现场、属于本轮的 pending.json 和元数据。失败、部分写入或无法读回时，保留副本并逐项记缺，不手删事务、不用命令反写原值。SSH 不可用由机主从 VirtualBuddy 窗口保全并导出。禁止保存密码或令牌。
 
 ```sh
 printf '本轮 P0-standard/P0-admin/R1/R2/R3：'; read -r N
@@ -103,7 +105,7 @@ printf '刚完成的轮次：'; read -r N
 bash ../pac-owner.sh verify-reset "$S" "$E/$N"
 ```
 
-**取证端（Python 3）**：普通轮人工核对观察、版本/服务与证据后，执行下列只读核验并保存普通用户凭据。仅在脚本通过且机主核对同一母本及授权后进入 R2/R3。诊断输出、缺证、未知 UI、复原差异一律停在门禁。不得用管理员轮记录签发该凭据。
+**取证端（Python 3）**：普通轮核对版本、服务和原始读回后，执行下列只读核验并保存普通用户凭据。仅在脚本通过且机主核对同一母本及授权后进入 R2/R3。权限不明、缺证或复原差异时保持门禁关闭。不得用管理员轮记录签发该凭据。
 
 ```sh
 (set -C; python3 pac-p0-review.py "$E/P0-standard" > "$E/P0-standard/ordinary.pass")
@@ -111,7 +113,7 @@ bash ../pac-owner.sh verify-reset "$S" "$E/$N"
 
 ### 恢复工具三例
 
-二局在各自新副本的 **guest SSH** 执行，每次先核对入口、服务、盘与账户。R1 可独立执行。R2/R3 取相同普通账户、系统构建、母本、UUID 和新的专用副本，每次只运行当前例，再按上节导出和复原读回。
+二局在各自新副本的 **guest SSH** 执行，每次先核对入口、服务、盘与账户。恢复 R1/none 可仅经 SSH 独立执行。仅 R2/R3 的现场写入遵循各自授权和观察安排。R2/R3 取相同普通账户、系统构建、母本、UUID 和新的专用副本，每次只运行当前例，再按上节导出和复原读回。
 
 | 例 | 命令 | 验收要求 |
 | --- | --- | --- |
