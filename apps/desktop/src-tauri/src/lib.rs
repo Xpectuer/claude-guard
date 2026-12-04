@@ -29,9 +29,9 @@ use tokio::sync::Mutex;
 use crate::claude_launcher::{ClaudeEarlyLaunchStatus, DesktopScanFailure, EarlyLaunchTracker};
 use crate::ipc_client::{IpcClient, IpcClientError};
 use crate::tray::{
-    evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState, ExitPromptPayload,
-    LaunchReadiness, TrafficLight, TrayController, TrayHolder, MENU_ID_OPEN_CHROME,
-    MENU_ID_OPEN_CLAUDE, MENU_ID_QUIT, MENU_ID_SHOW,
+    can_exit_without_tunnel_risk, evaluate_exit_plan, evaluate_launch_readiness, EnvCheckState,
+    ExitPromptPayload, LaunchReadiness, TrafficLight, TrayController, TrayHolder,
+    MENU_ID_OPEN_CHROME, MENU_ID_OPEN_CLAUDE, MENU_ID_QUIT, MENU_ID_SHOW,
 };
 #[cfg(windows)]
 use crate::win_proxy::DisableWinProxyResult;
@@ -1728,7 +1728,7 @@ async fn build_exit_prompt_payload(state: &AppState) -> ExitPromptPayload {
 
 /// Fail-closed exit pipeline (P1-3): never trusts unverified frontend hints or swallowed errors.
 /// Guarantees managed apps exit and ZERO terminal `claude` CLI sessions are running BEFORE stopping TUN,
-/// and refuses exit (keeping TUN & UI window alive) if any step fails.
+/// and permits an unreadable CLI scan only after confirming the tunnel is stopped.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_confirmed_exit_with<FStatus, FCli, FScanApps, FTerminateApps, FStop, FStatusFut, FCliFut, FScanFut, FTermFut, FStopFut>(
     force_stop: bool,
@@ -1754,11 +1754,31 @@ where
     let status = query_status()
         .await
         .map_err(|e| format!("无法确认守护服务状态，已阻止退出并保持当前保护状态：{e}"))?;
+    let exit_without_tunnel_risk = can_exit_without_tunnel_risk(&status);
 
-    // 2. Refuse tearing down TUN/exiting if any terminal `claude` CLI session is running (or scan failed).
-    let cli_pids = scan_cli()
-        .await
-        .map_err(|e| format!("无法检测终端 claude CLI 状态，已阻止退出：{e}"))?;
+    // 2. An unreadable scan can only be tolerated if there is no tunnel left to stop.
+    let cli_pids = match scan_cli().await {
+        Ok(pids) => pids,
+        Err(error) if exit_without_tunnel_risk => {
+            // Log a fixed error category to keep arbitrary process and path data out of the log.
+            let scan_error = ["ENOENT", "EINVAL", "ESRCH", "EPERM", "EACCES"]
+                .into_iter()
+                .find(|code| error.contains(*code))
+                .unwrap_or("unclassified");
+            tracing::warn!(
+                state = ?status.state,
+                tun_up = status.tun_up,
+                process_alive = status.process_alive,
+                tun_interface_confirmed = status.tun_interface_confirmed,
+                killswitch_active = status.killswitch_active,
+                stop_unconfirmed = status.stop_unconfirmed,
+                scan_error,
+                "confirmed exit will continue after CLI scan failure with tunnel stopped"
+            );
+            Vec::new()
+        }
+        Err(error) => return Err(format!("无法检测终端 claude CLI 状态，已阻止退出：{error}")),
+    };
     if !cli_pids.is_empty() {
         return Err(format!(
             "检测到 {} 个终端 claude CLI 会话正在运行（PID: {:?}），为防切回直连，已阻断退出；请先关闭 CLI 后再重试。",
@@ -1786,12 +1806,7 @@ where
 
     // 4. Stop tunnel if still active/killswitched/unconfirmed, ONLY after a mandatory final full rescan
     //    (CLI + managed apps) strictly preceding `stop_tunnel` so races during app exit are blocked (R2 P1-B).
-    let tunnel_active = status.tun_up
-        || status.process_alive
-        || status.killswitch_active
-        || status.stop_unconfirmed
-        || status.state != ServiceState::Stopped;
-    if tunnel_active {
+    if !exit_without_tunnel_risk {
         let final_cli = scan_cli()
             .await
             .map_err(|e| format!("停止专线前终端 claude CLI 复检失败，已阻止退出：{e}"))?;
@@ -2040,6 +2055,20 @@ mod tests {
     use super::*;
     use shared_types::DnsProfile;
 
+    #[derive(Clone, Default)]
+    struct TestLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn filter_user_proxy_groups_strips_team_exit_and_builtin_policies_and_sanitizes() {
         let raw = ProxiesListResult {
@@ -2253,6 +2282,145 @@ mod tests {
         assert!(!snap.ready_for_launch);
         assert!(!snap.ready_for_restart);
         assert!(snap.alerts.iter().any(|a| a.code == "env_inspect_failed"));
+    }
+
+    #[tokio::test]
+    async fn stopped_exit_warns_on_cli_scan_error_and_closes_managed_apps_without_stopping() {
+        use std::cell::Cell;
+        use tracing::instrument::WithSubscriber;
+
+        let status = stopped_exit_test_status();
+        let error = "proc_pidpath returned ENOENT for /private/fixture-secret";
+        let plan = evaluate_exit_plan(Ok(&status), Ok(vec![101]), Ok(vec![202]), Err(error.into()));
+        assert!(plan.requires_confirmation);
+        assert!(!plan.tunnel_active && !plan.blocked_by_cli);
+        assert!(plan.process_scan_errors.is_empty());
+        assert!(plan.message.contains("专线已停止，可以继续退出"));
+        assert!(!plan.message.contains("fixture-secret"));
+
+        let log = TestLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let scans = Cell::new(0);
+        let closed = Cell::new(false);
+        execute_confirmed_exit_with(
+            true,
+            || async { Ok(status.clone()) },
+            || async { Err(error.into()) },
+            || async {
+                scans.set(scans.get() + 1);
+                Ok(if closed.get() {
+                    (vec![], vec![])
+                } else {
+                    (vec![101], vec![202])
+                })
+            },
+            || async {
+                assert_eq!(scans.get(), 1);
+                assert!(!closed.replace(true));
+                Ok(())
+            },
+            |_| async { panic!("a verified stopped tunnel must not be stopped") },
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+        assert!(closed.get());
+        assert_eq!(scans.get(), 2);
+        let log = log.0.lock().unwrap();
+        let log = std::str::from_utf8(&log).unwrap();
+        assert_eq!(log.matches("WARN").count(), 1);
+        for field in [
+            "state=Stopped",
+            "tun_up=false",
+            "process_alive=false",
+            "tun_interface_confirmed=false",
+            "killswitch_active=false",
+            "stop_unconfirmed=false",
+            "scan_error=\"ENOENT\"",
+        ] {
+            assert!(log.contains(field), "missing {field} in {log}");
+        }
+        assert!(!log.contains("fixture-secret"));
+    }
+
+    fn stopped_exit_test_status() -> ServiceStatusResult {
+        ServiceStatusResult {
+            state: ServiceState::Stopped,
+            tun_up: false,
+            mihomo_pid: None,
+            active_member: None,
+            expected_exit_ip: None,
+            dns_profile: None,
+            probe_urls: vec![],
+            last_error: None,
+            process_alive: false,
+            tun_interface_confirmed: false,
+            exit_probe_generation: 0,
+            killswitch_active: false,
+            stop_unconfirmed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_rejects_cli_scan_errors_with_any_tunnel_risk_and_confirmed_cli_when_stopped() {
+        let mut statuses = vec![Ok(ServiceStatusResult {
+            state: ServiceState::Ready,
+            ..stopped_exit_test_status()
+        })];
+        let set_flags: [fn(&mut ServiceStatusResult); 5] = [
+            |status| status.tun_up = true,
+            |status| status.process_alive = true,
+            |status| status.tun_interface_confirmed = true,
+            |status| status.killswitch_active = true,
+            |status| status.stop_unconfirmed = true,
+        ];
+        for set_flag in set_flags {
+            let mut status = stopped_exit_test_status();
+            set_flag(&mut status);
+            statuses.push(Ok(status));
+        }
+        statuses.push(Err("offline"));
+        for (status, cli_scan, expected) in statuses
+            .into_iter()
+            .map(|status| {
+                let expected = if status.is_ok() { "ENOENT" } else { "offline" };
+                (
+                    status,
+                    Err("proc_pidpath returned ENOENT for live node".into()),
+                    expected,
+                )
+            })
+            .chain([(Ok(stopped_exit_test_status()), Ok(vec![123]), "123")])
+        {
+            let plan = evaluate_exit_plan(
+                status.as_ref().map_err(|&error| error),
+                Ok(vec![]),
+                Ok(vec![]),
+                cli_scan.clone(),
+            );
+            assert!(plan.requires_confirmation);
+            if cli_scan.is_ok() {
+                assert!(plan.blocked_by_cli);
+            } else {
+                assert!(!plan.process_scan_errors.is_empty());
+                assert!(!plan.message.contains("可以继续退出"));
+            }
+            let error = execute_confirmed_exit_with(
+                false,
+                || async { status.clone().map_err(str::to_owned) },
+                || async { cli_scan.clone() },
+                || async { panic!("CLI or status rejection must precede scanning apps") },
+                || async { panic!("CLI or status rejection must precede closing apps") },
+                |_| async { panic!("CLI or status rejection must precede stopping the tunnel") },
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -2624,20 +2792,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn macos_claude_scan_failure_keeps_restart_and_surfaces_safe_diagnostics() {
-        #[derive(Clone, Default)]
-        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
-
-        impl std::io::Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let log = Log::default();
+        let log = TestLog::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)

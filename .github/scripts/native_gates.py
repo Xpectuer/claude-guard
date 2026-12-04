@@ -39,6 +39,9 @@ REQUIRED_UI = (
     "tests::t7_in_memory_rejected_peer_transmits_zero_bytes_and_preserves_non_ready_ui_state",
     "tests::claude_scan_recovery_across_ready_blocks_live_instances_until_exit",
     "tests::claude_scan_recovery_across_ready_clears_uncertainty_on_empty",
+    "tests::stopped_exit_warns_on_cli_scan_error_and_closes_managed_apps_without_stopping",
+    "tests::exit_rejects_cli_scan_errors_with_any_tunnel_risk_and_confirmed_cli_when_stopped",
+    "tray::tests::can_exit_without_tunnel_risk_matches_every_status_flag_combination",
 )
 # Require named libtest passes from the normal workspace run. A cfg change,
 # ignored test or empty test binary cannot satisfy a platform's contract.
