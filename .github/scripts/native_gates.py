@@ -43,6 +43,9 @@ REQUIRED_UI = (
 # Require named libtest passes from the normal workspace run. A cfg change,
 # ignored test or empty test binary cannot satisfy a platform's contract.
 REQUIRED_REGRESSIONS = (
+    "probe::tests::probe_errors_classify_http_body_dns_tls_connect_and_timeout_without_secrets",
+    "tests::killswitch_alert_copy_reports_network_blocking_separately_from_the_launch_lock",
+    "tests::service_status_network_blocking_defaults_to_false_for_older_payloads",
     "fs_trust::tests::service_storage_paths_keep_token_and_teamkey_outside_data",
     "os_proc::tests::macos_proc_errno_skips_esrch_rechecks_enoent_and_rejects_eperm_eacces_and_unknown",
     "os_proc::tests::macos_buffer_growth_and_proc_listpids_zero_or_missing_self_fail_closed",
@@ -67,6 +70,14 @@ REQUIRED_REGRESSIONS = (
     "env_inspect::tests::item80_r4_linux_local_routes_require_same_snapshot_device_and_address",
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
 )
+if os.name == "posix":
+    REQUIRED_REGRESSIONS += (
+        "probe_retry_logging::initial_retry_keeps_verifying_until_second_round_matches",
+        "probe_retry_logging::initial_failed_retry_and_first_mismatch_fail_closed",
+        "probe_retry_logging::initial_retry_backoff_is_preempted_by_stop_shutdown_revocation_and_child_exit",
+        "probe_retry_logging::runtime_stdout_records_hot_reload_patrol_and_restart_lock_clear",
+        "probe_retry_logging::runtime_stdout_saturation_never_blocks_killswitch_crash_fallback_or_stop",
+    )
 if sys.platform == "darwin":
     REQUIRED_UI += (
         "ipc_client::tests::macos_nonroot_client_verifies_real_root_socket_identity",

@@ -566,9 +566,12 @@ pub struct ServiceStatusResult {
     /// Monotonic session generation tied to the most recent exit-IP probe round.
     #[serde(default)]
     pub exit_probe_generation: u64,
-    /// Whether the service-side fail-closed kill-switch is currently engaged (P0-1).
+    /// Whether the security alert is latched and managed launches are locked.
     #[serde(default)]
     pub killswitch_active: bool,
+    /// Whether a running reject kernel has confirmed dual-stack TUN takeover.
+    #[serde(default)]
+    pub killswitch_network_blocking: bool,
     /// Whether a previous stop attempt failed to confirm child process exit (Review P1-#2).
     #[serde(default)]
     pub stop_unconfirmed: bool,
@@ -588,6 +591,10 @@ impl fmt::Debug for ServiceStatusResult {
             .field("tun_interface_confirmed", &self.tun_interface_confirmed)
             .field("exit_probe_generation", &self.exit_probe_generation)
             .field("killswitch_active", &self.killswitch_active)
+            .field(
+                "killswitch_network_blocking",
+                &self.killswitch_network_blocking,
+            )
             .field("stop_unconfirmed", &self.stop_unconfirmed)
             .field("mihomo_pid", &self.mihomo_pid)
             .field("active_member", &self.active_member)

@@ -426,6 +426,7 @@ mod tests {
             tun_interface_confirmed: true,
             exit_probe_generation: 1,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         };
         let serialized = serde_json::to_string(&status).unwrap();
@@ -440,6 +441,20 @@ mod tests {
 
         let roundtrip: ServiceStatusResult = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip, status);
+    }
+
+    #[test]
+    fn service_status_network_blocking_defaults_to_false_for_older_payloads() {
+        let mut payload = serde_json::json!({
+            "state": "ALERT", "tun_up": true, "process_alive": true,
+            "tun_interface_confirmed": true, "killswitch_active": true, "probe_urls": [],
+        });
+        let legacy: ServiceStatusResult = serde_json::from_value(payload.clone()).unwrap();
+        assert!(legacy.killswitch_active);
+        assert!(!legacy.killswitch_network_blocking);
+        payload["killswitch_network_blocking"] = serde_json::Value::Bool(true);
+        let current: ServiceStatusResult = serde_json::from_value(payload).unwrap();
+        assert!(current.killswitch_active && current.killswitch_network_blocking);
     }
 
     #[test]

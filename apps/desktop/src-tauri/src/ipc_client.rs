@@ -363,7 +363,16 @@ impl IpcClient {
 
     pub async fn service_status(&self) -> Result<ServiceStatusResult, IpcClientError> {
         let req = RpcRequest::new(self.alloc_id(), methods::SERVICE_STATUS, None);
-        self.call_typed(&req).await
+        let value: serde_json::Value = self.call_typed(&req).await?;
+        let legacy_status = value.get("killswitch_network_blocking").is_none();
+        let mut status: ServiceStatusResult = serde_json::from_value(value).map_err(|e| {
+            IpcClientError::Protocol(format!("malformed service.status payload: {e}"))
+        })?;
+        if legacy_status {
+            status.killswitch_network_blocking =
+                status.killswitch_active && status.process_alive && status.tun_interface_confirmed;
+        }
+        Ok(status)
     }
 
     pub async fn teamkey_import(

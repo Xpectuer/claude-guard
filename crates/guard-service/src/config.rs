@@ -254,10 +254,12 @@ impl Default for PeerAuthConfig {
 /// Periodic exit-IP probe settings (SPEC Section 6.2 #4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeConfig {
-    /// Whether `tunnel.start` and background patrol execute exit-IP probes.
+    /// Whether background patrol executes exit-IP probes. Startup always verifies the exit.
     pub enabled: bool,
     /// Per-URL HTTP request timeout (default 8s).
     pub request_timeout: Duration,
+    /// Backoff before the only retry of an initially all-failed probe round.
+    pub initial_retry_delay: Duration,
     /// Background patrol interval when tunnel is `READY` (default 20s).
     pub patrol_interval: Duration,
     /// Number of consecutive all-probe failed rounds before entering `ALERT` (default 2).
@@ -269,6 +271,7 @@ impl Default for ProbeConfig {
         Self {
             enabled: true,
             request_timeout: Duration::from_secs(8),
+            initial_retry_delay: Duration::from_millis(1500),
             patrol_interval: Duration::from_secs(20),
             alert_threshold: 2,
         }

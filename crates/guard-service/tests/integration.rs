@@ -47,10 +47,11 @@ use zeroize::Zeroizing;
 use guard_service::{
     check_legacy_port_listening, compute_file_sha256, inspect_shell_profile_for_legacy_rollout,
     parse_ifconfig_tun_interfaces, parse_networksetup_services, parse_ps_conflicts,
-    parse_scutil_proxy_output, parse_windows_tasklist_conflicts, resolve_default_shell_profile_paths,
-    shell_profile_paths_for_home, verify_integrity_manifest, ConstrainedFetcher, FetcherPolicy,
-    HttpExitProbeRunner, IntegrityManifest, MihomoControllerClient, ProbeDecision,
-    ProbeRoundOutcome, ProbeTracker, ServiceError,
+    parse_scutil_proxy_output, parse_windows_tasklist_conflicts,
+    resolve_default_shell_profile_paths, shell_profile_paths_for_home, verify_integrity_manifest,
+    ConstrainedFetcher, FetcherPolicy, HttpExitProbeRunner, IntegrityManifest,
+    MihomoControllerClient, ProbeDecision, ProbeRoundOutcome,
+    ProbeTracker, ServiceError,
 };
 
 #[cfg(unix)]
@@ -62,7 +63,8 @@ use guard_service::{
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 use guard_service::{
     bind_unix_listener, send_unix_rpc, send_unix_rpc_with_handshake, serve_unix_listener,
-    serve_unix_listener_with_session_watch, SessionEpochState, MAX_TEAMKEY_FILE_BYTES,
+    serve_unix_listener_with_session_watch, ProbeAttempt, ProbeError, SessionEpochState,
+    MAX_TEAMKEY_FILE_BYTES,
 };
 
 #[cfg(all(unix, not(feature = "release-trust-root")))]
@@ -118,6 +120,7 @@ impl ScriptedProbeRunner {
             outcomes: StdMutex::new(vec![ProbeRoundOutcome::Matched {
                 observed_ip: ip,
                 host: "probe-primary.example.test".into(),
+                attempts: Vec::new(),
             }]),
         }
     }
@@ -148,6 +151,7 @@ impl ExitProbeRunner for ScriptedProbeRunner {
                 ProbeRoundOutcome::Matched {
                     observed_ip: expected_exit_ip,
                     host: "probe-primary.example.test".into(),
+                    attempts: Vec::new(),
                 }
             }
         };
@@ -613,6 +617,9 @@ def handle_term(signum, frame):
 
 signal.signal(signal.SIGTERM, handle_term)
 signal.signal(signal.SIGINT, handle_term)
+if os.path.exists(cfg_path + ".fixture_stderr_tail"):
+    sys.stderr.write("level=error path=/tmp/private-path https://user:private-value@probe.example.test/path?token=private-value\n")
+    sys.stderr.flush()
 if os.path.exists(cfg_path + ".fixture_startup_events"):
     print("[TUN] Tun adapter listening at: proxy://synthetic-private-value", flush=True)
     print("unrecognized synthetic-private-value", flush=True)
@@ -695,6 +702,7 @@ fn build_test_service_config(
         probe: ProbeConfig {
             enabled: true,
             request_timeout: Duration::from_secs(3),
+            initial_retry_delay: ProbeConfig::default().initial_retry_delay,
             patrol_interval: Duration::from_secs(60),
             alert_threshold: 2,
         },
@@ -1409,13 +1417,9 @@ async fn exit_ip_probe_failover_consecutive_alert_and_ip_mismatch() {
         format!("http://{backup_ok_addr}/ip?token=secret-tok-backup"),
     ];
     let outcome1 = runner.execute_round(&urls_failover, expected).await;
-    assert_eq!(
-        outcome1,
-        ProbeRoundOutcome::Matched {
-            observed_ip: expected,
-            host: "127.0.0.1".into(),
-        }
-    );
+    assert!(matches!(&outcome1, ProbeRoundOutcome::Matched {
+        observed_ip, host, attempts
+    } if *observed_ip == expected && host == "127.0.0.1" && attempts.len() == 2));
     assert_eq!(tracker.record_outcome(&outcome1), ProbeDecision::Healthy);
     assert_eq!(tracker.consecutive_failures(), 0);
 
@@ -1490,19 +1494,29 @@ async fn service_probe_patrol_two_round_hysteresis_and_recovery() {
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Patrol 1 -> AllFailed (stays Ready)
         ProbeRoundOutcome::AllFailed {
-            failures: vec!["probe-primary.example.test: timeout".into()],
+            attempts: vec![ProbeAttempt::new(
+                "https://probe-primary.example.test",
+                Err(ProbeError::Timeout),
+                Duration::ZERO,
+            )],
         },
         // Patrol 2 -> AllFailed (transitions to Alert!)
         ProbeRoundOutcome::AllFailed {
-            failures: vec!["probe-backup.example.test: HTTP 503".into()],
+            attempts: vec![ProbeAttempt::new(
+                "https://probe-backup.example.test",
+                Err(ProbeError::HttpStatus(503)),
+                Duration::ZERO,
+            )],
         },
         // Patrol 3 -> Matched (recovers to Ready!)
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-backup.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
 
@@ -2231,6 +2245,7 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
                     0 => ProbeRoundOutcome::Matched {
                         observed_ip: expected,
                         host: "probe-primary.example.test".into(),
+                        attempts: Vec::new(),
                     },
                     // Call 1: Session 1 slow patrol (blocks until Session 2 starts!)
                     1 => {
@@ -2244,6 +2259,7 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
                     _ => ProbeRoundOutcome::Matched {
                         observed_ip: expected,
                         host: "probe-primary.example.test".into(),
+                        attempts: Vec::new(),
                     },
                 }
             })
@@ -2269,11 +2285,13 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
         stale_outcome: ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         session2_initial_outcome: ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.99".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         expected_ip: expected,
     });
@@ -2340,10 +2358,12 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
             observed_ip: "192.0.2.77".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         session2_initial_outcome: ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         expected_ip: expected,
     });
@@ -3255,6 +3275,7 @@ async fn r06_initial_probe_reaps_crashed_mihomo_and_never_commits_ready() {
                 ProbeRoundOutcome::Matched {
                     observed_ip: expected,
                     host: "probe-primary.example.test".into(),
+                    attempts: Vec::new(),
                 }
             })
         }
@@ -3879,6 +3900,7 @@ async fn r3_04_inflight_rpc_revoked_before_commit_on_session_epoch_change() {
                 ProbeRoundOutcome::Matched {
                     observed_ip: self.ip,
                     host: "probe.example.test".into(),
+                    attempts: Vec::new(),
                 }
             })
         }
@@ -4061,15 +4083,18 @@ async fn p0_1_killswitch_triggers_on_ip_mismatch_all_failed_sysproxy_and_mihomo_
             ProbeRoundOutcome::Matched {
                 observed_ip: expected,
                 host: "probe-primary.example.test".into(),
+                attempts: Vec::new(),
             },
             ProbeRoundOutcome::IpMismatch {
                 observed_ip: "192.0.2.88".parse().unwrap(),
                 expected_ip: expected,
                 host: "probe-primary.example.test".into(),
+                attempts: Vec::new(),
             },
             ProbeRoundOutcome::Matched {
                 observed_ip: expected,
                 host: "probe-primary.example.test".into(),
+                attempts: Vec::new(),
             },
         ]));
         let terminator = Arc::new(MockProcessTerminator::new());
@@ -4680,11 +4705,16 @@ async fn item80_r2_service(
 fn item80_r2_mismatch_probe() -> ScriptedProbeRunner {
     let expected = "198.51.100.95".parse().unwrap();
     ScriptedProbeRunner::sequence(vec![
-        ProbeRoundOutcome::Matched { observed_ip: expected, host: "probe.example.test".into() },
+        ProbeRoundOutcome::Matched {
+            observed_ip: expected,
+            host: "probe.example.test".into(),
+            attempts: Vec::new(),
+        },
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.48".parse().unwrap(),
             expected_ip: expected,
             host: "probe.example.test".into(),
+            attempts: Vec::new(),
         },
     ])
 }
@@ -5009,6 +5039,7 @@ impl ExitProbeRunner for Item80R3GatedProbe {
             ProbeRoundOutcome::Matched {
                 observed_ip: expected_ip,
                 host: "probe.example.test".into(),
+                attempts: Vec::new(),
             }
         })
     }
@@ -6205,11 +6236,13 @@ async fn p0_b_killswitch_transaction_arbitration_blocks_concurrent_subscription_
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe.example.test".into(),
+            attempts: Vec::new(),
         },
         ProbeRoundOutcome::IpMismatch {
             observed_ip: leaked,
             expected_ip: expected,
             host: "probe.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
     let terminator = Arc::new(MockProcessTerminator::new());
@@ -6329,23 +6362,27 @@ async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Round 2 (patrol 1): IpMismatch -> Kill-Switch kills old PID and spawns clean new PID
         ProbeRoundOutcome::IpMismatch {
             observed_ip: leaked,
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Round 3 (restart): Ready
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Round 4 (patrol 2): IpMismatch -> new Kill-Switch spawn fails -> ManagedProcessTerminator fallback
         ProbeRoundOutcome::IpMismatch {
             observed_ip: leaked,
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
     let terminator = Arc::new(MockProcessTerminator::new());
@@ -7012,17 +7049,20 @@ async fn r3_p0_b_indeterminate_put_with_concurrent_killswitch_latch_always_runs_
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Part 2 tunnel.start
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Part 2 concurrent patrol triggers IpMismatch -> latches killswitch_active and waits on operation_lock
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.99".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
     let terminator = Arc::new(MockProcessTerminator::new());
@@ -7193,23 +7233,27 @@ async fn r3_p0_c_killswitch_replacement_tun_failure_stops_new_kernel_and_replace
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Part 1 patrol -> IpMismatch (replacement TUN verification fails)
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.55".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Part 2 tunnel.start
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Part 2 patrol -> IpMismatch (replacement TUN verification succeeds, then SIGKILL)
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.56".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
     let env_ops = Arc::new(MockEnvOps::clean());
@@ -7703,21 +7747,25 @@ async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.71".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         // Part 2 start + IpMismatch
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.72".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
     let terminator = Arc::new(FailingOrderingTerminator {
@@ -8121,11 +8169,13 @@ async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatche
         ProbeRoundOutcome::Matched {
             observed_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
         ProbeRoundOutcome::IpMismatch {
             observed_ip: "192.0.2.83".parse().unwrap(),
             expected_ip: expected,
             host: "probe-primary.example.test".into(),
+            attempts: Vec::new(),
         },
     ]));
     let terminator = Arc::new(KillKernelOnFirstFailureTerminator {
@@ -8695,3 +8745,6 @@ fn r2_p2_02_release_print_build_info_reports_release_mode_and_compiled_pubkey_ha
         Some(expected_sha.as_str())
     );
 }
+
+#[cfg(all(unix, not(feature = "release-trust-root")))]
+mod probe_retry_logging;

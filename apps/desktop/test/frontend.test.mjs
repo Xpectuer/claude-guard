@@ -170,6 +170,36 @@ test("describeTrafficLightView handles green, yellow, red, gray, and unknown env
   assert.equal(grayReadyToStart.primaryDisabled, false);
 });
 
+test("Kill-Switch distinguishes verified network blocking from an app-only lock", () => {
+  const describe = (status) => describeTrafficLightView({
+    ipc_connected: true,
+    traffic_light: "red",
+    status: { state: "ALERT", killswitch_active: true, ...status },
+  });
+  for (const status of [
+    { process_alive: true, tun_interface_confirmed: true, killswitch_network_blocking: true },
+    { process_alive: true, tun_interface_confirmed: true },
+  ]) {
+    const view = describe(status);
+    assert.equal(view.headline, "安全阻断生效中");
+    assert.match(view.subline, /虚拟网卡正在拦截 Claude 流量/);
+    assert.equal(view.canStart, false);
+  }
+  for (const status of [
+    { process_alive: false, tun_interface_confirmed: false, killswitch_network_blocking: false },
+    { process_alive: true, tun_interface_confirmed: false },
+    { process_alive: true, tun_interface_confirmed: true, killswitch_network_blocking: false },
+  ]) {
+    const view = describe(status);
+    assert.equal(view.light, "red");
+    assert.equal(view.headline, "安全告警已锁定");
+    assert.match(view.subline, /网络层未拦截流量/);
+    assert.match(view.subline, /已禁止本应用启动 Claude/);
+    assert.equal(view.primaryLabel, "停止并重置专线");
+    assert.equal(view.canStart, false);
+  }
+});
+
 test("sanitizeProxyGroupsForDisplay removes internal groups and formats DNS labels", () => {
   const cleaned = sanitizeProxyGroupsForDisplay([
     { name: "TEAM-CLAUDE-EXIT", type: "Selector", now: "TEAM-CLAUDE-EXIT", all: ["TEAM-CLAUDE-EXIT"] },

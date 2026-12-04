@@ -478,6 +478,7 @@ fn build_service_config(
         probe: ProbeConfig {
             enabled: true,
             request_timeout: Duration::from_secs(cli.probe_timeout_secs),
+            initial_retry_delay: ProbeConfig::default().initial_retry_delay,
             patrol_interval: Duration::from_secs(cli.probe_interval_secs),
             alert_threshold: 2,
         },

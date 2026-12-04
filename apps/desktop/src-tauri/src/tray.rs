@@ -289,6 +289,13 @@ pub fn evaluate_exit_plan(
     } else if tunnel_active {
         if stop_unconfirmed {
             parts.push("检测到后台专线内核停止尚未确认，退出前必须停止并确认内核退出".to_string());
+        } else if killswitch_active {
+            let detail = if status_opt.is_some_and(|s| s.killswitch_network_blocking) {
+                "安全阻断生效中，退出前将停止并确认阻断内核退出"
+            } else {
+                "安全告警已锁定，网络层未拦截流量。退出前将停止并重置专线"
+            };
+            parts.push(detail.to_string());
         } else {
             parts.push("当前新加坡固定出口专线仍在运行，退出前将调用停止专线并确认退出".to_string());
         }
@@ -570,6 +577,7 @@ mod tests {
             tun_interface_confirmed: false,
             exit_probe_generation: 0,
             killswitch_active: false,
+            killswitch_network_blocking: false,
             stop_unconfirmed: false,
         }
     }
