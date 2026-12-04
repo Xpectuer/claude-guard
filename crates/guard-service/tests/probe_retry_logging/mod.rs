@@ -826,6 +826,13 @@ async fn runtime_stdout_saturation_never_blocks_killswitch_crash_fallback_or_sto
         while terminator.call_count() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        service
+            .tunnel_stop(TunnelStopParams { force: true })
+            .await
+            .unwrap();
+        assert_eq!(service.service_status().await.state, ServiceState::Stopped);
+        // Termination entry is observable before fallback logs are enqueued.
+        // Await stop so its own events have reached the still-blocked sink.
         let bundle = service.diagnostics_bundle().await;
         let stdout = bundle
             .checks
@@ -837,11 +844,6 @@ async fn runtime_stdout_saturation_never_blocks_killswitch_crash_fallback_or_sto
             "bounded queue must have dropped messages: {}",
             stdout.detail
         );
-        service
-            .tunnel_stop(TunnelStopParams { force: true })
-            .await
-            .unwrap();
-        assert_eq!(service.service_status().await.state, ServiceState::Stopped);
     })
     .await
     .expect("blocked stdout sink must not delay protection or cleanup");
