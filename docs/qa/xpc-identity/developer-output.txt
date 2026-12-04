@@ -1,0 +1,8 @@
+developer control only: user-writable installation
+candidate d2891d1e51fb8f22441fbd64329a94f403640d5c uid 501
+approved candidate observe-ok
+changed changed code-rejected
+tmpnsze2rky candidate installation-rejected
+approved candidate service-denied
+held candidate stale-connection
+approved candidate observe-ok
