@@ -1294,7 +1294,113 @@ fn is_unix_claude_cli_runtime(name: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_macos_claude_cli_candidate_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("claude") || is_unix_claude_cli_runtime(name)
+    name.eq_ignore_ascii_case("claude")
+        || is_unix_claude_cli_runtime(name)
+        || is_macos_claude_version_name(name.as_bytes())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_claude_version_name(name: &[u8]) -> bool {
+    let mut parts = name.split(|&byte| byte == b'.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
+    }) && parts.next().is_none()
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_claude_version_prefix(prefix: &[u8]) -> bool {
+    let mut parts = prefix.split(|&byte| byte == b'.').peekable();
+    let mut count = 0;
+    while let Some(part) = parts.next() {
+        count += 1;
+        if count > 3
+            || !part.iter().all(u8::is_ascii_digit)
+            || (part.is_empty() && parts.peek().is_some())
+        {
+            return false;
+        }
+    }
+    !prefix.is_empty()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_claude_version_home(
+    exe: &Path,
+    home: &impl Fn() -> Result<PathBuf, String>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(parent) = exe.parent() else {
+        return Ok(None);
+    };
+    let versions = Path::new(".local/share/claude/versions");
+    if !parent.ends_with(versions)
+        || !exe
+            .file_name()
+            .is_some_and(|name| is_macos_claude_version_name(name.as_encoded_bytes()))
+    {
+        return Ok(None);
+    }
+    let home = home()?;
+    Ok((parent == home.join(versions)).then_some(home))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_claude_version(
+    pid: u32,
+    uid: u32,
+    stamp: &str,
+    exe: &Path,
+    home: &Path,
+) -> Result<os_proc::ProcInspectStatus<bool>, String> {
+    use os_proc::ProcInspectStatus::{Alive, ForeignOrNonTarget, Gone};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let fail =
+        |reason: &str| format!("native Claude CLI image for pid {pid} is unconfirmed: {reason}");
+    let before = match os_proc::query_macos_main_image(pid)? {
+        Alive(image) => image,
+        Gone => return Ok(Gone),
+        ForeignOrNonTarget => return Ok(ForeignOrNonTarget),
+    };
+    if before.path.as_os_str() != exe.as_os_str() {
+        return Err(fail("mapped vnode path differs from the executable path"));
+    }
+    let matches_image = |metadata: &fs::Metadata| {
+        metadata.is_file()
+            && metadata.dev() == u64::from(before.file_id.dev)
+            && metadata.ino() == before.file_id.ino
+    };
+    let alias = home.join(".local/bin/claude");
+    // Hold the resolved alias target open through the recheck. O_NONBLOCK prevents a bad alias
+    // pointing to a FIFO from hanging the scan.
+    let alias_target = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(alias)
+        .map_err(|error| fail(&format!("cannot open the launch alias target: {error}")))?;
+    let alias_metadata = alias_target
+        .metadata()
+        .map_err(|error| fail(&format!("cannot inspect the launch alias target: {error}")))?;
+    let exe_metadata = fs::symlink_metadata(exe)
+        .map_err(|error| fail(&format!("cannot inspect the version file: {error}")))?;
+    if !matches_image(&alias_metadata) || !matches_image(&exe_metadata) {
+        return Err(fail(
+            "launch alias target or direct version file differs from the mapped vnode",
+        ));
+    }
+    match os_proc::query_macos_proc_path_checked(pid, uid, stamp)? {
+        Alive(path) if Path::new(&path).as_os_str() == exe.as_os_str() => {}
+        Alive(_) => return Err(fail("executable path changed during inspection")),
+        Gone => return Ok(Gone),
+        ForeignOrNonTarget => return Ok(ForeignOrNonTarget),
+    }
+    match os_proc::query_macos_main_image(pid)? {
+        Alive(after) if after == before => Ok(Alive(true)),
+        Alive(_) => Err(fail("mapped vnode changed during inspection")),
+        Gone => Ok(Gone),
+        ForeignOrNonTarget => Ok(ForeignOrNonTarget),
+    }
 }
 
 fn is_trusted_linux_claude_exe(exe_path: &str) -> bool {
@@ -1757,51 +1863,54 @@ impl From<Result<Vec<u32>, String>> for CliScanOutcome {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn scan_macos_claude_cli_pids_in_pids(my_uid: u32, pids: &[u32]) -> CliScanOutcome {
+    scan_macos_claude_cli_with_home(my_uid, pids, || os_proc::macos_uid_home_dir(my_uid))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn scan_macos_claude_cli_with_home(
+    my_uid: u32,
+    pids: &[u32],
+    home: impl Fn() -> Result<PathBuf, String>,
+) -> CliScanOutcome {
+    use os_proc::ProcInspectStatus::{Alive, ForeignOrNonTarget, Gone};
+
     let self_pid = std::process::id();
     CliScanOutcome::from_inspections(pids.iter().copied().map(|pid| {
         if pid == 0 || pid == self_pid {
             return Ok(None);
         }
-        let (_, (exe_path, argv)) = match os_proc::inspect_macos_named_instance(
+        // With an unreadable main image path, a version-like BSD name remains a candidate.
+        // A mapped vnode with the same basename cannot independently rule out the main image.
+        let match_status = os_proc::inspect_macos_named_instance(
             pid,
             my_uid,
             is_macos_claude_cli_candidate_name,
-            |_| false,
+            is_macos_claude_version_prefix,
             |exe, stamp| {
+                let path = Path::new(&exe);
+                if let Some(home) = macos_claude_version_home(path, &home)? {
+                    return inspect_macos_claude_version(pid, my_uid, stamp, path, &home);
+                }
                 if is_trusted_macos_claude_exe(&exe)
                     || exe.to_ascii_lowercase().contains("claude-guard")
                 {
-                    return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget);
+                    return Ok(ForeignOrNonTarget);
                 }
-                let exe_base = Path::new(&exe)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
+                let exe_base = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if exe_base.eq_ignore_ascii_case("claude") {
-                    return Ok(os_proc::ProcInspectStatus::Alive((exe, Vec::new())));
+                    return Ok(Alive(classify_unix_claude_cli_exe_and_argv(&exe, &[])));
                 }
                 if is_unix_claude_cli_runtime(exe_base) {
-                    match query_macos_proc_argv_checked(pid, my_uid, stamp)? {
-                        os_proc::ProcInspectStatus::Alive(args) => {
-                            return Ok(os_proc::ProcInspectStatus::Alive((exe, args)))
-                        }
-                        os_proc::ProcInspectStatus::Gone => {
-                            return Ok(os_proc::ProcInspectStatus::Gone)
-                        }
-                        os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                            return Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
-                        }
-                    }
+                    return Ok(match query_macos_proc_argv_checked(pid, my_uid, stamp)? {
+                        Alive(args) => Alive(classify_unix_claude_cli_exe_and_argv(&exe, &args)),
+                        Gone => Gone,
+                        ForeignOrNonTarget => ForeignOrNonTarget,
+                    });
                 }
-                Ok(os_proc::ProcInspectStatus::ForeignOrNonTarget)
+                Ok(ForeignOrNonTarget)
             },
-        )? {
-            os_proc::ProcInspectStatus::Alive(v) => v,
-            os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                return Ok(None);
-            }
-        };
-        Ok(classify_unix_claude_cli_exe_and_argv(&exe_path, &argv).then_some(pid))
+        )?;
+        Ok(matches!(match_status, Alive((_, true))).then_some(pid))
     }))
 }
 

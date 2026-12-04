@@ -678,6 +678,195 @@ fn inspect_macos_instance_with_bsd<T>(
     Ok(ProcInspectStatus::Alive((before_stamp, payload)))
 }
 
+/// File object identity (`st_dev`, `st_ino`) of a vnode. `dev` keeps the 32-bit Darwin `dev_t`.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MacOsFileId {
+    pub dev: u32,
+    pub ino: u64,
+}
+
+/// The vnode behind one mapped region, as reported by `PROC_PIDREGIONPATHINFO`.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MacOsMappedVnode {
+    pub file_id: MacOsFileId,
+    pub path: std::path::PathBuf,
+}
+
+/// Find the file object behind a live process's main executable mapping.
+///
+/// For the native Mach-O layout, the first file-backed region is the main image's `__TEXT`.
+/// The caller must also corroborate its path against `proc_pidpath` before using its identity.
+#[cfg(target_os = "macos")]
+pub(crate) fn query_macos_main_image(
+    pid: u32,
+) -> Result<ProcInspectStatus<MacOsMappedVnode>, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    const VREG: libc::c_int = 1;
+    let fail =
+        |reason: &str| format!("main executable mapping of pid {pid} is unverifiable: {reason}");
+    let mut address = 0u64;
+    for _ in 0..4096 {
+        let info = match read_macos_region_with_path(pid, address)? {
+            ProcInspectStatus::Gone => return Ok(ProcInspectStatus::Gone),
+            ProcInspectStatus::ForeignOrNonTarget => {
+                return Ok(ProcInspectStatus::ForeignOrNonTarget)
+            }
+            ProcInspectStatus::Alive(info) => info,
+        };
+        let region = info.prp_prinfo;
+        let vnode = info.prp_vip.vip_vi;
+        if vnode.vi_type != 0 || info.prp_vip.vip_path[0][0] != 0 {
+            if vnode.vi_type != VREG
+                || vnode.vi_stat.vst_mode & libc::S_IFMT != libc::S_IFREG
+                || vnode.vi_stat.vst_ino == 0
+                || region.pri_protection & libc::VM_PROT_EXECUTE as u32 == 0
+            {
+                return Err(fail(
+                    "first file-backed region is not executable regular-file text",
+                ));
+            }
+            let path: Vec<u8> = info
+                .prp_vip
+                .vip_path
+                .iter()
+                .flatten()
+                .map(|&byte| byte as u8)
+                .collect();
+            let path = std::ffi::CStr::from_bytes_until_nul(&path)
+                .map_err(|_| fail("unterminated vnode path"))?;
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+            if !path.is_absolute() {
+                return Err(fail("first file-backed region has no absolute vnode path"));
+            }
+            return Ok(ProcInspectStatus::Alive(MacOsMappedVnode {
+                file_id: MacOsFileId {
+                    dev: vnode.vi_stat.vst_dev,
+                    ino: vnode.vi_stat.vst_ino,
+                },
+                path: path.to_owned(),
+            }));
+        }
+        match region.pri_address.checked_add(region.pri_size) {
+            Some(next) if next > address && region.pri_size > 0 => address = next,
+            _ => return Err(fail("region walk did not advance")),
+        }
+    }
+    Err(fail("too many regions before the first file-backed region"))
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcRegionInfo {
+    pri_protection: u32,
+    pri_max_protection: u32,
+    pri_inheritance: u32,
+    pri_flags: u32,
+    pri_offset: u64,
+    pri_behavior: u32,
+    pri_user_wired_count: u32,
+    pri_user_tag: u32,
+    pri_pages_resident: u32,
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    pri_address: u64,
+    pri_size: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcRegionWithPathInfo {
+    prp_prinfo: ProcRegionInfo,
+    prp_vip: libc::vnode_info_path,
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_region_with_path(
+    pid: u32,
+    address: u64,
+) -> Result<ProcInspectStatus<ProcRegionWithPathInfo>, String> {
+    // <sys/proc_info.h>: public flavor PROC_PIDREGIONPATHINFO and its C layout above.
+    const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+
+    let mut info: ProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<ProcRegionWithPathInfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            PROC_PIDREGIONPATHINFO,
+            address,
+            (&mut info as *mut ProcRegionWithPathInfo).cast(),
+            size,
+        )
+    };
+    if rc <= 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if is_macos_proc_esrch_errno(errno) {
+            return Ok(ProcInspectStatus::Gone);
+        }
+        return Err(format!(
+            "proc_pidinfo(PROC_PIDREGIONPATHINFO) failed for pid {pid} (rc={rc}, {})",
+            macos_errno_detail(errno)
+        ));
+    }
+    if rc != size {
+        return Err(format!(
+            "proc_pidinfo(PROC_PIDREGIONPATHINFO) returned {rc} bytes for pid {pid}, expected {size}"
+        ));
+    }
+    Ok(ProcInspectStatus::Alive(info))
+}
+
+/// Resolve the home directory recorded for `uid` in the user database (not `$HOME`).
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_uid_home_dir(uid: u32) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf_len = 4096usize;
+    while buf_len <= 65536 {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buf = vec![0u8; buf_len];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || res.is_null() {
+            return Err(format!("getpwuid_r({uid}) found no user record (rc={rc})"));
+        }
+        let dir = unsafe { (*res).pw_dir };
+        if dir.is_null() {
+            return Err(format!("getpwuid_r({uid}) returned no home directory"));
+        }
+        let dir = unsafe { std::ffi::CStr::from_ptr(dir) }.to_bytes();
+        if dir.is_empty() {
+            return Err(format!(
+                "getpwuid_r({uid}) returned an empty home directory"
+            ));
+        }
+        return Ok(std::ffi::OsStr::from_bytes(dir).into());
+    }
+    Err(format!("getpwuid_r({uid}) record exceeds 64 KiB"))
+}
+
 /// Pure testable buffer-growth loop for `proc_listpids(PROC_UID_ONLY, uid)` (current user session
 /// UID scope, R2 P1-B). Rejects 0-byte returns, empty snapshots, and incomplete snapshots missing
 /// `required_self_pid` so enumeration failures never collapse into an empty process list.
