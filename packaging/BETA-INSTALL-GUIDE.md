@@ -9,7 +9,7 @@
 1. **选择对应芯片版本与安装包形态**
    - Apple Silicon（M1/M2/M3/M4）：`ClaudeGuard-<version>-macos-arm64.pkg`
    - Intel Mac（`x86_64`）：`ClaudeGuard-<version>-macos-x86_64.pkg`
-     > **放行门禁（Item #7 决策 #2）**：Intel `x86_64` 安装包必须先在物理 Intel Mac 真机完成 `SPEC.md` §10 全部 10 项验收后才对成员发放。
+     > **放行门禁（Item #7 决策 #2）**：Intel `x86_64` 安装包必须先在物理 Intel Mac 真机完成 `SPEC.md` §10 全部验收后才对成员发放。
    - **包类型说明**：
      - 完整内测安装包：`ClaudeGuard-<version>-macos-<arch>.pkg`（构建脚本 `build-pkg.sh` 默认要求传入 `--app-bundle` 同时打包 `/Applications/Claude Guard.app` 与守护进程）；
      - 仅服务调试包：`ClaudeGuard-service-only-<version>-macos-<arch>.pkg`（仅显式指定 `--service-only` 时生成）；
@@ -69,6 +69,8 @@
 ---
 
 ## 三、首次使用检查
+
+> 「关闭系统代理」只会把系统代理置为关闭，不会保存也不会自动恢复你原有的代理设置；需要上网时请自行在系统设置或代理客户端里重新开启。
 
 1. 启动桌面端 **Claude Guard**，点击底部「**导入团队密钥**」导入管理员发放的个人 `.teamkey` 文件；
 2. 如有个人机场订阅（大陆成员），在「日常上网区」填入订阅地址并同步；日本成员保持空订阅即可；
