@@ -26,9 +26,9 @@
 		<string>--data-dir</string>
 		<string>/Library/Application Support/ClaudeGuard/data</string>
 		<string>--geoip-sha256</string>
-		<string>fd85e0deff7bd11d984a95062f13a02552c0349a1f3a9b245e71160ab3598367</string>
+		<string>a8b03070b656169be7d6441205c14baf6ebce39779565f64a79057aba97e9649</string>
 		<string>--geosite-sha256</string>
-		<string>b17bad0a2b2a46d9cab7de45327a73e81aca9e362faf7c44c1430704acba86e3</string>
+		<string>f5e6eb239ec40043d47d0c90fe87244d69ca16ae0ff4981b129126a48d266cea</string>
 		<string>--runtime-yaml</string>
 		<string>/Library/Application Support/ClaudeGuard/data/runtime.yaml</string>
 		<string>--teamkey-path</string>
