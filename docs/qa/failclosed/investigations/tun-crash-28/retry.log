@@ -1,0 +1,2 @@
+2026-12-05T11:41:50.6871820Z test p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation ... ok
+2026-12-05T11:41:50.6970710Z workspace cargo_exit=0 named_passed=367

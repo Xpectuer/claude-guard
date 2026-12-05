@@ -1,0 +1,26 @@
+{
+  "controls": {
+    "normal": {
+      "scope": "回环夹具",
+      "exit": 0
+    },
+    "cold-503": {
+      "scope": "回环夹具",
+      "exit": 0
+    },
+    "port-occupied": {
+      "scope": "仅验证端口占用",
+      "exit": 0
+    }
+  },
+  "field_acceptance": {
+    "normal": "未验",
+    "cold-503": "未验",
+    "port-occupied": "未验",
+    "filter-exit": "未验",
+    "existing-tcp-quic": "未验",
+    "network-change": "未验",
+    "wake": "未验",
+    "early-boot": "未验"
+  }
+}

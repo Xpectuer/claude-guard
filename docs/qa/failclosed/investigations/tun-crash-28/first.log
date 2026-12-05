@@ -1,0 +1,3 @@
+2026-12-05T11:35:18.5247780Z test p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation ... FAILED
+2026-12-05T11:35:18.5272400Z test result: FAILED. 93 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 92.09s
+2026-12-05T11:35:18.5289330Z workspace cargo_exit=101 named_passed=366
