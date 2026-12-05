@@ -69,6 +69,10 @@
 
 ## 二、Windows x64 安装指引（NSIS `.exe`）
 
+**已知安装限制。** 若出现 `Security boundary violation (StateDir ancestor)`，错误里的路径是权限检查失败的上级目录。例如，若该目录向「经过身份验证的用户」授予 `Modify`，安装器会拒绝继续，即使应用目录本身仅管理员可写。以管理员身份重试也会执行同一检查。
+
+记下报错中的目录、权限与 SID，用 `icacls "报错中的目录"` 只读核对。新装优先选用默认的 `%ProgramData%\ClaudeGuard`；自定义路径需由管理员确认各级父目录的权限。已有安装或默认路径报错时，把原始错误交给管理员核查，保留现有数据。请勿为通过检查而修改整个工作区或盘根的权限。
+
 1. **构建方式与防开发包误发门禁**
    - 发布构建统一通过 `packaging/windows/build-installer.ps1` 调用 `makensis.exe`，在编译期核验 `claude-guard-service.exe --print-build-info` 为 `release` 模式并注入 `EXPECTED_SERVICE_SHA256`；开发测试包仅在显式传入 `-AllowDevService` 时生成 `ClaudeGuard-<version>-windows-x64-dev-setup.exe`。
 2. **绕过 SmartScreen 未知发布者提示（一次性）**

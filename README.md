@@ -166,6 +166,7 @@ python3 .agents/skills/runtime-check/scripts/runtime_check.py run \
 
 Do **not** treat passing compilation, unit/integration suites, or GitHub Actions runner builds as release sign-off:
 
+- **Windows custom installation paths**: The installer rejects a state directory beneath an ancestor that grants unsafe modification rights. The Windows lifecycle fixture runs under a dedicated directory and exercises this rejection with an explicit ACL. See the [Windows installation guide](packaging/BETA-INSTALL-GUIDE.md).
 - **Physical-Machine Acceptance Pending (`SPEC.md §10`)**: None of the 10 end-to-end physical-machine acceptance checks in [SPEC.md](SPEC.md) (§10) have been executed on real macOS or real Windows hosts.
 - **Independent Intel `x86_64` Mac Gate**: Per [packaging/assets-manifest.json](packaging/assets-manifest.json) (`requires_intel_mac_10_item_physical_acceptance`) and [packaging/BETA-INSTALL-GUIDE.md](packaging/BETA-INSTALL-GUIDE.md), Intel `x86_64` `.pkg` builds are strictly gated and must pass all 10 [SPEC.md](SPEC.md) §10 checks on a physical Intel Mac before any member distribution.
 - **Privileged Daemon, Wintun TUN & Installer Lifecycle**: Real elevated execution (`root` LaunchDaemon / `LocalSystem` SCM, `go:embed` Wintun TUN creation, dual-stack IPv6 leak validation, live `h2` vs `h3`/QUIC blocking, disconnect Kill-Switch, tray exit, and installer install/upgrade/uninstall recovery) has not yet been tested on physical hardware.
