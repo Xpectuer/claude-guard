@@ -20,7 +20,9 @@ sleep 1
 cat "$D/url"
 ```
 
-**3 · guardadmin 设置。** 在 guest 的独立管理员终端中填入现场核实的 UUID 与 qa 提供的本轮 URL。使用已核对的二进制，或照下方编译。程序限制服务名、UUID、URL；以配置锁比较并提交，日志的旧值保存在管理员私有目录。错误时保留日志，停下交 QA 判断。
+**3 · guardadmin 设置（等待机主单独授权）。** 当前工具使用 SCPreferencesCreate，修改系统网络服务 PAC 需要有效 UID 0。只有机主批准本轮专用 guest、Guard-QA 服务及 apply/restore 的有限 sudo 窗口，并收到秘书局确认，才执行本步与步骤 6 的写操作。普通 Aqua 管理员终端仍以非 root UID 运行；launchctl asuser 不能授予 root。可从 guardadmin 的 SSH 会话运行 sudo，若 sudo 策略要求交互认证，需分配 TTY。qa 的观察器与 Desktop 继续在普通用户的 Aqua 会话运行。
+
+ 在 guest 的独立管理员终端中填入现场核实的 UUID 与 qa 提供的本轮 URL。使用已核对的二进制，或照下方编译。程序限制服务名、UUID、URL；以配置锁比较并提交，日志的旧值保存在管理员私有目录。错误时保留日志，停下交 QA 判断。
 
 ```sh
 umask 077
@@ -30,7 +32,7 @@ S='<现场 UUID>'
 U='<本轮输出的完整回环 URL>'
 networksetup -getautoproxyurl Guard-QA > "$A/before.txt"
 scutil --proxy > "$A/effective-before.txt"
-"$A/GuestPAC" apply "$S" "$U" Guard-QA "$A/original.plist" &&
+sudo -- "$A/GuestPAC" apply "$S" "$U" Guard-QA "$A/original.plist" &&
 networksetup -getautoproxyurl Guard-QA && scutil --proxy
 ```
 
@@ -49,7 +51,7 @@ kill -HUP "$LAB"
 **6 · guardadmin 精确恢复，然后 qa 停止。** 在原管理员终端用同一份日志运行。恢复只允许本轮自有值或已恢复原值，逐键保留原值缺失与关闭的区别。外部改写、服务改变、有效读回不符或提交失败，保留现场，记「未恢复」；按预先核准的 guest 快照流程处理。不要用简单 off 冒充恢复。恢复完成前保持记录器运行。
 
 ```sh
-"$A/GuestPAC" restore "$S" "$U" Guard-QA "$A/original.plist" &&
+sudo -- "$A/GuestPAC" restore "$S" "$U" Guard-QA "$A/original.plist" &&
 networksetup -getautoproxyurl Guard-QA >"$A/after.txt" &&
 scutil --proxy >"$A/effective-after.txt" &&
 diff -u "$A/before.txt" "$A/after.txt" &&
@@ -63,6 +65,8 @@ kill -TERM "$LAB"
 wait "$LAB" && python3 guest_observer.py "$D/run" --summary
 (cd "$D/run" && shasum -a 256 events.jsonl summary.json > SHA256SUMS)
 ```
+
+**权限备选。** 若机主不采用 sudo，可另行评审 Authorization Services 与 SCPreferencesCreateWithAuthorization 的实现，在交互会话请求所需授权。现有工具未实现此路径。
 
 **如何裁定。** events.jsonl、summary.json、摘要在每轮的 run 下。complete 表示记录器正常收尾。desktop_main_observed=false 是观测窗口未命中本体；同时检查 bundled_helper_observed、逐条 pid/path、established 和身份未知行。连接级证据不能定位复用隧道内的请求。界面错误可以登记为「该动作报错」，不能签其他请求未外发。
 
