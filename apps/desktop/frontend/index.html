@@ -107,6 +107,10 @@
         <button class="btn btn-ghost btn-sm" id="disable-proxy-btn" type="button">关闭冲突系统代理</button>
         <button class="btn btn-ghost btn-sm" id="copy-diag-btn" type="button">一键诊断并复制报告</button>
       </div>
+      <details class="nested-details">
+        <summary class="nested-summary">Guard 被强制退出后，如何处理仍在运行的 Claude Code？</summary>
+        <p class="nested-body">通过 user-connect 启动的旧 CLI 可能继续使用原代理地址，此时出口无法验证。原端口无人监听时，新连接会失败；端口被其他进程占用时，请求可能发往其他代理。请在原 CLI 终端输入 /exit，回到 shell 后再从 Guard 启动新会话。</p>
+      </details>
       <div class="inline-feedback" id="teamkey-feedback" hidden></div>
     </footer>
   </div>

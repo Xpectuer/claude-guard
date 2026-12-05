@@ -278,7 +278,9 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                         let credential_current = fs::symlink_metadata(&opts.teamkey)
                             .is_ok_and(|metadata| version(&metadata) == original);
                         let mut command = cli::command(public.port(), std::env::vars_os());
-                        cli_child = Some(cli::launch(owned, credential_current, next, generation, || command.spawn())?);
+                        let child = cli::launch(owned, credential_current, next, generation, || command.spawn())?;
+                        eprintln!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI"));
+                        cli_child = Some(child);
                         launch_pending = false;
                     }
                     if next.is_none() {

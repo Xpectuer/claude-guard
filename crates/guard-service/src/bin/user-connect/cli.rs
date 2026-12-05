@@ -193,11 +193,39 @@ mod tests {
             other.stdout.as_mut().unwrap().read_u8().await.unwrap(),
             b'R'
         );
+        let test_pid = std::process::id();
+        for (role, process) in [("owned", &owned), ("control", &other)] {
+            let pid = process.id().unwrap();
+            let record = std::process::Command::new("/bin/ps")
+                .env("TZ", "UTC")
+                .env("LC_ALL", "C")
+                .args(["-p", &pid.to_string(), "-o", "ppid=,lstart="])
+                .output()
+                .unwrap();
+            assert!(record.status.success());
+            let row = std::str::from_utf8(&record.stdout).unwrap().trim();
+            assert_eq!(
+                row.split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap(),
+                test_pid
+            );
+            println!(
+                "role={role} pid={pid} ppid_and_start_utc={row} executable={}",
+                executable.display()
+            );
+        }
         // Cancellation can drop the session future before its async epilogue runs.
         drop(owned);
         let closed = timeout(Duration::from_secs(3), stdout.read(&mut [0])).await;
         assert!(other.try_wait().unwrap().is_none());
+        let control_pid = other.id().unwrap();
         other.kill().await.unwrap();
+        assert!(other.id().is_none());
+        println!("control pid={control_pid} survived owner cleanup; explicitly reaped by fixture");
+
         assert!(
             matches!(closed, Ok(Ok(0))),
             "the owned CLI survived session teardown"
