@@ -2579,6 +2579,70 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    async fn spawn_sigterm_ignoring_escalation_child() -> (Child, u32) {
+        use tokio::time::{timeout_at, Instant};
+
+        const TIME_LIMIT: Duration = Duration::from_secs(3);
+        let spawn_started = Instant::now();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM && printf R && exec /bin/sleep 30 >/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "case 2 (graceful escalation): stage=spawn pid=none elapsed={:?} error={:?} cleanup=no child",
+                    spawn_started.elapsed(),
+                    err.kind()
+                )
+            });
+        let pid = child.id();
+        let started = Instant::now();
+        let deadline = started + TIME_LIMIT;
+
+        // SIGTERM remains ignored across exec, which keeps sleep in the same child
+        // process. The pipe carries only the byte written after trap succeeds.
+        let readiness = match child.stdout.take() {
+            Some(mut pipe) => {
+                let mut byte = [0];
+                match timeout_at(deadline, pipe.read(&mut byte)).await {
+                    Err(_) => Err("readiness deadline elapsed".into()),
+                    Ok(Err(err)) => Err(format!("read error: {:?}", err.kind())),
+                    Ok(Ok(0)) => Err("EOF before readiness byte".into()),
+                    Ok(Ok(_)) if byte != [b'R'] => Err("unexpected readiness byte".into()),
+                    Ok(Ok(_)) => match child.try_wait() {
+                        Ok(Some(status)) => Err(format!("child exited at readiness: {status}")),
+                        Ok(None) if Instant::now() >= deadline => {
+                            Err("readiness deadline elapsed".into())
+                        }
+                        Ok(None) => pid.ok_or_else(|| "missing child PID".into()),
+                        Err(err) => Err(format!("child liveness check error: {:?}", err.kind())),
+                    },
+                }
+            }
+            None => Err("missing readiness pipe".into()),
+        };
+        match readiness {
+            Ok(pid) => (child, pid),
+            Err(reason) => {
+                let elapsed = started.elapsed();
+                let cleanup_deadline = Instant::now() + TIME_LIMIT;
+                let kill_error = child.start_kill().err().map(|err| err.kind());
+                let cleanup = match timeout_at(cleanup_deadline, child.wait()).await {
+                    Ok(Ok(status)) => format!("reaped ({status})"),
+                    Ok(Err(err)) => format!("reap unconfirmed (wait error: {:?})", err.kind()),
+                    Err(_) => "reap unconfirmed (cleanup deadline elapsed)".into(),
+                };
+                panic!(
+                    "case 2 (graceful escalation): stage=readiness pid={pid:?} elapsed={elapsed:?} error={reason}; cleanup={cleanup} kill_error={kill_error:?}"
+                );
+            }
+        }
+    }
+
     /// r7 P0-D deterministic timing checkpoint:
     /// Inject an external `SIGKILL` strictly AFTER the final `try_wait()` returns `None` and
     /// strictly BEFORE `libc::kill(pid, SIGKILL)` runs, confirming via `waitid(P_PID, pid,
@@ -2652,18 +2716,7 @@ mod tests {
         // Case 2: Graceful stop (`force=false`) on a child ignoring SIGTERM -> escalates to SIGKILL,
         // with external SIGKILL injected right between final try_wait() & kill(SIGKILL).
         let hook_fired_2 = AtomicBool::new(false);
-        let mut child_escalate = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("trap '' TERM; sleep 30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid_2 = child_escalate.id().unwrap();
-        // Give `/bin/sh` a brief moment to install its `trap '' TERM`.
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (mut child_escalate, pid_2) = spawn_sigterm_ignoring_escalation_child().await;
         let hook_2 = |pid: u32| inject_external_sigkill_zombie(&hook_fired_2, pid);
         let out_2 = stop_unix_after_initial_liveness_check_inner(
             &mut child_escalate,
