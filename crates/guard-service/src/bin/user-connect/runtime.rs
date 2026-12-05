@@ -57,6 +57,7 @@ pub struct Options {
     #[arg(long)]
     pub launch_cli: bool,
     /// Reproduce dc372786 revocation on the first failed round for VM baseline measurement.
+    #[cfg(feature = "qa-baseline")]
     #[arg(long)]
     pub qa_baseline: bool,
     /// Launch a verified Chrome instance using an empty private profile slot.
@@ -316,7 +317,12 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
         "gateway"
     };
     let source = Source::open(generation)?;
-    let mut evidence = Evidence::new(generation, entry, opts.qa_baseline);
+    let mut evidence = Evidence::new(
+        generation,
+        entry,
+        #[cfg(feature = "qa-baseline")]
+        opts.qa_baseline,
+    );
     let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
@@ -355,7 +361,9 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                 }
                 _ = monitor.tick() => {
                     current()?;
-                    if !opts.qa_baseline && verify_loopback_listener_owned_by_pid(port,pid).is_err(){
+                    #[cfg(feature = "qa-baseline")]
+                    if opts.qa_baseline { continue; }
+                    if verify_loopback_listener_owned_by_pid(port,pid).is_err(){
                         return Err("中继监听身份失效，已撤证".into());
                     }
                 }
@@ -435,7 +443,9 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                     });
                 }
                 ended = traffic.join_next(), if !traffic.is_empty() => {
-                    if !opts.qa_baseline && matches!(ended,Some(Ok(Ok(gateway::ConnectionEnd::RelayUnavailable)))) {
+                    #[cfg(feature = "qa-baseline")]
+                    if opts.qa_baseline { continue; }
+                    if matches!(ended,Some(Ok(Ok(gateway::ConnectionEnd::RelayUnavailable)))) {
                         tx.send_replace(None);
                         evidence.revoke_relay();
                         traffic.abort_all();
@@ -552,7 +562,12 @@ mod qa {
             (DeadlineBarrier::Before, 0, 1),
             (DeadlineBarrier::Expired, 76, 0),
         ] {
-            let mut evidence = Evidence::new(generation, "cli", false);
+            let mut evidence = Evidence::new(
+                generation,
+                "cli",
+                #[cfg(feature = "qa-baseline")]
+                false,
+            );
             let proof = evidence.finish(Outcome::Matched, Instant::now(), 0);
             let expiry = proof.unwrap().expires;
             let (path, mut audit) = audit::tests::file(Entry::Cli);
@@ -597,6 +612,7 @@ mod tests {
                 mihomo: dir.path().join("missing.kernel"),
                 port: 0,
                 launch_cli: matches!(entry, Entry::Cli),
+                #[cfg(feature = "qa-baseline")]
                 qa_baseline: false,
                 launch_chrome: matches!(entry, Entry::Chrome).then(|| dir.path().join("chrome")),
             };

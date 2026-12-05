@@ -157,7 +157,7 @@ python3 .agents/skills/runtime-check/scripts/runtime_check.py run \
 
 ### User-Connect Launch Evidence
 
-On macOS, the `user-connect` launch entries write one UTF-8 JSON object per line under the user's private observation directory. Chrome page events can carry an optional run-local `page` ordinal. Older files without this field remain readable and provide their original browser-wide records. The reader rejects damaged or incomplete evidence and reports the original file line, byte offset and last readable UTC point when available. The interval after that point remains unknown. See the [launch evidence schema and offline replay commands](docs/qa/failclosed/launch-evidence.md).
+On macOS, the `user-connect` launch entries write one UTF-8 JSON object per line under the user's private observation directory. Chrome page events can carry an optional run-local `page` ordinal. Older files without this field remain readable at browser scope. The reader checks required fields, event types and state transitions before advancing its last validated UTC point. Damaged or incomplete evidence reports the original file line, zero-based byte offset and last validated UTC point when available. The interval after that point remains unknown. See the [launch evidence schema and offline replay commands](docs/qa/failclosed/launch-evidence.md).
 
 ### What Has Been Verified (Non-Privileged & CI)
 

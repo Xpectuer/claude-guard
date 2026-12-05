@@ -20,9 +20,13 @@ mod status;
 async fn main() -> std::process::ExitCode {
     use clap::Parser;
     let options = runtime::Options::parse();
-    let mut evidence = options
-        .entry()
-        .map(|entry| audit::Audit::begin(entry, options.qa_baseline));
+    let mut evidence = options.entry().map(|entry| {
+        audit::Audit::begin(
+            entry,
+            #[cfg(feature = "qa-baseline")]
+            options.qa_baseline,
+        )
+    });
     let code = match runtime::run(options, evidence.as_mut()).await {
         Ok(code) => code,
         Err(error) => {

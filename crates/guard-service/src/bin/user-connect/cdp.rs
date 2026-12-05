@@ -73,6 +73,7 @@ struct Page {
     root: Option<String>,
     requests: HashSet<String>,
     subscribed: bool,
+    deadline: Option<Instant>,
 }
 
 impl Page {
@@ -83,6 +84,7 @@ impl Page {
             root: None,
             requests: HashSet::new(),
             subscribed: false,
+            deadline: None,
         }
     }
 
@@ -128,6 +130,8 @@ pub struct Observation {
     output: Vec<u8>,
     written: usize,
     deadline: Instant,
+    page_timeout: Duration,
+    initial_seq: u64,
     seq: u64,
     highest_page: u32,
     pending: HashMap<u64, Reply>,
@@ -145,6 +149,8 @@ impl Observation {
             output: Vec::new(),
             written: 0,
             deadline: Instant::now() + Duration::from_secs(3),
+            page_timeout: Duration::from_secs(3),
+            initial_seq: seq,
             seq,
             highest_page: 0,
             pending: HashMap::new(),
@@ -191,10 +197,27 @@ impl Observation {
             }
             return Ok(None);
         }
-        if self.ready {
-            return self.exchange().await;
+        let first_page = self
+            .pages
+            .iter()
+            .filter_map(|(&number, page)| page.deadline.map(|deadline| (deadline, number)))
+            .min();
+        let (deadline, page) = match first_page {
+            Some((deadline, number)) if self.ready || deadline < self.deadline => {
+                (deadline, Some(number))
+            }
+            _ if !self.ready => (self.deadline, None),
+            _ => return self.exchange().await,
+        };
+        if deadline > Instant::now() {
+            if let Ok(event) = timeout_at(deadline, self.exchange()).await {
+                return event;
+            }
         }
-        timeout_at(self.deadline, self.exchange()).await?
+        match page {
+            Some(number) => self.end_page(number, true),
+            None => Err(io::ErrorKind::TimedOut.into()),
+        }
     }
 
     async fn exchange(&mut self) -> io::Result<Option<ObservedChromeEvent>> {
@@ -214,12 +237,25 @@ impl Observation {
     fn reply(&mut self, id: u64, frame: &Value) -> io::Result<Option<ObservedChromeEvent>> {
         use ChromeEvent::*;
 
-        let reply = self
-            .pending
-            .remove(&id)
-            .ok_or_else(|| io::Error::other("unexpected observation response"))?;
+        let Some(reply) = self.pending.remove(&id) else {
+            if id > self.initial_seq && id <= self.seq {
+                // IDs are never reused. A reply for a retired page cannot add it back.
+                return Ok(None);
+            }
+            return Err(io::Error::other("unexpected observation response"));
+        };
         let session = frame["sessionId"].as_str();
         let result = &frame["result"];
+        if let Some(number) = reply.page() {
+            if self
+                .pages
+                .get(&number)
+                .and_then(|page| page.deadline)
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                return self.end_page(number, true);
+            }
+        }
         match reply {
             Reply::Discover => {
                 if session.is_some() || !result.is_object() {
@@ -233,8 +269,7 @@ impl Observation {
                 }
                 let Some(new_session) = result["sessionId"].as_str().filter(|id| !id.is_empty())
                 else {
-                    self.pages.remove(&number);
-                    return Ok(Some(scoped(number, PageObservationUnavailable)));
+                    return self.end_page(number, true);
                 };
                 if session.is_some() || self.by_session(new_session).is_some() {
                     return Err(io::Error::other("invalid CDP target attachment identity"));
@@ -258,8 +293,7 @@ impl Observation {
                             "primary CDP observation subscription failed",
                         ));
                     }
-                    self.pages.remove(&number);
-                    return Ok(Some(scoped(number, PageObservationUnavailable)));
+                    return self.end_page(number, true);
                 }
                 if frame_tree && page.root.is_none() {
                     page.root = Some(required_str(&result["frameTree"]["frame"]["id"])?.into());
@@ -270,6 +304,7 @@ impl Observation {
                     .any(|other| other.page() == Some(number))
                 {
                     page.subscribed = true;
+                    page.deadline = None;
                     if number != 0 {
                         return Ok(Some(scoped(number, PageObservationStarted)));
                     }
@@ -301,6 +336,7 @@ impl Observation {
             return Err(io::Error::other("primary observed target ended"));
         }
         let page = self.pages.remove(&number).unwrap();
+        self.pending.retain(|_, reply| reply.page() != Some(number));
         let kind = if page.subscribed && !crashed {
             PageObservationEnded
         } else {
@@ -327,8 +363,7 @@ impl Observation {
         }
 
         match method {
-            // Existing discovery inventory arrives before the acknowledgement.
-            "Target.targetCreated" if self.discovered && p["targetInfo"]["type"] == "page" => {
+            "Target.targetCreated" if p["targetInfo"]["type"] == "page" => {
                 let target = required_str(&p["targetInfo"]["targetId"])?;
                 if self.by_target(target).is_some() {
                     return Ok(None);
@@ -338,14 +373,21 @@ impl Observation {
                 }
                 self.highest_page += 1;
                 let number = self.highest_page;
-                self.pages.insert(number, Page::new(target.into(), None));
+                let mut page = Page::new(target.into(), None);
+                page.deadline = Some(Instant::now() + self.page_timeout);
+                self.pages.insert(number, page);
                 // Explicit, passive attachment. No debugger pause, auto-attach or target control.
                 self.command(
                     "Target.attachToTarget",
                     json!({"params":{"targetId":target,"flatten":true}}),
                     Reply::Attach(number),
                 );
-                Ok(Some(scoped(number, PageTargetCreated)))
+                let kind = if self.discovered {
+                    PageTargetCreated
+                } else {
+                    PageTargetDiscovered
+                };
+                Ok(Some(scoped(number, kind)))
             }
             "Target.targetDestroyed" | "Target.targetCrashed" => {
                 if let Some(number) = self.by_target(required_str(&p["targetId"])?) {
@@ -400,6 +442,30 @@ mod tests {
         }
     }
 
+    async fn reply_to_subscription(peer: &mut UnixStream, method: &str, session: &str) {
+        let command = receive(peer).await;
+        assert_eq!(command["method"], method);
+        assert_eq!(command["sessionId"], session);
+        let result = if method == "Page.getFrameTree" {
+            json!({"frameTree":{"frame":{"id":"main"}}})
+        } else {
+            json!({})
+        };
+        send(
+            peer,
+            json!({"id":command["id"],"sessionId":session,"result":result}),
+        )
+        .await;
+    }
+
+    async fn discover(peer: &mut UnixStream, target: &str) {
+        send(peer, json!({"method":"Target.targetCreated","params":{"targetInfo":{"type":"page","targetId":target}}})).await;
+    }
+
+    async fn commit(peer: &mut UnixStream, session: &str) {
+        send(peer, json!({"method":"Page.frameNavigated","sessionId":session,"params":{"frame":{"id":"main"}}})).await;
+    }
+
     #[tokio::test]
     async fn interleaved_frames_keep_same_page_open_and_navigation_stages_separate() {
         use ChromeEvent::*;
@@ -416,7 +482,7 @@ mod tests {
                 json!({"id":12,"sessionId":"owned","result":{}}),
                 json!({"method":"Page.frameRequestedNavigation","sessionId":"owned","params":{"frameId":"main","url":"redact"}}),
                 json!({"id":13,"sessionId":"owned","result":{}}),
-                json!({"method":"Target.targetCreated","params":{"targetInfo":{"targetId":"existing","type":"page"}}}),
+                json!({"method":"Target.targetCreated","params":{"targetInfo":{"targetId":"initial","type":"page"}}}),
                 json!({"id":14,"result":{}}),
                 json!({"method":"Page.frameRequestedNavigation","sessionId":"foreign","params":{"frameId":"main"}}),
                 json!({"method":"Page.frameRequestedNavigation","sessionId":"owned","params":{"frameId":"subframe"}}),
@@ -456,6 +522,142 @@ mod tests {
                 SameDocumentCommitted,
                 WindowOpenRequested,
                 PageTargetCreated,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_target_inventory_deduplicates_primary_and_observes_existing_page() {
+        use ChromeEvent::*;
+        let (reader, mut peer) = UnixStream::pair().unwrap();
+        let mut observer =
+            Observation::new(Pipe::new(reader), 0, "primary".into(), "initial".into());
+        let commands = async {
+            for method in METHODS {
+                reply_to_subscription(&mut peer, method, "initial").await;
+            }
+            let discovery = receive(&mut peer).await;
+            assert_eq!(discovery["method"], "Target.setDiscoverTargets");
+            for target in ["primary", "existing", "existing", "primary"] {
+                discover(&mut peer, target).await;
+            }
+            send(&mut peer, json!({"id":discovery["id"],"result":{}})).await;
+            let attach = receive(&mut peer).await;
+            assert_eq!(attach["method"], "Target.attachToTarget");
+            assert_eq!(
+                attach["params"],
+                json!({"targetId":"existing","flatten":true})
+            );
+            send(
+                &mut peer,
+                json!({"id":attach["id"],"result":{"sessionId":"existing-session"}}),
+            )
+            .await;
+            for method in METHODS {
+                reply_to_subscription(&mut peer, method, "existing-session").await;
+            }
+            commit(&mut peer, "existing-session").await;
+            drop(peer);
+        };
+        let events = async {
+            let mut output = Vec::new();
+            while let Ok(event) = observer.next().await {
+                output.extend(event);
+            }
+            output
+        };
+        let ((), events) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(commands, events)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                scoped(1, PageTargetDiscovered),
+                ObservationStarted.into(),
+                scoped(1, PageObservationStarted),
+                scoped(1, NavigationCommitted),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn page_attach_and_subscription_timeouts_do_not_restore_late_pages() {
+        use ChromeEvent::*;
+        let (reader, mut peer) = UnixStream::pair().unwrap();
+        let mut observer =
+            Observation::new(Pipe::new(reader), 0, "primary".into(), "initial".into());
+        observer.page_timeout = Duration::from_millis(100);
+        let (unavailable, mut timeouts) = tokio::sync::mpsc::unbounded_channel();
+        let commands = async {
+            for method in METHODS {
+                reply_to_subscription(&mut peer, method, "initial").await;
+            }
+            let discovery = receive(&mut peer).await;
+            assert_eq!(discovery["method"], "Target.setDiscoverTargets");
+            send(&mut peer, json!({"id":discovery["id"],"result":{}})).await;
+
+            discover(&mut peer, "unresponsive").await;
+            let attach = receive(&mut peer).await;
+            assert_eq!(attach["method"], "Target.attachToTarget");
+            assert_eq!(timeouts.recv().await, Some(1));
+            send(
+                &mut peer,
+                json!({"id":attach["id"],"result":{"sessionId":"stale-attach"}}),
+            )
+            .await;
+            commit(&mut peer, "stale-attach").await;
+
+            discover(&mut peer, "late-subscription").await;
+            let attach = receive(&mut peer).await;
+            assert_eq!(attach["params"]["targetId"], "late-subscription");
+            send(
+                &mut peer,
+                json!({"id":attach["id"],"result":{"sessionId":"stale-subscription"}}),
+            )
+            .await;
+            for method in &METHODS[..2] {
+                reply_to_subscription(&mut peer, method, "stale-subscription").await;
+            }
+            let last = receive(&mut peer).await;
+            assert_eq!(last["method"], "Network.enable");
+            assert_eq!(timeouts.recv().await, Some(2));
+            send(
+                &mut peer,
+                json!({"id":last["id"],"sessionId":"stale-subscription","result":{}}),
+            )
+            .await;
+            commit(&mut peer, "stale-subscription").await;
+            commit(&mut peer, "initial").await;
+            drop(peer);
+        };
+        let events = async {
+            let mut output = Vec::new();
+            while let Ok(event) = observer.next().await {
+                if let Some(event) = event {
+                    if event.kind == PageObservationUnavailable {
+                        unavailable.send(event.page.unwrap()).unwrap();
+                    }
+                    output.push(event);
+                }
+            }
+            output
+        };
+        let ((), events) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(commands, events)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            [
+                ObservationStarted.into(),
+                scoped(1, PageTargetCreated),
+                scoped(1, PageObservationUnavailable),
+                scoped(2, PageTargetCreated),
+                scoped(2, PageObservationUnavailable),
+                scoped(0, NavigationCommitted),
             ]
         );
     }

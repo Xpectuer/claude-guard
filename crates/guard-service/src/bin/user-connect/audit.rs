@@ -36,6 +36,7 @@ pub enum ChromeEvent {
     DocumentRequestCanceled,
     WindowOpenRequested,
     PageTargetCreated,
+    PageTargetDiscovered,
     PageObservationStarted,
     PageObservationEnded,
     PageObservationUnavailable,
@@ -121,19 +122,23 @@ pub struct Audit {
 }
 
 impl Audit {
-    pub fn begin(entry: Entry, qa_baseline: bool) -> Self {
+    pub fn begin(entry: Entry, #[cfg(feature = "qa-baseline")] qa_baseline: bool) -> Self {
         let run_id = format!("{:032x}", rand::random::<u128>());
         let uid = unsafe { libc::geteuid() };
         let dir = observation_dir(uid);
         let name = format!("{run_id}.jsonl");
-        Self::new(entry, qa_baseline, run_id, move || {
-            open_sink(&dir, &name, uid)
-        })
+        Self::new(
+            entry,
+            #[cfg(feature = "qa-baseline")]
+            qa_baseline,
+            run_id,
+            move || open_sink(&dir, &name, uid),
+        )
     }
 
     fn new<W: Write>(
         entry: Entry,
-        qa_baseline: bool,
+        #[cfg(feature = "qa-baseline")] qa_baseline: bool,
         run_id: String,
         open: impl FnOnce() -> io::Result<W> + Send + 'static,
     ) -> Self {
@@ -165,7 +170,16 @@ impl Audit {
         };
         audit.emit(Event::Start {
             guard_pid: std::process::id(),
-            qa_baseline,
+            qa_baseline: {
+                #[cfg(feature = "qa-baseline")]
+                {
+                    qa_baseline
+                }
+                #[cfg(not(feature = "qa-baseline"))]
+                {
+                    false
+                }
+            },
         });
         audit
     }
@@ -309,6 +323,7 @@ pub mod tests {
         let path = dir.path().join("audit.jsonl");
         let audit = Audit::new(
             entry,
+            #[cfg(feature = "qa-baseline")]
             false,
             format!("{:032x}", rand::random::<u128>()),
             move || File::create(path),
@@ -320,7 +335,13 @@ pub mod tests {
         // Writes on this end fail once the other end is closed.
         let (out, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(peer);
-        Audit::new(entry, false, "closed".into(), move || Ok(out))
+        Audit::new(
+            entry,
+            #[cfg(feature = "qa-baseline")]
+            false,
+            "closed".into(),
+            move || Ok(out),
+        )
     }
 
     pub async fn read(dir: &tempfile::TempDir) -> Vec<Value> {
@@ -363,7 +384,13 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
         let output = File::create(&path).unwrap();
-        let audit = Audit::new(Entry::Cli, false, "partial".into(), || Ok(Partial(output)));
+        let audit = Audit::new(
+            Entry::Cli,
+            #[cfg(feature = "qa-baseline")]
+            false,
+            "partial".into(),
+            || Ok(Partial(output)),
+        );
         audit.finish(69).await;
         let bytes = fs::read(path).unwrap();
         assert!(!bytes.is_empty());
