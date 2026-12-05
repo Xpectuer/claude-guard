@@ -9,15 +9,15 @@ use tokio::{
 
 #[derive(Debug, Error)]
 pub enum Denied {
-    #[error("本代代理监听身份无法确认，已拒绝启动 Claude Code")]
+    #[error("本代代理监听身份无法确认，已拒绝启动受管应用")]
     Listener,
     #[error("凭据代次无法确认，当前代理会话不能继续")]
     Credential,
-    #[error("本代出口未获匹配证明，已拒绝启动 Claude Code")]
+    #[error("本代出口未获匹配证明，已拒绝启动受管应用")]
     Exit,
-    #[error("出口证明已过期，已拒绝启动 Claude Code")]
+    #[error("出口证明已过期，已拒绝启动受管应用")]
     Expired,
-    #[error("无法创建 Claude Code 子进程：{0}")]
+    #[error("无法创建受管应用子进程：{0}")]
     Spawn(io::Error),
 }
 
