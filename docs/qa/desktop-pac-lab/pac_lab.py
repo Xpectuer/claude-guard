@@ -62,6 +62,7 @@ class Lab:
                 ):
                     await self.tunnel(reader, writer, host)
                 else:
+                    await self.denied(writer, host, port)
                     writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
             else:
                 writer.write(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
@@ -72,6 +73,9 @@ class Lab:
         finally:
             writer.close()
             self.tasks.discard(task)
+
+    async def denied(self, writer, host, port):
+        pass
 
     async def tunnel(self, reader, writer, host):
         cid = uuid.uuid4().hex

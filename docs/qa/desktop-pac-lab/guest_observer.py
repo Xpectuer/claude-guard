@@ -9,7 +9,7 @@ import plistlib
 import signal
 import subprocess
 import uuid
-from pac_lab import Lab
+from pac_lab import DOMAINS, Lab
 
 APP = Path("/Applications/Claude.app")
 
@@ -75,6 +75,19 @@ class Observer(Lab):
     def log(self, **fields):
         super().log(run=self.run, **fields)
 
+    async def denied(self, writer, host, port):
+        # Never persist arbitrary authority text, credentials, or unknown host labels.
+        safe = host in DOMAINS
+        port_number = int(port) if port.isascii() and port.isdigit() and len(port) <= 5 else None
+        cid = uuid.uuid4().hex
+        src = writer.get_extra_info("peername")[1]
+        dst = writer.get_extra_info("sockname")[1]
+        self.log(event="connect_start", cid=cid, host=host if safe else "[redacted]",
+                 port=port_number if port_number and port_number <= 65535 else None,
+                 client_port=src, proxy_port=dst, denied=True)
+        self.log(event="identity", cid=cid, **await asyncio.to_thread(identify, src, dst))
+        self.log(event="connect_end", cid=cid, established=False)
+
     async def tunnel(self, reader, writer, host):
         cid = uuid.uuid4().hex
         src = writer.get_extra_info("peername")[1]
@@ -116,7 +129,7 @@ def summary(directory):
     for row in rows:
         cid = row.get("cid")
         if row["event"] == "connect_start":
-            conns[cid] = dict(cid=cid, host=row["host"], port=row["port"], utc=row["utc"],
+            conns[cid] = dict(cid=cid, host=row["host"], port=row["port"], utc=row["utc"], denied=row.get("denied",False),
                               pid=None, executable=None, role="unknown", established=None)
         elif cid in conns:
             if row["event"] == "identity":
@@ -127,10 +140,10 @@ def summary(directory):
                 conns[cid]["end_utc"] = row["utc"]
                 if "established" in row:
                     conns[cid]["established"] = row["established"]
-    roles = {c["role"] for c in conns.values()}
+    roles = {c["role"] for c in conns.values() if not c["denied"]}
     return dict(run=rows[0]["run"], pac_status=[r["status"] for r in rows if r["event"] == "pac"],
                 pac_listener_stopped=any(r["event"]=="pac_listener_stopped" for r in rows),
-                proxy_hits=len(conns), desktop_main_observed="desktop-main" in roles,
+                proxy_hits=sum(not c["denied"] for c in conns.values()), denied_hits=sum(c["denied"] for c in conns.values()), desktop_main_observed="desktop-main" in roles,
                 bundled_helper_observed="desktop-bundled-helper" in roles,
                 connections=list(conns.values()), request_path="不可观测",
                 fault_direct="不可观测，须独立同请求路径证据", complete=rows[-1]["event"]=="stopped")
