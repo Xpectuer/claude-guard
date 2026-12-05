@@ -155,6 +155,10 @@ python3 .agents/skills/runtime-check/scripts/runtime_check.py run \
 
 ## 5. Verification Status & Release Boundary
 
+### User-Connect Launch Evidence
+
+On macOS, the `user-connect` launch entries write one UTF-8 JSON object per line under the user's private observation directory. Chrome page events can carry an optional run-local `page` ordinal. Older files without this field remain readable at browser scope. The reader checks required fields, event types and state transitions before advancing its last validated UTC point. Damaged or incomplete evidence reports the original file line, zero-based byte offset and last validated UTC point when available. The interval after that point remains unknown. See the [launch evidence schema and offline replay commands](docs/qa/failclosed/launch-evidence.md).
+
 ### What Has Been Verified (Non-Privileged & CI)
 
 - **Native Dual-Platform CI on Frozen Step 3–5 Candidate (`24ea65d`)**: GitHub Actions Run `46782756177` (probed on branch `ci/step3-windows-probe` at `28eabec`) passed both `macos-15 / aarch64-apple-darwin` and `windows-2025 / x86_64-pc-windows-msvc` across desktop asset builds/tests, pinned `mihomo v1.19.34` + Geo verification, macOS packaging lint + `--validate-only`, Windows script parsing + unsigned NSIS compilation, `cargo check`, strict `clippy -D warnings`, serial workspace tests (with the 3 live-socket/pipe `t7_*` tests excluded via `.github/scripts/native_gates.py`), doctests, offline `mihomo -t` (`case7`), Windows Job Object standard-token tests, 4 negative release-gate checks, positive `release-trust-root` / `release-service-identity` tests, and `x86_64-apple-darwin` cross-check.

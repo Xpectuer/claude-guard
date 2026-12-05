@@ -1,5 +1,6 @@
 //! The only browser control channel is inherited by the new browser process.
 //! No remote debugging listener, OS open-url call or invocation of an existing browser.
+use super::{audit, cdp};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -63,12 +64,44 @@ impl Profile {
 
 pub struct Browser {
     pub child: Child,
-    pipe: BufReader<UnixStream>,
+    pipe: cdp::Pipe,
     seq: u64,
 }
 
 impl Browser {
-    pub fn spawn(profile: &Profile, port: u16, headless: bool) -> io::Result<Self> {
+    pub fn spawn(
+        profile: &Profile,
+        port: u16,
+        headless: bool,
+        audit: Option<&mut audit::Audit>,
+    ) -> io::Result<Self> {
+        Self::spawn_prepared(
+            Self::prepare(Path::new(BROWSER), profile, port, headless),
+            audit,
+        )
+    }
+
+    fn spawn_prepared(
+        prepared: io::Result<(Command, cdp::Pipe)>,
+        mut audit: Option<&mut audit::Audit>,
+    ) -> io::Result<Self> {
+        if let (Err(_), Some(audit)) = (&prepared, &mut audit) {
+            audit.setup_failed();
+        }
+        let (mut cmd, pipe) = prepared?;
+        Ok(Self {
+            child: audit::spawn(&mut cmd, audit)?,
+            pipe,
+            seq: 0,
+        })
+    }
+
+    fn prepare(
+        browser: &Path,
+        profile: &Profile,
+        port: u16,
+        headless: bool,
+    ) -> io::Result<(Command, cdp::Pipe)> {
         let (parent, child_socket) = Socket::pair()?;
         // Reserve a descriptor above Chromium's fd 3/4 before the pre-exec dup2.
         let fd = unsafe { libc::fcntl(child_socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
@@ -77,8 +110,8 @@ impl Browser {
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         parent.set_nonblocking(true)?;
-        let pipe = BufReader::new(UnixStream::from_std(parent)?);
-        let mut cmd = Command::new(BROWSER);
+        let pipe = cdp::Pipe::new(UnixStream::from_std(parent)?);
+        let mut cmd = Command::new(browser);
         cmd.kill_on_drop(true).env_clear();
         for key in ["HOME", "TMPDIR", "LANG", "PATH"] {
             if let Some(v) = std::env::var_os(key) {
@@ -114,11 +147,7 @@ impl Browser {
                 Ok(())
             });
         }
-        Ok(Self {
-            child: cmd.spawn()?,
-            pipe,
-            seq: 0,
-        })
+        Ok((cmd, pipe))
     }
 
     // CDP pipe messages are NUL-delimited. Bound both the read and the whole handshake.
@@ -135,17 +164,11 @@ impl Browser {
         }
         let mut bytes = serde_json::to_vec(&request)?;
         bytes.push(0);
-        self.pipe.write_all(&bytes).await?;
+        self.pipe.stream.write_all(&bytes).await?;
         loop {
-            let mut frame = Vec::new();
-            (&mut self.pipe)
-                .take(1024 * 1024)
-                .read_until(0, &mut frame)
-                .await?;
-            if frame.pop() != Some(0) {
-                return Err(io::Error::other("Chrome 控制通道中断或消息过大"));
-            }
-            let msg: Value = serde_json::from_slice(&frame)?;
+            // Startup has no event subscriptions. The same reader is handed
+            // to observation after the guarded navigation is queued.
+            let msg = self.pipe.frame().await?;
             if msg["id"].as_u64() == Some(self.seq) {
                 return msg
                     .get("result")
@@ -221,8 +244,8 @@ impl Browser {
         &mut self,
         profile: &Profile,
         listener: &TcpListener,
-    ) -> io::Result<String> {
-        let (_target, session) = self.blank(profile, listener.local_addr()?.port()).await?;
+    ) -> io::Result<(String, String)> {
+        let (target, session) = self.blank(profile, listener.local_addr()?.port()).await?;
         // Only the inherited pipe receives this per-launch challenge. It never goes upstream.
         let host = format!("{:032x}.invalid", rand::random::<u128>());
         let js = format!("void fetch('https://{host}/',{{mode:'no-cors'}}).catch(()=>{{}})");
@@ -232,11 +255,12 @@ impl Browser {
         if self.child.try_wait()?.is_some() {
             return Err(io::Error::other("Chrome 实例提前退出"));
         }
-        Ok(session)
+        Ok((target, session))
     }
 
-    pub fn into_parts(self) -> (Child, BufReader<UnixStream>) {
-        (self.child, self.pipe)
+    pub fn into_parts(self, target: String, session: String) -> (Child, cdp::Observation) {
+        let observation = cdp::Observation::new(self.pipe, self.seq, target, session);
+        (self.child, observation)
     }
 
     pub async fn navigate(&mut self, session: &str, url: &str) -> io::Result<()> {
@@ -286,6 +310,56 @@ async fn observe_connect(listener: &TcpListener, host: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::Entry;
+
+    #[tokio::test]
+    async fn chrome_audit_covers_setup_spawn_failure_success_and_closed_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_profile = Profile::reserve(&dir.path().join("first")).unwrap();
+        let second_profile = Profile::reserve(&dir.path().join("second")).unwrap();
+        let (first, mut retry) = audit::tests::file(Entry::Chrome);
+        let (second, mut concurrent) = audit::tests::file(Entry::Chrome);
+        let ((), ()) = tokio::join!(
+            async {
+                let fail = Err(io::Error::other("fixture setup failed"));
+                assert!(Browser::spawn_prepared(fail, Some(&mut retry)).is_err());
+                let prepared =
+                    Browser::prepare(&dir.path().join("missing"), &first_profile, 1, true);
+                assert!(Browser::spawn_prepared(prepared, Some(&mut retry)).is_err());
+                let prepared =
+                    Browser::prepare(Path::new("/usr/bin/true"), &first_profile, 1, true);
+                let mut child = Browser::spawn_prepared(prepared, Some(&mut retry))
+                    .unwrap()
+                    .child;
+                assert!(child.wait().await.unwrap().success());
+                retry.finish(0).await;
+            },
+            async {
+                let prepared =
+                    Browser::prepare(Path::new("/usr/bin/true"), &second_profile, 1, true);
+                let mut child = Browser::spawn_prepared(prepared, Some(&mut concurrent))
+                    .unwrap()
+                    .child;
+                assert!(child.wait().await.unwrap().success());
+                concurrent.finish(0).await;
+            }
+        );
+        let (first, second) = tokio::join!(audit::tests::read(&first), audit::tests::read(&second));
+        assert_ne!(first[0]["run_id"], second[0]["run_id"]);
+        assert_eq!(first[1]["spawn"], "setup_failed");
+        assert_eq!(first[3]["spawn"], "failed");
+        assert_eq!(first.last().unwrap()["spawn_attempts"], 2);
+        assert_eq!(second.last().unwrap()["spawn_attempts"], 1);
+
+        let mut closed = audit::tests::closed(Entry::Chrome);
+        let prepared = Browser::prepare(Path::new("/usr/bin/true"), &second_profile, 1, true);
+        let mut child = Browser::spawn_prepared(prepared, Some(&mut closed))
+            .unwrap()
+            .child;
+        assert!(child.wait().await.unwrap().success());
+        closed.finish(0).await;
+    }
+
     #[test]
     fn occupied_slot_and_stale_profile_are_refused() {
         let root = tempfile::tempdir().unwrap();
@@ -327,7 +401,7 @@ mod tests {
         let profile = Profile::reserve(&root.path().join("slot")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut browser =
-            Browser::spawn(&profile, listener.local_addr().unwrap().port(), true).unwrap();
+            Browser::spawn(&profile, listener.local_addr().unwrap().port(), true, None).unwrap();
         let wrong = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(
             timeout(Duration::from_secs(5), browser.verify(&profile, &wrong))
@@ -335,7 +409,7 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        let session = timeout(Duration::from_secs(10), browser.verify(&profile, &listener))
+        let (_, session) = timeout(Duration::from_secs(10), browser.verify(&profile, &listener))
             .await
             .unwrap()
             .unwrap();

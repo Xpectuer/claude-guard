@@ -13,6 +13,10 @@ path = "src/main.rs"
 [features]
 default = []
 release-trust-root = []
+# Historical 600-second QA reference policy, excluded from the default binary.
+qa-baseline = []
+# Enables the in-process test fixture only (see user-connect/runtime.rs).
+qa-launch-deadline = []
 
 [build-dependencies]
 base64.workspace = true
