@@ -7519,14 +7519,48 @@ async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_sta
 #[tokio::test]
 async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation(
 ) {
-    struct SlowProcessTerminator {
-        delay: Duration,
+    // This current-thread test must leave the wait status for the service's own reaper.
+    fn crash_child(pid: u32) {
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted,
+                "waitid: {error}"
+            );
+        }
+        assert_eq!(info.si_code, libc::CLD_KILLED);
+        assert_eq!(unsafe { info.si_status() }, libc::SIGKILL);
+    }
+
+    struct GatedTerminator {
+        entered: tokio::sync::Notify,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         calls: AtomicUsize,
     }
-    impl guard_service::ManagedProcessTerminator for SlowProcessTerminator {
+
+    impl guard_service::ManagedProcessTerminator for GatedTerminator {
         fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
-            std::thread::sleep(self.delay);
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            let release = self.release.lock().unwrap().take();
+            if let Some(release) = release {
+                // Dropping the sender on test failure also releases this blocking worker.
+                let _ = release.blocking_recv();
+            }
             Ok(vec![91001])
         }
     }
@@ -7566,10 +7600,7 @@ async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_lat
             ServiceState::Ready
         );
         let crashed_pid = svc.service_status().await.mihomo_pid.unwrap();
-        unsafe {
-            libc::kill(crashed_pid as libc::pid_t, libc::SIGKILL);
-        }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        crash_child(crashed_pid);
 
         // Directly call `tunnel.start` WITHOUT calling `service.status` first!
         let restarted = svc
@@ -7593,16 +7624,18 @@ async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_lat
     {
         let dir = TempDir::new().unwrap();
         let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
-        let slow_term = Arc::new(SlowProcessTerminator {
-            delay: Duration::from_millis(220),
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let term = Arc::new(GatedTerminator {
+            entered: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(Some(wait)),
             calls: AtomicUsize::new(0),
         });
-        let svc = Arc::new(
+        let (svc, mut events) = probe_retry_logging::capture_stdout(
             GuardService::with_hooks_and_terminator(
                 cfg,
                 Arc::new(ScriptedProbeRunner::always_match(expected)),
                 Arc::new(MockEnvOps::clean()),
-                Arc::clone(&slow_term) as Arc<dyn guard_service::ManagedProcessTerminator>,
+                Arc::clone(&term) as Arc<dyn guard_service::ManagedProcessTerminator>,
             )
             .unwrap(),
         );
@@ -7621,28 +7654,38 @@ async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_lat
             ServiceState::Ready
         );
         let pid = svc.service_status().await.mihomo_pid.unwrap();
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-
-        // Kick off `service_status` in background to reap crash and start the 220ms slow terminator.
-        let svc_reap = Arc::clone(&svc);
-        let reap_task = tokio::spawn(async move { svc_reap.service_status().await });
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        // Immediately execute explicit `tunnel.stop` while the slow terminator is still running!
-        let stopped = svc
-            .tunnel_stop(TunnelStopParams { force: true })
+        crash_child(pid);
+        assert_eq!(svc.service_status().await.state, ServiceState::Alert);
+        tokio::time::timeout(Duration::from_secs(5), term.entered.notified())
             .await
-            .unwrap();
+            .expect("crash fallback never entered the terminator");
+        let reaped = probe_retry_logging::next_event(&mut events, "mihomo_exited").await;
+        assert_eq!(reaped["pid"], pid);
+        assert_eq!(reaped["detail"]["stage"], "reaped");
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            svc.tunnel_stop(TunnelStopParams { force: true }),
+        )
+        .await
+        .expect("stop blocked on the pending crash fallback")
+        .unwrap();
         assert_eq!(stopped.state, ServiceState::Stopped);
+        release
+            .send(())
+            .expect("terminator exited before stop completed");
 
-        // Wait for the slow crash fallback task to complete its writeback check.
-        let _ = reap_task.await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        assert_eq!(slow_term.calls.load(Ordering::SeqCst), 1);
+        let completed = probe_retry_logging::next_event(&mut events, "mihomo_exited").await;
+        assert_eq!(completed["pid"], pid);
+        assert_eq!(
+            completed["detail"]["generation"],
+            reaped["detail"]["generation"]
+        );
+        assert_eq!(completed["detail"]["stage"], "fallback_completed");
+        assert_eq!(completed["detail"]["managed_apps_terminated"], true);
+        assert_eq!(term.calls.load(Ordering::SeqCst), 1);
+        // The event is emitted under the runtime lock. This status read acquires
+        // that same lock after the fallback has made its writeback decision.
         let final_st = svc.service_status().await;
         assert_eq!(
             final_st.state,
