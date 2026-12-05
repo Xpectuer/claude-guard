@@ -70,6 +70,12 @@ impl Evidence {
             misses: 0,
         }
     }
+    pub fn revoke_relay(&mut self) {
+        self.proof = None;
+        self.status.valid = false;
+        self.status.outcome = "unavailable".into();
+        self.status.observed_at_ms = Some(chrono::Utc::now().timestamp_millis());
+    }
     pub fn finish(&mut self, result: Outcome, now: Instant, wall_ms: i64) -> Option<Proof> {
         self.status.round += 1;
         self.status.observed_at_ms = Some(wall_ms);

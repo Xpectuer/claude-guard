@@ -100,29 +100,34 @@ async fn valid_until_revoked(mut rx: watch::Receiver<Option<Proof>>, generation:
     }
 }
 
+pub enum ConnectionEnd {
+    Closed,
+    RelayUnavailable,
+}
+
 pub async fn serve(
     client: TcpStream,
     gate: Arc<Gateway>,
     rx: watch::Receiver<Option<Proof>>,
-) -> io::Result<()> {
+) -> io::Result<ConnectionEnd> {
     let mut client = BufReader::new(client);
     let request = match timeout(Duration::from_secs(4), head(&mut client)).await {
         Ok(Ok(h)) => h,
         _ => {
             reject(client.get_mut(), 400).await;
-            return Ok(());
+            return Ok(ConnectionEnd::Closed);
         }
     };
     let host = match destination(&request, &gate.domains) {
         Ok(h) => h,
         Err(code) => {
             reject(client.get_mut(), code).await;
-            return Ok(());
+            return Ok(ConnectionEnd::Closed);
         }
     };
     if !authorized(*rx.borrow(), gate.generation) {
         reject(client.get_mut(), 503).await;
-        return Ok(());
+        return Ok(ConnectionEnd::Closed);
     }
     let open = async {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, gate.backend_port)).await?;
@@ -157,22 +162,23 @@ pub async fn serve(
         Ok(Ok(b)) => b,
         _ => {
             reject(client.get_mut(), 502).await;
-            return Ok(());
+            return Ok(ConnectionEnd::RelayUnavailable);
         }
     };
     if !authorized(*rx.borrow(), gate.generation) {
         reject(client.get_mut(), 503).await;
-        return Ok(());
+        return Ok(ConnectionEnd::Closed);
     }
     tokio::select! {
         biased;
-        _=valid_until_revoked(rx, gate.generation)=>Ok(()),
+        _=valid_until_revoked(rx, gate.generation)=>Ok::<(),io::Error>(()),
         r=async {
             client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
             tokio::io::copy_bidirectional(&mut client,&mut backend).await?;
             Ok(())
         }=>r,
-    }
+    }?;
+    Ok(ConnectionEnd::Closed)
 }
 
 #[cfg(test)]

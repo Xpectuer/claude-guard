@@ -298,7 +298,12 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                     status?;
                     return Err("private relay exited".into());
                 }
-                _ = monitor.tick() => current()?,
+                _ = monitor.tick() => {
+                    current()?;
+                    if !opts.qa_baseline && verify_loopback_listener_owned_by_pid(port,pid).is_err(){
+                        return Err("中继监听身份失效，已撤证".into());
+                    }
+                }
                 Some(result) = checks.join_next(), if !checks.is_empty() => {
                     current()?;
                     let outcome = result?;
@@ -366,7 +371,15 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                         }
                     });
                 }
-                _ = traffic.join_next(), if !traffic.is_empty() => (),
+                ended = traffic.join_next(), if !traffic.is_empty() => {
+                    if !opts.qa_baseline && matches!(ended,Some(Ok(Ok(gateway::ConnectionEnd::RelayUnavailable)))) {
+                        tx.send_replace(None);
+                        evidence.revoke_relay();
+                        traffic.abort_all();
+                        checks.shutdown().await;
+                        eprintln!("guard-revoked {}",serde_json::to_string(&evidence.status)?);
+                    }
+                }
                 Ok((socket,_)) = source.listener.accept() => {
                     current()?;
                     let mut view=evidence.status.clone();
