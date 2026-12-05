@@ -36,6 +36,21 @@ pub enum ChromeEvent {
     DocumentRequestCanceled,
     WindowOpenRequested,
     PageTargetCreated,
+    PageObservationStarted,
+    PageObservationEnded,
+    PageObservationUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedChromeEvent {
+    pub kind: ChromeEvent,
+    pub page: Option<u32>,
+}
+
+impl From<ChromeEvent> for ObservedChromeEvent {
+    fn from(kind: ChromeEvent) -> Self {
+        Self { kind, page: None }
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -70,6 +85,8 @@ enum Event {
     Chrome {
         instance_pid: u32,
         kind: ChromeEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
     },
     End {
         generation: Option<String>,
@@ -208,8 +225,13 @@ impl Audit {
         self.emit(Event::SpawnResult { spawn, child_pid });
     }
 
-    pub fn chrome(&mut self, instance_pid: u32, kind: ChromeEvent) {
-        self.emit(Event::Chrome { instance_pid, kind });
+    pub fn chrome(&mut self, instance_pid: u32, event: impl Into<ObservedChromeEvent>) {
+        let ObservedChromeEvent { kind, page } = event.into();
+        self.emit(Event::Chrome {
+            instance_pid,
+            kind,
+            page,
+        });
     }
 
     pub async fn finish(mut self, exit_code: u8) {
