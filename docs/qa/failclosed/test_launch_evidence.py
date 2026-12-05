@@ -1,0 +1,56 @@
+import json
+import runpy
+import unittest
+from pathlib import Path
+
+read_evidence = runpy.run_path(str(Path(__file__).with_name("check-launch-evidence.py")))["read_evidence"]
+
+
+def encode(records):
+    return b"".join((json.dumps(row) + "\n").encode() for row in records)
+
+
+class LaunchEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        records = [
+            {"event": "start", "qa_baseline": False},
+            {"event": "generation", "generation": "g"},
+            {"event": "guard_round", "round": 1, "outcome": "matched"},
+            {"event": "spawn_attempt"},
+            {"event": "spawn_result", "spawn": "started", "child_pid": 10},
+            {"event": "chrome", "instance_pid": 10, "kind": "observation_started"},
+            {"event": "chrome", "instance_pid": 10, "kind": "observation_ended"},
+            {"event": "end", "generation": "g", "round": 1, "outcome": "matched",
+             "spawn_attempts": 1, "spawn": "started", "exit_code": 0},
+        ]
+        self.records = [
+            dict(row, run_id="run", entry="chrome", seq=i)
+            for i, row in enumerate(records, 1)
+        ]
+
+    def test_full_stream(self):
+        self.assertEqual(read_evidence(encode(self.records))["chrome_window"], "observed")
+
+    def test_truncation_gap_reorder_and_missing_terminal_are_invalid(self):
+        records = self.records
+        for blob in (
+            encode(records)[:-1],
+            encode(records[:-1]),
+            encode(records[:3] + records[4:]),
+            encode(records[:3] + [records[4], records[3]] + records[5:]),
+        ):
+            with self.assertRaises(ValueError):
+                read_evidence(blob)
+
+    def test_different_chrome_instance_is_invalid(self):
+        self.records[5]["instance_pid"] = 20
+        with self.assertRaises(ValueError):
+            read_evidence(encode(self.records))
+
+    def test_pipe_loss_cannot_prove_continuous_window(self):
+        self.records[5]["kind"] = "observation_lost"
+        self.assertEqual(read_evidence(encode(self.records))["chrome_window"], "lost")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 use super::gateway::{self, Gateway};
 use super::{
+    audit::{self, Audit, ChromeEvent, Entry},
     chrome, cli,
     status::{Evidence, Outcome, Source},
 };
@@ -12,7 +13,7 @@ use shared_types::entry_status::PROBE_INTERVAL_MS;
 use shared_types::open_teamkey_from_bytes;
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     net::Ipv4Addr,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -57,10 +58,20 @@ pub struct Options {
     pub launch_cli: bool,
     /// Reproduce dc372786 revocation on the first failed round for VM baseline measurement.
     #[arg(long)]
-    qa_baseline: bool,
+    pub qa_baseline: bool,
     /// Launch a verified Chrome instance using an empty private profile slot.
     #[arg(long, value_name = "PRIVATE_DIRECTORY", conflicts_with = "launch_cli")]
     pub launch_chrome: Option<PathBuf>,
+}
+
+impl Options {
+    pub fn entry(&self) -> Option<Entry> {
+        if self.launch_chrome.is_some() {
+            Some(Entry::Chrome)
+        } else {
+            self.launch_cli.then_some(Entry::Cli)
+        }
+    }
 }
 
 fn migration_clear() -> io::Result<()> {
@@ -171,7 +182,36 @@ fn classify(result: ProbeRoundOutcome) -> Outcome {
     }
 }
 
-pub async fn run(opts: Options) -> Result<u8, Error> {
+struct LaunchCheck<'a> {
+    public_port: u16,
+    relay_port: u16,
+    relay_pid: u32,
+    generation: u128,
+    credential: &'a Path,
+    credential_version: &'a FileVersion,
+}
+
+impl LaunchCheck<'_> {
+    async fn launch<T>(
+        &self,
+        proof: Option<gateway::Proof>,
+        #[cfg(all(test, feature = "qa-launch-deadline"))] barrier: Option<qa::DeadlineBarrier>,
+        spawn: impl FnOnce() -> io::Result<T>,
+    ) -> Result<T, cli::Denied> {
+        #[cfg(all(test, feature = "qa-launch-deadline"))]
+        if let (Some(barrier), Some(proof)) = (barrier, proof) {
+            barrier.wait(proof.expires).await;
+        }
+        let owned = verify_loopback_listener_owned_by_pid(self.public_port, std::process::id())
+            .is_ok()
+            && verify_loopback_listener_owned_by_pid(self.relay_port, self.relay_pid).is_ok();
+        let current = fs::symlink_metadata(self.credential)
+            .is_ok_and(|metadata| &version(&metadata) == self.credential_version);
+        cli::launch(owned, current, proof, self.generation, spawn)
+    }
+}
+
+pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Error> {
     if unsafe { libc::geteuid() } == 0 {
         return Err("run as the ordinary user".into());
     }
@@ -224,6 +264,9 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     })
     .await??;
     let generation = rand::random();
+    if let Some(audit) = &mut audit {
+        audit.generation(generation);
+    }
     let proxy =
         reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?.basic_auth("guard", &password);
     let gate = Arc::new(Gateway {
@@ -274,12 +317,15 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     };
     let source = Source::open(generation)?;
     let mut evidence = Evidence::new(generation, entry, opts.qa_baseline);
-    let mut chrome_pipe = None;
+    let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
     let mut exit_code = 0;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    println!("CONNECT http://{public} (pending exit verification)");
+    let _ = writeln!(
+        io::stdout().lock(),
+        "CONNECT http://{public} (pending exit verification)"
+    );
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let session_result: Result<(), Error> = async {
@@ -290,6 +336,15 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                 _ = &mut interrupt, if app_child.is_none() => break,
                 status = async { app_child.as_mut().expect("guarded child").wait().await }, if app_child.is_some() => {
                     use std::os::unix::process::ExitStatusExt;
+                    if let Some((pid, observation)) = &mut chrome_observation {
+                        // Child exit can race the last unread pipe bytes.
+                        if !observation.lost {
+                            if let Some(audit) = &mut audit {
+                                audit.chrome(*pid, ChromeEvent::ObservationLost);
+                            }
+                        }
+                        observation.lost = true;
+                    }
                     let status = status?;
                     exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
                     break;
@@ -308,39 +363,50 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                     current()?;
                     let outcome = result?;
                     let next = evidence.finish(outcome, Instant::now(), chrono::Utc::now().timestamp_millis());
-                    eprintln!("guard-round {}",serde_json::to_string(&evidence.status)?);
+                    audit::stderr(format_args!("guard-round {}",serde_json::to_string(&evidence.status)?));
                     if launch_pending {
-                        let owned = verify_loopback_listener_owned_by_pid(public.port(), std::process::id()).is_ok()
-                            && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
-                        let credential_current = fs::symlink_metadata(&opts.teamkey)
-                            .is_ok_and(|metadata| version(&metadata) == original);
+                        if let Some(audit) = &mut audit {
+                            audit.launch_round(&evidence.status);
+                        }
+                        let check = LaunchCheck {
+                            public_port: public.port(), relay_port: port, relay_pid: pid, generation,
+                            credential: &opts.teamkey, credential_version: &original,
+                        };
                         if let Some(profile) = &profile {
-                            let mut browser = cli::launch(owned, credential_current, next, generation, ||
-                                chrome::Browser::spawn(profile, public.port(), false))?;
+                            let mut browser = check.launch(
+                                next,
+                                #[cfg(all(test, feature = "qa-launch-deadline"))] None,
+                                || chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
+                            ).await?;
                             let attest = async {
-                                let session = browser.verify(profile, &listener).await?;
+                                let (target, session) = browser.verify(profile, &listener).await?;
                                 current()?;
                                 if !gateway::authorized(next, generation) {
-                                    return Err::<(), Error>(cli::Denied::Expired.into());
+                                    return Err::<_, Error>(cli::Denied::Expired.into());
                                 }
                                 verify_loopback_listener_owned_by_pid(port, pid)?;
                                 browser.navigate(&session, "https://claude.ai/").await?;
-                                Ok(())
+                                Ok((target, session))
                             };
-                            tokio::select! {
+                            let (target, session) = tokio::select! {
                                 biased;
                                 _ = term.recv() => return Err("Chrome 启动已取消".into()),
                                 _ = &mut interrupt => return Err("Chrome 启动已取消".into()),
                                 status = child.wait() => return Err(format!("中继提前退出：{}",status?).into()),
                                 result = timeout(Duration::from_secs(10), attest) => result.map_err(|_|"Chrome 实例或代理验证超时")??,
-                            }
-                            let (process, pipe) = browser.into_parts();
+                            };
+                            let (process, observation) = browser.into_parts(target, session);
+                            // verify() already matched the live child to the private profile.
+                            chrome_observation = process.id().map(|pid| (pid, observation));
                             app_child = Some(process);
-                            chrome_pipe = Some(pipe);
                         } else {
                             let mut command = cli::command(public.port(), std::env::vars_os());
-                            let child = cli::launch(owned, credential_current, next, generation, || command.spawn())?;
-                            eprintln!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI"));
+                            let child = check.launch(
+                                next,
+                                #[cfg(all(test, feature = "qa-launch-deadline"))] None,
+                                || audit::spawn(&mut command, audit.as_deref_mut())
+                            ).await?;
+                            audit::stderr(format_args!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI")));
                             app_child = Some(child);
                         }
                         launch_pending = false;
@@ -360,7 +426,7 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                         }
                         let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
                         let observe=|host:&str, event:&str, elapsed_ms:u64| {
-                            eprintln!("guard-endpoint {}",serde_json::json!({"generation":format!("{generation:032x}"),"round":round_id,"host":host,"event":event,"elapsed_ms":elapsed_ms,"utc_ms":chrono::Utc::now().timestamp_millis()}));
+                            audit::stderr(format_args!("guard-endpoint {}",serde_json::json!({"generation":format!("{generation:032x}"),"round":round_id,"host":host,"event":event,"elapsed_ms":elapsed_ms,"utc_ms":chrono::Utc::now().timestamp_millis()})));
                         };
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
                         let result=runner.execute_via_proxy_observed(proxy,&urls,expected,Some(deadline),&observe).await;
@@ -374,7 +440,7 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                         evidence.revoke_relay();
                         traffic.abort_all();
                         checks.shutdown().await;
-                        eprintln!("guard-revoked {}",serde_json::to_string(&evidence.status)?);
+                        audit::stderr(format_args!("guard-revoked {}",serde_json::to_string(&evidence.status)?));
                     }
                 }
                 Ok((socket,_)) = source.listener.accept() => {
@@ -391,6 +457,23 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                         traffic.spawn(gateway::serve(client, gate.clone(), rx.clone()));
                     }
                 }
+                observed = async { chrome_observation.as_mut().expect("observed Chrome").1.next().await },
+                    if chrome_observation.as_ref().is_some_and(|(_, observation)| !observation.drained) => {
+                    let (pid, observation) = chrome_observation.as_mut().expect("observed Chrome");
+                    match observed {
+                        Ok(Some(event)) => {
+                            if let Some(audit) = &mut audit { audit.chrome(*pid, event); }
+                        }
+                        Ok(None) => (),
+                        Err(_) => {
+                            // Keep the pipe open for the original lifetime even when evidence fails.
+                            observation.lost = true;
+                            if let Some(audit) = &mut audit {
+                                audit.chrome(*pid, ChromeEvent::ObservationLost);
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -398,13 +481,21 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     .await;
     // Converge SIGTERM, child exit and every ? in the event loop before
     // dismantling the relay. Keep the original failure if cleanup also fails.
+    if let (Some(audit), Some((pid, observation))) = (&mut audit, &chrome_observation) {
+        if !observation.ready && !observation.lost {
+            audit.chrome(*pid, ChromeEvent::ObservationLost);
+        }
+        audit.chrome(*pid, ChromeEvent::ObservationEnded);
+    }
     if let Err(error) = cli::stop_owned(app_child.as_mut()).await {
-        eprintln!("本次 Guard 启动的应用未确认终止，请检查该终端：{error}");
+        audit::stderr(format_args!(
+            "本次 Guard 启动的应用未确认终止，请检查该终端：{error}"
+        ));
         session_result?;
         return Err(error.into());
     }
     session_result?;
-    drop(chrome_pipe);
+    drop(chrome_observation);
     traffic.shutdown().await;
     checks.shutdown().await;
     child.kill().await?;
@@ -414,9 +505,112 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     Ok(exit_code)
 }
 
+#[cfg(all(test, feature = "qa-launch-deadline"))]
+mod qa {
+    use super::*;
+
+    pub enum DeadlineBarrier {
+        Before,
+        Expired,
+    }
+
+    impl DeadlineBarrier {
+        // Consumed once by the shared adapter. The original proof is neither
+        // edited nor replaced, and the kernel/credential checks still run.
+        #[inline(never)]
+        pub async fn wait(self, expiry: Instant) {
+            let release = match self {
+                Self::Before => Instant::now() + Duration::from_millis(20),
+                Self::Expired => expiry,
+            };
+            tokio::time::sleep_until(release).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn qa_launch_deadline_adapter_fixture() {
+        let public = bind(0).await.unwrap();
+        let relay = bind(0).await.unwrap();
+        let generation = rand::random();
+        let dir = tempfile::tempdir().unwrap();
+        let credential = dir.path().join("fixture.teamkey");
+        fs::write(&credential, "fixture credential snapshot").unwrap();
+        let (_, credential_version) = read_credential(&credential).unwrap();
+        let check = LaunchCheck {
+            public_port: public.local_addr().unwrap().port(),
+            relay_port: relay.local_addr().unwrap().port(),
+            relay_pid: std::process::id(),
+            generation,
+            credential: &credential,
+            credential_version: &credential_version,
+        };
+        let executable = dir.path().join("claude");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (barrier, expected, attempts) in [
+            (DeadlineBarrier::Before, 0, 1),
+            (DeadlineBarrier::Expired, 76, 0),
+        ] {
+            let mut evidence = Evidence::new(generation, "cli", false);
+            let proof = evidence.finish(Outcome::Matched, Instant::now(), 0);
+            let expiry = proof.unwrap().expires;
+            let (path, mut audit) = audit::tests::file(Entry::Cli);
+            audit.generation(generation);
+            audit.launch_round(&evidence.status);
+            let mut command = cli::command(
+                check.public_port,
+                [("PATH".into(), dir.path().as_os_str().into())].into_iter(),
+            );
+            let result = check
+                .launch(proof, Some(barrier), || {
+                    audit::spawn(&mut command, Some(&mut audit))
+                })
+                .await;
+            assert_eq!(Instant::now() >= expiry, expected == 76);
+            let code = match result {
+                Ok(mut child) => child.wait().await.unwrap().code().unwrap() as u8,
+                Err(error) => error.code(),
+            };
+            assert_eq!(code, expected);
+            audit.finish(code).await;
+            let records = audit::tests::read(&path).await;
+            let end = records.last().unwrap();
+            assert_eq!(end["spawn_attempts"], attempts);
+            assert_eq!(end["generation"], format!("{generation:032x}"));
+            assert_eq!(end["round"], 1);
+            println!("qa_baseline=false fixture exit_code={code} spawn_attempts={attempts} same_generation=true");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn early_decline_records_zero_attempts_before_generation_for_both_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        for entry in [Entry::Cli, Entry::Chrome] {
+            let options = Options {
+                teamkey: dir.path().join("missing.teamkey"),
+                mihomo: dir.path().join("missing.kernel"),
+                port: 0,
+                launch_cli: matches!(entry, Entry::Cli),
+                qa_baseline: false,
+                launch_chrome: matches!(entry, Entry::Chrome).then(|| dir.path().join("chrome")),
+            };
+            let (path, mut audit) = audit::tests::file(entry);
+            assert!(run(options, Some(&mut audit)).await.is_err());
+            audit.finish(69).await;
+            let records = audit::tests::read(&path).await;
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[1]["spawn_attempts"], 0);
+            assert_eq!(records[1]["spawn"], "not_reached");
+            assert!(records[1]["generation"].is_null());
+        }
+    }
+
     #[tokio::test]
     async fn occupied_port_is_not_replaced() {
         let first = bind(0).await.unwrap();
