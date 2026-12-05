@@ -48,24 +48,36 @@
     }
   },
   "geo_databases": {
-    "source_repo": "MetaCubeX/meta-rules-dat",
-    "release_tag": "latest",
-    "release_id": 469051157,
-    "release_name": "Release 2026-12-04 19:08",
-    "published_at": "2026-12-04T11:10:51Z",
-    "commit": "4178770badec",
+    "source_repo": "Xpectuer/claude-guard",
+    "release_tag": "geo-20261204-469051157",
+    "release_id": 470260601,
+    "published_at": "2026-12-05T11:26:07Z",
+    "upstream": {
+      "source_repo": "MetaCubeX/meta-rules-dat",
+      "release_id": 469051157,
+      "release_tag": "latest",
+      "release_name": "Release 2026-12-04 19:08",
+      "published_at": "2026-12-04T11:10:51Z",
+      "commit": "4178770badec"
+    },
     "assets": {
       "geoip.metadb": {
         "filename": "geoip.metadb",
-        "url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797572",
-        "checksum_url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797584",
+        "asset_id": 836414745,
+        "url": "https://api.github.com/repos/Xpectuer/claude-guard/releases/assets/836414745",
+        "upstream_url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797572",
+        "upstream_checksum_url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797584",
+        "upstream_retrieved_at": "2026-12-04T11:50:15Z",
         "size": 8529730,
         "sha256": "4fdca2eb5c8a8f90734b606ec37e83fd4a08076a9cd2e29f9ac26a9f99078527"
       },
       "geosite.dat": {
         "filename": "geosite.dat",
-        "url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797643",
-        "checksum_url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797645",
+        "asset_id": 836414744,
+        "url": "https://api.github.com/repos/Xpectuer/claude-guard/releases/assets/836414744",
+        "upstream_url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797643",
+        "upstream_checksum_url": "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/assets/831797645",
+        "upstream_retrieved_at": "2026-12-04T11:50:16Z",
         "size": 4370823,
         "sha256": "65252ad08ae26b88b95e49b5fdf3f0dde7ff096eb39406372c8d8149cccf62e2"
       }

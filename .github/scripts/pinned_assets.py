@@ -12,7 +12,6 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
 
 PINNED_KERNEL = {"darwin-arm64": 734505029, "windows-amd64": 734504977}
-PINNED_GEO = {"geoip.metadb": 831797572, "geosite.dat": 831797643}
 STAGE = Path(os.environ["RUNNER_TEMP"]) / "cg-pinned-assets"
 
 
@@ -62,11 +61,13 @@ def open_api(path, accept):
         raise
 
 
-def members(repo, release_id, tag):
+def members(repo, release_id, tag, *, require_immutable=False):
     with open_api(f"{repo}/releases/{release_id}", "application/vnd.github+json") as res:
         release = json.load(res)
     if release["id"] != release_id or release["tag_name"] != tag:
         raise ValueError("release identity mismatch")
+    if require_immutable and (release.get("immutable") is not True or release.get("draft") is not False):
+        raise ValueError("published immutable Geo release required")
     return {item["id"]: item for item in release["assets"]}
 
 
@@ -126,10 +127,15 @@ def main(target):
         binary.chmod(0o700)
 
     geo = manifest["geo_databases"]
-    repo = "MetaCubeX/meta-rules-dat"
-    items = members(repo, geo["release_id"], geo["release_tag"])
-    for name, asset_id in PINNED_GEO.items():
+    repo = "Xpectuer/claude-guard"
+    if geo["source_repo"] != repo:
+        raise ValueError("unexpected Geo source repository")
+    items = members(repo, geo["release_id"], geo["release_tag"], require_immutable=True)
+    for name in ("geoip.metadb", "geosite.dat"):
         spec = geo["assets"][name]
+        asset_id = spec["asset_id"]
+        if spec["url"] != f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}":
+            raise ValueError(f"unexpected fixed Geo asset URL for {name}")
         fetch(repo, items, asset_id, name, spec["size"], spec["sha256"])
 
 
