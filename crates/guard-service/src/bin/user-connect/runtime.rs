@@ -362,13 +362,10 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                         let observe=|host:&str, event:&str, elapsed_ms:u64| {
                             eprintln!("guard-endpoint {}",serde_json::json!({"generation":format!("{generation:032x}"),"round":round_id,"host":host,"event":event,"elapsed_ms":elapsed_ms,"utc_ms":chrono::Utc::now().timestamp_millis()}));
                         };
-                        let round=runner.execute_via_proxy_observed(proxy,&urls,expected,&observe);
-                        let result=timeout(Duration::from_secs(8),round).await;
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                        let result=runner.execute_via_proxy_observed(proxy,&urls,expected,Some(deadline),&observe).await;
                         if verify_loopback_listener_owned_by_pid(port,pid).is_err(){return Outcome::Unavailable}
-                        match result {
-                            Err(_) => Outcome::Missing,
-                            Ok(result)=>classify(result),
-                        }
+                        classify(result)
                     });
                 }
                 ended = traffic.join_next(), if !traffic.is_empty() => {
