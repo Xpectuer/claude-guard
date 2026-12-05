@@ -843,6 +843,51 @@ fn build_dns_block(
     dns
 }
 
+/// Private HTTP transport for one user-mode credential generation. No TUN, controller,
+/// personal routes or direct fallback. The public CONNECT gate owns client admission.
+pub fn compile_connect_transport(
+    key: &TeamKey,
+    port: u16,
+    password: &str,
+) -> Result<String, CompileError> {
+    key.validate_with_policy(ValidationPolicy::strict())?;
+    if port == 0 || password.len() != 64 || !password.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CompileError::InvalidOptions(
+            "invalid private transport binding".into(),
+        ));
+    }
+    let mut config = Mapping::new();
+    config.insert(str_val("port"), Value::Number(port.into()));
+    insert_bool(&mut config, "allow-lan", false);
+    insert_str(&mut config, "bind-address", "127.0.0.1");
+    insert_str(&mut config, "mode", "rule");
+    insert_str(&mut config, "find-process-mode", "off");
+    config.insert(
+        str_val("authentication"),
+        Value::Sequence(vec![str_val(&format!("guard:{password}"))]),
+    );
+    config.insert(
+        str_val("proxies"),
+        Value::Sequence(vec![Value::Mapping(build_team_exit_proxy(key))]),
+    );
+    let mut rules = Vec::new();
+    for domain in &key.constraints.claude_domains {
+        let domain = domain.to_ascii_lowercase();
+        let kind = if shared_types::OPTIONAL_THIRD_PARTY_CLAUDE_HOSTS.contains(&domain.as_str()) {
+            "DOMAIN"
+        } else {
+            "DOMAIN-SUFFIX"
+        };
+        rules.push(str_val(&format!("{kind},{domain},{TEAM_EXIT_PROXY_NAME}")));
+    }
+    for host in key.probe_hosts()? {
+        rules.push(str_val(&format!("DOMAIN,{host},{TEAM_EXIT_PROXY_NAME}")));
+    }
+    rules.push(str_val("MATCH,REJECT"));
+    config.insert(str_val("rules"), Value::Sequence(rules));
+    serde_yaml::to_string(&config).map_err(|_| CompileError::YamlSerialization)
+}
+
 fn build_team_exit_proxy(teamkey: &TeamKey) -> Mapping {
     let mut reality = Mapping::new();
     insert_str(&mut reality, "public-key", &teamkey.relay.public_key);

@@ -1,0 +1,318 @@
+use super::gateway::{self, Gateway, Proof};
+use clap::Parser;
+use guard_service::{
+    default_builtin_verifying_key, verify_file_integrity, verify_loopback_listener_owned_by_pid,
+    HttpExitProbeRunner, ProbeRoundOutcome,
+};
+use shared_types::open_teamkey_from_bytes;
+use std::{
+    fs,
+    io::{self, Read},
+    net::Ipv4Addr,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpListener,
+    process::Command,
+    sync::watch,
+    task::JoinSet,
+    time::{timeout, Instant},
+};
+use zeroize::Zeroizing;
+
+type Error = Box<dyn std::error::Error>;
+const LEGACY_PATHS: &[&str] = &[
+    "/Library/LaunchDaemons/com.claudeguard.service.plist",
+    "/Library/LaunchDaemons/com.team.claude-guard.plist",
+    guard_service::DEFAULT_UNIX_SOCKET_PATH,
+    "/Library/Application Support/ClaudeGuard/data/mihomo.state.json",
+];
+
+#[derive(Parser)]
+#[command(
+    about = "Start an isolated macOS user-mode CONNECT session after migrating away from the legacy TUN"
+)]
+pub struct Options {
+    /// User-owned signed team credential. Changing it terminates this generation.
+    #[arg(long)]
+    teamkey: PathBuf,
+    /// Kernel matching the existing release manifest for this architecture.
+    #[arg(long)]
+    mihomo: PathBuf,
+    /// Public loopback port. Zero selects an available port, reported on stdout.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+}
+
+fn migration_clear() -> io::Result<()> {
+    for path in LEGACY_PATHS {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "legacy installation present; stop TUN and complete its uninstall before starting user-connect",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A loaded launchd job may outlive removal of its plist. EX_NOSERVICE
+/// (113) is the only accepted result; unknown state cannot authorize migration.
+async fn legacy_jobs_absent() -> io::Result<()> {
+    for label in [
+        "system/com.claudeguard.service",
+        "system/com.team.claude-guard",
+    ] {
+        let status = timeout(
+            Duration::from_secs(2),
+            Command::new("/bin/launchctl")
+                .args(["print", label])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        if status.code() != Some(113) {
+            return Err(io::Error::other(
+                "legacy launchd job present or state unknown; finish explicit migration",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct FileVersion(u64, u64, u64, i64, i64, i64, i64);
+fn version(m: &fs::Metadata) -> FileVersion {
+    FileVersion(
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+fn read_credential(path: &Path) -> io::Result<(Zeroizing<Vec<u8>>, FileVersion)> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other(
+            "expected user-owned non-writable-by-others credential",
+        ));
+    }
+    let mut data = Zeroizing::new(Vec::new());
+    f.take(1024 * 1024 + 1).read_to_end(&mut data)?;
+    if data.len() > 1024 * 1024 || version(&fs::symlink_metadata(path)?) != version(&meta) {
+        return Err(io::Error::other("oversized or changed credential"));
+    }
+    Ok((data, version(&meta)))
+}
+
+async fn bind(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
+}
+
+// Copy before verifying so the bytes exec'd are the bytes checked, even if
+// someone concurrently replaces the caller-supplied source path.
+fn pinned_kernel(src: &Path, dir: &Path) -> Result<PathBuf, Error> {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../packaging/assets-manifest.json"
+    ))?;
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "darwin-arm64",
+        "x86_64" => "darwin-amd64",
+        _ => return Err("unsupported architecture".into()),
+    };
+    let digest = manifest["mihomo"]["targets"][arch]["binary_sha256"]
+        .as_str()
+        .ok_or("missing locked kernel digest")?;
+    let dst = dir.join("mihomo");
+    fs::copy(src, &dst)?;
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o700))?;
+    verify_file_integrity(&dst, digest, "user-mode kernel", true)?;
+    Ok(dst)
+}
+
+fn proof(outcome: ProbeRoundOutcome, generation: u128) -> Option<Proof> {
+    matches!(outcome, ProbeRoundOutcome::Matched { .. }).then(|| Proof {
+        generation,
+        expires: Instant::now() + Duration::from_secs(15),
+    })
+}
+
+pub async fn run(opts: Options) -> Result<(), Error> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err("run as the ordinary user".into());
+    }
+    migration_clear()?;
+    legacy_jobs_absent().await?;
+    let (sealed, original) = read_credential(&opts.teamkey)?;
+    let signer = guard_service::validate_release_trust_root_bytes(
+        default_builtin_verifying_key()?.as_bytes(),
+    )?;
+    let key = open_teamkey_from_bytes(&sealed, &signer)?;
+    let listener = bind(opts.port).await?;
+    let public = listener.local_addr()?;
+    let dir = tempfile::Builder::new()
+        .prefix("claude-guard-connect-")
+        .tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let kernel = pinned_kernel(&opts.mihomo, dir.path())?;
+    let port = bind(0).await?.local_addr()?.port();
+    let password = hex::encode(rand::random::<[u8; 32]>());
+    let yaml = Zeroizing::new(config_compiler::compiler::compile_connect_transport(
+        &key, port, &password,
+    )?);
+    let mut child = Command::new(kernel)
+        .args(["-f", "-", "-d"])
+        .arg(dir.path())
+        .env_clear()
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id().ok_or("missing child PID")?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing config pipe")?
+        .write_all(yaml.as_bytes())
+        .await?;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if child.try_wait()?.is_some() {
+                return Err(io::Error::other("private relay exited during startup"));
+            }
+            if verify_loopback_listener_owned_by_pid(port, pid).is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await??;
+    let generation = rand::random();
+    let proxy =
+        reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?.basic_auth("guard", &password);
+    let gate = Arc::new(Gateway {
+        domains: key
+            .constraints
+            .claude_domains
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect(),
+        generation,
+        backend_port: port,
+        pid,
+        password,
+    });
+    let expected = key.constraints.expected_exit_ip.parse()?;
+    let (tx, rx) = watch::channel(None);
+    let mut traffic = JoinSet::new();
+    let mut checks: JoinSet<Option<Proof>> = JoinSet::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut monitor = tokio::time::interval(Duration::from_millis(500));
+    monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let urls = Arc::new(key.constraints.probe_urls);
+    let current = || -> io::Result<()> {
+        migration_clear()?;
+        if version(&fs::symlink_metadata(&opts.teamkey)?) != original {
+            return Err(io::Error::other(
+                "credential generation changed; restart user-connect",
+            ));
+        }
+        Ok(())
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    println!("CONNECT http://{public} (pending exit verification)");
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            biased;
+            _ = term.recv() => break,
+            _ = &mut interrupt => break,
+            status = child.wait() => {
+                status?;
+                return Err("private relay exited".into());
+            }
+            _ = monitor.tick() => current()?,
+            Some(result) = checks.join_next(), if !checks.is_empty() => {
+                current()?;
+                let next = result?;
+                if next.is_none() {
+                    traffic.abort_all();
+                }
+                tx.send_replace(next);
+            }
+            _ = tick.tick(), if checks.is_empty() => {
+                let urls = urls.clone();
+                let proxy = proxy.clone();
+                checks.spawn(async move {
+                    legacy_jobs_absent().await.ok()?;
+                    verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                    let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
+                    let round = runner.execute_via_proxy(proxy, &urls, expected);
+                    let result = timeout(Duration::from_secs(8), round).await.ok()?;
+                    verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                    proof(result, generation)
+                });
+            }
+            _ = traffic.join_next(), if !traffic.is_empty() => (),
+            accepted = listener.accept() => {
+                let (client, _) = accepted?;
+                current()?;
+                if traffic.len() < 64 {
+                    traffic.spawn(gateway::serve(client, gate.clone(), rx.clone()));
+                }
+            }
+        }
+    }
+    traffic.shutdown().await;
+    checks.shutdown().await;
+    child.kill().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn occupied_port_is_not_replaced() {
+        let first = bind(0).await.unwrap();
+        assert_eq!(
+            bind(first.local_addr().unwrap().port())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+    #[test]
+    fn mismatched_exit_never_issues_proof() {
+        let wrong = ProbeRoundOutcome::IpMismatch {
+            observed_ip: Ipv4Addr::new(192, 0, 2, 1),
+            expected_ip: Ipv4Addr::new(192, 0, 2, 2),
+            host: "probe.example".into(),
+            attempts: vec![],
+        };
+        assert!(proof(wrong, 42).is_none());
+    }
+}
