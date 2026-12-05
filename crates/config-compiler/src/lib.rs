@@ -58,6 +58,55 @@ mod tests {
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
+    #[test]
+    fn connect_transport_has_only_authenticated_loopback_and_team_route() {
+        let mut key = sample_teamkey(DnsProfile::Global);
+        key.relay.server = "1.1.1.1".into();
+        key.constraints.expected_exit_ip = "8.8.8.8".into();
+        let password = "1a".repeat(32);
+        let yaml = compiler::compile_connect_transport(&key, 28441, &password).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(doc["bind-address"].as_str(), Some("127.0.0.1"));
+        assert_eq!(doc["allow-lan"].as_bool(), Some(false));
+        assert_eq!(
+            doc["authentication"][0].as_str(),
+            Some(format!("guard:{password}").as_str())
+        );
+        assert_eq!(
+            doc["proxies"][0]["name"].as_str(),
+            Some(TEAM_EXIT_PROXY_NAME)
+        );
+        let rules = doc["rules"].as_sequence().unwrap();
+        assert!(rules.contains(&Value::from("DOMAIN-SUFFIX,claude.ai,TEAM-CLAUDE-EXIT")));
+        assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,REJECT"));
+        for forbidden in [
+            "tun",
+            "external-controller",
+            "dns",
+            "proxy-providers",
+            "mixed-port",
+        ] {
+            assert!(doc.get(forbidden).is_none());
+        }
+        if let Some(bin) = resolve_test_mihomo_binary().unwrap() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.yaml");
+            fs::write(&path, yaml).unwrap();
+            let output = std::process::Command::new(bin)
+                .arg("-t")
+                .arg("-d")
+                .arg(dir.path())
+                .arg("-f")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "locked kernel rejected isolated transport config"
+            );
+        }
+    }
+
     fn sample_teamkey(dns_profile: DnsProfile) -> TeamKey {
         TeamKey {
             schema_version: TEAMKEY_SCHEMA_VERSION,

@@ -461,6 +461,21 @@ impl HttpExitProbeRunner {
         Self::execute_with_client(&client, probe_urls, expected_exit_ip).await
     }
 
+    /// Probe the actual isolated relay, ignoring ambient proxies (including NO_PROXY).
+    pub async fn execute_via_proxy(
+        &self,
+        proxy: reqwest::Proxy,
+        urls: &[String],
+        expected: Ipv4Addr,
+    ) -> ProbeRoundOutcome {
+        let Ok(client) = self.client_builder().proxy(proxy).build() else {
+            return ProbeRoundOutcome::AllFailed {
+                attempts: Vec::new(),
+            };
+        };
+        Self::execute_with_client(&client, urls, expected).await
+    }
+
     fn client_builder(&self) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .no_proxy()
