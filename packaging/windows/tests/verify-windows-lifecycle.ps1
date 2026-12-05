@@ -163,18 +163,11 @@ function Assert-ThrowsContaining {
     Write-Output "  PASS (rejected): $Description"
 }
 
-$BaseTemp = if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
-    $env:RUNNER_TEMP
-} else {
-    Join-Path $env:SystemDrive "Temp"
-}
-if (-not (Test-Path -LiteralPath $BaseTemp)) {
-    New-Item -ItemType Directory -Path $BaseTemp -Force | Out-Null
-}
-$Sandbox = Join-Path $BaseTemp ("cg-win-pkg-test-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $Sandbox -Force | Out-Null
-
-# Lock parent sandbox and OfficialSim parent to SY + BA so ACL checks succeed deterministically.
+# Exercise the production ancestor walk on directories this fixture controls.
+# Runner temp can sit below a workspace whose parent grants Authenticated Users Modify.
+$volumeRoot = [System.IO.Path]::GetPathRoot($env:SystemRoot)
+$Sandbox = Join-Path $volumeRoot ("cg-win-pkg-test-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $Sandbox | Out-Null
 Set-ExactProtectedDirectoryAcl -Path $Sandbox -DesiredRules (Build-WhitelistDirectoryRules -Mode "AdminOnly") -AllowedSids $AdminOwners
 
 try {
@@ -495,6 +488,7 @@ rules:
 
     Write-Output "== 2. File.Replace, exact marker bytes, real cache.db / 24-hex temps, and zero-execution legacy proof =="
     $MarkedRoot = Join-Path (Join-Path $Sandbox "SecondInstall") "ClaudeGuard"
+    Write-Output "  StateDir: $MarkedRoot"
     Ensure-HardenedDirectory -Path (Split-Path -Parent $MarkedRoot) -Mode "AdminOnly"
     Ensure-HardenedDirectory -Path $MarkedRoot -Mode "StateRoot"
     Ensure-HardenedDirectory -Path (Join-Path $MarkedRoot "data") -Mode "AdminOnly"
@@ -525,6 +519,27 @@ rules:
     [System.IO.File]::WriteAllText($mMrkTmp, "mrk", [System.Text.Encoding]::ASCII); Set-ExactProtectedFileAcl -Path $mMrkTmp
     [void](Assert-ProductDirectoryIdentity -TargetPath $MarkedRoot -OfficialDefaultPath $OfficialSimRoot -Label "StateDir" -RequireExistingOwnershipProof)
     [void](Assert-StateRootIdentityBeforeDelete -TargetPath $MarkedRoot -OfficialDefaultPath $OfficialSimRoot)
+
+    # Only alter an empty fixture tree. The named parent must be the rejection site.
+    $aclParent = Join-Path $Sandbox "AclNegative"
+    $aclTarget = Join-Path $aclParent "ClaudeGuard"
+    Ensure-HardenedDirectory -Path $aclParent -Mode "AdminOnly"
+    Ensure-HardenedDirectory -Path $aclTarget -Mode "StateRoot"
+    Assert-TrustedTargetFromAncestors -TargetPath $aclTarget -Label "StateDir"
+    $originalAcl = Get-Acl -LiteralPath $aclParent
+    $looseAcl = Get-Acl -LiteralPath $aclParent
+    $sid = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-11")
+    $looseAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($sid, "Modify", "Allow"))
+    try {
+        Set-Acl -LiteralPath $aclParent -AclObject $looseAcl
+        $expected = [regex]::Escape("Security boundary violation (StateDir ancestor): '$aclParent' grants unsafe right")
+        Assert-ThrowsContaining "StateDir rejects Modify on its fixture-owned parent" {
+            Assert-TrustedTargetFromAncestors -TargetPath $aclTarget -Label "StateDir"
+        } ($expected + ".*S-1-5-11")
+    } finally {
+        Set-Acl -LiteralPath $aclParent -AclObject $originalAcl
+    }
+    Assert-TrustedTargetFromAncestors -TargetPath $aclTarget -Label "StateDir"
 
     # Non-24-hex temp names MUST be rejected even in marked roots!
     foreach ($badRel in @(
