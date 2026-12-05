@@ -106,15 +106,15 @@ impl SessionEpochState {
     pub fn snapshot_live(epoch: u64) -> Self {
         #[cfg(unix)]
         {
-            let (active_unix_uid, active_unix_console_stamp) =
-                if platform_user::current_euid() == 0 {
-                    match platform_user::resolve_interactive_console_stamp() {
-                        Some((uid, ct, mt)) => (Some(uid), Some((ct, mt))),
-                        None => (None, None),
-                    }
-                } else {
-                    (Some(platform_user::current_euid()), None)
-                };
+            let (active_unix_uid, active_unix_console_stamp) = if platform_user::current_euid() == 0
+            {
+                match platform_user::resolve_interactive_console_stamp() {
+                    Some((uid, ct, mt)) => (Some(uid), Some((ct, mt))),
+                    None => (None, None),
+                }
+            } else {
+                (Some(platform_user::current_euid()), None)
+            };
             Self {
                 epoch,
                 active_unix_uid,
@@ -133,9 +133,7 @@ impl SessionEpochState {
             let (active_windows_sid, active_windows_session_id, active_windows_auth_id) =
                 if is_system {
                     match platform_user::resolve_interactive_console_session_snapshot() {
-                        Some((sess_id, sid, auth_id)) => {
-                            (Some(sid), Some(sess_id), Some(auth_id))
-                        }
+                        Some((sess_id, sid, auth_id)) => (Some(sid), Some(sess_id), Some(auth_id)),
                         None => (None, None, None),
                     }
                 } else {
@@ -605,7 +603,10 @@ impl WindowsSessionCoordinator {
 
     /// Process immediate `WTS_CONSOLE_DISCONNECT` (recoverable upon matching `WTS_CONSOLE_CONNECT`).
     pub fn on_scm_disconnect(&self, wts_session_id: Option<u32>) -> Option<SessionEpochState> {
-        self.handle_teardown(wts_session_id, SessionQuarantineKind::DisconnectedRecoverable)
+        self.handle_teardown(
+            wts_session_id,
+            SessionQuarantineKind::DisconnectedRecoverable,
+        )
     }
 
     /// Process immediate `WTS_SESSION_LOGOFF` (permanent until a distinct logon session appears).
@@ -654,11 +655,7 @@ impl WindowsSessionCoordinator {
             }
             (Some(ev), None)
                 if guard.isolated
-                    && guard
-                        .revoked_barrier
-                        .as_ref()
-                        .and_then(|b| b.session_id)
-                        == Some(ev) =>
+                    && guard.revoked_barrier.as_ref().and_then(|b| b.session_id) == Some(ev) =>
             {
                 // Already quarantined for this exact session ID (and upgraded if LOGOFF).
                 return None;
@@ -730,10 +727,11 @@ impl WindowsSessionCoordinator {
                 && guard.pending_console_reconnect_session == live.active_windows_session_id
                 && barrier.session_id == live.active_windows_session_id
                 && live.active_windows_sid.is_some()
-                && barrier
-                    .sid
-                    .as_deref()
-                    .is_none_or(|s| live.active_windows_sid.as_deref().is_some_and(|ls| ls.eq_ignore_ascii_case(s)));
+                && barrier.sid.as_deref().is_none_or(|s| {
+                    live.active_windows_sid
+                        .as_deref()
+                        .is_some_and(|ls| ls.eq_ignore_ascii_case(s))
+                });
 
             if reconnect_authorized {
                 guard.revoked_barrier = None;
@@ -1103,9 +1101,9 @@ pub fn rotate_handshake_token_file(
 /// Generate a fresh 32-byte CSPRNG nonce (64 lowercase hex chars) for mutual v2 IPC handshake (N-01).
 pub fn generate_handshake_nonce() -> Result<String, ServiceError> {
     let mut raw = [0u8; 32];
-    OsRng
-        .try_fill_bytes(&mut raw)
-        .map_err(|_| ServiceError::Internal("OS CSPRNG failed generating handshake nonce".into()))?;
+    OsRng.try_fill_bytes(&mut raw).map_err(|_| {
+        ServiceError::Internal("OS CSPRNG failed generating handshake nonce".into())
+    })?;
     Ok(hex::encode(raw))
 }
 
@@ -1390,9 +1388,8 @@ pub(crate) fn windows_pipe_peer_identity(
             ));
         }
         let mut thread_token: *mut c_void = ptr::null_mut();
-        let open_ok = unsafe {
-            OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread_token)
-        };
+        let open_ok =
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread_token) };
         let rev_ok = unsafe { RevertToSelf() };
         if rev_ok == 0 {
             std::process::abort();
@@ -1403,9 +1400,12 @@ pub(crate) fn windows_pipe_peer_identity(
             ));
         }
         let _tok_guard = HandleGuard(thread_token);
-        let sid = platform_user::token_user_sid_from_token_handle(thread_token).ok_or_else(|| {
-            ServiceError::UnauthorizedPeer("failed extracting SID from pipe client token".into())
-        })?;
+        let sid =
+            platform_user::token_user_sid_from_token_handle(thread_token).ok_or_else(|| {
+                ServiceError::UnauthorizedPeer(
+                    "failed extracting SID from pipe client token".into(),
+                )
+            })?;
         let sess =
             platform_user::token_session_id_from_token_handle(thread_token).ok_or_else(|| {
                 ServiceError::UnauthorizedPeer(
@@ -1610,7 +1610,8 @@ mod tests {
     }
 
     #[test]
-    fn p1_01_windows_session_coordinator_quarantines_stale_wts_reads_and_ignores_unrelated_teardown() {
+    fn p1_01_windows_session_coordinator_quarantines_stale_wts_reads_and_ignores_unrelated_teardown(
+    ) {
         let alice = SessionEpochState {
             epoch: 0,
             active_unix_uid: None,
@@ -1627,7 +1628,9 @@ mod tests {
         assert_eq!(coord.current_effective().active_windows_session_id, Some(1));
 
         // 2. Teardown on active session 1 immediately clears effective session, sets isolated, and advances epoch.
-        let cleared = coord.on_scm_teardown(Some(1)).expect("active session 1 teardown must fire");
+        let cleared = coord
+            .on_scm_teardown(Some(1))
+            .expect("active session 1 teardown must fire");
         assert!(coord.is_isolated());
         assert_eq!(cleared.epoch, 1);
         assert_eq!(cleared.active_windows_sid, None);
@@ -1850,7 +1853,11 @@ mod tests {
         let policy = ProtectedFileAclPolicy::ServiceOnly;
         let t1 = load_or_create_handshake_token_file(&tok_path, &policy).unwrap();
         assert_eq!(t1.len(), 64);
-        let mode = fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::symlink_metadata(&tok_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
 
         // Reloading returns the exact same token.
@@ -1861,7 +1868,11 @@ mod tests {
         let t2 = rotate_handshake_token_file(&tok_path, &policy).unwrap();
         assert_ne!(t1.as_str(), t2.as_str());
         assert_eq!(
-            fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&tok_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
 
@@ -1870,7 +1881,11 @@ mod tests {
         let t3 = load_or_create_handshake_token_file(&tok_path, &policy).unwrap();
         assert_ne!(t2.as_str(), t3.as_str());
         assert_eq!(
-            fs::symlink_metadata(&tok_path).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&tok_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
     }
@@ -1878,7 +1893,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn service_dir_0755_handshake_token_coexists_with_isolated_0700_data_and_0600_teamkey() {
-        use config_compiler::{apply_protected_dir_acl, apply_traversable_service_dir_acl_for_euid};
+        use config_compiler::{
+            apply_protected_dir_acl, apply_traversable_service_dir_acl_for_euid,
+        };
         use std::os::unix::fs::{symlink, PermissionsExt};
         use tempfile::TempDir;
 
@@ -1893,11 +1910,19 @@ mod tests {
         // Simulate root daemon upgrading SUPPORT_DIR from 0700 -> 0755 while leaving data/ at 0700.
         apply_traversable_service_dir_acl_for_euid(&support_dir, 0).unwrap();
         assert_eq!(
-            fs::symlink_metadata(&support_dir).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&support_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
         assert_eq!(
-            fs::symlink_metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&data_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
 
@@ -1905,19 +1930,26 @@ mod tests {
         let teamkey_path = support_dir.join("teamkey.bin");
         crate::mihomo::atomic_write_protected_file(&teamkey_path, b"synthetic-teamkey").unwrap();
         assert_eq!(
-            fs::symlink_metadata(&teamkey_path).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&teamkey_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
 
         // Handshake token creation & reload succeed inside 0755 SUPPORT_DIR.
         let tok_path = support_dir.join("ipc-handshake.token");
-        let tok1 = load_or_create_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly)
-            .unwrap();
+        let tok1 =
+            load_or_create_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly)
+                .unwrap();
         assert_eq!(tok1.len(), 64);
 
         // Group-writable or symlinked SUPPORT_DIR MUST still be rejected fail-closed.
         fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(rotate_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly).is_err());
+        assert!(
+            rotate_handshake_token_file(&tok_path, &ProtectedFileAclPolicy::ServiceOnly).is_err()
+        );
         fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         let sym_support = dir.path().join("sym-support");
@@ -1949,11 +1981,7 @@ mod tests {
             ));
             assert!(!ext_dir.join("ipc-handshake.token").exists());
             assert_eq!(
-                fs::symlink_metadata(&ext_dir)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
+                fs::symlink_metadata(&ext_dir).unwrap().permissions().mode() & 0o777,
                 mode,
                 "unverified external dir `{subdir}` permissions must remain untouched"
             );
@@ -1969,7 +1997,11 @@ mod tests {
         );
         assert!(matches!(ro_res, Err(ServiceError::SecurityBoundary { .. })));
         assert_eq!(
-            fs::symlink_metadata(&ro_state).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&ro_state)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o555
         );
         fs::set_permissions(&ro_state, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2047,9 +2079,7 @@ mod tests {
         )
         .unwrap();
         custom_tmp
-            .write_all_and_sync(
-                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            )
+            .write_all_and_sync(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
             .unwrap();
         custom_tmp.persist_to(&custom_tok).unwrap();
         assert_eq!(

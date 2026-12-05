@@ -80,9 +80,7 @@ pub struct RpcParams(pub Map<String, Value>);
 impl fmt::Debug for RpcParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let keys: Vec<&str> = self.0.keys().map(String::as_str).collect();
-        f.debug_struct("RpcParams")
-            .field("keys", &keys)
-            .finish()
+        f.debug_struct("RpcParams").field("keys", &keys).finish()
     }
 }
 
@@ -136,11 +134,7 @@ pub struct RpcRequest {
 }
 
 impl RpcRequest {
-    pub fn new(
-        id: RpcId,
-        method: impl Into<String>,
-        params: Option<Map<String, Value>>,
-    ) -> Self {
+    pub fn new(id: RpcId, method: impl Into<String>, params: Option<Map<String, Value>>) -> Self {
         Self {
             jsonrpc: JsonRpcVersion,
             id,
@@ -235,12 +229,11 @@ impl RpcRequest {
             }
             methods::TUNNEL_STOP => {
                 let v = parse_optional(&self.params);
-                let parsed: TunnelStopParams =
-                    serde_json::from_value(v).map_err(|_| RpcError {
-                        code: error_codes::INVALID_PARAMS,
-                        message: "invalid params for tunnel.stop".into(),
-                        data: None,
-                    })?;
+                let parsed: TunnelStopParams = serde_json::from_value(v).map_err(|_| RpcError {
+                    code: error_codes::INVALID_PARAMS,
+                    message: "invalid params for tunnel.stop".into(),
+                    data: None,
+                })?;
                 Ok(TypedRpcCall::TunnelStop(parsed))
             }
             methods::SUBSCRIPTION_APPLY => {
@@ -500,9 +493,7 @@ impl<'de> Deserialize<'de> for RpcResponse {
                     }
                     (Some(res), None) => {
                         let non_null_id = id.ok_or_else(|| {
-                            de::Error::custom(
-                                "JSON-RPC success response must have a non-null `id`",
-                            )
+                            de::Error::custom("JSON-RPC success response must have a non-null `id`")
                         })?;
                         RpcResponseInner::Success {
                             id: non_null_id,
@@ -627,7 +618,10 @@ pub struct TeamKeyImportParams {
 impl fmt::Debug for TeamKeyImportParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TeamKeyImportParams")
-            .field("raw_bytes_b64", &format!("<redacted {} bytes>", self.raw_bytes_b64.len()))
+            .field(
+                "raw_bytes_b64",
+                &format!("<redacted {} bytes>", self.raw_bytes_b64.len()),
+            )
             .finish()
     }
 }

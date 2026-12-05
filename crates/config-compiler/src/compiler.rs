@@ -486,8 +486,8 @@ pub fn compile_runtime_config(
     }
     root.insert(str_val("rules"), Value::Sequence(rules));
 
-    let runtime_yaml =
-        serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| CompileError::YamlSerialization)?;
+    let runtime_yaml = serde_yaml::to_string(&Value::Mapping(root))
+        .map_err(|_| CompileError::YamlSerialization)?;
     if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
         return Err(CompileError::InvalidPersonalYaml(format!(
             "compiled runtime.yaml exceeds maximum allowed size ({MAX_RUNTIME_YAML_BYTES} bytes)"
@@ -584,8 +584,8 @@ pub fn compile_killswitch_config(
     rules.push(str_val("MATCH,DIRECT"));
     root.insert(str_val("rules"), Value::Sequence(rules));
 
-    let runtime_yaml =
-        serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| CompileError::YamlSerialization)?;
+    let runtime_yaml = serde_yaml::to_string(&Value::Mapping(root))
+        .map_err(|_| CompileError::YamlSerialization)?;
     if runtime_yaml.len() > MAX_RUNTIME_YAML_BYTES {
         return Err(CompileError::InvalidPersonalYaml(format!(
             "compiled killswitch runtime.yaml exceeds maximum allowed size ({MAX_RUNTIME_YAML_BYTES} bytes)"
@@ -712,11 +712,20 @@ fn build_sniffer_block(claude_domains: &[String], probe_hosts: &[String]) -> Map
     insert_bool(&mut sniffer, "override-destination", true);
 
     let mut tls_cfg = Mapping::new();
-    tls_cfg.insert(str_val("ports"), Value::Sequence(vec![Value::Number(443u16.into())]));
+    tls_cfg.insert(
+        str_val("ports"),
+        Value::Sequence(vec![Value::Number(443u16.into())]),
+    );
     let mut quic_cfg = Mapping::new();
-    quic_cfg.insert(str_val("ports"), Value::Sequence(vec![Value::Number(443u16.into())]));
+    quic_cfg.insert(
+        str_val("ports"),
+        Value::Sequence(vec![Value::Number(443u16.into())]),
+    );
     let mut http_cfg = Mapping::new();
-    http_cfg.insert(str_val("ports"), Value::Sequence(vec![Value::Number(80u16.into())]));
+    http_cfg.insert(
+        str_val("ports"),
+        Value::Sequence(vec![Value::Number(80u16.into())]),
+    );
 
     let mut sniff = Mapping::new();
     sniff.insert(str_val("TLS"), Value::Mapping(tls_cfg));
@@ -833,7 +842,10 @@ fn build_dns_block(
     // Dynamic nameserver-policy covering all claude_domains (+.<domain>) and all probe_urls hosts.
     let mut policy = Mapping::new();
     for domain in claude_domains {
-        policy.insert(str_val(&format!("+.{domain}")), str_val(CLAUDE_DNS_UPSTREAM));
+        policy.insert(
+            str_val(&format!("+.{domain}")),
+            str_val(CLAUDE_DNS_UPSTREAM),
+        );
     }
     for host in probe_hosts {
         policy.insert(str_val(host), str_val(CLAUDE_DNS_UPSTREAM));
@@ -955,10 +967,12 @@ fn sanitize_personal_subscription(
 
     // Stage 1 (P0): Strip ALL `proxy-providers` and `rule-providers`—never pass remote providers to mihomo.
     if let Some(val) = top_map.get(str_val("proxy-providers")) {
-        out.stripped_proxy_providers_count = strip_provider_section("proxy-providers", val, &mut out.warnings)?;
+        out.stripped_proxy_providers_count =
+            strip_provider_section("proxy-providers", val, &mut out.warnings)?;
     }
     if let Some(val) = top_map.get(str_val("rule-providers")) {
-        out.stripped_rule_providers_count = strip_provider_section("rule-providers", val, &mut out.warnings)?;
+        out.stripped_rule_providers_count =
+            strip_provider_section("rule-providers", val, &mut out.warnings)?;
     }
 
     // Validate top-level types for `proxies` and `proxy-groups`.
@@ -1085,11 +1099,9 @@ fn sanitize_personal_subscription(
     // Stage 3b: Finalize `dialer-proxy` on surviving personal proxies against surviving personal outbounds.
     for mut pending in pending_proxies {
         if let Some(raw_dp) = pending.raw_dialer_proxy.take() {
-            if let Some(resolved) = resolve_personal_policy_ref(
-                &raw_dp,
-                &name_plan,
-                &surviving_personal_outbounds,
-            ) {
+            if let Some(resolved) =
+                resolve_personal_policy_ref(&raw_dp, &name_plan, &surviving_personal_outbounds)
+            {
                 if !resolved.eq_ignore_ascii_case(&pending.final_name) {
                     insert_str(&mut pending.mapping, "dialer-proxy", &resolved);
                 } else {
@@ -1185,10 +1197,7 @@ fn strip_provider_section(
         }
     };
 
-    let count = map
-        .keys()
-        .filter(|k| k.as_str() != Some("<<"))
-        .count();
+    let count = map.keys().filter(|k| k.as_str() != Some("<<")).count();
     let has_merge = map.keys().any(|k| k.as_str() == Some("<<"));
     if has_merge {
         warnings.push(format!(
@@ -1547,8 +1556,8 @@ fn rebuild_personal_proxy_group(
                                 if seen_members_lower.insert(builtin.to_ascii_lowercase()) {
                                     cleaned_members.push(str_val(builtin));
                                 }
-                            } else if let Some(valid_target) =
-                                surviving_personal_outbounds.get(&trimmed_member.to_ascii_lowercase())
+                            } else if let Some(valid_target) = surviving_personal_outbounds
+                                .get(&trimmed_member.to_ascii_lowercase())
                             {
                                 if !valid_target.eq_ignore_ascii_case(final_name)
                                     && seen_members_lower.insert(valid_target.to_ascii_lowercase())
@@ -1701,14 +1710,18 @@ pub(crate) fn validate_public_host_str(
         let _ip6 = inner
             .parse::<Ipv6Addr>()
             .map_err(|_| "invalid bracketed IPv6 server address")?;
-        return Err("IPv6-only personal proxy nodes are rejected while TUN IPv6 blocking is active");
+        return Err(
+            "IPv6-only personal proxy nodes are rejected while TUN IPv6 blocking is active",
+        );
     }
 
     if let Ok(ip4) = trimmed.parse::<Ipv4Addr>() {
         return validate_public_ipv4_addr(ip4, allow_documentation_ips);
     }
     if trimmed.parse::<Ipv6Addr>().is_ok() {
-        return Err("IPv6-only personal proxy nodes are rejected while TUN IPv6 blocking is active");
+        return Err(
+            "IPv6-only personal proxy nodes are rejected while TUN IPv6 blocking is active",
+        );
     }
 
     validate_public_domain_str(trimmed, allow_documentation_ips)
@@ -1845,7 +1858,9 @@ fn sanitize_personal_rule(
     // Mihomo's `rules/common/base.go` splits every rule line on plain commas and trims parts.
     let parts: Vec<&str> = raw_rule.split(',').map(str::trim).collect();
     if parts.len() < 2 || parts[0].is_empty() {
-        warnings.push(format!("skipped malformed personal rule at index {rule_idx}"));
+        warnings.push(format!(
+            "skipped malformed personal rule at index {rule_idx}"
+        ));
         return RuleSanitizeOutcome::Dropped;
     }
 
@@ -1879,9 +1894,7 @@ fn sanitize_personal_rule(
 
     // 2. SUB-RULE references top-level `sub-rules`, which is stripped by our top-level whitelist.
     if rule_type == "SUB-RULE" {
-        warnings.push(format!(
-            "stripped unsupported SUB-RULE at index {rule_idx}"
-        ));
+        warnings.push(format!("stripped unsupported SUB-RULE at index {rule_idx}"));
         return RuleSanitizeOutcome::Dropped;
     }
 
@@ -1897,9 +1910,9 @@ fn sanitize_personal_rule(
     // offline ASN database is bundled (prevents mihomo on-demand internet downloads).
     if matches!(rule_type.as_str(), "IP-ASN" | "SRC-IP-ASN")
         || (rule_type == "GEOIP"
-            && parts
-                .get(1)
-                .is_some_and(|p| p.eq_ignore_ascii_case("ASN") || p.to_ascii_uppercase().starts_with("ASN")))
+            && parts.get(1).is_some_and(|p| {
+                p.eq_ignore_ascii_case("ASN") || p.to_ascii_uppercase().starts_with("ASN")
+            }))
     {
         warnings.push(format!(
             "rejected unsupported ASN rule ({rule_type}) at index {rule_idx}: no offline ASN database is bundled"

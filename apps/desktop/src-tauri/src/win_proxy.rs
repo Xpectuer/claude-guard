@@ -72,7 +72,8 @@ pub fn decode_windows_reg_utf16_bytes(bytes: &[u8]) -> Result<String, &'static s
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&u| u != 0)
         .collect();
-    String::from_utf16(&units).map_err(|_| "Windows registry UTF-16 value contains invalid surrogate")
+    String::from_utf16(&units)
+        .map_err(|_| "Windows registry UTF-16 value contains invalid surrogate")
 }
 
 /// Enforce fail-closed HKCU disable readback confirmation before returning success to the UI.
@@ -423,8 +424,8 @@ mod windows_impl {
         )
     }
 
-    pub(super) fn disable_hkcu_proxy_and_broadcast(
-    ) -> Result<DisableWinProxyResult, WinProxyError> {
+    pub(super) fn disable_hkcu_proxy_and_broadcast() -> Result<DisableWinProxyResult, WinProxyError>
+    {
         let wide_subkey = to_wide(INTERNET_SETTINGS_SUBKEY);
         let mut raw_key: *mut c_void = ptr::null_mut();
         let open_rc = unsafe {

@@ -41,12 +41,12 @@ pub enum ChromeLaunchError {
 }
 
 fn ensure_safe_dir(dir: &Path) -> Result<(), ChromeLaunchError> {
-    ensure_verified_dir_chain(dir, &TrustChainPolicy::current_user_private()).map_err(|reason| {
-        ChromeLaunchError::ProfileBoundary {
+    ensure_verified_dir_chain(dir, &TrustChainPolicy::current_user_private()).map_err(
+        |reason| ChromeLaunchError::ProfileBoundary {
             path: dir.to_path_buf(),
             reason,
-        }
-    })?;
+        },
+    )?;
     Ok(())
 }
 
@@ -105,11 +105,12 @@ fn read_existing_json_object(path: &Path) -> Result<Map<String, Value>, ChromeLa
         }
     }
 
-    let verified = open_verified_regular_file(&normalized, &TrustChainPolicy::current_user_private())
-        .map_err(|reason| ChromeLaunchError::ProfileBoundary {
-            path: path.to_path_buf(),
-            reason,
-        })?;
+    let verified =
+        open_verified_regular_file(&normalized, &TrustChainPolicy::current_user_private())
+            .map_err(|reason| ChromeLaunchError::ProfileBoundary {
+                path: path.to_path_buf(),
+                reason,
+            })?;
     let mut raw = Vec::new();
     verified
         .file
@@ -351,7 +352,8 @@ where
     let unmanaged = classify_unmanaged_chrome_instances(&existing, known_managed);
     let mut terminated_unmanaged = Vec::new();
     if !unmanaged.is_empty() {
-        terminated_unmanaged = terminate_specific_isolated_chrome_instances(profile_dir, &unmanaged)?;
+        terminated_unmanaged =
+            terminate_specific_isolated_chrome_instances(profile_dir, &unmanaged)?;
         // R2 P2-C: Rescan after cleanup to prove no unmanaged/reused Chrome instance still holds profile.
         let post_clean = detect_instances(profile_dir)?;
         let still_unmanaged = classify_unmanaged_chrome_instances(&post_clean, known_managed);
@@ -781,7 +783,11 @@ pub fn win_cmdline_matches_isolated_chrome(
     profile_dir: Option<&Path>,
 ) -> bool {
     let argv = parse_windows_command_line(cmdline);
-    let args_slice = if argv.len() > 1 { &argv[1..] } else { &argv[..] };
+    let args_slice = if argv.len() > 1 {
+        &argv[1..]
+    } else {
+        &argv[..]
+    };
     browser_argv_matches_isolated_chrome(exe_path, args_slice, profile_dir, true)
 }
 
@@ -1015,14 +1021,14 @@ pub fn detect_isolated_chrome_instances_for_profile(
             if meta.uid() != my_uid {
                 continue;
             }
-            let start_stamp = match os_proc::query_linux_proc_starttime(pid)
-                .map_err(ChromeLaunchError::Scan)?
-            {
-                os_proc::ProcInspectStatus::Gone | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
-                    continue;
-                }
-                os_proc::ProcInspectStatus::Alive(s) => s,
-            };
+            let start_stamp =
+                match os_proc::query_linux_proc_starttime(pid).map_err(ChromeLaunchError::Scan)? {
+                    os_proc::ProcInspectStatus::Gone
+                    | os_proc::ProcInspectStatus::ForeignOrNonTarget => {
+                        continue;
+                    }
+                    os_proc::ProcInspectStatus::Alive(s) => s,
+                };
             let exe = match fs::read_link(proc_dir.join("exe")) {
                 Ok(e) => e,
                 Err(e)
@@ -1123,7 +1129,9 @@ fn terminate_specific_isolated_chrome_instances(
                 {
                     let my_uid = unsafe { libc::geteuid() };
                     match query_macos_chrome_path_and_argv(p, my_uid, &expected_stamp)? {
-                        os_proc::ProcInspectStatus::Gone => Ok(os_proc::VerifyTargetResult::AlreadyExited),
+                        os_proc::ProcInspectStatus::Gone => {
+                            Ok(os_proc::VerifyTargetResult::AlreadyExited)
+                        }
                         os_proc::ProcInspectStatus::ForeignOrNonTarget => {
                             Ok(os_proc::VerifyTargetResult::Mismatch)
                         }
@@ -1164,14 +1172,15 @@ fn terminate_specific_isolated_chrome_instances(
         for target in targets {
             let Some(cand) = live_candidates.iter().find(|c| c.instance == *target) else {
                 // Verify target PID did not merely swap to another unverified instance!
-                if let os_proc::ProcInspectStatus::Alive(d) = os_proc::inspect_windows_process_strict(
-                    target.pid,
-                    &my_sid,
-                    my_session,
-                    Some(my_session),
-                    None,
-                )
-                .map_err(ChromeLaunchError::Process)?
+                if let os_proc::ProcInspectStatus::Alive(d) =
+                    os_proc::inspect_windows_process_strict(
+                        target.pid,
+                        &my_sid,
+                        my_session,
+                        Some(my_session),
+                        None,
+                    )
+                    .map_err(ChromeLaunchError::Process)?
                 {
                     if d.creation_filetime.to_string() == target.start_stamp {
                         return Err(ChromeLaunchError::Process(format!(
@@ -1303,11 +1312,13 @@ mod tests {
 
     #[test]
     fn r2_p1_a_chrome_argv_stops_at_option_terminator_and_unix_ignores_backslash() {
-        let unix_profile = Path::new("/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile");
+        let unix_profile =
+            Path::new("/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile");
         let after_terminator = vec![
             "--no-proxy-server".into(),
             "--".into(),
-            "--user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile".into(),
+            "--user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile"
+                .into(),
         ];
         assert!(!browser_argv_matches_isolated_chrome(
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -1317,7 +1328,8 @@ mod tests {
         ));
 
         let backslash_unix = vec![
-            r"--user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard\chrome-profile".into(),
+            r"--user-data-dir=/Users/alice/Library/Application Support/ClaudeGuard\chrome-profile"
+                .into(),
         ];
         assert!(!browser_argv_matches_isolated_chrome(
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -1406,7 +1418,11 @@ mod tests {
             ]
         );
         let expected_win = Path::new(r"C:\Users\Alice\AppData\Local\ClaudeGuard\chrome-profile");
-        assert!(win_cmdline_matches_isolated_chrome(exe, cmd, Some(expected_win)));
+        assert!(win_cmdline_matches_isolated_chrome(
+            exe,
+            cmd,
+            Some(expected_win)
+        ));
         assert!(!win_cmdline_matches_isolated_chrome(
             exe,
             cmd,
@@ -1447,8 +1463,8 @@ mod tests {
         fs::create_dir_all(&real_target).unwrap();
         std::os::unix::fs::symlink(&real_target, &symlink_parent).unwrap();
 
-        let err = prepare_isolated_chrome_profile(&symlink_parent.join("chrome-profile"))
-            .unwrap_err();
+        let err =
+            prepare_isolated_chrome_profile(&symlink_parent.join("chrome-profile")).unwrap_err();
         assert!(err.to_string().contains("symlink"));
 
         let safe_profile = root.join("safe-profile");
@@ -1497,7 +1513,8 @@ mod tests {
     #[test]
     fn r3_p1_1_unix_trailing_space_quotes_and_relative_vs_absolute_paths_never_alias() {
         let mac_exe = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-        let expected_abs = Path::new("/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile");
+        let expected_abs =
+            Path::new("/Users/alice/Library/Application Support/ClaudeGuard/chrome-profile");
 
         // Trailing whitespace or quotes on parsed Unix argv tokens MUST NOT match clean path.
         assert!(!browser_argv_matches_isolated_chrome(
@@ -1573,7 +1590,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unhealthy"));
-        assert!(!marker.exists(), "stub executable MUST NOT be spawned when pre-spawn gate fails");
+        assert!(
+            !marker.exists(),
+            "stub executable MUST NOT be spawned when pre-spawn gate fails"
+        );
 
         // When gate passes but spawned process exits 0 immediately with NO active managed instance,
         // takeover verification MUST fail closed (`Err`) instead of falsely succeeding.
@@ -1588,8 +1608,12 @@ mod tests {
         assert!(exit_err.to_string().contains("managed profile instance"));
 
         // Scan error variant formats without misleading/duplicated launch prefix.
-        let scan_err = ChromeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
-        assert_eq!(scan_err.to_string(), "proc_pidpath failed for pid 42 (errno=Some(1))");
+        let scan_err =
+            ChromeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
+        assert_eq!(
+            scan_err.to_string(),
+            "proc_pidpath failed for pid 42 (errno=Some(1))"
+        );
     }
 
     #[cfg(target_os = "macos")]

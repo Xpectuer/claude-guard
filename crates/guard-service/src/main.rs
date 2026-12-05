@@ -367,8 +367,12 @@ fn build_service_config(
             .and_then(|s| parse_verifying_key_b64(&s).map_err(|e| e.to_string()))
             .map_err(|e| (2, format!("failed loading --verifying-key-file: {e}")))?
     } else {
-        default_builtin_verifying_key()
-            .map_err(|e| (2, format!("invalid built-in Ed25519 verifying key (fail-closed): {e}")))?
+        default_builtin_verifying_key().map_err(|e| {
+            (
+                2,
+                format!("invalid built-in Ed25519 verifying key (fail-closed): {e}"),
+            )
+        })?
     };
 
     let endpoint = cli.endpoint.unwrap_or_else(|| {
@@ -679,7 +683,9 @@ fn run_windows_scm_mode(cli: Cli) {
         });
 
         // P1-03 + R3-P1-02: Bounded Tokio runtime teardown clamped to remaining unified STOP budget.
-        let runtime_budget = bridge_for_rt.remaining_stop_budget().min(RUNTIME_SHUTDOWN_TIMEOUT);
+        let runtime_budget = bridge_for_rt
+            .remaining_stop_budget()
+            .min(RUNTIME_SHUTDOWN_TIMEOUT);
         rt.shutdown_timeout(runtime_budget);
         exit_codes
     });
@@ -689,8 +695,7 @@ fn run_windows_scm_mode(cli: Cli) {
             if win32_code != NO_ERROR || specific_code != 0 {
                 error!(
                     win32_code,
-                    specific_code,
-                    "Windows SCM service terminated with non-zero exit code"
+                    specific_code, "Windows SCM service terminated with non-zero exit code"
                 );
                 std::process::exit(1);
             }
@@ -824,9 +829,7 @@ mod tests {
         {
             assert!(check_release_trust_root_overrides(&cli_b64, None).is_err());
             assert!(check_release_trust_root_overrides(&cli_file, None).is_err());
-            assert!(
-                check_release_trust_root_overrides(&cli_plain, Some("deadbeef")).is_err()
-            );
+            assert!(check_release_trust_root_overrides(&cli_plain, Some("deadbeef")).is_err());
             assert!(check_release_trust_root_overrides(&cli_plain, None).is_ok());
         }
         #[cfg(not(feature = "release-trust-root"))]
@@ -876,7 +879,11 @@ mod tests {
         )
         .is_err());
         assert_eq!(
-            fs::symlink_metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&data_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
 
@@ -895,7 +902,11 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(
-            fs::symlink_metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&data_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755,
             "coinciding dirs must fail before altering data_dir mode"
         );
@@ -948,7 +959,11 @@ mod tests {
 
         // External pre-existing `state` dir (`0700`) and unmarked `ClaudeGuard` dir (`0700`) MUST be
         // rejected before any permission repair, keeping their original modes untouched!
-        for (leaf, mode) in [("state", 0o700), ("ClaudeGuard", 0o700), ("other-external-dir", 0o755)] {
+        for (leaf, mode) in [
+            ("state", 0o700),
+            ("ClaudeGuard", 0o700),
+            ("other-external-dir", 0o755),
+        ] {
             let wrap = dir.path().join(format!("ext_{leaf}_{mode:o}"));
             let ext_dir = wrap.join(leaf);
             let ext_data = ext_dir.join("data");
@@ -968,7 +983,11 @@ mod tests {
                 mode
             );
             assert_eq!(
-                fs::symlink_metadata(&ext_data).unwrap().permissions().mode() & 0o777,
+                fs::symlink_metadata(&ext_data)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o755
             );
         }

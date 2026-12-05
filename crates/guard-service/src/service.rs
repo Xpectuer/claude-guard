@@ -625,9 +625,9 @@ impl GuardService {
             .expect("service runtime is not shared during construction")
             .get_mut()
             .tun_diagnostic_writer = TunDiagnosticWriter::new(move |message| {
-                sink(message);
-                Ok(())
-            });
+            sink(message);
+            Ok(())
+        });
         self
     }
 
@@ -694,10 +694,7 @@ impl GuardService {
         if self.is_handshake_suspended() {
             return None;
         }
-        self.handshake_token
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
+        self.handshake_token.read().ok().and_then(|g| g.clone())
     }
 
     /// Rotate the IPC handshake token file (with updated interactive user ACL) and active in-memory
@@ -800,7 +797,10 @@ impl GuardService {
         Ok(())
     }
 
-    async fn validate_and_atomic_write_async(&self, runtime_yaml: String) -> Result<(), ServiceError> {
+    async fn validate_and_atomic_write_async(
+        &self,
+        runtime_yaml: String,
+    ) -> Result<(), ServiceError> {
         let mihomo_bin = self.config.mihomo_bin.clone();
         let data_dir = self.config.data_dir.clone();
         let target_path = self.config.runtime_yaml_path.clone();
@@ -1004,11 +1004,10 @@ impl GuardService {
             ));
         }
 
-        let raw_bytes = Zeroizing::new(
-            BASE64
-                .decode(params.raw_bytes_b64.trim())
-                .map_err(|_| ServiceError::InvalidParams("raw_bytes_b64 is not valid base64".into()))?,
-        );
+        let raw_bytes =
+            Zeroizing::new(BASE64.decode(params.raw_bytes_b64.trim()).map_err(|_| {
+                ServiceError::InvalidParams("raw_bytes_b64 is not valid base64".into())
+            })?);
 
         let teamkey = open_teamkey_from_bytes_with_policy(
             raw_bytes.as_slice(),
@@ -1186,9 +1185,8 @@ impl GuardService {
             let conflicts = match detect_res {
                 Ok(list) => list,
                 Err(enum_err) => {
-                    let msg = format!(
-                        "启动预检失败：冲突代理进程枚举异常（fail-closed）：{enum_err}"
-                    );
+                    let msg =
+                        format!("启动预检失败：冲突代理进程枚举异常（fail-closed）：{enum_err}");
                     let mut rt = self.runtime.lock().await;
                     rt.state = ServiceState::Alert;
                     rt.last_error = Some(msg.clone());
@@ -1196,8 +1194,7 @@ impl GuardService {
                 }
             };
             if env_snap.conflict_detection_state == DetectionState::Unknown {
-                let msg =
-                    "启动预检失败：冲突代理进程状态未知（Unknown，fail-closed）".to_string();
+                let msg = "启动预检失败：冲突代理进程状态未知（Unknown，fail-closed）".to_string();
                 let mut rt = self.runtime.lock().await;
                 rt.state = ServiceState::Alert;
                 rt.last_error = Some(msg.clone());
@@ -1236,8 +1233,7 @@ impl GuardService {
             }
             #[cfg(any(target_os = "macos", windows))]
             if env_snap.system_proxy_state == DetectionState::Unknown {
-                let msg =
-                    "启动预检失败：系统代理检测状态未知（Unknown，fail-closed）".to_string();
+                let msg = "启动预检失败：系统代理检测状态未知（Unknown，fail-closed）".to_string();
                 let mut rt = self.runtime.lock().await;
                 rt.state = ServiceState::Alert;
                 rt.last_error = Some(msg.clone());
@@ -1301,8 +1297,7 @@ impl GuardService {
                 rt.state = ServiceState::Alert;
                 rt.killswitch_active = true;
                 rt.last_error = Some(err.to_string());
-                KillSwitchLog::new("uplink_missing", None)
-                .engaged(&rt, "lock_only", None);
+                KillSwitchLog::new("uplink_missing", None).engaged(&rt, "lock_only", None);
                 return Err(err);
             }
         };
@@ -1372,8 +1367,7 @@ impl GuardService {
                     rt.killswitch_active = true;
                     rt.exit_probe_generation = 0;
                     rt.last_error = Some(msg.clone());
-                    KillSwitchLog::new("tun_confirm_failed", None)
-                    .engaged(&rt, "lock_only", None);
+                    KillSwitchLog::new("tun_confirm_failed", None).engaged(&rt, "lock_only", None);
                     warnings.push(msg);
                     return Ok(TunnelStartResult {
                         ok: false,
@@ -1390,8 +1384,7 @@ impl GuardService {
                     rt.killswitch_active = true;
                     rt.exit_probe_generation = 0;
                     rt.last_error = Some(msg.clone());
-                    KillSwitchLog::new("tun_confirm_failed", None)
-                    .engaged(&rt, "lock_only", None);
+                    KillSwitchLog::new("tun_confirm_failed", None).engaged(&rt, "lock_only", None);
                     warnings.push(msg);
                     return Ok(TunnelStartResult {
                         ok: false,
@@ -1524,7 +1517,8 @@ impl GuardService {
         if let Err(failure) = confirmation {
             lifecycle.failed(&running, &failure);
             let mut rt = self.runtime.lock().await;
-            let missing_tun_msg = record_tun_confirmation_failure(&mut rt, "启动", &running, &failure);
+            let missing_tun_msg =
+                record_tun_confirmation_failure(&mut rt, "启动", &running, &failure);
             rt.running = Some(running);
             let stop_res = stop_running_locked(
                 &mut rt,
@@ -1538,8 +1532,11 @@ impl GuardService {
             rt.killswitch_active = true;
             rt.state = ServiceState::Alert;
             rt.exit_probe_generation = 0;
-            KillSwitchLog::new("tun_confirm_failed", Some(spawned_pid))
-                .engaged(&rt, "lock_only", None);
+            KillSwitchLog::new("tun_confirm_failed", Some(spawned_pid)).engaged(
+                &rt,
+                "lock_only",
+                None,
+            );
             if let Some(reason) = self.interrupted_stop_reason(session) {
                 rt.logger().tunnel_stopped(
                     reason,
@@ -2696,7 +2693,9 @@ impl GuardService {
         Self::check_session_revocation(session)?;
         Self::check_apply_state(rt, owner.generation)?;
         if !owner.matches(rt) {
-            return Err(ServiceError::ConflictDetected("订阅热重载的受管内核已变更".into()));
+            return Err(ServiceError::ConflictDetected(
+                "订阅热重载的受管内核已变更".into(),
+            ));
         }
         Self::check_apply_cancellation(*self.tun_cancel.borrow(), cancellation_revision)
     }
@@ -2800,7 +2799,9 @@ impl GuardService {
                 return Ok(());
             }
             if !prior_put_ordered {
-                pre_stop_notes.push_str("；在途普通 PUT 尚未确认完成，无法证明原地 REJECT 不会被覆写（保护未确认）");
+                pre_stop_notes.push_str(
+                    "；在途普通 PUT 尚未确认完成，无法证明原地 REJECT 不会被覆写（保护未确认）",
+                );
             }
             if let (Some(tk), Some((old_ctrl, old_port, old_secret))) =
                 (active_tk.as_ref(), old_ctrl_info.as_ref())
@@ -3006,7 +3007,9 @@ impl GuardService {
         }
         let controller = ctrl_res?;
         Self::check_session_revocation(session)?;
-        controller.select_proxy(&params.group, &params.proxy).await?;
+        controller
+            .select_proxy(&params.group, &params.proxy)
+            .await?;
         Ok(OkResult { ok: true })
     }
 
@@ -3059,7 +3062,9 @@ impl GuardService {
         let env_ops = Arc::clone(&self.env_ops);
         tokio::task::spawn_blocking(move || env_ops.disable_system_proxy())
             .await
-            .map_err(|_| ServiceError::Internal("disable system proxy worker task failed".into()))??;
+            .map_err(|_| {
+                ServiceError::Internal("disable system proxy worker task failed".into())
+            })??;
         Ok(OkResult { ok: true })
     }
 
@@ -3148,12 +3153,18 @@ impl GuardService {
                 rt.last_error.clone(),
                 stderr_snap,
                 rt.last_tun_diagnostic.clone(),
-                rt.tun_diagnostic_writer.enqueue_drops.load(Ordering::Relaxed),
-                rt.tun_diagnostic_writer.write_failures.load(Ordering::Relaxed),
-                rt.tun_lifecycle_writer.as_ref().map(|writer| (
-                    writer.enqueue_drops.load(Ordering::Relaxed),
-                    writer.write_failures.load(Ordering::Relaxed),
-                )),
+                rt.tun_diagnostic_writer
+                    .enqueue_drops
+                    .load(Ordering::Relaxed),
+                rt.tun_diagnostic_writer
+                    .write_failures
+                    .load(Ordering::Relaxed),
+                rt.tun_lifecycle_writer.as_ref().map(|writer| {
+                    (
+                        writer.enqueue_drops.load(Ordering::Relaxed),
+                        writer.write_failures.load(Ordering::Relaxed),
+                    )
+                }),
                 handle,
             )
         };
@@ -3424,11 +3435,10 @@ impl GuardService {
         if self.config.enforce_precheck_conflicts {
             let env_ops = Arc::clone(&self.env_ops);
             let legacy_port = self.config.legacy_singbox_port;
-            let env_snap = tokio::task::spawn_blocking(move || {
-                env_ops.inspect(managed_pid, legacy_port, &[])
-            })
-            .await
-            .ok();
+            let env_snap =
+                tokio::task::spawn_blocking(move || env_ops.inspect(managed_pid, legacy_port, &[]))
+                    .await
+                    .ok();
             if let Some(env) = env_snap {
                 if env.system_proxy_enabled || env.system_proxy_state == DetectionState::Enabled {
                     let msg =
@@ -3903,7 +3913,10 @@ async fn engage_killswitch_inner(
             }
             rt.running.as_ref().map(|r| {
                 (
-                    ReloadOwner { generation: rt.session_generation, pid: r.pid() },
+                    ReloadOwner {
+                        generation: rt.session_generation,
+                        pid: r.pid(),
+                    },
                     r.controller().clone(),
                     r.controller_port(),
                     r.controller_secret_clone(),
@@ -3915,8 +3928,16 @@ async fn engage_killswitch_inner(
             (active_tk.as_ref(), old_live_info)
         {
             reload_inplace_killswitch(
-                &config, &env_ops, &runtime, tk, owner, true, (&old_ctrl, old_port, old_secret.as_str()),
-            ).await.map(|uplink| (owner.pid, uplink))
+                &config,
+                &env_ops,
+                &runtime,
+                tk,
+                owner,
+                true,
+                (&old_ctrl, old_port, old_secret.as_str()),
+            )
+            .await
+            .map(|uplink| (owner.pid, uplink))
         } else {
             Err("旧 mihomo 内核已退出或缺少活动 TeamKey，无法原地阻断".into())
         };
@@ -4113,7 +4134,10 @@ async fn engage_killswitch_inner(
                                 lifecycle.failed(&ks_running, &failure);
                                 let mut rt = runtime.lock().await;
                                 let summary = record_tun_confirmation_failure(
-                                    &mut rt, "Kill-Switch 换核", &ks_running, &failure,
+                                    &mut rt,
+                                    "Kill-Switch 换核",
+                                    &ks_running,
+                                    &failure,
                                 );
                                 rt.running = Some(ks_running);
                                 let cleanup = stop_running_locked(
@@ -4182,8 +4206,9 @@ async fn engage_killswitch_inner(
                     ));
                 }
                 Err(_) => {
-                    failure_note =
-                        Some("Kill-Switch 换核前采集全量网络接口基线任务异常（fail-closed）".into());
+                    failure_note = Some(
+                        "Kill-Switch 换核前采集全量网络接口基线任务异常（fail-closed）".into(),
+                    );
                 }
             }
         }
@@ -4204,9 +4229,7 @@ async fn engage_killswitch_inner(
         Ok(Err(err)) => format!("；回退终止受管 Claude 进程失败：{err}"),
         Err(_) => "；回退终止受管 Claude 进程任务异常".into(),
     };
-    let fail_note = failure_note
-        .map(|n| format!("；{n}"))
-        .unwrap_or_default();
+    let fail_note = failure_note.map(|n| format!("；{n}")).unwrap_or_default();
 
     let mut rt = runtime.lock().await;
     rt.killswitch_active = true;
@@ -4393,7 +4416,9 @@ async fn run_crash_killswitch_fallback_inner(
         .and_then(|result| result.as_ref().ok())
         .map(Vec::len);
     let term_note = match term_res {
-        Ok(Ok(pids)) => format!("；已触发崩溃 Kill-Switch 并终止受管 Claude/隔离 Chrome 进程：{pids:?}"),
+        Ok(Ok(pids)) => {
+            format!("；已触发崩溃 Kill-Switch 并终止受管 Claude/隔离 Chrome 进程：{pids:?}")
+        }
         Ok(Err(err)) => format!("；崩溃 Kill-Switch 终止受管 Claude 进程失败：{err}"),
         Err(_) => "；崩溃 Kill-Switch 终止受管 Claude 进程任务异常".into(),
     };
@@ -4414,8 +4439,7 @@ async fn run_crash_killswitch_fallback_inner(
         .take()
         .unwrap_or_else(|| "mihomo 内核异常退出".into());
     rt.last_error = Some(format!("{base}{term_note}"));
-    KillSwitchLog::new("mihomo_crashed", old_pid)
-    .engaged(
+    KillSwitchLog::new("mihomo_crashed", old_pid).engaged(
         &rt,
         application_lock_mode(terminated_count),
         terminated_count,
@@ -4789,7 +4813,9 @@ fn begin_stop_locked(rt: &mut RuntimeState) {
         rt.stop_unconfirmed = true;
         let stop_note = "停止受管 mihomo 内核进行中或被取消，子进程退出尚未确认（stop_unconfirmed=true）；请再次调用 tunnel.stop 确认退出";
         rt.last_error = Some(match (&rt.last_error, &rt.last_tun_diagnostic) {
-            (Some(error), Some(diagnostic)) if error == diagnostic => format!("{error}；{stop_note}"),
+            (Some(error), Some(diagnostic)) if error == diagnostic => {
+                format!("{error}；{stop_note}")
+            }
             _ => stop_note.into(),
         });
     }
@@ -5128,7 +5154,10 @@ mod tests {
             Ok(())
         });
         writer.enqueue("first".into());
-        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(1)).unwrap(), "first");
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "first"
+        );
         for _ in 0..20 {
             writer.enqueue("bounded snapshot".into());
         }
@@ -5185,7 +5214,7 @@ mod tests {
                         has_ipv6: true,
                         missing_ipv4: vec!["1.1.1.0/24".into()],
                         missing_ipv6: Vec::new(),
-                    route_conflicts: Vec::new(),
+                        route_conflicts: Vec::new(),
                     }],
                     ..TunEvidence::default()
                 })

@@ -18,7 +18,9 @@ pub enum StorageError {
     #[error("unable to resolve current user's local application data directory")]
     MissingUserDataDir,
 
-    #[error("personal subscription exceeds maximum allowed size ({MAX_PERSONAL_YAML_BYTES} bytes)")]
+    #[error(
+        "personal subscription exceeds maximum allowed size ({MAX_PERSONAL_YAML_BYTES} bytes)"
+    )]
     PayloadTooLarge,
 
     #[error("personal subscription must be valid UTF-8")]
@@ -138,7 +140,10 @@ fn is_windows_reparse(meta: &fs::Metadata) -> bool {
 }
 
 /// Validate personal subscription YAML payload size and forbid storing `.teamkey` envelopes.
-pub fn validate_personal_yaml_payload(yaml_content: &str, path_hint: &Path) -> Result<(), StorageError> {
+pub fn validate_personal_yaml_payload(
+    yaml_content: &str,
+    path_hint: &Path,
+) -> Result<(), StorageError> {
     if yaml_content.len() > MAX_PERSONAL_YAML_BYTES {
         return Err(StorageError::PayloadTooLarge);
     }
@@ -240,11 +245,12 @@ pub fn load_personal_yaml_at(path: &Path) -> Result<Option<String>, StorageError
         }
     }
 
-    let verified = open_verified_regular_file(&normalized, &TrustChainPolicy::current_user_private())
-        .map_err(|reason| StorageError::SecurityBoundary {
-            path: path.to_path_buf(),
-            reason,
-        })?;
+    let verified =
+        open_verified_regular_file(&normalized, &TrustChainPolicy::current_user_private())
+            .map_err(|reason| StorageError::SecurityBoundary {
+                path: path.to_path_buf(),
+                reason,
+            })?;
 
     let mut bytes = Vec::new();
     verified
@@ -272,12 +278,12 @@ pub fn load_personal_yaml_at(path: &Path) -> Result<Option<String>, StorageError
 /// Remove `personal.yaml` at `path` safely via verified parent handle (`unlinkat` / pinned-dir
 /// handle deletion), rejecting symlinks, FIFOs, and non-regular files.
 pub fn clear_personal_yaml_at(path: &Path) -> Result<(), StorageError> {
-    remove_verified_regular_file(path, &TrustChainPolicy::current_user_private()).map_err(|reason| {
-        StorageError::SecurityBoundary {
+    remove_verified_regular_file(path, &TrustChainPolicy::current_user_private()).map_err(
+        |reason| StorageError::SecurityBoundary {
             path: path.to_path_buf(),
             reason,
-        }
-    })
+        },
+    )
 }
 
 pub fn save_personal_yaml(yaml_content: &str) -> Result<PathBuf, StorageError> {

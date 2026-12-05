@@ -151,10 +151,13 @@ where
     }
     let len = plen as usize;
     if len >= buf_len || len > raw_bytes.len() {
-        return Err(format!("proc_pidpath(PROC_PIDPATHINFO) truncated output for pid {pid}"));
+        return Err(format!(
+            "proc_pidpath(PROC_PIDPATHINFO) truncated output for pid {pid}"
+        ));
     }
-    let exe = std::str::from_utf8(&raw_bytes[..len])
-        .map_err(|_| format!("proc_pidpath(PROC_PIDPATHINFO) returned non-UTF-8 path for pid {pid}"))?;
+    let exe = std::str::from_utf8(&raw_bytes[..len]).map_err(|_| {
+        format!("proc_pidpath(PROC_PIDPATHINFO) returned non-UTF-8 path for pid {pid}")
+    })?;
     Ok(ProcInspectStatus::Alive(exe.to_string()))
 }
 
@@ -199,9 +202,8 @@ pub fn parse_kern_procargs2_buffer(abuf: &[u8]) -> Result<Vec<String>, String> {
                 "KERN_PROCARGS2 argv[{idx}] missing NUL terminator (truncated)"
             ));
         };
-        let arg = std::str::from_utf8(&abuf[pos..pos + rel_end]).map_err(|_| {
-            format!("KERN_PROCARGS2 argv[{idx}] contains invalid UTF-8 bytes")
-        })?;
+        let arg = std::str::from_utf8(&abuf[pos..pos + rel_end])
+            .map_err(|_| format!("KERN_PROCARGS2 argv[{idx}] contains invalid UTF-8 bytes"))?;
         argv.push(arg.to_string());
         pos += rel_end + 1;
     }
@@ -472,9 +474,7 @@ pub fn classify_macos_recheck_result<T>(
     };
     match bsd_recheck {
         Ok(ProcInspectStatus::Gone) => Ok(ProcInspectStatus::Gone),
-        Ok(ProcInspectStatus::ForeignOrNonTarget) => {
-            Ok(ProcInspectStatus::ForeignOrNonTarget)
-        }
+        Ok(ProcInspectStatus::ForeignOrNonTarget) => Ok(ProcInspectStatus::ForeignOrNonTarget),
         Ok(ProcInspectStatus::Alive(live_stamp)) => {
             if live_stamp != prior_stamp {
                 Ok(ProcInspectStatus::Gone)
@@ -497,7 +497,13 @@ pub fn classify_macos_einval_recheck_result<T>(
     bsd_recheck: Result<ProcInspectStatus<String>, String>,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<T>, String> {
-    classify_macos_recheck_result("sysctl(KERN_PROCARGS2)", "EINVAL", pid, bsd_recheck, prior_stamp)
+    classify_macos_recheck_result(
+        "sysctl(KERN_PROCARGS2)",
+        "EINVAL",
+        pid,
+        bsd_recheck,
+        prior_stamp,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -522,7 +528,13 @@ pub fn recheck_macos_einval_after_sysctl<T>(
     expected_uid: u32,
     prior_stamp: &str,
 ) -> Result<ProcInspectStatus<T>, String> {
-    recheck_macos_proc_instance("sysctl(KERN_PROCARGS2)", "EINVAL", pid, expected_uid, prior_stamp)
+    recheck_macos_proc_instance(
+        "sysctl(KERN_PROCARGS2)",
+        "EINVAL",
+        pid,
+        expected_uid,
+        prior_stamp,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -625,7 +637,9 @@ fn classify_macos_truncated_name_enoent(
     // Compare raw bytes: pbi_name may truncate in the middle of a UTF-8 code point.
     // exec_path can describe the launch path, so it must agree with the kernel name.
     if !basename.as_bytes().starts_with(prefix) {
-        return Err(fail("exec_path basename does not match the BSD name prefix"));
+        return Err(fail(
+            "exec_path basename does not match the BSD name prefix",
+        ));
     }
     // The launch path's suffix cannot disprove a candidate in the truncated kernel name.
     if std::str::from_utf8(prefix).is_ok_and(&is_candidate_name) || is_candidate_prefix(prefix) {
@@ -1160,7 +1174,13 @@ fn query_macos_kern_procargs2_checked<T>(
             Ok(actual_size as usize)
         },
         |reason| {
-            recheck_macos_proc_instance("sysctl(KERN_PROCARGS2)", reason, pid, expected_uid, prior_stamp)
+            recheck_macos_proc_instance(
+                "sysctl(KERN_PROCARGS2)",
+                reason,
+                pid,
+                expected_uid,
+                prior_stamp,
+            )
         },
         parse,
     )
@@ -1172,10 +1192,7 @@ pub fn query_linux_proc_starttime(pid: u32) -> Result<ProcInspectStatus<String>,
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProcInspectStatus::Gone),
         Err(e) => {
-            return Err(format!(
-                "failed reading /proc/{pid}/stat: {}",
-                e.kind()
-            ));
+            return Err(format!("failed reading /proc/{pid}/stat: {}", e.kind()));
         }
     };
     let Some(rparen) = raw.rfind(')') else {
@@ -1660,9 +1677,7 @@ pub fn inspect_windows_process_strict(
         ));
     }
 
-    let res = unsafe {
-        query_windows_handle_details(handle, pid, expected_sid, expected_session)
-    };
+    let res = unsafe { query_windows_handle_details(handle, pid, expected_sid, expected_session) };
     unsafe { CloseHandle(handle) };
 
     let details = match res? {
@@ -1768,7 +1783,9 @@ pub fn terminate_verified_windows_process(
         }? {
             ProcInspectStatus::Gone => return Ok(()),
             ProcInspectStatus::ForeignOrNonTarget => {
-                return Err(format!("refusing to terminate pid {pid}: SID/session mismatch"));
+                return Err(format!(
+                    "refusing to terminate pid {pid}: SID/session mismatch"
+                ));
             }
             ProcInspectStatus::Alive(d) => d,
         };
@@ -1792,9 +1809,9 @@ pub fn terminate_verified_windows_process(
         }
 
         // Re-verify process identity on the same handle before force termination.
-        if let ProcInspectStatus::Alive(recheck) = unsafe {
-            query_windows_handle_details(handle, pid, expected_sid, expected_session)
-        }? {
+        if let ProcInspectStatus::Alive(recheck) =
+            unsafe { query_windows_handle_details(handle, pid, expected_sid, expected_session) }?
+        {
             if recheck.creation_filetime != details.creation_filetime {
                 return Ok(());
             }
@@ -1808,7 +1825,9 @@ pub fn terminate_verified_windows_process(
         }
         let wait = unsafe { WaitForSingleObject(handle, 3000) };
         if wait != WAIT_OBJECT_0 {
-            return Err(format!("pid {pid} did not exit within timeout (wait={wait})"));
+            return Err(format!(
+                "pid {pid} did not exit within timeout (wait={wait})"
+            ));
         }
         Ok(())
     })();
@@ -2054,8 +2073,7 @@ mod tests {
         assert_eq!(pids, vec![101, 202]);
 
         // 2. `proc_listpids` returning 0 bytes (Apple XNU error convention) MUST fail closed!
-        let err_zero =
-            collect_macos_uid_pids_with(501, Some(101), 64, 4, |_| Ok(0)).unwrap_err();
+        let err_zero = collect_macos_uid_pids_with(501, Some(101), 64, 4, |_| Ok(0)).unwrap_err();
         assert!(err_zero.contains("0 bytes"));
 
         // 3. `proc_listpids` snapshot missing current process self PID MUST fail closed!
@@ -2261,12 +2279,18 @@ mod tests {
             start_tvusec: 2,
             ..before
         };
-        assert!(filter(before, exec_path(name, name), Ok(ProcInspectStatus::Alive(drifted)))
-            .unwrap_err()
-            .contains("identity changed"));
-        assert!(filter(before, exec_path(name, name), Ok(ProcInspectStatus::Gone))
-            .unwrap_err()
-            .contains("identity changed"));
+        assert!(filter(
+            before,
+            exec_path(name, name),
+            Ok(ProcInspectStatus::Alive(drifted))
+        )
+        .unwrap_err()
+        .contains("identity changed"));
+        assert!(
+            filter(before, exec_path(name, name), Ok(ProcInspectStatus::Gone))
+                .unwrap_err()
+                .contains("identity changed")
+        );
         assert!(filter(
             with_name(CHROME_CANDIDATE),
             exec_path(CHROME_CANDIDATE, name),
@@ -2302,7 +2326,9 @@ mod tests {
                 |prefix| helper_prefix && prefix.starts_with(b"Claude Helper ("),
             );
             if candidate {
-                assert!(outcome.unwrap_err().contains("BSD name prefix is compatible"));
+                assert!(outcome
+                    .unwrap_err()
+                    .contains("BSD name prefix is compatible"));
             } else {
                 assert_eq!(outcome.unwrap(), ProcInspectStatus::ForeignOrNonTarget);
             }
@@ -2350,9 +2376,22 @@ mod tests {
         };
         let child_stamp = child_bsd.start_stamp_string();
         let recheck_enoent = || {
-            classify_macos_proc_path_result_with(child_pid, 0, 4096, Some(libc::ENOENT), &[], || {
-                recheck_macos_proc_instance("proc_pidpath", "ENOENT", child_pid, my_uid, &child_stamp)
-            })
+            classify_macos_proc_path_result_with(
+                child_pid,
+                0,
+                4096,
+                Some(libc::ENOENT),
+                &[],
+                || {
+                    recheck_macos_proc_instance(
+                        "proc_pidpath",
+                        "ENOENT",
+                        child_pid,
+                        my_uid,
+                        &child_stamp,
+                    )
+                },
+            )
         };
         let live_error = recheck_enoent().unwrap_err();
         assert!(live_error.contains("live process"), "{live_error}");
@@ -2490,7 +2529,11 @@ mod tests {
         // NOT reaping beforehand so on XNU the killed child remains an unreaped `SZOMB` zombie.
         let mut child_guard = BoundedChildGuard::new(
             Command::new("/bin/sh")
-                .args(["-c", "trap '' TERM; : > \"$1\"; while :; do /bin/sleep 1; done", "sh"])
+                .args([
+                    "-c",
+                    "trap '' TERM; : > \"$1\"; while :; do /bin/sleep 1; done",
+                    "sh",
+                ])
                 .arg(&ready_file)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2516,9 +2559,8 @@ mod tests {
             other => panic!("expected Alive SIGTERM-trapping child, got {other:?}"),
         };
 
-        let term_res = terminate_verified_unix_pid(pid, Some(&stamp), |_| {
-            Ok(VerifyTargetResult::Confirmed)
-        });
+        let term_res =
+            terminate_verified_unix_pid(pid, Some(&stamp), |_| Ok(VerifyTargetResult::Confirmed));
         let status = child_guard.wait_bounded(Duration::from_secs(3));
         assert!(
             term_res.is_ok(),

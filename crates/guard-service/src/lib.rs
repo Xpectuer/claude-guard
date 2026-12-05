@@ -16,12 +16,11 @@ pub mod windows_scm;
 
 pub use config::{
     default_builtin_verifying_key, default_protected_handshake_token_path,
-    default_protected_runtime_yaml_path, default_protected_teamkey_path,
-    default_service_state_dir, parse_verifying_key_b64, validate_protected_teamkey_path_separation,
-    IntegrityManifest, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
-    BUILTIN_ADMIN_VERIFYING_KEY_B64, DEFAULT_IPC_READ_TIMEOUT_SECS,
-    DEFAULT_IPC_WRITE_TIMEOUT_SECS, DEFAULT_LEGACY_SINGBOX_PORT, DEFAULT_MACOS_RUNTIME_YAML_PATH,
-    DEFAULT_MACOS_SERVICE_STATE_DIR, DEFAULT_MACOS_TEAMKEY_PATH,
+    default_protected_runtime_yaml_path, default_protected_teamkey_path, default_service_state_dir,
+    parse_verifying_key_b64, validate_protected_teamkey_path_separation, IntegrityManifest,
+    IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig, BUILTIN_ADMIN_VERIFYING_KEY_B64,
+    DEFAULT_IPC_READ_TIMEOUT_SECS, DEFAULT_IPC_WRITE_TIMEOUT_SECS, DEFAULT_LEGACY_SINGBOX_PORT,
+    DEFAULT_MACOS_RUNTIME_YAML_PATH, DEFAULT_MACOS_SERVICE_STATE_DIR, DEFAULT_MACOS_TEAMKEY_PATH,
     DEFAULT_MAX_CONCURRENT_IPC_CONNECTIONS, DEFAULT_MAX_IPC_FRAME_BYTES,
     DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES, DEFAULT_PLACEHOLDER_ADMIN_PUBKEY_B64,
     DEFAULT_UNIX_SOCKET_PATH, DEFAULT_WINDOWS_PIPE_NAME,
@@ -60,12 +59,8 @@ pub use integrity::{
     compute_file_sha256, is_valid_sha256_hex, resolve_wintun_dll_path,
     validate_production_asset_pins, verify_file_integrity, verify_integrity_manifest,
 };
-pub use ipc::{
-    rpc_response_timeout_for_method, run_ipc_server, run_ipc_server_with_initial_session,
-    run_ipc_server_with_options, run_service_with_bounded_cleanup, SessionChangeKind,
-    SessionChangeNotice, SessionRefreshSignal, DEFAULT_FORCE_STOP_TIMEOUT,
-    DEFAULT_IPC_SHUTDOWN_GRACE,
-};
+#[cfg(windows)]
+pub use ipc::send_windows_pipe_rpc_with_handshake;
 #[cfg(unix)]
 pub use ipc::{
     bind_unix_listener, bind_unix_listener_with_options, bind_unix_socket_guarded, send_unix_rpc,
@@ -73,8 +68,12 @@ pub use ipc::{
     serve_unix_listener_with_session_and_refresh, serve_unix_listener_with_session_watch,
     BoundUnixSocket,
 };
-#[cfg(windows)]
-pub use ipc::send_windows_pipe_rpc_with_handshake;
+pub use ipc::{
+    rpc_response_timeout_for_method, run_ipc_server, run_ipc_server_with_initial_session,
+    run_ipc_server_with_options, run_service_with_bounded_cleanup, SessionChangeKind,
+    SessionChangeNotice, SessionRefreshSignal, DEFAULT_FORCE_STOP_TIMEOUT,
+    DEFAULT_IPC_SHUTDOWN_GRACE,
+};
 pub use mihomo::{
     atomic_write_protected_file, clear_mihomo_state, mihomo_state_file_path,
     query_process_start_time_raw, reclaim_orphaned_mihomo_state, save_mihomo_state,

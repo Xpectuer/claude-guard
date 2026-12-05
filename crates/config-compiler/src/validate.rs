@@ -97,8 +97,9 @@ fn resolve_test_mihomo_binary_from_inputs(
     if require_real {
         return Err(CompileError::SecurityBoundary {
             path: PathBuf::from(bin_name),
-            reason: "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 is set but no usable mihomo binary was found"
-                .into(),
+            reason:
+                "CLAUDE_GUARD_REQUIRE_REAL_MIHOMO=1 is set but no usable mihomo binary was found"
+                    .into(),
         });
     }
 
@@ -147,8 +148,9 @@ pub fn find_test_geo_dir(mihomo_bin: Option<&Path>) -> Result<Option<PathBuf>, C
             if !dir.join("geoip.metadb").is_file() || !dir.join("geosite.dat").is_file() {
                 return Err(CompileError::SecurityBoundary {
                     path: dir,
-                    reason: "CLAUDE_GUARD_TEST_GEO_DIR must contain both geoip.metadb and geosite.dat"
-                        .into(),
+                    reason:
+                        "CLAUDE_GUARD_TEST_GEO_DIR must contain both geoip.metadb and geosite.dat"
+                            .into(),
                 });
             }
             return Ok(Some(dir));
@@ -231,10 +233,7 @@ fn create_new_geo_dest(dst: &Path) -> Result<fs::File, CompileError> {
 ///
 /// Enforces: canonical `src != dst`, regular non-symlink sources (`O_NOFOLLOW`), no overwrite of
 /// pre-existing destinations (`create_new(true)`), and full rollback of partial copies on failure.
-pub fn copy_test_geo_assets_from_dir(
-    geo_dir: &Path,
-    data_dir: &Path,
-) -> Result<(), CompileError> {
+pub fn copy_test_geo_assets_from_dir(geo_dir: &Path, data_dir: &Path) -> Result<(), CompileError> {
     let src_canon = fs::canonicalize(geo_dir).map_err(|source| CompileError::Io {
         path: geo_dir.to_path_buf(),
         source,
@@ -554,10 +553,7 @@ fn ensure_secure_runtime_dir_and_target(
 
     match fs::symlink_metadata(parent) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            crate::fs_trust::create_private_dir_all_0700(
-                parent,
-                "runtime.yaml parent directory",
-            )?;
+            crate::fs_trust::create_private_dir_all_0700(parent, "runtime.yaml parent directory")?;
         }
         Err(source) => {
             return Err(CompileError::Io {
@@ -1066,7 +1062,9 @@ fn redact_unlabeled_token(token: &str) -> String {
     let rest = &token[prefix_len..];
     let suffix_start = rest
         .rfind(|c: char| !matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '.'))
-        .map_or(0, |pos| pos + rest[pos..].chars().next().unwrap().len_utf8());
+        .map_or(0, |pos| {
+            pos + rest[pos..].chars().next().unwrap().len_utf8()
+        });
     let prefix = &token[..prefix_len];
     let core = &rest[..suffix_start];
     let suffix = &rest[suffix_start..];
@@ -1108,7 +1106,9 @@ fn classify_unlabeled_secret(s: &str) -> Option<&'static str> {
     }
 
     // 2. Known credential prefixes (API keys / tokens).
-    for pref in ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "glpat-", "xoxb-", "xoxp-", "AKIA"] {
+    for pref in [
+        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "glpat-", "xoxb-", "xoxp-", "AKIA",
+    ] {
         if s.starts_with(pref) && s.len() >= 12 {
             return Some("<redacted-token>");
         }
@@ -1238,7 +1238,8 @@ mod tests {
     }
 
     #[test]
-    fn p2_03_mihomo_bin_rejects_path_fallback_and_geo_copy_rejects_symlinks_existing_and_rolls_back() {
+    fn p2_03_mihomo_bin_rejects_path_fallback_and_geo_copy_rejects_symlinks_existing_and_rolls_back(
+    ) {
         use std::os::unix::fs::symlink;
 
         let dir = TempDir::new().unwrap();
@@ -1349,7 +1350,10 @@ mod tests {
             .env("CG_UMASK_0002_VALIDATE_RUNTIME", &runtime_yaml)
             .status()
             .unwrap();
-        assert!(status.success(), "child runtime dir umask check failed: {status}");
+        assert!(
+            status.success(),
+            "child runtime dir umask check failed: {status}"
+        );
 
         // Existing 0o775 parent directory MUST still be rejected without touching its mode.
         let bad_parent = dir.path().join("existing_0775_data");

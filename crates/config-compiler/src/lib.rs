@@ -205,8 +205,14 @@ rules:
         assert!(doc.get("rule-providers").is_none());
 
         // Check CN DNS profile
-        assert_eq!(doc["dns"]["default-nameserver"][0].as_str(), Some("223.5.5.5"));
-        assert_eq!(doc["dns"]["default-nameserver"][1].as_str(), Some("119.29.29.29"));
+        assert_eq!(
+            doc["dns"]["default-nameserver"][0].as_str(),
+            Some("223.5.5.5")
+        );
+        assert_eq!(
+            doc["dns"]["default-nameserver"][1].as_str(),
+            Some("119.29.29.29")
+        );
         assert_eq!(
             doc["dns"]["proxy-server-nameserver"][0].as_str(),
             Some("223.5.5.5")
@@ -221,7 +227,10 @@ rules:
         );
 
         // TEAM-CLAUDE-EXIT is index 0, personal static proxy follows at index 1
-        assert_eq!(doc["proxies"][0]["name"].as_str(), Some(TEAM_EXIT_PROXY_NAME));
+        assert_eq!(
+            doc["proxies"][0]["name"].as_str(),
+            Some(TEAM_EXIT_PROXY_NAME)
+        );
         assert_eq!(doc["proxies"][1]["name"].as_str(), Some("HK-Node-01"));
 
         // `use` stripped from both groups; provider-only group safely defaults to REJECT.
@@ -261,8 +270,14 @@ rules:
         let report = compile_runtime_config(&tk, None, &sample_options()).unwrap();
         let doc = parse_yaml(&report.runtime_yaml);
 
-        assert_eq!(doc["dns"]["default-nameserver"][0].as_str(), Some("1.1.1.1"));
-        assert_eq!(doc["dns"]["default-nameserver"][1].as_str(), Some("8.8.8.8"));
+        assert_eq!(
+            doc["dns"]["default-nameserver"][0].as_str(),
+            Some("1.1.1.1")
+        );
+        assert_eq!(
+            doc["dns"]["default-nameserver"][1].as_str(),
+            Some("8.8.8.8")
+        );
         assert_eq!(
             doc["dns"]["proxy-server-nameserver"][0].as_str(),
             Some("1.1.1.1")
@@ -335,9 +350,8 @@ rules:
             .expect("claude.ai route must exist");
 
         for domain in &tk.constraints.claude_domains {
-            let quic_rule = format!(
-                "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT"
-            );
+            let quic_rule =
+                format!("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT");
             let quic_idx = rules
                 .iter()
                 .position(|r| r == &quic_rule)
@@ -448,10 +462,7 @@ rules:
         assert_eq!(doc["tun"]["stack"].as_str(), Some("mixed"));
         assert_eq!(doc["geodata-mode"].as_bool(), Some(false));
         assert_eq!(doc["geo-auto-update"].as_bool(), Some(false));
-        assert_eq!(
-            doc["external-controller"].as_str(),
-            Some("127.0.0.1:39123")
-        );
+        assert_eq!(doc["external-controller"].as_str(), Some("127.0.0.1:39123"));
         assert_eq!(doc["secret"].as_str(), Some("synthetic-session-secret-01"));
 
         for forbidden in [
@@ -519,7 +530,10 @@ rules:
 
         assert_eq!(report.renamed_collision_count, 1);
 
-        assert_eq!(doc["proxies"][0]["name"].as_str(), Some(TEAM_EXIT_PROXY_NAME));
+        assert_eq!(
+            doc["proxies"][0]["name"].as_str(),
+            Some(TEAM_EXIT_PROXY_NAME)
+        );
         assert_eq!(doc["proxies"][0]["type"].as_str(), Some("vless"));
         assert_eq!(doc["proxies"][0]["server"].as_str(), Some("203.0.113.10"));
 
@@ -685,7 +699,10 @@ rules:
             assert_eq!(fs::read_to_string(&target).unwrap(), report.runtime_yaml);
 
             let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "persisted runtime.yaml must have 0600 permissions");
+            assert_eq!(
+                mode, 0o600,
+                "persisted runtime.yaml must have 0600 permissions"
+            );
 
             // 7c. Symlink target, symlink parent dir, and world/group-writable parent dir MUST be rejected (P1-2).
             let real_other = dir.path().join("real.yaml");
@@ -728,7 +745,10 @@ rules:
                 &report.runtime_yaml,
             )
             .unwrap_err();
-            assert!(matches!(sym_parent_err, CompileError::SecurityBoundary { .. }));
+            assert!(matches!(
+                sym_parent_err,
+                CompileError::SecurityBoundary { .. }
+            ));
         }
 
         // 7d. Live `mihomo -t` validation (empty subscription + complex hardened personal subscription
@@ -999,7 +1019,10 @@ rules:
             "dialer-proxy",
             "<<",
         ] {
-            assert!(g0.get(forbidden).is_none(), "group must not retain `{forbidden}`");
+            assert!(
+                g0.get(forbidden).is_none(),
+                "group must not retain `{forbidden}`"
+            );
         }
         assert_eq!(
             g0["proxies"].as_sequence().unwrap(),
@@ -1326,10 +1349,19 @@ rules:
 
         // Both orders produce IDENTICAL name -> server assignments!
         assert_eq!(map_a, map_b);
-        assert_eq!(map_a.get("USER-default").map(String::as_str), Some("198.51.100.11"));
+        assert_eq!(
+            map_a.get("USER-default").map(String::as_str),
+            Some("198.51.100.11")
+        );
         assert!(!map_a.contains_key("default"));
-        assert_eq!(map_a.get("Alpha").map(String::as_str), Some("198.51.100.12"));
-        assert_eq!(map_a.get("alpha-2").map(String::as_str), Some("198.51.100.13"));
+        assert_eq!(
+            map_a.get("Alpha").map(String::as_str),
+            Some("198.51.100.12")
+        );
+        assert_eq!(
+            map_a.get("alpha-2").map(String::as_str),
+            Some("198.51.100.13")
+        );
 
         // Rules in both orders rewrite identically.
         let rules_a = rules_as_strings(&doc_a);
@@ -1357,7 +1389,10 @@ rules:
         );
         assert_eq!(
             doc["tun"]["inet6-route-address"].as_sequence().unwrap(),
-            &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
+            &vec![
+                Value::String("::/1".into()),
+                Value::String("8000::/1".into())
+            ]
         );
         assert_eq!(doc["sniffer"]["enable"].as_bool(), Some(true));
         assert_eq!(doc["sniffer"]["force-dns-mapping"].as_bool(), Some(true));
@@ -1407,15 +1442,21 @@ rules:
         assert_eq!(doc["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
         assert_eq!(doc["sniffer"]["override-destination"].as_bool(), Some(true));
         assert_eq!(
-            doc["sniffer"]["sniff"]["TLS"]["ports"].as_sequence().unwrap(),
+            doc["sniffer"]["sniff"]["TLS"]["ports"]
+                .as_sequence()
+                .unwrap(),
             &vec![Value::Number(443u16.into())]
         );
         assert_eq!(
-            doc["sniffer"]["sniff"]["QUIC"]["ports"].as_sequence().unwrap(),
+            doc["sniffer"]["sniff"]["QUIC"]["ports"]
+                .as_sequence()
+                .unwrap(),
             &vec![Value::Number(443u16.into())]
         );
         assert_eq!(
-            doc["sniffer"]["sniff"]["HTTP"]["ports"].as_sequence().unwrap(),
+            doc["sniffer"]["sniff"]["HTTP"]["ports"]
+                .as_sequence()
+                .unwrap(),
             &vec![Value::Number(80u16.into())]
         );
         let force_domains: Vec<&str> = doc["sniffer"]["force-domain"]
@@ -1425,7 +1466,10 @@ rules:
             .filter_map(Value::as_str)
             .collect();
         for d in DEFAULT_CLAUDE_DOMAINS {
-            assert!(force_domains.contains(d), "sniffer force-domain missing {d}");
+            assert!(
+                force_domains.contains(d),
+                "sniffer force-domain missing {d}"
+            );
             let wildcard = format!("+.{d}");
             assert!(
                 force_domains.contains(&wildcard.as_str()),
@@ -1442,7 +1486,10 @@ rules:
         );
         assert_eq!(
             doc["tun"]["inet6-route-address"].as_sequence().unwrap(),
-            &vec![Value::String("::/1".into()), Value::String("8000::/1".into())]
+            &vec![
+                Value::String("::/1".into()),
+                Value::String("8000::/1".into())
+            ]
         );
         let rules = rules_as_strings(&doc);
         assert_eq!(rules[0], "SRC-IP-CIDR,::/0,REJECT");
@@ -1483,7 +1530,9 @@ rules:
         let doc = parse_yaml(&report.runtime_yaml);
         let rules = rules_as_strings(&doc);
 
-        assert!(!rules.iter().any(|r| r.contains("IP-ASN") || r.contains("GEOIP,ASN")));
+        assert!(!rules
+            .iter()
+            .any(|r| r.contains("IP-ASN") || r.contains("GEOIP,ASN")));
         assert!(rules.contains(&"DOMAIN-SUFFIX,example.org,节点-香港-01".to_string()));
         assert!(rules.contains(
             &"AND,((PROCESS-NAME,中文客户端进程名称测试),(DST-PORT,443)),节点-香港-01".to_string()
