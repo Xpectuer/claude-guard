@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "claude-guard-ui"
 description = "Claude Guard desktop UI (unprivileged Tauri v2 client)"
 
 [lib]

@@ -1,6 +1,7 @@
 import {
   bytesToBase64,
   describeTrafficLightView,
+  describeEntry,
   formatDnsProfileLabel,
   sanitizeProxyGroupsForDisplay,
   shouldAcceptSnapshot,
@@ -603,7 +604,86 @@ el.exitConfirmBtn.addEventListener("click", async () => {
   }
 });
 
+function startEntryMonitor(only) {
+  const panel = document.getElementById("entry-panel");
+  const list = document.getElementById("entry-current");
+  const timing = document.getElementById("entry-timing");
+  const labels = {cli:"Claude Code",chrome:"隔离 Chrome",desktop:"Claude Desktop（仅观测）"};
+  let rows = [];
+  let received = -Infinity;
+  let revision = 0;
+  let lastLogged = "";
+  let loggedAt = 0;
+  const lastByEntry = new Map();
+  function paint() {
+    const now = Date.now();
+    const fresh = performance.now() - received <= 1900;
+    const current = fresh ? [...rows] : [];
+    for (const entry of Object.keys(labels)) {
+      if (!current.some(r => r.entry === entry)) current.push({...lastByEntry.get(entry),entry, valid:false, pac:"unobserved", outcome:"pending"});
+    }
+    const children = current.map(r => {
+      const row = document.createElement("p");
+      const view = describeEntry(r,now);
+      const title=document.createElement("strong");
+      title.textContent=labels[r.entry] + " · " + view.state;
+      row.append(title,document.createElement("br"),view.detail);
+      if (Number.isFinite(r.last_success_ms)) {
+        row.append(document.createElement("br"),"最近核验 " + Math.max(0,Math.floor((now-r.last_success_ms)/1000)) + " 秒前（" + new Date(r.last_success_ms).toLocaleTimeString() + "）");
+      }
+      if (r.generation) row.append(document.createElement("br"),"代次 " + r.generation
+        + " · 到期 " + (Number.isFinite(r.expires_ms) ? new Date(r.expires_ms).toLocaleTimeString() : "尚无证明"));
+      row.dataset.state=view.state;
+      row.dataset.entry=r.entry;
+      row.dataset.generation=r.generation || "";
+      return row;
+    });
+    list.replaceChildren(...children);
+    if (only) {
+      const samples=children.map(el=>({entry:el.dataset.entry,generation:el.dataset.generation||null,
+        verdict:el.dataset.state==="已验证"?"verified":el.dataset.state==="已观察到旁路"?"bypass":"unverified"}));
+      const key=JSON.stringify(samples);
+      if (key!==lastLogged || now-loggedAt>=1000) {
+        lastLogged=key; loggedAt=now;
+        invokeCmd("record_entry_render",{utcMs:now,rows:samples}).catch(()=>{});
+      }
+    }
+  }
+  async function poll() {
+    const version=++revision;
+    let deadline;
+    try {
+      const snap=await Promise.race([invokeCmd("get_entry_status"),
+        new Promise((_,reject)=>{deadline=setTimeout(()=>reject(new Error("观测超时")),900);})]);
+      if (version!==revision) return;
+      rows=[...snap.sessions.filter(r=>r.entry==="chrome" || r.entry==="cli"),{entry:"desktop",...snap.desktop}];
+      for(const r of rows) if(Number.isFinite(r.last_success_ms)) lastByEntry.set(r.entry,{last_success_ms:r.last_success_ms});
+      received=performance.now();
+      timing.textContent="界面检测周期 Δ " + snap.delta_ms/1000 + " 秒 · 出口探针 " + snap.probe_ms/1000 + " 秒 · 证明有效期 " + snap.ttl_ms/1000 + " 秒";
+    } catch {
+      if (version!==revision) return;
+      rows=[]; received=-Infinity;
+    } finally {clearTimeout(deadline);}
+    paint();
+    panel.hidden=false;
+
+  }
+  // Expire stale data even if the native bridge stops replying.
+  setInterval(paint,250);
+  setInterval(poll,1000);
+  poll();
+}
+
 async function bootstrap() {
+  if (navigator.platform.startsWith("Mac")) {
+    const only = await invokeCmd("entry_panel_only").catch(()=>false);
+    if (only) {
+      for (const card of document.querySelectorAll(".app-shell > :not(#entry-panel)")) card.hidden=true;
+      document.title="Guard · 入口核验";
+    }
+    startEntryMonitor(only);
+    if (only) return;
+  }
   try {
     const savedYaml = await invokeCmd("load_personal_subscription_text");
     if (savedYaml) {

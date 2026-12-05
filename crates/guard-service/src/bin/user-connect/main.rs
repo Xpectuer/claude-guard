@@ -8,6 +8,8 @@ mod cli;
 mod gateway;
 #[cfg(target_os = "macos")]
 mod runtime;
+#[cfg(target_os = "macos")]
+mod status;
 
 #[cfg(target_os = "macos")]
 #[tokio::main]

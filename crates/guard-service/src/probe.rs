@@ -159,6 +159,10 @@ pub enum ProbeRoundOutcome {
 }
 
 impl ProbeRoundOutcome {
+    pub fn only_missing_replies(&self) -> bool {
+        matches!(self, Self::AllFailed {attempts} if !attempts.is_empty() && attempts.iter().all(|a| matches!(a.result,Err(ProbeError::Timeout|ProbeError::Dns|ProbeError::HttpStatus(429)))))
+    }
+
     pub(crate) fn attempts(&self) -> &[ProbeAttempt] {
         match self {
             Self::Matched { attempts, .. }
@@ -468,12 +472,24 @@ impl HttpExitProbeRunner {
         urls: &[String],
         expected: Ipv4Addr,
     ) -> ProbeRoundOutcome {
+        self.execute_via_proxy_observed(proxy, urls, expected, None, &|_, _, _| {})
+            .await
+    }
+
+    pub async fn execute_via_proxy_observed(
+        &self,
+        proxy: reqwest::Proxy,
+        urls: &[String],
+        expected: Ipv4Addr,
+        deadline: Option<tokio::time::Instant>,
+        observe: &(dyn Fn(&str, &str, u64) + Sync),
+    ) -> ProbeRoundOutcome {
         let Ok(client) = self.client_builder().proxy(proxy).build() else {
             return ProbeRoundOutcome::AllFailed {
                 attempts: Vec::new(),
             };
         };
-        Self::execute_with_client(&client, urls, expected).await
+        Self::execute_observed(&client, urls, expected, deadline, observe).await
     }
 
     fn client_builder(&self) -> reqwest::ClientBuilder {
@@ -490,17 +506,41 @@ impl HttpExitProbeRunner {
         probe_urls: &[String],
         expected_exit_ip: Ipv4Addr,
     ) -> ProbeRoundOutcome {
+        Self::execute_observed(client, probe_urls, expected_exit_ip, None, &|_, _, _| {}).await
+    }
+    async fn execute_observed(
+        client: &reqwest::Client,
+        probe_urls: &[String],
+        expected_exit_ip: Ipv4Addr,
+        deadline: Option<tokio::time::Instant>,
+        observe: &(dyn Fn(&str, &str, u64) + Sync),
+    ) -> ProbeRoundOutcome {
         let mut attempts = Vec::new();
         for raw_url in probe_urls {
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                break;
+            }
+            let host = redact_probe_host(raw_url);
+            observe(&host, "started", 0);
             let started = Instant::now();
             let mut evidence = AttemptEvidence::start();
             let dns = Arc::default();
-            let result = DNS_OBSERVATION
-                .scope(
-                    Arc::clone(&dns),
-                    fetch_probe_ip(client, raw_url, &mut evidence),
-                )
-                .await;
+            let fetch = DNS_OBSERVATION.scope(
+                Arc::clone(&dns),
+                fetch_probe_ip(client, raw_url, &mut evidence),
+            );
+            let result = match deadline {
+                Some(end) => tokio::time::timeout_at(end, fetch)
+                    .await
+                    .unwrap_or(Err(ProbeError::Timeout)),
+                None => fetch.await,
+            };
+            let event = match result {
+                Ok(ip) if ip == expected_exit_ip => "matched".into(),
+                Ok(_) => "wrong_exit".into(),
+                Err(error) => error.detail(),
+            };
+            observe(&host, &event, started.elapsed().as_millis() as u64);
             let mut attempt = ProbeAttempt::new(raw_url, result, started.elapsed());
             evidence.finish_dns(dns, raw_url);
             attempt.evidence = evidence;
@@ -659,6 +699,36 @@ mod tests {
             .await;
         });
         format!("{protocol}://{addr}/private-path?token=secret-value")
+    }
+
+    #[tokio::test]
+    async fn deadline_preserves_completed_http_status_and_partial_round_classification() {
+        for (code, missing) in [(503, false), (429, true)] {
+            let response = format!("HTTP/1.1 {code} Test\r\nContent-Length: 0\r\n\r\n");
+            let first = reply("http", response.into_bytes()).await;
+            let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let urls = [first, format!("http://{}", silent.local_addr().unwrap())];
+            let events = std::sync::Mutex::new(Vec::new());
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let outcome = HttpExitProbeRunner::execute_observed(
+                &client,
+                &urls,
+                Ipv4Addr::LOCALHOST,
+                Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+                &|_, event, _| events.lock().unwrap().push(event.to_owned()),
+            )
+            .await;
+            assert_eq!(outcome.only_missing_replies(), missing);
+            assert_eq!(
+                events.into_inner().unwrap(),
+                [
+                    "started",
+                    &format!("http_status:{code}"),
+                    "started",
+                    "timeout"
+                ]
+            );
+        }
     }
 
     #[tokio::test]
