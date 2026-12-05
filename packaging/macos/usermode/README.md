@@ -12,6 +12,9 @@
 将 `CLAUDE_GUARD_ADMIN_PUBKEY_B64` 设为正式验证公钥。下列变量由 Release 按本次发布填写，
 构建号应大于既有 user-mode 发行版，输出目录为仓库外一个尚不存在的位置。
 
+`release.py check-builds --team "$DEVELOPER_TEAM_ID"` 用独立 target 目录执行 L1 和 L2，校验正式、
+到期刺激和历史基线的 feature 与参数边界。历史基线实机 600 秒证据由 QA 用独立 run 记录。
+
 ```sh
 python3 packaging/macos/usermode/release.py build \
   --arch "$ARCH" --stage "$ASSET_STAGE" --output "$RELEASE_OUTPUT" \
@@ -61,6 +64,11 @@ GUI 错误语义须由验收矩阵在目标 macOS 上确认。旧版 pkg 直接�
 正常结束新版受管会话，独立确认浏览器及网络子进程、受管 CLI、内核、监听与 profile 锁已退出。
 新版卸载采用独立收据、启动卷、标准 app、签名和版型联合核验。默认保留已导入的凭据、用户资料及
 脱敏日志。混装或证据不齐时保存两套收据、BOM、签名和进程证据，由机主选择恢复的版型。
+
+从已核摘要和签名的 pkg 提取其签名产品资源 `Resources/usermode-uninstall.sh`。管理员先执行
+`--check`，确认后执行 `--remove` 并按交互提示输入 `REMOVE`。卸载器给出隔离备份位置，
+保留 app 原件以便核对失败或回退，成功清理的收据只属于 user-mode 版。若需清除个人 Chrome
+资料，在卸载前由该当前用户单独确认“重置隔离资料”。
 
 核实新版 app 和收据移除后，重新安装原来对应的 legacy pkg，按该版已验证的恢复步骤读入备份。
 新装失败或导入失败同样按此顺序回退。复核真实旧服务、socket owner、凭据验证、路由／代理、

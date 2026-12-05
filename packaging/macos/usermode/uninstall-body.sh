@@ -10,8 +10,9 @@ uninstall() {
         stop 74 'a system-wide readback requires administrator access'
     read_receipts
     check_legacy
-    has_receipt "$RECEIPT" && verify_installed ||
+    if ! has_receipt "$RECEIPT" || ! verify_installed; then
         stop 74 'standard app, edition, Developer ID and standalone receipt do not agree'
+    fi
     check_duplicate_bundle
     runner="$APP/Contents/MacOS/user-connect"
     "$runner" --verify-system-idle-for-uninstall ||

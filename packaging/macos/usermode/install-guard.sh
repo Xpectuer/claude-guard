@@ -6,6 +6,7 @@ export LC_ALL=C
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 TEAM_ID='@DEVELOPER_TEAM_ID@'
+BUILD_NUMBER='@BUILD_NUMBER@'
 APP='/Applications/Claude Guard.app'
 BUNDLE_ID='com.team.claude-guard'
 RECEIPT='com.claudeguard.pkg.usermode'
@@ -175,9 +176,12 @@ preflight() {
     check_legacy
     kind=$(presence "$APP") || exit $?
     if has_receipt "$RECEIPT"; then
-        [[ "$kind" = Directory ]] && verify_installed || stop 74 'user-mode receipt and installed payload do not match'
+        if [[ "$kind" != Directory ]] || ! verify_installed; then
+            stop 74 'user-mode receipt and installed payload do not match'
+        fi
         installed_version=$(plist "$APP/Contents/Info.plist" CFBundleVersion) || stop 74 'unknown installed build'
-        [[ "$installed_version" =~ ^[1-9][0-9]{0,8}$ && "$installed_version" -le @BUILD_NUMBER@ ]] ||
+        [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ &&
+           "$installed_version" =~ ^[1-9][0-9]{0,8}$ && "$installed_version" -le "$BUILD_NUMBER" ]] ||
             stop 74 'target package would downgrade the installed build'
     elif [[ "$kind" != absent ]]; then
         if [[ "$kind" = Directory ]] && /usr/bin/codesign --verify --strict "$APP" 2>/dev/null &&

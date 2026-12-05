@@ -111,6 +111,96 @@ def check_ui(path):
         require(marker not in content, f"{path}: legacy UI path present: {marker}")
 
 
+def assert_feature_graph(env, target, features):
+    graph = run("cargo", "tree", "--locked", "--target", target, "-e", "features",
+                "--format", "{p} [{f}]", "-p", "guard-service", "--features", features,
+                env=env, capture=True).stdout
+    root_features = graph.splitlines()[0].rsplit("[", 1)[-1].rstrip("]").split(",")
+    require(set(root_features) == {"default", *features.split(",")},
+            f"unexpected guard-service feature graph: {root_features}")
+    return graph
+
+
+def check_builds(args):
+    """L1 and L2 checks in separate build directories; no installer or GUI."""
+    arch = platform.machine()
+    require(platform.system() == "Darwin" and arch in ARCHES, "native macOS build required")
+    target = ARCHES[arch][0]
+    require(re.fullmatch(r"[A-Z0-9]{10}", args.team), "invalid release signing team")
+    require(os.environ.get("CLAUDE_GUARD_ADMIN_PUBKEY_B64"), "release trust root required")
+    require(not out("git", "status", "--porcelain"), "check requires a frozen clean checkout")
+    source = out("git", "rev-parse", "HEAD")
+    base = ["--locked", "--release", "--target", target, "-p", "guard-service", "--bin", "user-connect"]
+    stimulus = "release-trust-root,qa-stimulus"
+    history = "release-trust-root,qa-baseline"
+    records = {
+        "source": source,
+        "cargo_lock_sha256": sha(ROOT / "Cargo.lock"),
+        "rustc": out("rustc", "-Vv"),
+        "commands": [],
+    }
+    with tempfile.TemporaryDirectory(prefix="cg-usermode-gates-") as work:
+        def environment(label):
+            return dict(os.environ, CARGO_TARGET_DIR=str(Path(work) / label),
+                        CLAUDE_GUARD_DEVELOPER_TEAM_ID=args.team)
+
+        def cargo(verb, features, env, *extra, capture=False, check=True):
+            command = ["cargo", verb, *base, "--features", features, *extra]
+            records["commands"].append(command)
+            return run(*command, env=env, capture=capture, check=check)
+
+        def binary(env):
+            return Path(env["CARGO_TARGET_DIR"]) / target / "release/user-connect"
+
+        official_env = environment("official")
+        records["formal_features"] = assert_feature_graph(official_env, target, FORMAL)
+        cargo("build", FORMAL, official_env)
+        official = binary(official_env)
+        records["formal_scan"] = reject_qa(official, True)
+        records["formal_sha256"] = sha(official)
+        for forbidden in ("qa-baseline", "qa-stimulus"):
+            mixed = cargo("check", f"{FORMAL},{forbidden}", environment(f"reject-{forbidden}"),
+                          capture=True, check=False)
+            require(mixed.returncode != 0 and "release-channel cannot be combined with QA features" in mixed.stderr,
+                    f"expected compile-time rejection for {forbidden}")
+
+        history_env = environment("historical-600s")
+        records["historical_features"] = assert_feature_graph(history_env, target, history)
+        cargo("build", history, history_env)
+        prior = binary(history_env)
+        require("--qa-baseline" in out(prior, "--help"), "historical baseline option absent")
+        require("qa_stimulus" not in out("/usr/bin/nm", prior), "stimulus in historical executable")
+        cargo("test", history, history_env, "status::tests::revocation_contract", "--", "--exact")
+        records["historical_sha256"] = sha(prior)
+
+        stimulus_env = environment("stimulus")
+        records["stimulus_features"] = assert_feature_graph(stimulus_env, target, stimulus)
+        cargo("build", stimulus, stimulus_env)
+        fresh = binary(stimulus_env)
+        baseline = run(fresh, "--qa-baseline", capture=True, check=False)
+        require(baseline.returncode == 2 and "unexpected argument '--qa-baseline'" in baseline.stderr,
+                "stimulus build accepted the historical baseline")
+        fixture = "runtime::qa::qa_launch_deadline_adapter_fixture"
+        result = cargo("test", stimulus, stimulus_env, "--no-run", "--message-format=json", capture=True)
+        messages = [json.loads(line) for line in result.stdout.splitlines()]
+        tests = [Path(row["executable"]) for row in messages if row.get("reason") == "compiler-artifact"
+                 and row.get("executable") and row.get("profile", {}).get("test")]
+        require(len(tests) == 1 and fixture + ": test" in out(tests[0], "--list"),
+                "stimulus deadline fixture absent")
+        records["stimulus_fixture_sha256"] = sha(tests[0])
+        records["stimulus_cli_sha256"] = sha(fresh)
+        fixture_output = out(tests[0], fixture, "--exact", "--nocapture")
+        require("same_generation=true" in fixture_output, "missing shared gate fixture output")
+        records["stimulus_fixture_output"] = fixture_output
+        records["shared_source_sha256"] = {
+            name: sha(ROOT / "crates/guard-service/src/bin/user-connect" / name)
+            for name in ("cli.rs", "runtime.rs", "gateway.rs", "status.rs", "audit.rs")
+        }
+    require(out("git", "rev-parse", "HEAD") == source and not out("git", "status", "--porcelain"),
+            "source changed during build checks")
+    print(json.dumps(records, indent=2))
+
+
 def build_inputs(stage, target):
     verifier = ROOT / "packaging/scripts/verify-assets-manifest.py"
     return json.loads(out("python3", verifier, "--stage-dir", stage, "--target", target,
@@ -154,13 +244,9 @@ def build(args):
         connect_cmd = [*core, "-p", "guard-service", "--bin", "user-connect", "--features", FORMAL]
         run(*ui_cmd, env=env)
         run(*connect_cmd, env=env)
-        feature_graph = run("cargo", "tree", "--locked", "--target", rust_target, "-e", "features",
-                            "--format", "{p} [{f}]", "-p", "guard-service", "--features", FORMAL,
-                            env=env, capture=True).stdout
+        feature_graph = assert_feature_graph(env, rust_target, FORMAL)
         (result / "features.txt").write_text(feature_graph, encoding="utf-8")
         require(not BAD_TOKEN.search(feature_graph), "QA feature in the official feature graph")
-        require(all(feature in feature_graph.splitlines()[0] for feature in FORMAL.split(",")),
-                "official features missing from the compiler feature graph")
         payload = work / "payload"
         app = payload / APP_PATH
         commands = app / "Contents/MacOS"
@@ -380,6 +466,8 @@ def main():
     building.add_argument("--output", type=Path, required=True)
     for name in ("version", "build-number", "team", "application-identity", "installer-identity"):
         building.add_argument(f"--{name}", required=True)
+    checks = commands.add_parser("check-builds")
+    checks.add_argument("--team", required=True)
     for mode in ("verify", "notarize"):
         command = commands.add_parser(mode)
         command.add_argument("pkg", type=Path)
@@ -393,6 +481,8 @@ def main():
     try:
         if args.command == "build":
             build(args)
+        elif args.command == "check-builds":
+            check_builds(args)
         else:
             package = args.pkg.resolve(strict=True)
             unstripped = args.unstripped.resolve(strict=True)
