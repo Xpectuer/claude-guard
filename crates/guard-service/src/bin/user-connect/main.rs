@@ -1,6 +1,8 @@
 //! Isolated user-mode entry. The legacy service binary and its TUN configuration
 //! are separate entry points; this process never asks the service to stop a tunnel.
 #[cfg(target_os = "macos")]
+mod chrome;
+#[cfg(target_os = "macos")]
 mod cli;
 #[cfg(target_os = "macos")]
 mod gateway;
@@ -12,7 +14,7 @@ mod runtime;
 async fn main() -> std::process::ExitCode {
     use clap::Parser;
     let options = runtime::Options::parse();
-    let launching = options.launch_cli;
+    let launching = options.launch_cli || options.launch_chrome.is_some();
     match runtime::run(options).await {
         Ok(code) => code.into(),
         Err(error) => {

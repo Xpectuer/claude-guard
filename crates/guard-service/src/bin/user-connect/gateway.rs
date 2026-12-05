@@ -23,7 +23,7 @@ pub struct Proof {
     pub expires: Instant,
 }
 
-fn allowed(host: &str, domains: &[String]) -> bool {
+pub(super) fn allowed(host: &str, domains: &[String]) -> bool {
     validate_domain("CONNECT", host).is_ok()
         && host.parse::<std::net::IpAddr>().is_err()
         && domains.iter().any(|domain| {
@@ -35,7 +35,7 @@ fn allowed(host: &str, domains: &[String]) -> bool {
         })
 }
 
-fn authorized(proof: Option<Proof>, generation: u128) -> bool {
+pub(super) fn authorized(proof: Option<Proof>, generation: u128) -> bool {
     proof.is_some_and(|p| p.generation == generation && p.expires > Instant::now())
 }
 

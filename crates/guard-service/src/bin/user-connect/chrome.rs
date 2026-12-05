@@ -1,0 +1,366 @@
+//! The only browser control channel is inherited by the new browser process.
+//! No remote debugging listener, OS open-url call or invocation of an existing browser.
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        net::UnixStream as Socket,
+    },
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream},
+    process::{Child, Command},
+    task::JoinSet,
+    time::timeout,
+};
+
+const BROWSER: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+pub struct Profile {
+    dir: TempDir,
+    _lock: File,
+}
+
+impl Profile {
+    pub fn reserve(slot: &Path) -> io::Result<Self> {
+        if !slot.is_absolute() {
+            return Err(io::Error::other("Chrome 专用目录须为绝对路径"));
+        }
+        match fs::DirBuilder::new().mode(0o700).create(slot) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            result => result?,
+        }
+        let lock = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(slot)?;
+        let meta = lock.metadata()?;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "Chrome 专用目录必须属于当前用户且权限为 0700",
+            ));
+        }
+        lock.try_lock()
+            .map_err(|_| io::Error::other("Chrome 专用目录被占用，已拒绝启动"))?;
+        if fs::read_dir(slot)?.next().is_some() {
+            return Err(io::Error::other("专用目录非空，请核对现有会话；已拒绝启动"));
+        }
+        // Chrome never receives a previously used directory, even after a crash.
+        let dir = tempfile::Builder::new()
+            .prefix("session-")
+            .tempdir_in(slot.canonicalize()?)?;
+        Ok(Self { dir, _lock: lock })
+    }
+}
+
+pub struct Browser {
+    pub child: Child,
+    pipe: BufReader<UnixStream>,
+    seq: u64,
+}
+
+impl Browser {
+    pub fn spawn(profile: &Profile, port: u16, headless: bool) -> io::Result<Self> {
+        let (parent, child_socket) = Socket::pair()?;
+        // Reserve a descriptor above Chromium's fd 3/4 before the pre-exec dup2.
+        let fd = unsafe { libc::fcntl(child_socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        parent.set_nonblocking(true)?;
+        let pipe = BufReader::new(UnixStream::from_std(parent)?);
+        let mut cmd = Command::new(BROWSER);
+        cmd.kill_on_drop(true).env_clear();
+        for key in ["HOME", "TMPDIR", "LANG", "PATH"] {
+            if let Some(v) = std::env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        cmd.arg(format!("--user-data-dir={}", profile.dir.path().display()))
+            .arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+            .args([
+                "--remote-debugging-pipe",
+                "--enable-automation",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-quic",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+            ]);
+        if headless {
+            cmd.arg("--headless=new");
+        }
+        cmd.arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                for target in [3, 4] {
+                    if libc::dup2(fd.as_raw_fd(), target) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(Self {
+            child: cmd.spawn()?,
+            pipe,
+            seq: 0,
+        })
+    }
+
+    // CDP pipe messages are NUL-delimited. Bound both the read and the whole handshake.
+    async fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> io::Result<Value> {
+        self.seq += 1;
+        let mut request = json!({"id":self.seq,"method":method,"params":params});
+        if let Some(s) = session {
+            request["sessionId"] = s.into();
+        }
+        let mut bytes = serde_json::to_vec(&request)?;
+        bytes.push(0);
+        self.pipe.write_all(&bytes).await?;
+        loop {
+            let mut frame = Vec::new();
+            (&mut self.pipe)
+                .take(1024 * 1024)
+                .read_until(0, &mut frame)
+                .await?;
+            if frame.pop() != Some(0) {
+                return Err(io::Error::other("Chrome 控制通道中断或消息过大"));
+            }
+            let msg: Value = serde_json::from_slice(&frame)?;
+            if msg["id"].as_u64() == Some(self.seq) {
+                return msg
+                    .get("result")
+                    .cloned()
+                    .ok_or_else(|| io::Error::other(format!("Chrome 拒绝 {method}")));
+            }
+        }
+    }
+
+    async fn blank(&mut self, profile: &Profile, port: u16) -> io::Result<(String, String)> {
+        let args = self
+            .call("Browser.getBrowserCommandLine", json!({}), None)
+            .await?;
+        let args = args["arguments"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("无法核对实例参数"))?;
+        for expected in [
+            format!("--user-data-dir={}", profile.dir.path().display()),
+            format!("--proxy-server=http://127.0.0.1:{port}"),
+        ] {
+            let prefix = expected.split_once('=').unwrap().0;
+            let values: Vec<_> = args
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|v| v.split('=').next() == Some(prefix))
+                .collect();
+            if values != [expected.as_str()] {
+                return Err(io::Error::other("Chrome 实例目录或固定代理不符"));
+            }
+        }
+        let owner = fs::read_link(profile.dir.path().join("SingletonLock"))?;
+        let owner_pid = owner
+            .to_str()
+            .and_then(|s| s.rsplit_once('-'))
+            .and_then(|(_, pid)| pid.parse::<u32>().ok());
+        if self.child.try_wait()?.is_some() || owner_pid.is_none() || owner_pid != self.child.id() {
+            return Err(io::Error::other(
+                "Chrome 资料目录的实际持有者与本轮子进程不符",
+            ));
+        }
+        let targets = self.call("Target.getTargets", json!({}), None).await?;
+        let pages: Vec<_> = targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "page")
+            .collect();
+        let [page] = pages.as_slice() else {
+            return Err(io::Error::other("无法唯一识别空白页"));
+        };
+        if page["url"] != "about:blank" {
+            return Err(io::Error::other("Chrome 初始页面非空白页"));
+        }
+        let target = page["targetId"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("缺少页面身份"))?
+            .to_owned();
+        let attached = self
+            .call(
+                "Target.attachToTarget",
+                json!({"targetId":target,"flatten":true}),
+                None,
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("无法关联 Chrome 实例"))?
+            .to_owned();
+        Ok((target, session))
+    }
+
+    pub async fn verify(
+        &mut self,
+        profile: &Profile,
+        listener: &TcpListener,
+    ) -> io::Result<String> {
+        let (_target, session) = self.blank(profile, listener.local_addr()?.port()).await?;
+        // Only the inherited pipe receives this per-launch challenge. It never goes upstream.
+        let host = format!("{:032x}.invalid", rand::random::<u128>());
+        let js = format!("void fetch('https://{host}/',{{mode:'no-cors'}}).catch(()=>{{}})");
+        self.call("Runtime.evaluate", json!({"expression":js}), Some(&session))
+            .await?;
+        observe_connect(listener, &host).await?;
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("Chrome 实例提前退出"));
+        }
+        Ok(session)
+    }
+
+    pub fn into_parts(self) -> (Child, BufReader<UnixStream>) {
+        (self.child, self.pipe)
+    }
+
+    pub async fn navigate(&mut self, session: &str, url: &str) -> io::Result<()> {
+        // Queue in the verified blank page; actual target loading needs the gateway event loop.
+        let expression = format!(
+            "location.href === 'about:blank' && (setTimeout(()=>location.replace({}),0),true)",
+            serde_json::to_string(url)?
+        );
+        let result = self
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":expression,"returnByValue":true}),
+                Some(session),
+            )
+            .await?;
+        if result["result"]["value"] != true {
+            return Err(io::Error::other("空白页已失效，取消目标导航"));
+        }
+        Ok(())
+    }
+}
+
+// During startup other requests receive no forwarding. A slow unrelated client
+// must not block Chrome's challenge, nor allocate an unbounded number of readers.
+async fn observe_connect(listener: &TcpListener, host: &str) -> io::Result<()> {
+    let expected = format!("CONNECT {host}:443 HTTP/1.1\r\n");
+    let mut readers = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(result)=readers.join_next(), if !readers.is_empty()=> {
+                if matches!(result,Ok(Ok(ref line)) if line==expected.as_bytes()) {return Ok(());}
+            }
+            client=listener.accept(), if readers.len()<32=>{
+                let (stream,_)=client?;
+                readers.spawn(async move {
+                    let mut line=Vec::new();
+                    let mut reader=BufReader::new(stream);
+                    timeout(Duration::from_secs(1),(&mut reader).take(1024).read_until(b'\n',&mut line)).await??;
+                    reader.get_mut().write_all(b"HTTP/1.1 502 Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+                    Ok::<_,io::Error>(line)
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn occupied_slot_and_stale_profile_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let slot = root.path().join("chrome");
+        let profile = Profile::reserve(&slot).unwrap();
+        assert!(Profile::reserve(&slot).is_err());
+        assert!(profile.dir.path().is_dir());
+        drop(profile);
+        fs::write(slot.join("SingletonLock"), b"control").unwrap();
+        assert!(Profile::reserve(&slot).is_err());
+        assert_eq!(fs::read(slot.join("SingletonLock")).unwrap(), b"control");
+    }
+
+    #[tokio::test]
+    async fn wrong_challenge_does_not_verify_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        stream
+            .write_all(b"CONNECT other.invalid:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let probe = observe_connect(&listener, "this-generation.invalid");
+        let response = async {
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            assert!(bytes.starts_with(b"HTTP/1.1 502"));
+        };
+        tokio::pin!(probe);
+        tokio::select! { result=&mut probe => panic!("unrelated CONNECT accepted: {result:?}"), r=timeout(Duration::from_secs(2),response)=>r.unwrap() }
+        assert!(timeout(Duration::from_millis(50), probe).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed macOS Chrome; only navigates to a local fragment"]
+    async fn real_chrome_verifies_proxy_before_local_test_navigation() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::reserve(&root.path().join("slot")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut browser =
+            Browser::spawn(&profile, listener.local_addr().unwrap().port(), true).unwrap();
+        let wrong = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(5), browser.verify(&profile, &wrong))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let session = timeout(Duration::from_secs(10), browser.verify(&profile, &listener))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Profile::reserve(&root.path().join("slot")).is_err());
+        let url = "about:blank#guard-chrome-fixture";
+        browser.navigate(&session, url).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let r = browser
+                    .call(
+                        "Runtime.evaluate",
+                        json!({"expression":"location.href","returnByValue":true}),
+                        Some(&session),
+                    )
+                    .await
+                    .unwrap();
+                if r["result"]["value"] == url {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        browser.child.kill().await.unwrap();
+        assert!(browser.navigate(&session, url).await.is_err());
+    }
+}

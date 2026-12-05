@@ -1,5 +1,5 @@
-use super::cli;
 use super::gateway::{self, Gateway, Proof};
+use super::{chrome, cli};
 use clap::Parser;
 use guard_service::{
     default_builtin_verifying_key, verify_file_integrity, verify_loopback_listener_owned_by_pid,
@@ -51,6 +51,9 @@ pub struct Options {
     /// Start an interactive Claude Code child after this generation's first exit check.
     #[arg(long)]
     pub launch_cli: bool,
+    /// Launch a verified Chrome instance using an empty private profile slot.
+    #[arg(long, value_name = "PRIVATE_DIRECTORY", conflicts_with = "launch_cli")]
+    pub launch_chrome: Option<PathBuf>,
 }
 
 fn migration_clear() -> io::Result<()> {
@@ -238,15 +241,24 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     let current = || -> Result<(), Error> {
         migration_clear()?;
         if !fs::symlink_metadata(&opts.teamkey).is_ok_and(|m| version(&m) == original) {
-            if opts.launch_cli {
+            if opts.launch_cli || opts.launch_chrome.is_some() {
                 return Err(cli::Denied::Credential.into());
             }
             return Err("credential generation changed; restart user-connect".into());
         }
         Ok(())
     };
-    let mut launch_pending = opts.launch_cli;
-    let mut cli_child = None::<tokio::process::Child>;
+    let profile = opts
+        .launch_chrome
+        .as_deref()
+        .map(chrome::Profile::reserve)
+        .transpose()?;
+    if profile.is_some() && !gateway::allowed("claude.ai", &gate.domains) {
+        return Err("目标清单未授权 claude.ai".into());
+    }
+    let mut chrome_pipe = None;
+    let mut launch_pending = opts.launch_cli || profile.is_some();
+    let mut app_child = None::<tokio::process::Child>;
     let mut exit_code = 0;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("CONNECT http://{public} (pending exit verification)");
@@ -257,8 +269,8 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
             tokio::select! {
                 biased;
                 _ = term.recv() => break,
-                _ = &mut interrupt, if cli_child.is_none() => break,
-                status = async { cli_child.as_mut().expect("guarded child").wait().await }, if cli_child.is_some() => {
+                _ = &mut interrupt, if app_child.is_none() => break,
+                status = async { app_child.as_mut().expect("guarded child").wait().await }, if app_child.is_some() => {
                     use std::os::unix::process::ExitStatusExt;
                     let status = status?;
                     exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
@@ -277,10 +289,35 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                             && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
                         let credential_current = fs::symlink_metadata(&opts.teamkey)
                             .is_ok_and(|metadata| version(&metadata) == original);
-                        let mut command = cli::command(public.port(), std::env::vars_os());
-                        let child = cli::launch(owned, credential_current, next, generation, || command.spawn())?;
-                        eprintln!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI"));
-                        cli_child = Some(child);
+                        if let Some(profile) = &profile {
+                            let mut browser = cli::launch(owned, credential_current, next, generation, ||
+                                chrome::Browser::spawn(profile, public.port(), false))?;
+                            let attest = async {
+                                let session = browser.verify(profile, &listener).await?;
+                                current()?;
+                                if !gateway::authorized(next, generation) {
+                                    return Err::<(), Error>(cli::Denied::Expired.into());
+                                }
+                                verify_loopback_listener_owned_by_pid(port, pid)?;
+                                browser.navigate(&session, "https://claude.ai/").await?;
+                                Ok(())
+                            };
+                            tokio::select! {
+                                biased;
+                                _ = term.recv() => return Err("Chrome 启动已取消".into()),
+                                _ = &mut interrupt => return Err("Chrome 启动已取消".into()),
+                                status = child.wait() => return Err(format!("中继提前退出：{}",status?).into()),
+                                result = timeout(Duration::from_secs(10), attest) => result.map_err(|_|"Chrome 实例或代理验证超时")??,
+                            }
+                            let (process, pipe) = browser.into_parts();
+                            app_child = Some(process);
+                            chrome_pipe = Some(pipe);
+                        } else {
+                            let mut command = cli::command(public.port(), std::env::vars_os());
+                            let child = cli::launch(owned, credential_current, next, generation, || command.spawn())?;
+                            eprintln!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI"));
+                            app_child = Some(child);
+                        }
                         launch_pending = false;
                     }
                     if next.is_none() {
@@ -316,12 +353,13 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     .await;
     // Converge SIGTERM, child exit and every ? in the event loop before
     // dismantling the relay. Keep the original failure if cleanup also fails.
-    if let Err(error) = cli::stop_owned(cli_child.as_mut()).await {
-        eprintln!("本次 Guard 启动的 Claude Code 未确认终止，请检查该终端：{error}");
+    if let Err(error) = cli::stop_owned(app_child.as_mut()).await {
+        eprintln!("本次 Guard 启动的应用未确认终止，请检查该终端：{error}");
         session_result?;
         return Err(error.into());
     }
     session_result?;
+    drop(chrome_pipe);
     traffic.shutdown().await;
     checks.shutdown().await;
     child.kill().await?;
