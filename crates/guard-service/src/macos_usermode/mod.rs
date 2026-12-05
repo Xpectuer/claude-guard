@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod credential;
 mod private_dir;
 pub mod profile;
