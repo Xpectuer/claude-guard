@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
-use tokio::time::{timeout, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 
 const TEAM: &str = match option_env!("CLAUDE_GUARD_DEVELOPER_TEAM_ID") {
     Some(team) => team,
@@ -397,17 +397,20 @@ async fn supervise(
     let mut reader = BufReader::new(pipe);
     let mut observation = Observation::new(run_id.clone(), identity, Entry::Chrome)?;
     let mut stop_seen = false;
+    let mut stop_deadline = None;
     let mut terminal = None;
     let mut line = Vec::with_capacity(512);
-    let mut limit = Instant::now() + STALE_AFTER;
+    let mut freshness = Instant::now() + STALE_AFTER;
     let mut proof_expiry = None;
     let mut target = None;
     loop {
+        let limit = stop_deadline.map_or(freshness, |stop: Instant| stop.min(freshness));
         let max = (MAX_FRAME_BYTES - line.len()) as u64;
         let mut bounded = (&mut reader).take(max);
         tokio::select! {
             _ = &mut stop, if !stop_seen => {
                 stop_seen = true;
+                stop_deadline = Some(Instant::now() + WAIT_FOR_EXIT);
                 let _ = terminate(&child, identity, uid);
                 continue;
             }
@@ -428,7 +431,7 @@ async fn supervise(
         }
         let frame = Frame::decode(&line).and_then(|frame| observation.accept(frame));
         line.clear();
-        limit = Instant::now() + STALE_AFTER;
+        freshness = Instant::now() + STALE_AFTER;
         let Ok(event) = frame else {
             observation.interrupt();
             break;
@@ -444,7 +447,10 @@ async fn supervise(
             }
             Event::TargetReleased => state.phase = Phase::Released,
             Event::TargetHeld => state.phase = Phase::Held,
-            Event::Stopping => state.phase = Phase::Stopping,
+            Event::Stopping => {
+                stop_deadline.get_or_insert_with(|| Instant::now() + WAIT_FOR_EXIT);
+                state.phase = Phase::Stopping;
+            }
             Event::Finished {
                 creation,
                 cleanup,
@@ -467,7 +473,10 @@ async fn supervise(
     if !observation.is_finished() && !stop_seen {
         let _ = terminate(&child, identity, uid);
     }
-    let reaped = matches!(timeout(WAIT_FOR_EXIT, child.wait()).await, Ok(Ok(_)));
+    // Continued heartbeats are liveness evidence. They cannot extend a
+    // cleanup already underway or the UI's deadline for reporting uncertainty.
+    let deadline = stop_deadline.unwrap_or_else(|| Instant::now() + WAIT_FOR_EXIT);
+    let reaped = matches!(timeout_at(deadline, child.wait()).await, Ok(Ok(_)));
     if !reaped {
         {
             let state = app.state::<Store>();

@@ -400,4 +400,46 @@ mod tests {
         assert!(feed(&mut obs, 5, true, done).is_err());
         assert!(!obs.is_finished());
     }
+
+    #[test]
+    fn revoked_proof_cannot_precede_an_observed_target_creation() {
+        let mut obs = started();
+        feed(
+            &mut obs,
+            3,
+            true,
+            Event::ProofVerified {
+                round: 1,
+                expires_at_ms: 44,
+            },
+        )
+        .unwrap();
+        feed(&mut obs, 4, true, Event::ProofLost).unwrap();
+        assert!(feed(
+            &mut obs,
+            5,
+            true,
+            Event::TargetCreated {
+                process: ProcessIdentity { pid: 8, ..CHILD },
+                creation_id: GEN.into(),
+            },
+        )
+        .is_err());
+        assert_eq!(obs.records(), (Creation::Unknown, Delivery::Unknown));
+    }
+
+    #[test]
+    fn observation_does_not_follow_heartbeats_to_a_new_generation() {
+        let mut obs = started();
+        assert!(obs
+            .accept(Frame {
+                version: VERSION,
+                run_id: RUN.into(),
+                generation: Some(RUN.into()),
+                seq: 3,
+                event: Event::Heartbeat,
+            })
+            .is_err());
+        assert!(feed(&mut obs, 3, true, Event::Heartbeat).is_err());
+    }
 }
