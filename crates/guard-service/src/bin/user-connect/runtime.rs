@@ -1,3 +1,4 @@
+use super::cli;
 use super::gateway::{self, Gateway, Proof};
 use clap::Parser;
 use guard_service::{
@@ -47,6 +48,9 @@ pub struct Options {
     /// Public loopback port. Zero selects an available port, reported on stdout.
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Start an interactive Claude Code child after this generation's first exit check.
+    #[arg(long)]
+    pub launch_cli: bool,
 }
 
 fn migration_clear() -> io::Result<()> {
@@ -155,7 +159,7 @@ fn proof(outcome: ProbeRoundOutcome, generation: u128) -> Option<Proof> {
     })
 }
 
-pub async fn run(opts: Options) -> Result<(), Error> {
+pub async fn run(opts: Options) -> Result<u8, Error> {
     if unsafe { libc::geteuid() } == 0 {
         return Err("run as the ordinary user".into());
     }
@@ -231,15 +235,19 @@ pub async fn run(opts: Options) -> Result<(), Error> {
     let mut monitor = tokio::time::interval(Duration::from_millis(500));
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let urls = Arc::new(key.constraints.probe_urls);
-    let current = || -> io::Result<()> {
+    let current = || -> Result<(), Error> {
         migration_clear()?;
-        if version(&fs::symlink_metadata(&opts.teamkey)?) != original {
-            return Err(io::Error::other(
-                "credential generation changed; restart user-connect",
-            ));
+        if !fs::symlink_metadata(&opts.teamkey).is_ok_and(|m| version(&m) == original) {
+            if opts.launch_cli {
+                return Err(cli::Denied::Credential.into());
+            }
+            return Err("credential generation changed; restart user-connect".into());
         }
         Ok(())
     };
+    let mut launch_pending = opts.launch_cli;
+    let mut cli_child = None::<tokio::process::Child>;
+    let mut exit_code = 0;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("CONNECT http://{public} (pending exit verification)");
     let interrupt = tokio::signal::ctrl_c();
@@ -248,7 +256,13 @@ pub async fn run(opts: Options) -> Result<(), Error> {
         tokio::select! {
             biased;
             _ = term.recv() => break,
-            _ = &mut interrupt => break,
+            _ = &mut interrupt, if cli_child.is_none() => break,
+            status = async { cli_child.as_mut().expect("guarded child").wait().await }, if cli_child.is_some() => {
+                use std::os::unix::process::ExitStatusExt;
+                let status = status?;
+                exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
+                break;
+            }
             status = child.wait() => {
                 status?;
                 return Err("private relay exited".into());
@@ -257,6 +271,15 @@ pub async fn run(opts: Options) -> Result<(), Error> {
             Some(result) = checks.join_next(), if !checks.is_empty() => {
                 current()?;
                 let next = result?;
+                if launch_pending {
+                    let owned = verify_loopback_listener_owned_by_pid(public.port(), std::process::id()).is_ok()
+                        && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
+                    let credential_current = fs::symlink_metadata(&opts.teamkey)
+                        .is_ok_and(|metadata| version(&metadata) == original);
+                    let mut command = cli::command(public.port(), std::env::vars_os());
+                    cli_child = Some(cli::launch(owned, credential_current, next, generation, || command.spawn())?);
+                    launch_pending = false;
+                }
                 if next.is_none() {
                     traffic.abort_all();
                 }
@@ -288,7 +311,10 @@ pub async fn run(opts: Options) -> Result<(), Error> {
     traffic.shutdown().await;
     checks.shutdown().await;
     child.kill().await?;
-    Ok(())
+    if launch_pending {
+        return Err("启动前已取消".into());
+    }
+    Ok(exit_code)
 }
 
 #[cfg(test)]
