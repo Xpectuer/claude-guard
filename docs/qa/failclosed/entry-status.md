@@ -22,3 +22,21 @@
 ## 端点先验收，再定角色
 
 guest 已通过 icanhazip.com 取得 IPv4，api.ipify.org 在该网络未通。只登记前者为已有成功观测，第二个合格端点待取证。从目标 guest 经本代受管中继向两个不同运营方的候选地址分别执行独立 HTTPS 请求；记录 run ID、主机、UTC、耗时、HTTP 结果、是否解析为匹配的 IPv4。两者均成功后才指定主备、写入签名清单。预算内未尝试的端点记录“未测”。逐轮记录每个实际尝试端点、耗时、结果及最终应答者。候选探测与现场原签名配置分别记录。
+
+## 候选取证
+
+候选中的 guard-entry-panel 独立运行，只读本用户的会话观察套接字，核对对端 UID、进程起始标记、同包 user-connect 路径和 128 位代次。它不启动旧 TUN 服务。CLI 的“已验证”指本代启动门槛与出口；Chrome 还验证了启动连接。两者都不能据此签某个具体应用请求。Desktop 始终仅观测。
+
+在 guest 普通用户终端进入包内 Contents/MacOS。选定一个 run ID，在两个终端各执行一条（两个日志路径放在该 run 的证物目录内）。
+
+```sh
+GUARD_QA_RUN_ID=steady-001 ./guard-entry-panel > panel.stdout
+```
+
+```sh
+./user-connect --teamkey /绝对路径/测试凭据.teamkey --mihomo ./mihomo --launch-cli --qa-baseline 2> probe.stderr
+```
+
+基线必须加 `--qa-baseline`，其首个失败轮即撤证，输出 baseline=true。新策略使用独立 run ID，去掉该开关。保留本轮签名清单与两个端点独立实测的来源，禁止改用未核准的端点。guard-endpoint 记录每次实际请求的主机、开始与结果、耗时；有 started 无结果须标未完成。guard-round 记录代次、轮号、轮结束 UTC 毫秒、有效期与结论。guard-ui 来自面板绘制当次的 UTC 毫秒；以 run ID、generation 和时间关联。Δ=1000 ms 为轮询周期，实际提示延迟以记录为准。进程退出或通道不再可验证时撤销当前显示；历史时间不授予新启动权限。
+
+Desktop 未部署可信同入口观察时，PAC 可达也仅显示当前不受保护。专机可在启动面板前指定 `GUARD_OBSERVE_PAC_URL`（与系统生效的本轮回环 /proxy.pac?run=... 完全一致）、`GUARD_OBSERVE_PROXY`（该轮实际指定的回环代理地址:端口）、`GUARD_OBSERVE_DESKTOP_PID` 和 `GUARD_OBSERVE_DESKTOP_STAMP`（guest BSD 进程启动秒:微秒）。仅当同 UID、包内路径与起始时间前后相符且确有公网 ESTABLISHED 连接时，面板提示连接级旁路；域名和请求仍未归因。仅 PAC 503、超时、无 CONNECT 或 SYN_SENT 均不足以触发旁路。直接指定代理的 CLI 和 Chrome 不依赖系统 PAC。

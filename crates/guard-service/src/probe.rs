@@ -159,6 +159,10 @@ pub enum ProbeRoundOutcome {
 }
 
 impl ProbeRoundOutcome {
+    pub fn only_missing_replies(&self) -> bool {
+        matches!(self, Self::AllFailed {attempts} if !attempts.is_empty() && attempts.iter().all(|a| matches!(a.result,Err(ProbeError::Timeout|ProbeError::Dns|ProbeError::HttpStatus(429)))))
+    }
+
     pub(crate) fn attempts(&self) -> &[ProbeAttempt] {
         match self {
             Self::Matched { attempts, .. }
@@ -468,12 +472,23 @@ impl HttpExitProbeRunner {
         urls: &[String],
         expected: Ipv4Addr,
     ) -> ProbeRoundOutcome {
+        self.execute_via_proxy_observed(proxy, urls, expected, &|_, _, _| {})
+            .await
+    }
+
+    pub async fn execute_via_proxy_observed(
+        &self,
+        proxy: reqwest::Proxy,
+        urls: &[String],
+        expected: Ipv4Addr,
+        observe: &(dyn Fn(&str, &str, u64) + Sync),
+    ) -> ProbeRoundOutcome {
         let Ok(client) = self.client_builder().proxy(proxy).build() else {
             return ProbeRoundOutcome::AllFailed {
                 attempts: Vec::new(),
             };
         };
-        Self::execute_with_client(&client, urls, expected).await
+        Self::execute_observed(&client, urls, expected, observe).await
     }
 
     fn client_builder(&self) -> reqwest::ClientBuilder {
@@ -490,8 +505,18 @@ impl HttpExitProbeRunner {
         probe_urls: &[String],
         expected_exit_ip: Ipv4Addr,
     ) -> ProbeRoundOutcome {
+        Self::execute_observed(client, probe_urls, expected_exit_ip, &|_, _, _| {}).await
+    }
+    async fn execute_observed(
+        client: &reqwest::Client,
+        probe_urls: &[String],
+        expected_exit_ip: Ipv4Addr,
+        observe: &(dyn Fn(&str, &str, u64) + Sync),
+    ) -> ProbeRoundOutcome {
         let mut attempts = Vec::new();
         for raw_url in probe_urls {
+            let host = redact_probe_host(raw_url);
+            observe(&host, "started", 0);
             let started = Instant::now();
             let mut evidence = AttemptEvidence::start();
             let dns = Arc::default();
@@ -501,6 +526,15 @@ impl HttpExitProbeRunner {
                     fetch_probe_ip(client, raw_url, &mut evidence),
                 )
                 .await;
+            observe(
+                &host,
+                match result {
+                    Ok(ip) if ip == expected_exit_ip => "matched",
+                    Ok(_) => "wrong_exit",
+                    Err(error) => error.kind(),
+                },
+                started.elapsed().as_millis() as u64,
+            );
             let mut attempt = ProbeAttempt::new(raw_url, result, started.elapsed());
             evidence.finish_dns(dns, raw_url);
             attempt.evidence = evidence;

@@ -1,5 +1,6 @@
 pub mod chrome_launcher;
 pub mod claude_launcher;
+mod entry_status;
 pub mod fs_guard;
 pub mod ipc_client;
 pub mod os_proc;
@@ -2064,6 +2065,27 @@ fn handle_tray_menu(app: &AppHandle, menu_id: &str) {
     }
 }
 
+fn ui_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+/// Dedicated read-only candidate entry; no tunnel IPC client, lifecycle actions, or tray monitor.
+pub fn run_entry_panel() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            entry_status::get_entry_status,
+            entry_status::record_entry_render,
+            entry_panel_only
+        ])
+        .run(ui_context())
+        .expect("error while running the entry observation panel");
+}
+
+#[tauri::command]
+fn entry_panel_only() -> bool {
+    true
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -2111,6 +2133,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            entry_status::get_entry_status,
             get_snapshot,
             import_teamkey,
             start_tunnel,
@@ -2131,7 +2154,7 @@ pub fn run() {
             request_exit_prompt,
             confirm_exit,
         ])
-        .run(tauri::generate_context!())
+        .run(ui_context())
         .expect("error while running Claude Guard desktop application");
 }
 

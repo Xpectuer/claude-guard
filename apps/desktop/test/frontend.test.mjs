@@ -214,3 +214,15 @@ test("sanitizeProxyGroupsForDisplay removes internal groups and formats DNS labe
   assert.equal(formatDnsProfileLabel("cn"), "国内分流兼容模式");
   assert.equal(formatDnsProfileLabel("global"), "海外直连模式");
 });
+
+test("entry display retains fresh proof but never promotes Desktop or expired evidence", async () => {
+  const {describeEntry} = await import("../frontend/state.js");
+  const r={entry:"chrome",valid:true,outcome:"no_result",last_success_ms:1,expires_ms:15001};
+  assert.equal(describeEntry(r,5001).state,"已验证");
+  assert.match(describeEntry(r,15001).state,/当前不受保护/);
+  assert.match(describeEntry({...r,valid:false,outcome:"wrong_exit"},5001).state,/当前不受保护/);
+  for(const pac of ["reachable","failed","inactive","unobserved"]) {
+    assert.match(describeEntry({...r,entry:"desktop",pac},5001).state,/当前不受保护/);
+  }
+  assert.equal(describeEntry({entry:"desktop",pac:"failed",bypass:true},5001).state,"已观察到旁路");
+});

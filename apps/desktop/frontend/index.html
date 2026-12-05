@@ -8,6 +8,11 @@
 </head>
 <body>
   <div class="app-shell">
+    <section class="card" id="entry-panel" hidden>
+      <h2>入口核验</h2>
+      <div id="entry-current" aria-live="polite"></div>
+      <div class="member-meta" id="entry-timing"></div>
+    </section>
     <!-- 区块 1：顶部状态卡（红/黄/绿/灰灯 + 新加坡固定出口 + 主开关 + 异常告警与一键修复） -->
     <section class="card status-card" id="status-section">
       <div class="status-header">
@@ -31,7 +36,7 @@
           <span class="btn-sub">零代理直连虚拟网卡 · claude.ai</span>
         </button>
         <button class="btn btn-launch" id="launch-claude-btn" type="button" disabled>
-          打开 Claude 桌面端
+          打开 Claude 桌面端（仅观测）
           <span class="btn-sub" id="claude-install-hint">检测安装状态中...</span>
         </button>
       </div>

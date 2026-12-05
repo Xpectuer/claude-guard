@@ -291,3 +291,20 @@ export function sanitizeProxyGroupsForDisplay(groups) {
     }))
     .filter((g) => g.all.length > 0);
 }
+
+/** Evidence for this entry only. A healthy relay has no authority over Desktop. */
+export function describeEntry(entry, nowMs) {
+  const unknown = "当前不受保护（路径无法验证）";
+  if (entry.entry === "desktop") {
+    const cause = {failed: "PAC 获取失败，路径证明已撤销", inactive: "系统 PAC 未启用",
+      reachable: "PAC 可达，Desktop 请求路径仍无法验证", unobserved: "缺少本轮可归因的路径证据"};
+    return { state: entry.bypass === true ? "已观察到旁路" : unknown,
+      detail: entry.bypass === true ? "本轮已观察到连接绕过指定回环代理，仅证连接，未验证请求" : cause[entry.pac] || cause.unobserved };
+  }
+  const verified = entry.valid === true && Number.isFinite(entry.last_success_ms) && Number.isFinite(entry.expires_ms)
+    && entry.last_success_ms <= nowMs && entry.expires_ms > nowMs;
+  const details = {wrong_exit:"实际出口与预期不符",unavailable:"监听、中继或代理核验失败",no_result:"本轮探针没有结果",pending:"等待本轮证据"};
+  return { state: verified ? "已验证" : unknown,
+    detail: [verified ? (entry.entry === "chrome" ? "启动连接和出口已核验，未验证具体请求" : "启动门槛及出口已核验，未验证具体请求") : "",
+      details[entry.outcome] || "", entry.outcome === "matched" && !verified ? "当前证明无效或已到期" : ""].filter(Boolean).join("。") };
+}

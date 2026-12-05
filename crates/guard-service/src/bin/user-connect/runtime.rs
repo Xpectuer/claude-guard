@@ -1,10 +1,14 @@
-use super::gateway::{self, Gateway, Proof};
-use super::{chrome, cli};
+use super::gateway::{self, Gateway};
+use super::{
+    chrome, cli,
+    status::{Evidence, Outcome, Source},
+};
 use clap::Parser;
 use guard_service::{
     default_builtin_verifying_key, verify_file_integrity, verify_loopback_listener_owned_by_pid,
     HttpExitProbeRunner, ProbeRoundOutcome,
 };
+use shared_types::entry_status::PROBE_INTERVAL_MS;
 use shared_types::open_teamkey_from_bytes;
 use std::{
     fs,
@@ -51,6 +55,9 @@ pub struct Options {
     /// Start an interactive Claude Code child after this generation's first exit check.
     #[arg(long)]
     pub launch_cli: bool,
+    /// Reproduce dc372786 revocation on the first failed round for VM baseline measurement.
+    #[arg(long)]
+    qa_baseline: bool,
     /// Launch a verified Chrome instance using an empty private profile slot.
     #[arg(long, value_name = "PRIVATE_DIRECTORY", conflicts_with = "launch_cli")]
     pub launch_chrome: Option<PathBuf>,
@@ -155,11 +162,13 @@ fn pinned_kernel(src: &Path, dir: &Path) -> Result<PathBuf, Error> {
     Ok(dst)
 }
 
-fn proof(outcome: ProbeRoundOutcome, generation: u128) -> Option<Proof> {
-    matches!(outcome, ProbeRoundOutcome::Matched { .. }).then(|| Proof {
-        generation,
-        expires: Instant::now() + Duration::from_secs(15),
-    })
+fn classify(result: ProbeRoundOutcome) -> Outcome {
+    match result {
+        ProbeRoundOutcome::Matched { .. } => Outcome::Matched,
+        ProbeRoundOutcome::IpMismatch { .. } => Outcome::Mismatch,
+        result if result.only_missing_replies() => Outcome::Missing,
+        _ => Outcome::Unavailable,
+    }
 }
 
 pub async fn run(opts: Options) -> Result<u8, Error> {
@@ -232,8 +241,8 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     let expected = key.constraints.expected_exit_ip.parse()?;
     let (tx, rx) = watch::channel(None);
     let mut traffic = JoinSet::new();
-    let mut checks: JoinSet<Option<Proof>> = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut checks: JoinSet<Outcome> = JoinSet::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(PROBE_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut monitor = tokio::time::interval(Duration::from_millis(500));
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -256,6 +265,15 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     if profile.is_some() && !gateway::allowed("claude.ai", &gate.domains) {
         return Err("目标清单未授权 claude.ai".into());
     }
+    let entry = if profile.is_some() {
+        "chrome"
+    } else if opts.launch_cli {
+        "cli"
+    } else {
+        "gateway"
+    };
+    let source = Source::open(generation)?;
+    let mut evidence = Evidence::new(generation, entry, opts.qa_baseline);
     let mut chrome_pipe = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
@@ -283,7 +301,9 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                 _ = monitor.tick() => current()?,
                 Some(result) = checks.join_next(), if !checks.is_empty() => {
                     current()?;
-                    let next = result?;
+                    let outcome = result?;
+                    let next = evidence.finish(outcome, Instant::now(), chrono::Utc::now().timestamp_millis());
+                    eprintln!("guard-round {}",serde_json::to_string(&evidence.status)?);
                     if launch_pending {
                         let owned = verify_loopback_listener_owned_by_pid(public.port(), std::process::id()).is_ok()
                             && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
@@ -328,17 +348,32 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
                 _ = tick.tick(), if checks.is_empty() => {
                     let urls = urls.clone();
                     let proxy = proxy.clone();
+                    let round_id=evidence.status.round+1;
                     checks.spawn(async move {
-                        legacy_jobs_absent().await.ok()?;
-                        verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                        if legacy_jobs_absent().await.is_err() || verify_loopback_listener_owned_by_pid(port,pid).is_err() {
+                            return Outcome::Unavailable;
+                        }
                         let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
-                        let round = runner.execute_via_proxy(proxy, &urls, expected);
-                        let result = timeout(Duration::from_secs(8), round).await.ok()?;
-                        verify_loopback_listener_owned_by_pid(port, pid).ok()?;
-                        proof(result, generation)
+                        let observe=|host:&str, event:&str, elapsed_ms:u64| {
+                            eprintln!("guard-endpoint {}",serde_json::json!({"generation":format!("{generation:032x}"),"round":round_id,"host":host,"event":event,"elapsed_ms":elapsed_ms,"utc_ms":chrono::Utc::now().timestamp_millis()}));
+                        };
+                        let round=runner.execute_via_proxy_observed(proxy,&urls,expected,&observe);
+                        let result=timeout(Duration::from_secs(8),round).await;
+                        if verify_loopback_listener_owned_by_pid(port,pid).is_err(){return Outcome::Unavailable}
+                        match result {
+                            Err(_) => Outcome::Missing,
+                            Ok(result)=>classify(result),
+                        }
                     });
                 }
                 _ = traffic.join_next(), if !traffic.is_empty() => (),
+                Ok((socket,_)) = source.listener.accept() => {
+                    current()?;
+                    let mut view=evidence.status.clone();
+                    view.valid &= !launch_pending && gateway::authorized(*rx.borrow(),generation)
+                        && verify_loopback_listener_owned_by_pid(port,pid).is_ok();
+                    if let Ok(mut socket)=socket.into_std() { let _=std::io::Write::write_all(&mut socket,&serde_json::to_vec(&view)?); }
+                }
                 accepted = listener.accept() => {
                     let (client, _) = accepted?;
                     current()?;
@@ -391,6 +426,6 @@ mod tests {
             host: "probe.example".into(),
             attempts: vec![],
         };
-        assert!(proof(wrong, 42).is_none());
+        assert_eq!(classify(wrong), Outcome::Mismatch);
     }
 }
