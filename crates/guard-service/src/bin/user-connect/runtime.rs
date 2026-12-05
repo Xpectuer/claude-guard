@@ -252,62 +252,74 @@ pub async fn run(opts: Options) -> Result<u8, Error> {
     println!("CONNECT http://{public} (pending exit verification)");
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    loop {
-        tokio::select! {
-            biased;
-            _ = term.recv() => break,
-            _ = &mut interrupt, if cli_child.is_none() => break,
-            status = async { cli_child.as_mut().expect("guarded child").wait().await }, if cli_child.is_some() => {
-                use std::os::unix::process::ExitStatusExt;
-                let status = status?;
-                exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
-                break;
-            }
-            status = child.wait() => {
-                status?;
-                return Err("private relay exited".into());
-            }
-            _ = monitor.tick() => current()?,
-            Some(result) = checks.join_next(), if !checks.is_empty() => {
-                current()?;
-                let next = result?;
-                if launch_pending {
-                    let owned = verify_loopback_listener_owned_by_pid(public.port(), std::process::id()).is_ok()
-                        && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
-                    let credential_current = fs::symlink_metadata(&opts.teamkey)
-                        .is_ok_and(|metadata| version(&metadata) == original);
-                    let mut command = cli::command(public.port(), std::env::vars_os());
-                    cli_child = Some(cli::launch(owned, credential_current, next, generation, || command.spawn())?);
-                    launch_pending = false;
+    let session_result: Result<(), Error> = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = term.recv() => break,
+                _ = &mut interrupt, if cli_child.is_none() => break,
+                status = async { cli_child.as_mut().expect("guarded child").wait().await }, if cli_child.is_some() => {
+                    use std::os::unix::process::ExitStatusExt;
+                    let status = status?;
+                    exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
+                    break;
                 }
-                if next.is_none() {
-                    traffic.abort_all();
+                status = child.wait() => {
+                    status?;
+                    return Err("private relay exited".into());
                 }
-                tx.send_replace(next);
-            }
-            _ = tick.tick(), if checks.is_empty() => {
-                let urls = urls.clone();
-                let proxy = proxy.clone();
-                checks.spawn(async move {
-                    legacy_jobs_absent().await.ok()?;
-                    verify_loopback_listener_owned_by_pid(port, pid).ok()?;
-                    let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
-                    let round = runner.execute_via_proxy(proxy, &urls, expected);
-                    let result = timeout(Duration::from_secs(8), round).await.ok()?;
-                    verify_loopback_listener_owned_by_pid(port, pid).ok()?;
-                    proof(result, generation)
-                });
-            }
-            _ = traffic.join_next(), if !traffic.is_empty() => (),
-            accepted = listener.accept() => {
-                let (client, _) = accepted?;
-                current()?;
-                if traffic.len() < 64 {
-                    traffic.spawn(gateway::serve(client, gate.clone(), rx.clone()));
+                _ = monitor.tick() => current()?,
+                Some(result) = checks.join_next(), if !checks.is_empty() => {
+                    current()?;
+                    let next = result?;
+                    if launch_pending {
+                        let owned = verify_loopback_listener_owned_by_pid(public.port(), std::process::id()).is_ok()
+                            && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
+                        let credential_current = fs::symlink_metadata(&opts.teamkey)
+                            .is_ok_and(|metadata| version(&metadata) == original);
+                        let mut command = cli::command(public.port(), std::env::vars_os());
+                        cli_child = Some(cli::launch(owned, credential_current, next, generation, || command.spawn())?);
+                        launch_pending = false;
+                    }
+                    if next.is_none() {
+                        traffic.abort_all();
+                    }
+                    tx.send_replace(next);
+                }
+                _ = tick.tick(), if checks.is_empty() => {
+                    let urls = urls.clone();
+                    let proxy = proxy.clone();
+                    checks.spawn(async move {
+                        legacy_jobs_absent().await.ok()?;
+                        verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                        let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
+                        let round = runner.execute_via_proxy(proxy, &urls, expected);
+                        let result = timeout(Duration::from_secs(8), round).await.ok()?;
+                        verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                        proof(result, generation)
+                    });
+                }
+                _ = traffic.join_next(), if !traffic.is_empty() => (),
+                accepted = listener.accept() => {
+                    let (client, _) = accepted?;
+                    current()?;
+                    if traffic.len() < 64 {
+                        traffic.spawn(gateway::serve(client, gate.clone(), rx.clone()));
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
+    // Converge SIGTERM, child exit and every ? in the event loop before
+    // dismantling the relay. Keep the original failure if cleanup also fails.
+    if let Err(error) = cli::stop_owned(cli_child.as_mut()).await {
+        eprintln!("本次 Guard 启动的 Claude Code 未确认终止，请检查该终端：{error}");
+        session_result?;
+        return Err(error.into());
+    }
+    session_result?;
     traffic.shutdown().await;
     checks.shutdown().await;
     child.kill().await?;

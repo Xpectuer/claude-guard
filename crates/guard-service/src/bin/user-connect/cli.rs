@@ -1,8 +1,11 @@
 //! Launch gate for an interactive Claude Code session owned by this invocation.
 use super::gateway::Proof;
-use std::{ffi::OsString, io};
+use std::{ffi::OsString, io, time::Duration};
 use thiserror::Error;
-use tokio::{process::Command, time::Instant};
+use tokio::{
+    process::{Child, Command},
+    time::{timeout, Instant},
+};
 
 #[derive(Debug, Error)]
 pub enum Denied {
@@ -56,7 +59,7 @@ pub fn command(port: u16, environment: impl Iterator<Item = (OsString, OsString)
     let mut cmd = Command::new("claude");
     // Start with an empty environment so mixed-case proxies, node hooks and
     // caller-supplied backend overrides cannot leak into the launcher.
-    cmd.env_clear();
+    cmd.env_clear().kill_on_drop(true);
     for (key, value) in environment {
         if matches!(
             key.to_str(),
@@ -86,6 +89,18 @@ pub fn command(port: u16, environment: impl Iterator<Item = (OsString, OsString)
         .env("NO_PROXY", "");
     cmd.args(["--setting-sources", ""]);
     cmd
+}
+
+/// The handle is never reconstructed from a PID. An already reaped child has no ID.
+pub async fn stop_owned(child: Option<&mut Child>) -> io::Result<()> {
+    let Some(child) = child else { return Ok(()) };
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    // Send before awaiting; a dropped session future also has kill_on_drop.
+    child.start_kill()?;
+    timeout(Duration::from_secs(3), child.wait()).await??;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -147,6 +162,67 @@ mod tests {
                 marker.exists()
             );
         }
+    }
+
+    // The shell builtin read keeps the fixture alive without spawning a grandchild.
+    #[tokio::test]
+    async fn dropping_failed_session_closes_only_its_cli() {
+        use std::{os::unix::fs::PermissionsExt, process::Stdio};
+        use tokio::{io::AsyncReadExt, time::timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("claude");
+        std::fs::write(&executable, "#!/bin/sh\nprintf R\nread -r line\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spawn = || {
+            command(
+                43210,
+                [("PATH".into(), dir.path().as_os_str().into())].into_iter(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+        };
+        let mut owned = spawn();
+        let mut other = spawn();
+        let _keep_stdin_open = owned.stdin.take().unwrap();
+        let mut stdout = owned.stdout.take().unwrap();
+        assert_eq!(stdout.read_u8().await.unwrap(), b'R');
+        assert_eq!(
+            other.stdout.as_mut().unwrap().read_u8().await.unwrap(),
+            b'R'
+        );
+        // Cancellation can drop the session future before its async epilogue runs.
+        drop(owned);
+        let closed = timeout(Duration::from_secs(3), stdout.read(&mut [0])).await;
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().await.unwrap();
+        assert!(
+            matches!(closed, Ok(Ok(0))),
+            "the owned CLI survived session teardown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_reaps_owned_cli_and_accepts_an_already_exited_cli() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        stop_owned(Some(&mut child)).await.unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+        assert!(child.id().is_none());
+        stop_owned(Some(&mut child)).await.unwrap();
+        let mut exited = Command::new("/usr/bin/false").spawn().unwrap();
+        assert_eq!(exited.wait().await.unwrap().code(), Some(1));
+        stop_owned(Some(&mut exited)).await.unwrap();
+        assert_eq!(exited.try_wait().unwrap().unwrap().code(), Some(1));
     }
 
     #[test]
