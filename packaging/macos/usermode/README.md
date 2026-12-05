@@ -1,0 +1,67 @@
+# macOS 用户模式版构建与切换
+
+产品身份为 `com.team.claude-guard`，安装到 `/Applications/Claude Guard.app`。独立收据为
+`com.claudeguard.pkg.usermode`。签名 Info.plist 包含 `ClaudeGuardEdition=user-mode`、
+`ClaudeGuardEditionSchema=1`、`ClaudeGuardReceipt` 和 `ClaudeGuardDeveloperTeam`。
+发布记录同时绑定 `CFBundleVersion`、`CFBundleShortVersionString`、发行团队、收据、签名和 BOM。
+
+## Release 构建和验证
+
+每种架构使用相应的 macOS 构建机、冻结提交、Cargo.lock、已发布的资产钉扎清单和已获准的 Ed25519 公钥。
+使用已有 [资产校验器](../../scripts/verify-assets-manifest.py) 所需的解压资产和原始归档。
+将 `CLAUDE_GUARD_ADMIN_PUBKEY_B64` 设为正式验证公钥。下列变量由 Release 按本次发布填写，
+构建号应大于既有 user-mode 发行版，输出目录为仓库外一个尚不存在的位置。
+
+```sh
+python3 packaging/macos/usermode/release.py build \
+  --arch "$ARCH" --stage "$ASSET_STAGE" --output "$RELEASE_OUTPUT" \
+  --version "$VERSION" --build-number "$BUILD_NUMBER" --team "$DEVELOPER_TEAM_ID" \
+  --application-identity "$DEVELOPER_ID_APPLICATION" --installer-identity "$DEVELOPER_ID_INSTALLER"
+```
+
+构建器从内向外签两个嵌套 Mach-O 和 app，最后用 Developer ID Installer 签包。保留冻结源、
+工具链、feature 图、strip 命令、同次编译未 strip 的 user-connect、三个正式二进制摘要以及
+同源 Geo 的摘要、源版本和许可。构建器对实际 pkg 重新展开校验，运行解包内的参数检查并核符号和字符串。
+签前的 UI 摘要存于 app 内，最终签后的 UI、user-connect 和 mihomo 摘要存于外部发布清单。
+
+仅在批准的放行流程中提交并装订公证。使用已配置的 Xcode Keychain profile，保存输出为
+最终发布记录，再按同一个 pkg 的 SHA 归档。公证和 Gatekeeper 检验均以装订后的包为准。
+
+```sh
+python3 packaging/macos/usermode/release.py notarize "$PACKAGE" \
+  --unstripped "$RELEASE_OUTPUT/user-connect.unstripped" --team "$DEVELOPER_TEAM_ID" \
+  --keychain-profile "$NOTARY_PROFILE"
+python3 packaging/macos/usermode/release.py verify "$PACKAGE" \
+  --unstripped "$RELEASE_OUTPUT/user-connect.unstripped" --team "$DEVELOPER_TEAM_ID" --require-ticket
+```
+
+[Apple 安装包签名](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+· [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+
+## 从 legacy 切换
+
+1. 在管理员和使用者共同确认前，先记录旧包 SHA、版本、来源、收据 BOM、签名和对应的随包卸载脚本。
+   保留同版原包及私有备份，目录 0700，凭据 0600。备份旧 teamkey、可恢复的设置、由该版启动参数
+   证实的隔离资料路径与属主／ACL，以及脱敏日志。记录旧 job、PID 及网络状态。活动 socket 和临时
+   mihomo 状态仅记录身份，回退时由旧版重新创建。
+2. 核已备份的原签名凭据格式、发行信任根与交接授权。可交接时，从已核签名和摘要的新候选解包到
+   私有临时目录，经当前用户显式执行签名 user-connect 的 `--import-legacy-teamkey`。
+   用户侧会独立验签并以 no-replace 提交。未获授权、签名不匹配或交接失败时，由发行方签发该用户的新凭据。
+   原版备份须能按已验证的恢复操作复原，随后归档临时解包件。
+3. 获批后正常停止旧版保护，按当前已装版本执行配套卸载器，并复查旧 job、两个 plist、socket、状态、
+   app 和收据。清理或网络恢复出现异常时保留现场。核实已清场后安装独立 user-mode pkg，
+   对账收据、版型、BOM、实际签名、资产和保留的用户资料。
+
+预检明确发现旧版时返回 78；路径、签名、收据或 job 无法核清时返回 74。安装器命令行只承诺
+非零，脚本输出的 `CG_USERMODE_LEGACY_PRESENT` 或 `CG_USERMODE_LEGACY_UNKNOWN` 保留在安装日志。
+GUI 错误语义须由验收矩阵在目标 macOS 上确认。旧版 pkg 直接覆盖新版属于不支持态。
+
+## 退回
+
+正常结束新版受管会话，独立确认浏览器及网络子进程、受管 CLI、内核、监听与 profile 锁已退出。
+新版卸载采用独立收据、启动卷、标准 app、签名和版型联合核验。默认保留已导入的凭据、用户资料及
+脱敏日志。混装或证据不齐时保存两套收据、BOM、签名和进程证据，由机主选择恢复的版型。
+
+核实新版 app 和收据移除后，重新安装原来对应的 legacy pkg，按该版已验证的恢复步骤读入备份。
+新装失败或导入失败同样按此顺序回退。复核真实旧服务、socket owner、凭据验证、路由／代理、
+隔离资料与日志后才确认回退完成。

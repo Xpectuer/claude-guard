@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Claude Guard · User Mode</title>
+    <options customize="never" allow-external-scripts="false" hostArchitectures="@ARCH@"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check script="checkVolume()"/>
+    <choices-outline><line choice="usermode"/></choices-outline>
+    <choice id="usermode" visible="false"><pkg-ref id="com.claudeguard.pkg.usermode"/></choice>
+    <pkg-ref id="com.claudeguard.pkg.usermode" version="@BUILD_NUMBER@" onConclusion="none">ClaudeGuardUserMode.pkg</pkg-ref>
+    <script><![CDATA[
+        function checkVolume() {
+            if (my.target.mountpoint !== "/") {
+                my.result.type = "Fatal";
+                my.result.message = "此安装包仅支持当前启动卷。";
+                return false;
+            }
+            var receipt = my.target.receiptForIdentifier("com.claudeguard.pkg.usermode");
+            var app = "/Applications/Claude Guard.app";
+            var hasApp = system.files.fileExistsAtPath(app);
+            var info = hasApp && system.files.plistAtPath(app + "/Contents/Info.plist");
+            var versionMatches = info && info.CFBundleIdentifier === "com.team.claude-guard" &&
+                info.ClaudeGuardEdition === "user-mode" && Number(info.ClaudeGuardEditionSchema) === 1 &&
+                info.ClaudeGuardReceipt === "com.claudeguard.pkg.usermode";
+            if (my.target.receiptForIdentifier("com.claudeguard.pkg.core") ||
+                system.files.fileExistsAtPath("/Library/LaunchDaemons/com.claudeguard.service.plist") ||
+                system.files.fileExistsAtPath("/Library/LaunchDaemons/com.team.claude-guard.plist") ||
+                system.files.fileExistsAtPath("/var/run/claude-guard.sock") ||
+                system.files.fileExistsAtPath("/Library/Application Support/ClaudeGuard/data/mihomo.state.json") ||
+                (hasApp && (!receipt || !versionMatches)) || (receipt && !hasApp)) {
+                my.result.type = "Fatal";
+                my.result.message = "@LEGACY_HINT@";
+                return false;
+            }
+            return true;
+        }
+    ]]></script>
+</installer-gui-script>
