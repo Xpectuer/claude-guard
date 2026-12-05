@@ -166,7 +166,11 @@ pub(crate) fn validate_resume_thread_count(prev_suspend_count: u32) -> Result<()
 /// directly without `cmd.exe` (R3-10).
 #[allow(dead_code)]
 pub(crate) fn escape_windows_cmdline_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
         return arg.to_string();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -683,11 +687,8 @@ pub(crate) async fn spawn_mihomo_with_permit<Permit>(
     observe(MihomoStartupEvent::Spawned(pid));
     // R-07: Bind controller client to the exact spawned child PID so ZERO Bearer secrets are
     // ever transmitted unless OS kernel socket tables confirm this PID listens on `controller_port`.
-    let controller = MihomoControllerClient::new_for_pid(
-        controller_port,
-        controller_secret,
-        Some(pid),
-    )?;
+    let controller =
+        MihomoControllerClient::new_for_pid(controller_port, controller_secret, Some(pid))?;
 
     let start = Instant::now();
     loop {
@@ -879,9 +880,7 @@ pub fn verify_unix_protected_parent_meta(
     if (mode & 0o022) != 0 {
         return Err(ServiceError::SecurityBoundary {
             path: parent.to_path_buf(),
-            reason: format!(
-                "parent directory must not be group/world-writable (mode {mode:04o})"
-            ),
+            reason: format!("parent directory must not be group/world-writable (mode {mode:04o})"),
         });
     }
     if parent_uid != euid && parent_uid != 0 {
@@ -905,10 +904,12 @@ pub fn atomic_write_protected_file(path: &Path, bytes: &[u8]) -> Result<(), Serv
             reason: "protected file path must be absolute".into(),
         });
     }
-    let parent = path.parent().ok_or_else(|| ServiceError::SecurityBoundary {
-        path: path.to_path_buf(),
-        reason: "protected file path has no parent directory".into(),
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| ServiceError::SecurityBoundary {
+            path: path.to_path_buf(),
+            reason: "protected file path has no parent directory".into(),
+        })?;
 
     // R-03: Verify the ENTIRE existing ancestor directory chain from root before creating
     // missing subdirectories or writing files.
@@ -983,9 +984,8 @@ pub fn save_mihomo_state(
     state_path: &Path,
     state: &PersistedMihomoState,
 ) -> Result<(), ServiceError> {
-    let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
-        ServiceError::Internal("failed serializing persisted mihomo state".into())
-    })?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|_| ServiceError::Internal("failed serializing persisted mihomo state".into()))?;
     atomic_write_protected_file(state_path, &bytes)
 }
 
@@ -1427,10 +1427,7 @@ mod windows_proc {
             lp_startup_info: *const StartupInfoW,
             lp_process_information: *mut ProcessInformation,
         ) -> i32;
-        fn CreateJobObjectW(
-            lp_job_attributes: *mut c_void,
-            lp_name: *const u16,
-        ) -> *mut c_void;
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
             h_job: *mut c_void,
             job_object_information_class: u32,
@@ -1530,7 +1527,10 @@ mod windows_proc {
     }
 
     #[cfg(test)]
-    pub(super) fn wait_for_exit_ms(proc_handle: *mut c_void, timeout_ms: u32) -> (u32, Option<u32>) {
+    pub(super) fn wait_for_exit_ms(
+        proc_handle: *mut c_void,
+        timeout_ms: u32,
+    ) -> (u32, Option<u32>) {
         let rc = unsafe { WaitForSingleObject(proc_handle, timeout_ms) };
         if rc == WAIT_OBJECT_0 {
             let mut code: u32 = 1;
@@ -1543,9 +1543,8 @@ mod windows_proc {
     }
 
     pub(super) fn query_process_start_time_raw_win(pid: u32) -> Option<u64> {
-        let handle = OwnedHandle::new(unsafe {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        })?;
+        let handle =
+            OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
         query_handle_start_time_raw(&handle)
     }
 
@@ -1574,7 +1573,8 @@ mod windows_proc {
     fn query_handle_image_path(handle: &OwnedHandle) -> Option<PathBuf> {
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
-        let ok = unsafe { QueryFullProcessImageNameW(handle.as_raw(), 0, buf.as_mut_ptr(), &mut len) };
+        let ok =
+            unsafe { QueryFullProcessImageNameW(handle.as_raw(), 0, buf.as_mut_ptr(), &mut len) };
         if ok == 0 || len == 0 {
             return None;
         }
@@ -2121,7 +2121,10 @@ mod tests {
         assert!(validate_resume_thread_count(2).is_err());
         assert!(validate_resume_thread_count(u32::MAX).is_err());
 
-        assert_eq!(escape_windows_cmdline_arg(r"C:\ProgramData\mihomo.exe"), r"C:\ProgramData\mihomo.exe");
+        assert_eq!(
+            escape_windows_cmdline_arg(r"C:\ProgramData\mihomo.exe"),
+            r"C:\ProgramData\mihomo.exe"
+        );
         assert_eq!(
             escape_windows_cmdline_arg(r"C:\Program Files\Claude Guard\mihomo.exe"),
             r#""C:\Program Files\Claude Guard\mihomo.exe""#
@@ -2130,10 +2133,7 @@ mod tests {
             escape_windows_cmdline_arg(r#"C:\dir with space\"#),
             r#""C:\dir with space\\""#
         );
-        assert_eq!(
-            escape_windows_cmdline_arg(r#"a"b"#),
-            r#""a\"b""#
-        );
+        assert_eq!(escape_windows_cmdline_arg(r#"a"b"#), r#""a\"b""#);
     }
 
     #[cfg(unix)]
@@ -2496,7 +2496,10 @@ mod tests {
             .spawn()
             .unwrap();
         let pid_a = ext_killed_graceful.id().unwrap();
-        assert_eq!(unsafe { libc::kill(pid_a as libc::pid_t, libc::SIGKILL) }, 0);
+        assert_eq!(
+            unsafe { libc::kill(pid_a as libc::pid_t, libc::SIGKILL) },
+            0
+        );
         tokio::time::sleep(Duration::from_millis(80)).await;
         let out_a = stop_unix_after_initial_liveness_check(
             &mut ext_killed_graceful,
@@ -2523,7 +2526,10 @@ mod tests {
             .spawn()
             .unwrap();
         let pid_b = ext_killed_force.id().unwrap();
-        assert_eq!(unsafe { libc::kill(pid_b as libc::pid_t, libc::SIGKILL) }, 0);
+        assert_eq!(
+            unsafe { libc::kill(pid_b as libc::pid_t, libc::SIGKILL) },
+            0
+        );
         tokio::time::sleep(Duration::from_millis(80)).await;
         let out_b = stop_unix_after_initial_liveness_check(
             &mut ext_killed_force,
@@ -2582,8 +2588,8 @@ mod tests {
     /// return `StopOutcome::TerminatedByService`!
     #[cfg(unix)]
     #[tokio::test]
-    async fn r7_p0_d_external_sigkill_between_final_try_wait_and_kill_never_returns_terminated_by_service()
-    {
+    async fn r7_p0_d_external_sigkill_between_final_try_wait_and_kill_never_returns_terminated_by_service(
+    ) {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let inject_external_sigkill_zombie = |hook_fired: &AtomicBool, target_pid: u32| {
@@ -2802,7 +2808,10 @@ mod tests {
             .env("CG_UMASK_0002_MIHOMO_PROTECTED_TARGET", &target)
             .status()
             .unwrap();
-        assert!(status.success(), "child mihomo umask 0002 check failed: {status}");
+        assert!(
+            status.success(),
+            "child mihomo umask 0002 check failed: {status}"
+        );
 
         // Existing external 0o755 non-product directory MUST NOT be altered to 0700 by
         // `atomic_write_protected_file`, and existing 0o775 dir MUST be rejected.

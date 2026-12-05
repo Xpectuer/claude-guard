@@ -12,9 +12,11 @@ use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult, Legac
 
 use crate::error::ServiceError;
 use crate::platform_user;
-use crate::tun_routes::{forwarding_coverage, macos_coverage, macos_forwarding_table, macos_routes, ForwardingRoute};
 #[cfg(any(target_os = "linux", test))]
 use crate::tun_routes::is_system_local_route;
+use crate::tun_routes::{
+    forwarding_coverage, macos_coverage, macos_forwarding_table, macos_routes, ForwardingRoute,
+};
 pub use crate::tun_routes::{RouteConflict, TunCandidate, TunEvidence};
 
 #[path = "macos_uplink.rs"]
@@ -117,24 +119,26 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let mut stdout_bytes = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(b) => b,
-        Err(_) => {
-            kill_child_tree(&mut child, child_pid);
-            stdout_rx
-                .recv_timeout(Duration::from_millis(200))
-                .unwrap_or_default()
-        }
-    };
-    let stderr_bytes = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(b) => b,
-        Err(_) => {
-            kill_child_tree(&mut child, child_pid);
-            stderr_rx
-                .recv_timeout(Duration::from_millis(200))
-                .unwrap_or_default()
-        }
-    };
+    let mut stdout_bytes =
+        match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(b) => b,
+            Err(_) => {
+                kill_child_tree(&mut child, child_pid);
+                stdout_rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default()
+            }
+        };
+    let stderr_bytes =
+        match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(b) => b,
+            Err(_) => {
+                kill_child_tree(&mut child, child_pid);
+                stderr_rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default()
+            }
+        };
     if stdout_bytes.len() > max_output_bytes {
         stdout_bytes.truncate(max_output_bytes);
     }
@@ -581,7 +585,9 @@ pub fn parse_windows_tasklist_conflicts(
 }
 
 fn match_conflict_name(lower_basename: &str) -> Option<(&'static str, &'static str)> {
-    let normalized = lower_basename.strip_suffix(".exe").unwrap_or(lower_basename);
+    let normalized = lower_basename
+        .strip_suffix(".exe")
+        .unwrap_or(lower_basename);
     for &(pattern, label) in CONFLICT_PROCESS_PATTERNS {
         if normalized == pattern || normalized.starts_with(&format!("{pattern}-")) {
             return Some((pattern, label));
@@ -844,7 +850,11 @@ where
 
 #[derive(Debug, Deserialize)]
 struct WindowsNetAdapterRecord {
-    #[serde(rename = "InterfaceGuid", default, deserialize_with = "de_lossy_string")]
+    #[serde(
+        rename = "InterfaceGuid",
+        default,
+        deserialize_with = "de_lossy_string"
+    )]
     interface_guid: String,
     #[serde(
         rename = "ifIndex",
@@ -1258,8 +1268,7 @@ pub fn evaluate_windows_proxy_registry_values(
     proxy_enable: Option<u32>,
     auto_config_url: Option<&str>,
 ) -> DetectionState {
-    if proxy_enable.is_some_and(|v| v != 0)
-        || auto_config_url.is_some_and(|s| !s.trim().is_empty())
+    if proxy_enable.is_some_and(|v| v != 0) || auto_config_url.is_some_and(|s| !s.trim().is_empty())
     {
         DetectionState::Enabled
     } else {
@@ -1333,17 +1342,13 @@ pub fn detect_windows_system_proxy_state_os() -> DetectionState {
         )
     };
 
-    let wide_subkey: Vec<u16> = subkey_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_subkey: Vec<u16> = subkey_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut raw_hkey: *mut c_void = ptr::null_mut();
-    let open_rc = unsafe {
-        RegOpenKeyExW(
-            root_hkey,
-            wide_subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut raw_hkey,
-        )
-    };
+    let open_rc =
+        unsafe { RegOpenKeyExW(root_hkey, wide_subkey.as_ptr(), 0, KEY_READ, &mut raw_hkey) };
     if open_rc != ERROR_SUCCESS || raw_hkey.is_null() {
         return DetectionState::Unknown;
     }
@@ -1582,7 +1587,13 @@ pub fn parse_stale_windows_wintun_routes(json_str: &str) -> Vec<(String, String)
                 || alias.contains("meta");
             let is_hijack_route = matches!(
                 prefix,
-                "0.0.0.0/0" | "0.0.0.0/1" | "128.0.0.0/1" | "::/0" | "::/1" | "8000::/1" | "198.18.0.0/15"
+                "0.0.0.0/0"
+                    | "0.0.0.0/1"
+                    | "128.0.0.0/1"
+                    | "::/0"
+                    | "::/1"
+                    | "8000::/1"
+                    | "198.18.0.0/15"
             );
             is_managed_tun && is_hijack_route && !r.interface_alias.trim().is_empty()
         })
@@ -1857,7 +1868,9 @@ pub(crate) const WINDOWS_PRE_SPAWN_ADAPTERS_PS_CMD: &str =
 /// Captures ALL adapters regardless of `Status` (including Down / Disconnected / Disabled) and
 /// regardless of adapter name (including non-`"tun"` virtual adapters). Fails closed (`Err`) on
 /// invalid or empty output!
-pub fn parse_windows_all_adapter_ids_json(json_str: &str) -> Result<BTreeSet<String>, ServiceError> {
+pub fn parse_windows_all_adapter_ids_json(
+    json_str: &str,
+) -> Result<BTreeSet<String>, ServiceError> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() {
         return Err(ServiceError::Internal(
@@ -1871,11 +1884,13 @@ pub fn parse_windows_all_adapter_ids_json(json_str: &str) -> Result<BTreeSet<Str
             )
         })?
     } else if trimmed.starts_with('{') {
-        vec![serde_json::from_str::<WindowsNetAdapterRecord>(trimmed).map_err(|_| {
-            ServiceError::Internal(
-                "failed parsing Get-NetAdapter JSON object for pre-spawn baseline".into(),
-            )
-        })?]
+        vec![
+            serde_json::from_str::<WindowsNetAdapterRecord>(trimmed).map_err(|_| {
+                ServiceError::Internal(
+                    "failed parsing Get-NetAdapter JSON object for pre-spawn baseline".into(),
+                )
+            })?,
+        ]
     } else {
         return Err(ServiceError::Internal(
             "unexpected Get-NetAdapter output format for pre-spawn baseline".into(),
@@ -2102,7 +2117,13 @@ fn linux_tun_evidence(
         *v6 |= cols[2] == "inet6" && ip_token_matches(cols[3], expected_ipv6);
     }
 
-    linux_route_evidence(addresses, routes_v4_out, routes_v6_out, baseline, linux_physical_device)
+    linux_route_evidence(
+        addresses,
+        routes_v4_out,
+        routes_v6_out,
+        baseline,
+        linux_physical_device,
+    )
 }
 
 fn linux_route_evidence(
@@ -2140,17 +2161,21 @@ fn linux_route_evidence(
 
 #[cfg(any(target_os = "linux", test))]
 fn linux_standard_route_rules(output: &str) -> Option<bool> {
-    let rows: Vec<Vec<_>> = output.lines()
+    let rows: Vec<Vec<_>> = output
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| line.split_whitespace().collect())
         .collect();
     let (local, main, fallback) = match rows.as_slice() {
         [local, main] => (local, main, false),
-        [local, main, fallback] if fallback == &["32767:", "from", "all", "lookup", "default"] => (local, main, true),
+        [local, main, fallback] if fallback == &["32767:", "from", "all", "lookup", "default"] => {
+            (local, main, true)
+        }
         _ => return None,
     };
     (local == &["0:", "from", "all", "lookup", "local"]
-        && main == &["32766:", "from", "all", "lookup", "main"]).then_some(fallback)
+        && main == &["32766:", "from", "all", "lookup", "main"])
+        .then_some(fallback)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2412,8 +2437,11 @@ fn linux_forwarding_table(
 }
 
 fn linux_device_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 15
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || [b'-', b'_', b'.'].contains(&b))
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || [b'-', b'_', b'.'].contains(&b))
 }
 
 /// Verify Linux managed TUN dual-stack evidence (empty baseline convenience wrapper, P1-A).
@@ -2534,7 +2562,13 @@ pub fn parse_windows_tun_route_evidence(json_str: &str, active_tun_ifaces: &[Str
     records.iter().any(|r| {
         let is_tun_dest = matches!(
             r.destination_prefix.trim(),
-            "0.0.0.0/0" | "0.0.0.0/1" | "128.0.0.0/1" | "198.18.0.0/15" | "::/0" | "::/1" | "8000::/1"
+            "0.0.0.0/0"
+                | "0.0.0.0/1"
+                | "128.0.0.0/1"
+                | "198.18.0.0/15"
+                | "::/0"
+                | "::/1"
+                | "8000::/1"
         );
         is_tun_dest
             && active_tun_ifaces
@@ -2643,7 +2677,10 @@ fn windows_tun_evidence(
                 interface: format!("ifIndex={}", adapter.if_index),
                 flags: if active { "Up" } else { "NotUp" }.into(),
                 in_baseline: windows_adapter_matches_baseline(
-                    &adapter.interface_guid, adapter.if_index, &adapter.name, pre_existing_interfaces,
+                    &adapter.interface_guid,
+                    adapter.if_index,
+                    &adapter.name,
+                    pre_existing_interfaces,
                 ),
                 active,
                 has_ipv4: has_v4_addr,
@@ -2669,27 +2706,45 @@ fn windows_route_owner(index: u32, alias: &str) -> String {
 }
 
 fn windows_forwarding_table(
-    records: &[WindowsNetRouteRecord], adapters: &[WindowsNetAdapterRecord], v6: bool,
+    records: &[WindowsNetRouteRecord],
+    adapters: &[WindowsNetAdapterRecord],
+    v6: bool,
 ) -> Vec<ForwardingRoute> {
     let default = if v6 { "::/0" } else { "0.0.0.0/0" };
-    let physical_uplinks: BTreeSet<_> = adapters.iter().filter(|adapter| {
-        adapter.if_index != 0 && adapter.hardware_interface && adapter.status.eq_ignore_ascii_case("up")
-        && records.iter().any(|route| route.interface_index == adapter.if_index
-            && route.destination_prefix == default && !route.next_hop.is_empty()
-            && !matches!(route.next_hop.as_str(), "::" | "0.0.0.0")
-            && !route.state.eq_ignore_ascii_case("dead"))
-    }).map(|adapter| adapter.if_index).collect();
-    records.iter().filter(|record| !record.state.eq_ignore_ascii_case("dead")).filter_map(|route| {
-        let owner = if route.interface_index == 0 && !adapters.is_empty() {
-            "unknown-interface".to_owned()
-        } else {
-            windows_route_owner(route.interface_index, &route.interface_alias)
-        };
-        let metric = route.route_metric.zip(route.interface_metric).map(|(r,i)| u64::from(r) + u64::from(i));
-        let on_link = physical_uplinks.contains(&route.interface_index)
-            && matches!(route.next_hop.as_str(), "::" | "0.0.0.0");
-        ForwardingRoute::parse(route.destination_prefix.trim(), v6, owner, metric, on_link)
-    }).collect()
+    let physical_uplinks: BTreeSet<_> = adapters
+        .iter()
+        .filter(|adapter| {
+            adapter.if_index != 0
+                && adapter.hardware_interface
+                && adapter.status.eq_ignore_ascii_case("up")
+                && records.iter().any(|route| {
+                    route.interface_index == adapter.if_index
+                        && route.destination_prefix == default
+                        && !route.next_hop.is_empty()
+                        && !matches!(route.next_hop.as_str(), "::" | "0.0.0.0")
+                        && !route.state.eq_ignore_ascii_case("dead")
+                })
+        })
+        .map(|adapter| adapter.if_index)
+        .collect();
+    records
+        .iter()
+        .filter(|record| !record.state.eq_ignore_ascii_case("dead"))
+        .filter_map(|route| {
+            let owner = if route.interface_index == 0 && !adapters.is_empty() {
+                "unknown-interface".to_owned()
+            } else {
+                windows_route_owner(route.interface_index, &route.interface_alias)
+            };
+            let metric = route
+                .route_metric
+                .zip(route.interface_metric)
+                .map(|(r, i)| u64::from(r) + u64::from(i));
+            let on_link = physical_uplinks.contains(&route.interface_index)
+                && matches!(route.next_hop.as_str(), "::" | "0.0.0.0");
+            ForwardingRoute::parse(route.destination_prefix.trim(), v6, owner, metric, on_link)
+        })
+        .collect()
 }
 
 /// Verify Windows managed TUN dual-stack routes (`Get-NetIPAddress` JSON + `Get-NetRoute` JSON) (P1-A).
@@ -2707,10 +2762,7 @@ pub fn parse_windows_managed_tun_and_dual_stack_routes(
     check_windows_full_dual_stack_routes_for_ifaces(&managed, routes_json)
 }
 
-fn check_windows_full_dual_stack_routes_for_ifaces(
-    managed: &[String],
-    routes_json: &str,
-) -> bool {
+fn check_windows_full_dual_stack_routes_for_ifaces(managed: &[String], routes_json: &str) -> bool {
     if managed.is_empty() {
         return false;
     }
@@ -2728,16 +2780,23 @@ fn check_windows_full_dual_stack_routes_for_ifaces(
         Vec::new()
     };
 
-    let normalized: Vec<_> = records.into_iter().map(|mut record| {
-        record.interface_index = 0;
-        record
-    }).collect();
+    let normalized: Vec<_> = records
+        .into_iter()
+        .map(|mut record| {
+            record.interface_index = 0;
+            record
+        })
+        .collect();
     let v4 = windows_forwarding_table(&normalized, &[], false);
     let v6 = windows_forwarding_table(&normalized, &[], true);
     managed.iter().any(|iface| {
         let owner = windows_route_owner(0, iface);
-        forwarding_coverage(&v4, &owner, false, false).missing.is_empty() &&
-            forwarding_coverage(&v6, &owner, true, false).missing.is_empty()
+        forwarding_coverage(&v4, &owner, false, false)
+            .missing
+            .is_empty()
+            && forwarding_coverage(&v6, &owner, true, false)
+                .missing
+                .is_empty()
     })
 }
 
@@ -2824,21 +2883,34 @@ fn read_tun_evidence(
         let routes = |version, label, rules_label| {
             let rules = run_tun_command("ip", &[version, "rule", "show"])
                 .map_err(|(_, kind)| (rules_label, kind))?;
-            let has_default_table = linux_standard_route_rules(&rules)
-                .ok_or((rules_label, "unsupported policy routing; cannot prove destination-only forwarding"))?;
+            let has_default_table = linux_standard_route_rules(&rules).ok_or((
+                rules_label,
+                "unsupported policy routing; cannot prove destination-only forwarding",
+            ))?;
             let routes = run_tun_command("ip", &["-o", version, "route", "show", "table", "main"])
                 .map_err(|(_, kind)| (label, kind))?;
             // Standard rules consult local before main and optional default
             // after main. Arbitrary entries in those tables cannot be flattened.
             let mut local = String::new();
-            for table in ["local", "default"].into_iter().take(if has_default_table { 2 } else { 1 }) {
+            for table in
+                ["local", "default"]
+                    .into_iter()
+                    .take(if has_default_table { 2 } else { 1 })
+            {
                 let data = run_command_with_timeout(
-                    "ip", &[version, "route", "show", "table", table],
-                    Duration::from_millis(1500), MAX_ENV_CMD_OUTPUT_BYTES,
-                ).map_err(|_| (label, "ancillary routing table read failed"))?;
+                    "ip",
+                    &[version, "route", "show", "table", table],
+                    Duration::from_millis(1500),
+                    MAX_ENV_CMD_OUTPUT_BYTES,
+                )
+                .map_err(|_| (label, "ancillary routing table read failed"))?;
                 if !data.status.success() {
                     // Linux does not instantiate table default unless populated.
-                    if table == "default" && data.stderr.starts_with(b"Error: ipv4: FIB table does not exist") {
+                    if table == "default"
+                        && data
+                            .stderr
+                            .starts_with(b"Error: ipv4: FIB table does not exist")
+                    {
                         continue;
                     }
                     return Err((label, "ancillary routing table query failed"));
@@ -2846,7 +2918,8 @@ fn read_tun_evidence(
                 if data.stdout.len() >= MAX_ENV_CMD_OUTPUT_BYTES {
                     return Err((label, "truncated ancillary routing table"));
                 }
-                let entries = String::from_utf8(data.stdout).map_err(|_| (label, "malformed ancillary routing table"))?;
+                let entries = String::from_utf8(data.stdout)
+                    .map_err(|_| (label, "malformed ancillary routing table"))?;
                 if table == "default" && !entries.trim().is_empty() {
                     return Err((label, "populated fallback routing table; cannot prove destination-only forwarding"));
                 }
@@ -2859,7 +2932,11 @@ fn read_tun_evidence(
         let v4 = routes("-4", "ip IPv4 routes", "ip IPv4 rules")?;
         let v6 = routes("-6", "ip IPv6 routes", "ip IPv6 rules")?;
         linux_snapshot_tun_evidence(
-            &addresses, (&v4.0, &v4.1), (&v6.0, &v6.1), baseline, linux_physical_device,
+            &addresses,
+            (&v4.0, &v4.1),
+            (&v6.0, &v6.1),
+            baseline,
+            linux_physical_device,
         )
     }
     #[cfg(windows)]
@@ -3431,10 +3508,7 @@ fn verify_unix_pid_still_legacy_singbox(
     let Ok(exe_path) = platform_user::resolve_unix_pid_executable_path(pid) else {
         return false;
     };
-    let exe_base = exe_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let exe_base = exe_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if !is_singbox_process_name(exe_base) {
         return false;
     }
@@ -3616,18 +3690,29 @@ mod tests {
         let check = |extra| {
             let routes: Vec<_> = fixed.iter().cloned().chain([extra]).collect();
             windows_tun_evidence(
-                &adapters.to_string(), &addresses.to_string(), &json!(routes).to_string(),
-                &BTreeSet::new(), EXPECTED_MANAGED_TUN_IPV4, EXPECTED_MANAGED_TUN_IPV6,
+                &adapters.to_string(),
+                &addresses.to_string(),
+                &json!(routes).to_string(),
+                &BTreeSet::new(),
+                EXPECTED_MANAGED_TUN_IPV4,
+                EXPECTED_MANAGED_TUN_IPV6,
             )
         };
-        for (metric, confirmed) in [(Some(8), true), (Some(7), false), (Some(6), false), (None, false)] {
+        for (metric, confirmed) in [
+            (Some(8), true),
+            (Some(7), false),
+            (Some(6), false),
+            (None, false),
+        ] {
             let state = check(json!({
                 "InterfaceIndex": 10, "DestinationPrefix": "0.0.0.0/1",
                 "RouteMetric": 0, "InterfaceMetric": metric
             }));
             assert_eq!(state.confirmed(), confirmed, "{}", state.diagnostic());
             if !confirmed {
-                assert!(state.diagnostic().contains("竞争路由 0.0.0.0/2 经 ifIndex=10"));
+                assert!(state
+                    .diagnostic()
+                    .contains("竞争路由 0.0.0.0/2 经 ifIndex=10"));
             }
         }
         let state = check(json!({
@@ -3639,7 +3724,8 @@ mod tests {
         assert!(state.diagnostic().contains("2606:4700::/32 经 ifIndex=2"));
         assert!(check(json!({
             "InterfaceIndex": 2, "DestinationPrefix": "2606:4700::/32", "State": "Dead"
-        })).confirmed());
+        }))
+        .confirmed());
     }
 
     #[test]
@@ -3758,10 +3844,17 @@ mod tests {
 
     #[test]
     fn item80_r2_linux_routes_apply_lpm_metrics_and_reject_unmodeled_policy() {
-        let standard = "0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default";
+        let standard =
+            "0: from all lookup local\n32766: from all lookup main\n32767: from all lookup default";
         assert_eq!(linux_standard_route_rules(standard), Some(true));
-        assert_eq!(linux_standard_route_rules("0: from all lookup local\n100: from all lookup 2022\n32766: from all lookup main"), None);
-        let fixed = "0.0.0.0/1 dev tun0\n128.0.0.0/1 dev tun0 metric 11\ndefault via 192.168.1.1 dev en0";
+        assert_eq!(
+            linux_standard_route_rules(
+                "0: from all lookup local\n100: from all lookup 2022\n32766: from all lookup main"
+            ),
+            None
+        );
+        let fixed =
+            "0.0.0.0/1 dev tun0\n128.0.0.0/1 dev tun0 metric 11\ndefault via 192.168.1.1 dev en0";
         let check = |row: &str| {
             let routes = linux_forwarding_table(&format!("{fixed}\n{row}"), false, &|_| false);
             forwarding_coverage(&routes, "tun0", false, false)
@@ -3773,8 +3866,14 @@ mod tests {
         let cov = check("1.1.1.0/24 dev tun1 metric 9999");
         assert_eq!(cov.missing, ["1.1.1.0/24"]);
         assert_eq!(cov.conflicts[0].interfaces, ["tun1"]);
-        assert_eq!(check("1.1.1.0/24 nhid 27 proto static").missing, ["1.1.1.0/24"]);
-        assert_eq!(check("blackhole 1.1.1.0/24 proto static").missing, ["1.1.1.0/24"]);
+        assert_eq!(
+            check("1.1.1.0/24 nhid 27 proto static").missing,
+            ["1.1.1.0/24"]
+        );
+        assert_eq!(
+            check("blackhole 1.1.1.0/24 proto static").missing,
+            ["1.1.1.0/24"]
+        );
         assert!(!check("0.0.0.0/1 dev tun1").missing.is_empty());
         let ecmp = check("1.1.1.0/24 metric 4 nexthop dev tun0 weight 1 nexthop dev tun1 weight 1");
         assert_eq!(ecmp.missing, ["1.1.1.0/24"]);
@@ -3796,13 +3895,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let nonzero = detect_conflict_processes_with_command(
-                "/usr/bin/false",
-                &[],
-                1,
-                None,
-                false,
-            );
+            let nonzero =
+                detect_conflict_processes_with_command("/usr/bin/false", &[], 1, None, false);
             assert!(nonzero.is_err(), "non-zero exit from ps must fail closed");
         }
     }
@@ -3819,13 +3913,11 @@ mod tests {
 ";
         // PID 104 is listening on legacy port 17890; PID 101 is unrelated personal sing-box;
         // PID 102 belongs to uid 502 (must not be touched for uid 501); PID 106 is not sing-box.
-        let matched =
-            parse_unix_legacy_singbox_candidates(ps_out, Some(501), 17890, &[104], 9999);
+        let matched = parse_unix_legacy_singbox_candidates(ps_out, Some(501), 17890, &[104], 9999);
         assert_eq!(matched, vec![103, 104, 105]);
 
         // Fail-closed if allowed_uid is None (e.g. root with no active console user).
-        let matched_none =
-            parse_unix_legacy_singbox_candidates(ps_out, None, 17890, &[104], 9999);
+        let matched_none = parse_unix_legacy_singbox_candidates(ps_out, None, 17890, &[104], 9999);
         assert!(matched_none.is_empty());
     }
 
@@ -3925,7 +4017,10 @@ Thunderbolt Bridge
         let bob = "S-1-5-21-1000-2000-3000-1002";
         assert!(is_allowed_windows_profile_owner_sid(alice, Some(alice)));
         // R3-14: SYSTEM and Administrators MUST be rejected to block cross-privilege reads!
-        assert!(!is_allowed_windows_profile_owner_sid("S-1-5-18", Some(alice)));
+        assert!(!is_allowed_windows_profile_owner_sid(
+            "S-1-5-18",
+            Some(alice)
+        ));
         assert!(!is_allowed_windows_profile_owner_sid(
             "S-1-5-32-544",
             Some(alice)

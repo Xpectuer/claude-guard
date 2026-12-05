@@ -144,7 +144,9 @@ pub fn verify_file_integrity(
         if owner != euid && owner != 0 {
             return Err(ServiceError::Integrity {
                 artifact,
-                reason: format!("file must be owned by current user ({euid}) or root (got {owner})"),
+                reason: format!(
+                    "file must be owned by current user ({euid}) or root (got {owner})"
+                ),
             });
         }
     }
@@ -234,7 +236,8 @@ pub fn validate_production_asset_pins(
         if !is_valid_sha256_hex(w) {
             return Err(ServiceError::Integrity {
                 artifact: "wintun.dll",
-                reason: "provided --wintun-sha256 digest is malformed (expected 64 hex chars)".into(),
+                reason: "provided --wintun-sha256 digest is malformed (expected 64 hex chars)"
+                    .into(),
             });
         }
     }
@@ -256,7 +259,8 @@ pub fn validate_production_asset_pins(
         Some(_) => {
             return Err(ServiceError::Integrity {
                 artifact: "geosite.dat",
-                reason: "provided --geosite-sha256 digest is malformed (expected 64 hex chars)".into(),
+                reason: "provided --geosite-sha256 digest is malformed (expected 64 hex chars)"
+                    .into(),
             });
         }
         None => {
@@ -332,7 +336,9 @@ pub fn verify_integrity_manifest(
     } else if manifest.require_wintun_dll {
         return Err(ServiceError::Integrity {
             artifact: "wintun.dll",
-            reason: "strict Windows integrity manifest requires a pinned SHA-256 digest for wintun.dll".into(),
+            reason:
+                "strict Windows integrity manifest requires a pinned SHA-256 digest for wintun.dll"
+                    .into(),
         });
     }
 
@@ -366,7 +372,9 @@ mod tests {
         assert!(validate_production_asset_pins(None, None, true, false).is_err());
         assert!(validate_production_asset_pins(Some(&valid_sha), None, false, false).is_ok());
         assert!(validate_production_asset_pins(Some(&valid_sha), None, true, false).is_ok());
-        assert!(validate_production_asset_pins(Some(&valid_sha), Some("bad-hex"), true, false).is_err());
+        assert!(
+            validate_production_asset_pins(Some(&valid_sha), Some("bad-hex"), true, false).is_err()
+        );
         assert!(
             validate_production_asset_pins(Some(&valid_sha), Some(&valid_sha), true, false).is_ok()
         );

@@ -177,8 +177,9 @@ impl ConstrainedFetcher {
 
             // R-13: Cover DNS `lookup_host` under the SAME absolute `deadline`, then recompute
             // remaining budget before dialing HTTP so DNS + HTTP never exceed total budget.
-            let (host_str, validated_addrs, is_domain) =
-                self.resolve_and_validate_target(&current_url, deadline).await?;
+            let (host_str, validated_addrs, is_domain) = self
+                .resolve_and_validate_target(&current_url, deadline)
+                .await?;
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -217,24 +218,25 @@ impl ConstrainedFetcher {
                 .build()
                 .map_err(|_| ServiceError::Fetch("failed to initialize HTTP client".into()))?;
 
-            let mut response = tokio::time::timeout_at(deadline, client.get(current_url.as_str()).send())
-                .await
-                .map_err(|_| {
-                    ServiceError::Fetch(format!(
-                        "request timed out after {}s",
-                        timeout.as_secs().max(1)
-                    ))
-                })?
-                .map_err(|err| {
-                    if err.is_timeout() {
+            let mut response =
+                tokio::time::timeout_at(deadline, client.get(current_url.as_str()).send())
+                    .await
+                    .map_err(|_| {
                         ServiceError::Fetch(format!(
                             "request timed out after {}s",
                             timeout.as_secs().max(1)
                         ))
-                    } else {
-                        ServiceError::Fetch("network request to remote endpoint failed".into())
-                    }
-                })?;
+                    })?
+                    .map_err(|err| {
+                        if err.is_timeout() {
+                            ServiceError::Fetch(format!(
+                                "request timed out after {}s",
+                                timeout.as_secs().max(1)
+                            ))
+                        } else {
+                            ServiceError::Fetch("network request to remote endpoint failed".into())
+                        }
+                    })?;
 
             let status = response.status();
             if is_redirect_status(status) {
@@ -249,7 +251,9 @@ impl ConstrainedFetcher {
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| {
-                        ServiceError::Fetch("redirect response missing valid Location header".into())
+                        ServiceError::Fetch(
+                            "redirect response missing valid Location header".into(),
+                        )
                     })?;
                 let next = current_url.join(location).map_err(|_| {
                     ServiceError::Fetch("redirect Location header is not a valid URL".into())
@@ -422,8 +426,9 @@ impl ConstrainedFetcher {
         let mut expanded_proxy_values: Vec<Value> = Vec::new();
         let mut proxy_providers_to_remove: Vec<Value> = Vec::new();
 
-        if let Some(Value::Mapping(pp_map)) =
-            root_map.get(Value::String("proxy-providers".into())).cloned()
+        if let Some(Value::Mapping(pp_map)) = root_map
+            .get(Value::String("proxy-providers".into()))
+            .cloned()
         {
             for (idx, (k, v)) in pp_map.iter().enumerate() {
                 let Some(provider_name) = k.as_str() else {
@@ -583,7 +588,10 @@ impl ConstrainedFetcher {
                 root_map.get_mut(Value::String("proxy-groups".into()))
             {
                 for (gidx, group) in groups.iter_mut().enumerate() {
-                    if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    if total_deadline
+                        .saturating_duration_since(Instant::now())
+                        .is_zero()
+                    {
                         return Err(ServiceError::Fetch(format!(
                             "cumulative subscription expansion timeout exceeded ({}s)",
                             self.policy.total_timeout.as_secs().max(1)
@@ -692,7 +700,8 @@ impl ConstrainedFetcher {
                         candidate_sources.push((all_proxy_names.as_slice(), true));
                     } else {
                         if include_all_proxies {
-                            candidate_sources.push((original_top_level_proxy_names.as_slice(), true));
+                            candidate_sources
+                                .push((original_top_level_proxy_names.as_slice(), true));
                         }
                         if include_all_providers {
                             candidate_sources.push((all_provider_proxy_names.as_slice(), true));
@@ -830,11 +839,15 @@ impl ConstrainedFetcher {
         let mut expanded_rule_sets: HashMap<String, ExpandedRuleProvider> = HashMap::new();
         let mut rule_providers_to_remove: Vec<Value> = Vec::new();
 
-        if let Some(Value::Mapping(rp_map)) =
-            root_map.get(Value::String("rule-providers".into())).cloned()
+        if let Some(Value::Mapping(rp_map)) = root_map
+            .get(Value::String("rule-providers".into()))
+            .cloned()
         {
             for (idx, (k, v)) in rp_map.iter().enumerate() {
-                if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                if total_deadline
+                    .saturating_duration_since(Instant::now())
+                    .is_zero()
+                {
                     return Err(ServiceError::Fetch(format!(
                         "cumulative provider fetch timeout exceeded ({}s)",
                         self.policy.total_timeout.as_secs().max(1)
@@ -946,7 +959,10 @@ impl ConstrainedFetcher {
             if let Some(Value::Sequence(orig_rules)) = root_map.get(&rules_key).cloned() {
                 let mut new_rules = Vec::with_capacity(orig_rules.len());
                 for rule_val in orig_rules {
-                    if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    if total_deadline
+                        .saturating_duration_since(Instant::now())
+                        .is_zero()
+                    {
                         return Err(ServiceError::Fetch(format!(
                             "cumulative subscription expansion timeout exceeded ({}s)",
                             self.policy.total_timeout.as_secs().max(1)
@@ -1000,10 +1016,9 @@ impl ConstrainedFetcher {
         // P1-D: Enforce cumulative deadline BEFORE final serialization and BEFORE returning Ok.
         self.ensure_within_deadline(total_deadline)?;
 
-        let serialized = Zeroizing::new(
-            serde_yaml::to_string(&root)
-                .map_err(|_| ServiceError::Fetch("failed to serialize expanded subscription".into()))?,
-        );
+        let serialized = Zeroizing::new(serde_yaml::to_string(&root).map_err(|_| {
+            ServiceError::Fetch("failed to serialize expanded subscription".into())
+        })?);
         if serialized.len() > self.policy.max_serialized_yaml_bytes {
             return Err(ServiceError::Fetch(format!(
                 "serialized expanded subscription exceeds maximum allowed size ({} bytes)",
@@ -1024,7 +1039,10 @@ impl ConstrainedFetcher {
     }
 
     fn ensure_within_deadline(&self, total_deadline: Instant) -> Result<(), ServiceError> {
-        if total_deadline.saturating_duration_since(Instant::now()).is_zero() {
+        if total_deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
             return Err(ServiceError::Fetch(format!(
                 "cumulative subscription expansion timeout exceeded ({}s)",
                 self.policy.total_timeout.as_secs().max(1)
@@ -1075,12 +1093,17 @@ impl ConstrainedFetcher {
                 // R-13: Enforce the shared absolute deadline on DNS resolution itself.
                 #[cfg(test)]
                 let resolved: Vec<SocketAddr> = if self.policy.simulate_fake_ip_dns_for_tests {
-                    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42)), port)]
+                    vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42)),
+                        port,
+                    )]
                 } else {
                     tokio::time::timeout_at(deadline, lookup_host((normalized.as_str(), port)))
                         .await
                         .map_err(|_| {
-                            ServiceError::Fetch("DNS resolution timed out within fetch budget".into())
+                            ServiceError::Fetch(
+                                "DNS resolution timed out within fetch budget".into(),
+                            )
                         })?
                         .map_err(|_| {
                             ServiceError::Fetch("DNS resolution failed for remote URL host".into())
@@ -1092,7 +1115,9 @@ impl ConstrainedFetcher {
                     tokio::time::timeout_at(deadline, lookup_host((normalized.as_str(), port)))
                         .await
                         .map_err(|_| {
-                            ServiceError::Fetch("DNS resolution timed out within fetch budget".into())
+                            ServiceError::Fetch(
+                                "DNS resolution timed out within fetch budget".into(),
+                            )
                         })?
                         .map_err(|_| {
                             ServiceError::Fetch("DNS resolution failed for remote URL host".into())
@@ -1544,7 +1569,10 @@ enum NfaState {
 #[derive(Debug, Clone)]
 enum CharMatcher {
     Any,
-    Literal { ch: char, case_insensitive: bool },
+    Literal {
+        ch: char,
+        case_insensitive: bool,
+    },
     Class {
         negated: bool,
         case_insensitive: bool,
@@ -1590,7 +1618,11 @@ impl CharMatcher {
                     ClassItem::Word => c.is_ascii_alphanumeric() || c == '_',
                     ClassItem::Space => c.is_whitespace(),
                 });
-                if *negated { !hit } else { hit }
+                if *negated {
+                    !hit
+                } else {
+                    hit
+                }
             }
         }
     }
@@ -1783,7 +1815,9 @@ impl NfaParser {
                     out: vec![s],
                 }))
             }
-            '*' | '+' | '?' => Err(format!("unexpected quantifier `{c}` without preceding atom")),
+            '*' | '+' | '?' => Err(format!(
+                "unexpected quantifier `{c}` without preceding atom"
+            )),
             '(' => {
                 let saved_ci = self.case_insensitive;
                 if self.peek() == Some('?') {
@@ -2344,8 +2378,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_production_fetcher_blocks_loopback_private_link_local_multicast_and_bad_schemes()
-    {
+    async fn strict_production_fetcher_blocks_loopback_private_link_local_multicast_and_bad_schemes(
+    ) {
         let fetcher = ConstrainedFetcher::new(FetcherPolicy::strict());
         for bad_url in [
             "http://127.0.0.1:8080/sub.yaml",
@@ -2470,8 +2504,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_providers_expand_into_static_config_and_pass_through_config_compiler_sanitization()
-    {
+    async fn remote_providers_expand_into_static_config_and_pass_through_config_compiler_sanitization(
+    ) {
         let (addr, server) = spawn_mock_http(|path| match path {
             "/proxies.yaml" => {
                 // Includes a legitimate public proxy, a private-IP proxy (must be dropped by compiler),
@@ -2791,7 +2825,9 @@ proxies: *c
             .expand_personal_subscription(bomb)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("unsafe personal subscription YAML"));
+        assert!(err
+            .to_string()
+            .contains("unsafe personal subscription YAML"));
 
         let bomb_body = bomb.to_string();
         let (addr, server) = spawn_mock_http(move |_| {

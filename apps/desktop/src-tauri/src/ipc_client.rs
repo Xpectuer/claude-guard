@@ -63,9 +63,9 @@ const SLOW_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Return method-aware JSON-RPC response timeout aligned with `guard-service` R4-05.
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
-        methods::TUNNEL_START
-        | methods::SUBSCRIPTION_APPLY
-        | methods::ENV_STOP_LEGACY_SINGBOX => SLOW_RPC_TIMEOUT,
+        methods::TUNNEL_START | methods::SUBSCRIPTION_APPLY | methods::ENV_STOP_LEGACY_SINGBOX => {
+            SLOW_RPC_TIMEOUT
+        }
         _ => FAST_RPC_TIMEOUT,
     }
 }
@@ -141,7 +141,10 @@ impl std::fmt::Debug for ServiceIdentityPolicy {
         ds.field("allowed_executables", &self.allowed_executables);
         ds.field("expected_sha256", &self.expected_sha256);
         ds.field("require_sha256", &self.require_sha256);
-        ds.field("enforce_binary_permissions", &self.enforce_binary_permissions);
+        ds.field(
+            "enforce_binary_permissions",
+            &self.enforce_binary_permissions,
+        );
         ds.field("has_code_sig_verifier", &self.code_sig_verifier.is_some());
         ds.finish()
     }
@@ -208,9 +211,7 @@ impl ServiceIdentityPolicy {
                 ));
             }
         }
-        if self.require_sha256
-            && self.expected_sha256.is_none()
-            && self.code_sig_verifier.is_none()
+        if self.require_sha256 && self.expected_sha256.is_none() && self.code_sig_verifier.is_none()
         {
             return Err(IpcClientError::ServerIdentityRejected(
                 "server binary identity verification required, but neither expected_sha256 nor code_sig_verifier is configured (fail-closed)".into(),
@@ -444,9 +445,7 @@ impl IpcClient {
         self.call_typed(&req).await
     }
 
-    pub async fn env_stop_legacy_singbox(
-        &self,
-    ) -> Result<StopLegacySingboxResult, IpcClientError> {
+    pub async fn env_stop_legacy_singbox(&self) -> Result<StopLegacySingboxResult, IpcClientError> {
         let req = RpcRequest::new(self.alloc_id(), methods::ENV_STOP_LEGACY_SINGBOX, None);
         self.call_typed(&req).await
     }
@@ -494,10 +493,7 @@ impl IpcClient {
 
     /// Connect, verify OS-level server process identity BEFORE transmitting a single byte,
     /// complete v2 mutual HMAC-SHA256 handshake, and exchange one JSON-RPC 2.0 frame.
-    pub async fn send_request(
-        &self,
-        request: &RpcRequest,
-    ) -> Result<RpcResponse, IpcClientError> {
+    pub async fn send_request(&self, request: &RpcRequest) -> Result<RpcResponse, IpcClientError> {
         let token = load_handshake_token(&self.config.handshake, &self.config.identity_policy)?;
         let token_ref = token.as_ref().map(|z| z.as_str());
 
@@ -674,7 +670,10 @@ fn read_handshake_token_file(
     Ok(Zeroizing::new(trimmed.to_string()))
 }
 
-fn compute_sha256_of_open_file(file: &mut File, path_hint: &Path) -> Result<String, IpcClientError> {
+fn compute_sha256_of_open_file(
+    file: &mut File,
+    path_hint: &Path,
+) -> Result<String, IpcClientError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     loop {
@@ -700,8 +699,9 @@ pub fn compute_executable_sha256(path: &Path) -> Result<String, IpcClientError> 
     #[cfg(not(unix))]
     let uid = 0;
 
-    let mut verified = open_verified_regular_file(path, &TrustChainPolicy::daemon_asset(uid, false))
-        .map_err(IpcClientError::ServerIdentityRejected)?;
+    let mut verified =
+        open_verified_regular_file(path, &TrustChainPolicy::daemon_asset(uid, false))
+            .map_err(IpcClientError::ServerIdentityRejected)?;
     compute_sha256_of_open_file(&mut verified.file, &verified.normalized_path)
 }
 
@@ -787,9 +787,8 @@ fn verify_server_executable_policy(
 
     // Open `exe_path` strictly via reparse/symlink-free ancestor walk & O_NOFOLLOW|O_NONBLOCK,
     // verify handle identity matches the trusted `allowed` binary, and hash THAT SAME open handle.
-    let mut verified_exe =
-        open_verified_regular_file(exe_path, &trust_policy)
-            .map_err(IpcClientError::ServerIdentityRejected)?;
+    let mut verified_exe = open_verified_regular_file(exe_path, &trust_policy)
+        .map_err(IpcClientError::ServerIdentityRejected)?;
     if verified_exe.identity != allowed_id {
         return Err(IpcClientError::ServerIdentityRejected(format!(
             "server executable `{}` file identity drifted from trusted target `{}`",
@@ -1130,10 +1129,8 @@ pub fn verify_unix_server_identity(
     }
 
     #[cfg(target_os = "linux")]
-    let (linux_start_before, linux_exe_id_before) = (
-        read_linux_proc_start_time(pid)?,
-        stat_linux_proc_exe(pid)?,
-    );
+    let (linux_start_before, linux_exe_id_before) =
+        (read_linux_proc_start_time(pid)?, stat_linux_proc_exe(pid)?);
 
     let exe_path = resolve_unix_pid_executable_path(pid)?;
     let (norm_exe, sha256, verified_id, matched_allowed) =
@@ -1339,7 +1336,8 @@ fn verify_windows_pipe_server_identity(
     let _proc_guard = HandleGuard(proc_handle);
 
     let mut exit_code: u32 = 0;
-    if unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) } == 0 || exit_code != STILL_ACTIVE {
+    if unsafe { GetExitCodeProcess(proc_handle, &mut exit_code) } == 0 || exit_code != STILL_ACTIVE
+    {
         return Err(IpcClientError::ServerIdentityRejected(format!(
             "IPC server pid {server_pid} already exited before verification"
         )));
@@ -1433,9 +1431,8 @@ fn verify_windows_pipe_server_identity(
 
     let mut path_buf = vec![0u16; 4096];
     let mut path_len = path_buf.len() as u32;
-    let path_ok = unsafe {
-        QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut path_len)
-    };
+    let path_ok =
+        unsafe { QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut path_len) };
     if path_ok == 0 || path_len == 0 || (path_len as usize) >= path_buf.len() {
         return Err(IpcClientError::ServerIdentityRejected(format!(
             "QueryFullProcessImageNameW failed or truncated for IPC server pid {server_pid}"
@@ -1740,7 +1737,8 @@ where
 
     write_frame_timeout(&mut write_half, &payload, io_timeout).await?;
 
-    let resp_line = read_bounded_line(&mut reader, DEFAULT_MAX_IPC_FRAME_BYTES, rpc_timeout).await?;
+    let resp_line =
+        read_bounded_line(&mut reader, DEFAULT_MAX_IPC_FRAME_BYTES, rpc_timeout).await?;
     serde_json::from_str::<RpcResponse>(resp_line.trim()).map_err(|e| {
         IpcClientError::Protocol(format!("invalid JSON-RPC 2.0 response from server: {e}"))
     })
@@ -2128,12 +2126,9 @@ mod tests {
                         if let Ok(hello) = serde_json::from_str::<HandshakeHelloFrame>(line.trim())
                         {
                             let sn = generate_handshake_nonce().unwrap();
-                            let sp = compute_server_handshake_proof(
-                                &token,
-                                &hello.client_nonce,
-                                &sn,
-                            )
-                            .unwrap();
+                            let sp =
+                                compute_server_handshake_proof(&token, &hello.client_nonce, &sn)
+                                    .unwrap();
                             let ch = HandshakeChallengeFrame {
                                 kind: "challenge".into(),
                                 v: 2,
@@ -2417,8 +2412,7 @@ mod tests {
         release_policy.expected_sha256 = None;
         release_policy.code_sig_verifier = None;
         release_policy.expected_uid = unsafe { libc::geteuid() };
-        release_policy.allowed_executables =
-            vec![std::env::current_exe().unwrap()];
+        release_policy.allowed_executables = vec![std::env::current_exe().unwrap()];
         release_policy.enforce_binary_permissions = false;
 
         let client = IpcClient::new(IpcClientConfig {
@@ -2498,10 +2492,7 @@ mod tests {
     async fn p1_1_windows_release_default_without_sha_or_sig_verifier_rejects_with_zero_frames() {
         use tokio::net::windows::named_pipe::ServerOptions;
 
-        let pipe = format!(
-            r"\\.\pipe\claude-guard-p1-1-release-{}",
-            std::process::id()
-        );
+        let pipe = format!(r"\\.\pipe\claude-guard-p1-1-release-{}", std::process::id());
         let server = ServerOptions::new()
             .first_pipe_instance(true)
             .create(&pipe)
@@ -2578,12 +2569,9 @@ mod tests {
                         if let Ok(hello) = serde_json::from_str::<HandshakeHelloFrame>(line.trim())
                         {
                             let sn = generate_handshake_nonce().unwrap();
-                            let sp = compute_server_handshake_proof(
-                                &token,
-                                &hello.client_nonce,
-                                &sn,
-                            )
-                            .unwrap();
+                            let sp =
+                                compute_server_handshake_proof(&token, &hello.client_nonce, &sn)
+                                    .unwrap();
                             let ch = HandshakeChallengeFrame {
                                 kind: "challenge".into(),
                                 v: 2,
@@ -2605,10 +2593,7 @@ mod tests {
         // Case 1 (T7 SID mismatch): rogue same-user pipe holds real handshake token,
         // while client requires LocalSystem (`S-1-5-18`)!
         {
-            let pipe = format!(
-                r"\\.\pipe\claude-guard-t7-sid-{}",
-                std::process::id()
-            );
+            let pipe = format!(r"\\.\pipe\claude-guard-t7-sid-{}", std::process::id());
             let (frames, srv) = spawn_rogue_pipe(pipe.clone(), valid_token.into());
             let wrong_sid = if current_sid.eq_ignore_ascii_case(WINDOWS_LOCAL_SYSTEM_SID) {
                 "S-1-5-21-999-999-999-1001".to_string()
@@ -2635,10 +2620,7 @@ mod tests {
 
         // Case 2 (T7 exe path mismatch)
         {
-            let pipe = format!(
-                r"\\.\pipe\claude-guard-t7-exe-{}",
-                std::process::id()
-            );
+            let pipe = format!(r"\\.\pipe\claude-guard-t7-exe-{}", std::process::id());
             let (frames, srv) = spawn_rogue_pipe(pipe.clone(), valid_token.into());
             let client = IpcClient::new(IpcClientConfig {
                 endpoint: pipe,
@@ -2662,10 +2644,7 @@ mod tests {
 
         // Case 3 (T7 SHA-256 mismatch)
         {
-            let pipe = format!(
-                r"\\.\pipe\claude-guard-t7-sha-{}",
-                std::process::id()
-            );
+            let pipe = format!(r"\\.\pipe\claude-guard-t7-sha-{}", std::process::id());
             let (frames, srv) = spawn_rogue_pipe(pipe.clone(), valid_token.into());
             let client = IpcClient::new(IpcClientConfig {
                 endpoint: pipe,
@@ -2786,7 +2765,10 @@ mod tests {
         let current_sha = compute_executable_sha256(&current_exe).unwrap();
         let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-        async fn run_case<F>(token: &str, verify_peer: F) -> (Result<RpcResponse, IpcClientError>, usize)
+        async fn run_case<F>(
+            token: &str,
+            verify_peer: F,
+        ) -> (Result<RpcResponse, IpcClientError>, usize)
         where
             F: FnOnce(&tokio::io::DuplexStream) -> Result<VerifiedServerIdentity, IpcClientError>,
         {
@@ -2823,7 +2805,10 @@ mod tests {
             ))
         })
         .await;
-        assert!(matches!(res_uid, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert!(matches!(
+            res_uid,
+            Err(IpcClientError::ServerIdentityRejected(_))
+        ));
         assert_eq!(bytes_uid, 0, "UID/SID mismatch must transmit 0 bytes");
 
         // Case 2: Executable path not in allowlist via real `verify_server_executable_policy`.
@@ -2841,8 +2826,14 @@ mod tests {
             unreachable!("path mismatch must reject")
         })
         .await;
-        assert!(matches!(res_path, Err(IpcClientError::ServerIdentityRejected(_))));
-        assert_eq!(bytes_path, 0, "executable path mismatch must transmit 0 bytes");
+        assert!(matches!(
+            res_path,
+            Err(IpcClientError::ServerIdentityRejected(_))
+        ));
+        assert_eq!(
+            bytes_path, 0,
+            "executable path mismatch must transmit 0 bytes"
+        );
 
         // Case 3: SHA-256 digest mismatch via real `verify_server_executable_policy`.
         let mut sha_policy = ServiceIdentityPolicy::production_default_for_profile(false);
@@ -2855,7 +2846,10 @@ mod tests {
             unreachable!("SHA-256 mismatch must reject")
         })
         .await;
-        assert!(matches!(res_sha, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert!(matches!(
+            res_sha,
+            Err(IpcClientError::ServerIdentityRejected(_))
+        ));
         assert_eq!(bytes_sha, 0, "SHA-256 mismatch must transmit 0 bytes");
 
         // Case 4: Code signature verifier failure via real `verify_server_executable_policy`.
@@ -2870,7 +2864,10 @@ mod tests {
             unreachable!("code signature failure must reject")
         })
         .await;
-        assert!(matches!(res_sig, Err(IpcClientError::ServerIdentityRejected(_))));
+        assert!(matches!(
+            res_sig,
+            Err(IpcClientError::ServerIdentityRejected(_))
+        ));
         assert_eq!(bytes_sig, 0, "signature failure must transmit 0 bytes");
 
         // Case 5: `production_default_for_profile(true)` fail-closed with missing pin & sig verifier.
@@ -2885,8 +2882,14 @@ mod tests {
             unreachable!("strict release profile without pin/sig must reject")
         })
         .await;
-        assert!(matches!(res_strict, Err(IpcClientError::ServerIdentityRejected(_))));
-        assert_eq!(bytes_strict, 0, "missing release identity pin must transmit 0 bytes");
+        assert!(matches!(
+            res_strict,
+            Err(IpcClientError::ServerIdentityRejected(_))
+        ));
+        assert_eq!(
+            bytes_strict, 0,
+            "missing release identity pin must transmit 0 bytes"
+        );
     }
 
     #[cfg(unix)]
@@ -2939,8 +2942,14 @@ mod tests {
             let res_tok = read_handshake_token_file(&token_path, &policy);
             let res_bin = verify_server_executable_policy(&copy_exe, Some(my_uid), &policy);
             fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(res_tok.is_ok(), "token read over execute-only dir failed: {res_tok:?}");
-            assert!(res_bin.is_ok(), "service binary hash over execute-only dir failed: {res_bin:?}");
+            assert!(
+                res_tok.is_ok(),
+                "token read over execute-only dir failed: {res_tok:?}"
+            );
+            assert!(
+                res_bin.is_ok(),
+                "service binary hash over execute-only dir failed: {res_bin:?}"
+            );
         }
 
         // 3. T7 zero-frame guarantee holds when SUPPORT_DIR is tampered to 0775 (group-writable):
@@ -2959,17 +2968,25 @@ mod tests {
             }
         });
         let req = RpcRequest::new(RpcId::Number(1), methods::SERVICE_STATUS, None);
-        let tok_res = load_handshake_token(&HandshakeConfig::TokenFile(token_path.clone()), &policy);
+        let tok_res =
+            load_handshake_token(&HandshakeConfig::TokenFile(token_path.clone()), &policy);
         assert!(matches!(tok_res, Err(IpcClientError::HandshakeToken(_))));
-        let id_res = send_over_verified_stream(client_stream, "duplex-0775", Some(valid_token), &req, |_| {
-            verify_server_executable_policy(&copy_exe, Some(my_uid), &policy)
-                .map(|(exe, sha, _, _)| VerifiedServerIdentity {
-                    pid: std::process::id(),
-                    exe_path: exe,
-                    sha256: sha,
-                    uid: my_uid,
-                })
-        })
+        let id_res = send_over_verified_stream(
+            client_stream,
+            "duplex-0775",
+            Some(valid_token),
+            &req,
+            |_| {
+                verify_server_executable_policy(&copy_exe, Some(my_uid), &policy).map(
+                    |(exe, sha, _, _)| VerifiedServerIdentity {
+                        pid: std::process::id(),
+                        exe_path: exe,
+                        sha256: sha,
+                        uid: my_uid,
+                    },
+                )
+            },
+        )
         .await;
         assert!(matches!(
             id_res,
@@ -2980,8 +2997,8 @@ mod tests {
 
         fs::set_permissions(&support_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o775)).unwrap();
-        let err_bin_writable = verify_server_executable_policy(&copy_exe, Some(my_uid), &policy)
-            .unwrap_err();
+        let err_bin_writable =
+            verify_server_executable_policy(&copy_exe, Some(my_uid), &policy).unwrap_err();
         assert!(matches!(
             err_bin_writable,
             IpcClientError::ServerIdentityRejected(_)

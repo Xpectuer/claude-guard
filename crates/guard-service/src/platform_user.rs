@@ -15,7 +15,9 @@ pub fn shell_profile_paths_for_home(home: &Path) -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
-        paths.extend(shell_profile_paths_for_documents_dir(&home.join("Documents")));
+        paths.extend(shell_profile_paths_for_documents_dir(
+            &home.join("Documents"),
+        ));
     }
     paths
 }
@@ -160,9 +162,8 @@ pub fn resolve_unix_pid_executable_path(pid: u32) -> Result<PathBuf, ServiceErro
         )));
     }
 
-    let path_str = std::str::from_utf8(&buf[..(path_len as usize)]).map_err(|_| {
-        ServiceError::UnauthorizedPeer("executable path is not valid UTF-8".into())
-    })?;
+    let path_str = std::str::from_utf8(&buf[..(path_len as usize)])
+        .map_err(|_| ServiceError::UnauthorizedPeer("executable path is not valid UTF-8".into()))?;
     Ok(PathBuf::from(path_str))
 }
 
@@ -614,9 +615,9 @@ mod windows_user {
             if len == 0 {
                 return None;
             }
-            Some(PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
-                wide_path, len,
-            ))))
+            Some(PathBuf::from(OsString::from_wide(
+                std::slice::from_raw_parts(wide_path, len),
+            )))
         }
     }
 

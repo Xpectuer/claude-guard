@@ -106,10 +106,7 @@ pub fn normalize_os_alias_path(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!("path `{}` must be absolute", path.display()));
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
             "path `{}` must not contain `..` components",
             path.display()
@@ -212,15 +209,22 @@ fn is_allowed_unix_system_symlink_path(cur: &Path, lstat: &libc::stat) -> bool {
     #[cfg(target_os = "macos")]
     let allowed = matches!(s.as_ref(), "/var" | "/tmp" | "/etc");
     #[cfg(not(target_os = "macos"))]
-    let allowed = matches!(s.as_ref(), "/var/run" | "/lib" | "/lib64" | "/bin" | "/sbin");
+    let allowed = matches!(
+        s.as_ref(),
+        "/var/run" | "/lib" | "/lib64" | "/bin" | "/sbin"
+    );
     allowed
 }
 
 /// Extract stable `(dev, ino)` or Windows volume/file index from an open `File`.
 pub fn open_file_identity(file: &File, path_hint: &Path) -> Result<OpenFileIdentity, String> {
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("metadata failed for `{}`: {}", path_hint.display(), e.kind()))?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "metadata failed for `{}`: {}",
+            path_hint.display(),
+            e.kind()
+        )
+    })?;
     if !meta.is_file() {
         return Err(format!(
             "opened handle `{}` is not a regular file",
@@ -730,7 +734,8 @@ pub fn remove_verified_regular_file(
         };
 
         let info = query_windows_handle_info(&file, &target)?;
-        if (info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        if (info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+            != 0
         {
             return Err(format!(
                 "refusing to delete directory or Windows reparse point `{}`",
@@ -980,7 +985,10 @@ fn walk_or_create_dir_unix(
             let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(fd.as_raw_fd(), &mut fd_st) } != 0 {
                 let error = std::io::Error::last_os_error();
-                return Err(format!("fstat failed for `{}`: {error}", cur_path.display()));
+                return Err(format!(
+                    "fstat failed for `{}`: {error}",
+                    cur_path.display()
+                ));
             }
             if fd_st.st_dev != st.st_dev || fd_st.st_ino != st.st_ino {
                 return Err(format!(
@@ -1322,11 +1330,16 @@ fn parse_windows_path_parts(raw: &str) -> Result<WindowsPathParts, String> {
 
     if let Some(rest) = strip_ascii_prefix_ignore_case(raw, br"\\?\UNC\") {
         let mut iter = rest.split('\\');
-        let Some(server) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        let Some(server) = iter
+            .next()
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         else {
             return Err(format!("malformed Windows UNC verbatim path `{raw}`"));
         };
-        let Some(share) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..") else {
+        let Some(share) = iter
+            .next()
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
             return Err(format!("malformed Windows UNC verbatim path `{raw}`"));
         };
         let mut segments = Vec::new();
@@ -1367,18 +1380,21 @@ fn parse_windows_path_parts(raw: &str) -> Result<WindowsPathParts, String> {
     }
 
     if raw.starts_with(r"\\.\") || raw.starts_with("//./") {
-        return Err(format!(
-            "Windows device namespace path `{raw}` is rejected"
-        ));
+        return Err(format!("Windows device namespace path `{raw}` is rejected"));
     }
 
     if let Some(rest) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
         let mut iter = rest.split(['\\', '/']);
-        let Some(server) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        let Some(server) = iter
+            .next()
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         else {
             return Err(format!("malformed Windows UNC path `{raw}`"));
         };
-        let Some(share) = iter.next().filter(|s| !s.is_empty() && *s != "." && *s != "..") else {
+        let Some(share) = iter
+            .next()
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
             return Err(format!("malformed Windows UNC path `{raw}`"));
         };
         let tail = iter.collect::<Vec<_>>().join("\\");
@@ -1670,21 +1686,13 @@ fn open_verified_regular_file_windows(
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let verified_parent = walk_or_create_dir_windows(parent, false)?;
-    let leaf_str = leaf_name.to_str().ok_or_else(|| {
-        format!(
-            "invalid UTF-16 leaf file name in `{}`",
-            full_path.display()
-        )
-    })?;
+    let leaf_str = leaf_name
+        .to_str()
+        .ok_or_else(|| format!("invalid UTF-16 leaf file name in `{}`", full_path.display()))?;
     let verified_target = verified_parent.final_path.join(leaf_name);
 
-    let lmeta = fs::symlink_metadata(&verified_target).map_err(|e| {
-        format!(
-            "cannot stat `{}`: {}",
-            verified_target.display(),
-            e.kind()
-        )
-    })?;
+    let lmeta = fs::symlink_metadata(&verified_target)
+        .map_err(|e| format!("cannot stat `{}`: {}", verified_target.display(), e.kind()))?;
     if lmeta.file_type().is_symlink()
         || !lmeta.is_file()
         || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -1729,12 +1737,9 @@ mod tests {
         assert_eq!(step_users.to_clean_path_string(), r"C:\Users");
 
         // 8.3 short directory name (`RUNNER~1`) expands to `runneradmin` under verified `C:\Users`.
-        let step_runner = verify_windows_dir_step_parts(
-            &step_users,
-            "RUNNER~1",
-            r"\\?\C:\Users\runneradmin",
-        )
-        .unwrap();
+        let step_runner =
+            verify_windows_dir_step_parts(&step_users, "RUNNER~1", r"\\?\C:\Users\runneradmin")
+                .unwrap();
         assert_eq!(step_runner.to_clean_path_string(), r"C:\Users\runneradmin");
 
         let step_appdata = verify_windows_dir_step_parts(
@@ -1793,17 +1798,15 @@ mod tests {
         let step_pf =
             verify_windows_dir_step_parts(&root, "PROGRA~1", r"\\?\C:\Program Files").unwrap();
         assert_eq!(step_pf.to_clean_path_string(), r"C:\Program Files");
-        let step_domain = verify_windows_dir_step_parts(
-            &step_users,
-            "JDOE~1.COR",
-            r"\\?\C:\Users\jdoe.corp",
-        )
-        .unwrap();
+        let step_domain =
+            verify_windows_dir_step_parts(&step_users, "JDOE~1.COR", r"\\?\C:\Users\jdoe.corp")
+                .unwrap();
         assert_eq!(step_domain.to_clean_path_string(), r"C:\Users\jdoe.corp");
     }
 
     #[test]
-    fn windows_path_verification_rejects_reparse_redirect_different_leaf_extra_depth_and_8_3_leaf() {
+    fn windows_path_verification_rejects_reparse_redirect_different_leaf_extra_depth_and_8_3_leaf()
+    {
         let verified_parent =
             parse_windows_path_parts(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\foo").unwrap();
 
@@ -1854,20 +1857,14 @@ mod tests {
 
         // Ancestor redirect to extra depth, different volume, or non-8.3 alias MUST reject.
         let users = parse_windows_path_parts(r"\\?\C:\Users").unwrap();
-        let err_anc_depth = verify_windows_dir_step_parts(
-            &users,
-            "RUNNER~1",
-            r"\\?\C:\Users\attacker\nested",
-        )
-        .unwrap_err();
+        let err_anc_depth =
+            verify_windows_dir_step_parts(&users, "RUNNER~1", r"\\?\C:\Users\attacker\nested")
+                .unwrap_err();
         assert!(err_anc_depth.contains("diverged from verified target"));
 
-        let err_anc_vol = verify_windows_dir_step_parts(
-            &users,
-            "RUNNER~1",
-            r"\\?\D:\Users\runneradmin",
-        )
-        .unwrap_err();
+        let err_anc_vol =
+            verify_windows_dir_step_parts(&users, "RUNNER~1", r"\\?\D:\Users\runneradmin")
+                .unwrap_err();
         assert!(err_anc_vol.contains("diverged from verified target"));
 
         let err_non_8_3 =
@@ -1893,10 +1890,7 @@ mod tests {
             strip_windows_verbatim_prefix(r"\\?\Volume{1234}\ClaudeGuard"),
             None
         );
-        assert_eq!(
-            strip_windows_verbatim_prefix(r"\\?\C:\foo\..\bar"),
-            None
-        );
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\foo\..\bar"), None);
 
         let unc_parent = parse_windows_path_parts(r"\\filesrv\share\ClaudeGuard").unwrap();
         let unc_leaf = verify_windows_leaf_against_parent_parts(
@@ -2107,9 +2101,10 @@ mod tests {
         // 4. Symlink ancestor and symlink leaf MUST still be rejected fail-closed.
         let sym_support = dir.path().join("sym-ClaudeGuard");
         symlink(&support_dir, &sym_support).unwrap();
-        let err_sym_dir = open_verified_regular_file(&sym_support.join("ipc-handshake.token"), &policy)
-            .err()
-            .expect("symlink ancestor must fail");
+        let err_sym_dir =
+            open_verified_regular_file(&sym_support.join("ipc-handshake.token"), &policy)
+                .err()
+                .expect("symlink ancestor must fail");
         assert!(err_sym_dir.contains("untrusted symlink"));
 
         let sym_tok = support_dir.join("sym.token");

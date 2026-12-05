@@ -78,7 +78,8 @@ pub fn validate_release_trust_root_bytes(bytes: &[u8; 32]) -> Result<VerifyingKe
         || neg_compressed == ED25519_CANONICAL_BASEPOINT_BYTES
     {
         return Err(
-            "Ed25519 verifying key is the forbidden positive or negative basepoint (+/-B)".to_string(),
+            "Ed25519 verifying key is the forbidden positive or negative basepoint (+/-B)"
+                .to_string(),
         );
     }
 
@@ -179,14 +180,14 @@ mod tests {
         assert!(validate_release_trust_root_env(Some(&BASE64.encode([0x42u8; 16]))).is_err());
 
         // Positive and negative basepoints (+/-B) MUST be rejected.
-        assert!(
-            validate_release_trust_root_env(Some(&BASE64.encode(ED25519_CANONICAL_BASEPOINT_BYTES)))
-                .is_err()
-        );
-        assert!(
-            validate_release_trust_root_env(Some(&BASE64.encode(ED25519_NEGATIVE_BASEPOINT_BYTES)))
-                .is_err()
-        );
+        assert!(validate_release_trust_root_env(Some(
+            &BASE64.encode(ED25519_CANONICAL_BASEPOINT_BYTES)
+        ))
+        .is_err());
+        assert!(validate_release_trust_root_env(Some(
+            &BASE64.encode(ED25519_NEGATIVE_BASEPOINT_BYTES)
+        ))
+        .is_err());
 
         // Identity point (order 1) and order-4 point [0; 32] are weak/non-torsion-free.
         let mut identity = [0u8; 32];

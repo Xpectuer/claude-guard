@@ -79,8 +79,8 @@ fn validate_proxy_identifier(value: &str, field: &str) -> Result<(), ServiceErro
 fn encode_path_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric()
-            || matches!(*byte, b'-' | b'.' | b'_' | b'~');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~');
         if is_unreserved {
             out.push(*byte as char);
         } else {
@@ -207,9 +207,8 @@ mod macos_socket_owner {
         let pid = expected_pid as libc::c_int;
         let fd_size = std::mem::size_of::<libc::proc_fdinfo>();
 
-        let bytes_needed = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
-        };
+        let bytes_needed =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         if bytes_needed <= 0 {
             return Err(ServiceError::MihomoOperation(format!(
                 "controller PID {expected_pid} is not accessible for socket ownership check"
@@ -242,10 +241,7 @@ mod macos_socket_owner {
 
         let mut raw_words = [0u64; 100];
         let raw_bytes: &mut [u8] = unsafe {
-            std::slice::from_raw_parts_mut(
-                raw_words.as_mut_ptr().cast::<u8>(),
-                SOCKET_FDINFO_SIZE,
-            )
+            std::slice::from_raw_parts_mut(raw_words.as_mut_ptr().cast::<u8>(), SOCKET_FDINFO_SIZE)
         };
 
         let expected_state = if expected_client_port.is_some() {
@@ -458,14 +454,7 @@ mod windows_socket_owner {
 
         let mut size: u32 = 0;
         let rc = unsafe {
-            GetExtendedTcpTable(
-                std::ptr::null_mut(),
-                &mut size,
-                0,
-                AF_INET,
-                table_class,
-                0,
-            )
+            GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET, table_class, 0)
         };
         if rc != ERROR_INSUFFICIENT_BUFFER || size < 4 {
             return Err(ServiceError::MihomoOperation(format!(
@@ -935,8 +924,7 @@ impl MihomoControllerClient {
             let now = entry
                 .now
                 .filter(|current| {
-                    !is_forbidden_proxy_name(current)
-                        && filtered_all.iter().any(|m| m == current)
+                    !is_forbidden_proxy_name(current) && filtered_all.iter().any(|m| m == current)
                 })
                 .unwrap_or_else(|| filtered_all[0].clone());
 
@@ -1088,7 +1076,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r3_12_hyper_client_decodes_fragmented_chunked_body_with_literal_zero_marker_and_rejects_bad_headers() {
+    async fn r3_12_hyper_client_decodes_fragmented_chunked_body_with_literal_zero_marker_and_rejects_bad_headers(
+    ) {
         // 1. Chunked body containing literal bytes `0\r\n\r\n` inside a JSON string (which broke
         //    naive substring termination checks!), streamed 1 byte per write across TCP.
         let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1124,10 +1113,9 @@ mod tests {
             Some(std::process::id()),
         )
         .unwrap();
-        client1
-            .health_check()
-            .await
-            .expect("hyper must decode 1-byte fragmented chunked JSON containing literal 0\\r\\n\\r\\n");
+        client1.health_check().await.expect(
+            "hyper must decode 1-byte fragmented chunked JSON containing literal 0\\r\\n\\r\\n",
+        );
         let _ = srv1.await;
 
         // 2. Conflicting duplicate Content-Length headers MUST be rejected by hyper RFC 9112 parser!

@@ -19,8 +19,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 #[cfg(unix)]
 use base64::Engine;
-#[cfg(unix)]
-use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult};
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 use shared_types::ipc::{
     error_codes, methods, DiagnosticsBundleResult, ProxiesListResult, ProxiesSelectParams, RpcId,
@@ -28,6 +26,8 @@ use shared_types::ipc::{
     SubscriptionApplyResult, TeamKeyImportParams, TeamKeyImportResult, TunnelStartParams,
     TunnelStartResult, TunnelStopParams, TunnelStopResult,
 };
+#[cfg(unix)]
+use shared_types::ipc::{ConflictProcess, DetectionState, EnvInspectResult};
 #[cfg(unix)]
 use shared_types::{generate_keypair, ValidationPolicy};
 #[cfg(all(unix, not(feature = "release-trust-root")))]
@@ -50,16 +50,9 @@ use guard_service::{
     parse_scutil_proxy_output, parse_windows_tasklist_conflicts,
     resolve_default_shell_profile_paths, shell_profile_paths_for_home, verify_integrity_manifest,
     ConstrainedFetcher, FetcherPolicy, HttpExitProbeRunner, IntegrityManifest,
-    MihomoControllerClient, ProbeDecision, ProbeRoundOutcome,
-    ProbeTracker, ServiceError,
+    MihomoControllerClient, ProbeDecision, ProbeRoundOutcome, ProbeTracker, ServiceError,
 };
 
-#[cfg(unix)]
-use guard_service::{
-    bind_unix_listener_with_options, bind_unix_socket_guarded, EnvOperations, ExitProbeRunner,
-    GuardService, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
-    DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
-};
 #[cfg(unix)]
 use guard_service::env_inspect::{MacosUplink, MacosUplinkError, TunEvidence};
 #[cfg(all(unix, not(feature = "release-trust-root")))]
@@ -67,6 +60,12 @@ use guard_service::{
     bind_unix_listener, send_unix_rpc, send_unix_rpc_with_handshake, serve_unix_listener,
     serve_unix_listener_with_session_watch, ProbeAttempt, ProbeError, SessionEpochState,
     MAX_TEAMKEY_FILE_BYTES,
+};
+#[cfg(unix)]
+use guard_service::{
+    bind_unix_listener_with_options, bind_unix_socket_guarded, EnvOperations, ExitProbeRunner,
+    GuardService, IpcConfig, PeerAuthConfig, ProbeConfig, ServiceConfig,
+    DEFAULT_MAX_IPC_FRAME_BYTES, DEFAULT_MAX_TOTAL_INFLIGHT_IPC_BYTES,
 };
 
 #[cfg(all(unix, not(feature = "release-trust-root")))]
@@ -372,7 +371,7 @@ impl EnvOperations for MockEnvOps {
                     vec!["1.1.1.0/24".into()]
                 },
                 missing_ipv6: Vec::new(),
-                    route_conflicts: Vec::new(),
+                route_conflicts: Vec::new(),
             }],
             ..TunEvidence::default()
         }
@@ -897,7 +896,8 @@ async fn e2e_unix_socket_ipc_peer_auth_lifecycle_reload_rollback_crash_and_redac
     // 2a. `teamkey.import` rejects tampered envelope.
     let mut tampered = sealed_json.clone();
     tampered.push(' ');
-    let bad_b64 = BASE64.encode(b"{\"v\":1,\"nonce\":\"AA==\",\"ciphertext\":\"AA==\",\"signature\":\"AA==\"}");
+    let bad_b64 = BASE64
+        .encode(b"{\"v\":1,\"nonce\":\"AA==\",\"ciphertext\":\"AA==\",\"signature\":\"AA==\"}");
     let bad_resp = send_unix_rpc(
         &sock,
         &RpcRequest::with_typed_params(
@@ -968,7 +968,10 @@ rules:
     )
     .await
     .unwrap();
-    assert!(start_resp.is_success(), "tunnel.start failed: {start_resp:?}");
+    assert!(
+        start_resp.is_success(),
+        "tunnel.start failed: {start_resp:?}"
+    );
     let start_res: TunnelStartResult =
         serde_json::from_value(start_resp.result().unwrap().clone()).unwrap();
     assert!(start_res.ok);
@@ -988,7 +991,9 @@ rules:
         serde_json::from_value(status_resp.result().unwrap().clone()).unwrap();
     assert_eq!(status.state, ServiceState::Ready);
     assert!(status.tun_up);
-    let mihomo_pid = status.mihomo_pid.expect("running mihomo PID must be present");
+    let mihomo_pid = status
+        .mihomo_pid
+        .expect("running mihomo PID must be present");
 
     // 2e. `proxies.list` hard-filters TEAM-CLAUDE-EXIT, GLOBAL, DIRECT, REJECT, PASS, COMPATIBLE, URLTest.
     let list_resp = send_unix_rpc(
@@ -1270,9 +1275,9 @@ async fn controller_hard_filters_and_never_forwards_forbidden_select_requests() 
             let method = parts.next().unwrap_or("");
             let path = parts.next().unwrap_or("");
 
-            let has_auth = req
-                .lines()
-                .any(|l| l.eq_ignore_ascii_case(&format!("Authorization: Bearer {expected_secret}")));
+            let has_auth = req.lines().any(|l| {
+                l.eq_ignore_ascii_case(&format!("Authorization: Bearer {expected_secret}"))
+            });
             if !has_auth {
                 let _ = stream
                     .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
@@ -1323,8 +1328,7 @@ async fn controller_hard_filters_and_never_forwards_forbidden_select_requests() 
         }
     });
 
-    let client =
-        MihomoControllerClient::new(port, Zeroizing::new(expected_secret.into())).unwrap();
+    let client = MihomoControllerClient::new(port, Zeroizing::new(expected_secret.into())).unwrap();
 
     // Verify Debug redacts addr and secret.
     let dbg = format!("{client:?}");
@@ -1472,7 +1476,10 @@ fn integrity_manifest_verifies_valid_files_and_rejects_tampering_and_symlinks() 
 async fn exit_ip_probe_failover_consecutive_alert_and_ip_mismatch() {
     let expected: Ipv4Addr = "198.51.100.95".parse().unwrap();
 
-    async fn spawn_probe_server(status: u16, body: &'static str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn spawn_probe_server(
+        status: u16,
+        body: &'static str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let h = tokio::spawn(async move {
@@ -1692,10 +1699,7 @@ fn env_inspect_parsers_and_legacy_rollout_detectors() {
   600 /usr/bin/zsh
 ";
     let conflicts = parse_ps_conflicts(ps_sample, 999, Some(300));
-    let names: Vec<(&str, u32)> = conflicts
-        .iter()
-        .map(|c| (c.name.as_str(), c.pid))
-        .collect();
+    let names: Vec<(&str, u32)> = conflicts.iter().map(|c| (c.name.as_str(), c.pid)).collect();
     assert_eq!(
         names,
         vec![
@@ -1746,7 +1750,11 @@ utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000
     assert!(!finding.description.contains("do-not-echo-this"));
 
     let clean_zshrc = dir.path().join(".zshrc.clean");
-    fs::write(&clean_zshrc, "# clean profile\nexport PATH=\"$HOME/bin:$PATH\"\n").unwrap();
+    fs::write(
+        &clean_zshrc,
+        "# clean profile\nexport PATH=\"$HOME/bin:$PATH\"\n",
+    )
+    .unwrap();
     assert!(inspect_shell_profile_for_legacy_rollout(&clean_zshrc, 17890).is_none());
 
     // Live TCP port listening check against ephemeral mock port
@@ -1921,7 +1929,10 @@ async fn f2_unix_socket_mode_and_group_permissions_contract() {
     let current_gid = unsafe { libc::getegid() };
     let grp_ptr = unsafe { libc::getgrgid(current_gid) };
     #[cfg(target_os = "macos")]
-    assert!(!grp_ptr.is_null(), "macOS socket-group fixture needs a named primary group");
+    assert!(
+        !grp_ptr.is_null(),
+        "macOS socket-group fixture needs a named primary group"
+    );
     if !grp_ptr.is_null() {
         let grp_name = unsafe { CStr::from_ptr((*grp_ptr).gr_name) }
             .to_string_lossy()
@@ -1952,7 +1963,12 @@ async fn f2_unix_socket_mode_and_group_permissions_contract() {
     for bad_mode in [0o777, 0o4666, 0o000, 0o066] {
         assert!(
             matches!(
-                bind_unix_listener_with_options(&sock_dir.join("badmode.sock"), bad_mode, None, None),
+                bind_unix_listener_with_options(
+                    &sock_dir.join("badmode.sock"),
+                    bad_mode,
+                    None,
+                    None
+                ),
                 Err(ServiceError::InvalidParams(_))
             ),
             "expected InvalidParams for socket mode {bad_mode:04o}"
@@ -2057,7 +2073,10 @@ async fn f4_peer_uid_mismatch_and_handshake_token_rejected_over_unix_socket() {
         )
         .await
         .unwrap();
-        assert!(ok_hs.is_success(), "valid handshake should succeed: {ok_hs:?}");
+        assert!(
+            ok_hs.is_success(),
+            "valid handshake should succeed: {ok_hs:?}"
+        );
 
         let _ = tx.send(true);
         let _ = srv.await;
@@ -2180,7 +2199,10 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
     }
     assert!(sock_path.exists(), "daemon did not create Unix socket");
     let sock_mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(sock_mode, 0o666, "default daemon socket mode should be 0666");
+    assert_eq!(
+        sock_mode, 0o666,
+        "default daemon socket mode should be 0666"
+    );
 
     // R-02: Production daemon auto-generates a 0600 session handshake token inside the protected
     // service state directory (`teamkey_path.parent()`) and enforces challenge-response HMAC-SHA256.
@@ -2388,9 +2410,8 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
     let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
     cfg.probe.patrol_interval = Duration::from_secs(60);
 
-    let svc = Arc::new(
-        GuardService::with_hooks(cfg, runner, Arc::new(MockEnvOps::clean())).unwrap(),
-    );
+    let svc =
+        Arc::new(GuardService::with_hooks(cfg, runner, Arc::new(MockEnvOps::clean())).unwrap());
     svc.teamkey_import(TeamKeyImportParams {
         raw_bytes_b64: BASE64.encode(sealed_json.as_bytes()),
     })
@@ -2462,7 +2483,8 @@ async fn f6_stale_patrol_probe_cannot_pollute_restarted_session_state() {
     // Fast background patrol interval so Call 1 fires automatically inside spawn_patrol_task.
     cfg_bg.probe.patrol_interval = Duration::from_millis(250);
 
-    let svc_bg = GuardService::with_hooks(cfg_bg, bg_runner, Arc::new(MockEnvOps::clean())).unwrap();
+    let svc_bg =
+        GuardService::with_hooks(cfg_bg, bg_runner, Arc::new(MockEnvOps::clean())).unwrap();
     svc_bg
         .teamkey_import(TeamKeyImportParams {
             raw_bytes_b64: BASE64.encode(sealed_json.as_bytes()),
@@ -3137,8 +3159,8 @@ fn r03_startup_persisted_teamkey_rejects_bad_mode_oversized_and_writable_ancesto
 /// silently clear `Alert` back to `Ready`.
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn r04_hot_reload_indeterminate_commit_reapplies_old_config_and_desync_lock_survives_healthy_probe()
-{
+async fn r04_hot_reload_indeterminate_commit_reapplies_old_config_and_desync_lock_survives_healthy_probe(
+) {
     let dir = TempDir::new().unwrap();
     let (sk, vk) = generate_keypair().unwrap();
     let tk = sample_teamkey();
@@ -3386,7 +3408,8 @@ async fn r06_initial_probe_reaps_crashed_mihomo_and_never_commits_ready() {
     });
 
     let cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
-    let svc = Arc::new(GuardService::with_hooks(cfg, probe, Arc::new(MockEnvOps::clean())).unwrap());
+    let svc =
+        Arc::new(GuardService::with_hooks(cfg, probe, Arc::new(MockEnvOps::clean())).unwrap());
     svc.teamkey_import(TeamKeyImportParams {
         raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
     })
@@ -3527,10 +3550,7 @@ async fn r14_fetcher_rejects_yaml_scalar_amplification_without_fallback() {
     let fetcher = ConstrainedFetcher::new(FetcherPolicy::strict());
     // 1 MiB scalar anchor aliased 10 times -> 11 MiB > 8 MiB decoded scalar budget.
     let big = "X".repeat(1024 * 1024);
-    let bomb = format!(
-        "a: &a \"{big}\"\nitems:\n{}",
-        "  - *a\n".repeat(10)
-    );
+    let bomb = format!("a: &a \"{big}\"\nitems:\n{}", "  - *a\n".repeat(10));
     let err = fetcher
         .expand_personal_subscription(&bomb)
         .await
@@ -3709,7 +3729,10 @@ async fn n04_session_epoch_bump_immediately_revokes_idle_connection_even_after_s
         .unwrap();
     assert!(rev_n > 0);
     let rev_resp: shared_types::ipc::RpcResponse = serde_json::from_str(rev_line.trim()).unwrap();
-    assert_eq!(rev_resp.error().unwrap().code, error_codes::UNAUTHORIZED_PEER);
+    assert_eq!(
+        rev_resp.error().unwrap().code,
+        error_codes::UNAUTHORIZED_PEER
+    );
 
     // A brand-new connection on epoch 2 succeeds cleanly.
     let fresh = send_unix_rpc(
@@ -3951,9 +3974,11 @@ async fn r3_03_rotation_failure_suspends_handshakes_fail_closed_and_recovers_on_
     assert_ne!(rotated_tok, initial_tok.as_str());
 
     // Old token is rejected (server_proof mismatch), new token succeeds!
-    assert!(send_unix_rpc_with_handshake(&sock, Some(initial_tok.as_str()), &req)
-        .await
-        .is_err());
+    assert!(
+        send_unix_rpc_with_handshake(&sock, Some(initial_tok.as_str()), &req)
+            .await
+            .is_err()
+    );
     let ok2 = send_unix_rpc_with_handshake(&sock, Some(&rotated_tok), &req)
         .await
         .unwrap();
@@ -4075,7 +4100,9 @@ async fn r3_04_inflight_rpc_revoked_before_commit_on_session_epoch_change() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        resp.error().expect("revoked in-flight tunnel.start must fail").code,
+        resp.error()
+            .expect("revoked in-flight tunnel.start must fail")
+            .code,
         error_codes::UNAUTHORIZED_PEER
     );
 
@@ -4416,8 +4443,8 @@ async fn p0_2_tunnel_start_and_stop_flush_dns_cache_and_report_honest_status_fie
 /// `rt.personal_yaml`, and importing a new `.teamkey` MUST clear previously stored `personal_yaml`.
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn p1_3_cold_start_bad_personal_yaml_does_not_pollute_state_and_teamkey_switch_clears_personal_yaml()
-{
+async fn p1_3_cold_start_bad_personal_yaml_does_not_pollute_state_and_teamkey_switch_clears_personal_yaml(
+) {
     let dir = TempDir::new().unwrap();
     let (sk, vk) = generate_keypair().unwrap();
     let tk1 = sample_teamkey();
@@ -4780,15 +4807,25 @@ async fn item80_r2_service(
 ) -> GuardService {
     let (sk, vk) = generate_keypair().unwrap();
     let sealed = seal_teamkey_to_json_with_policy(
-        &sample_teamkey(), &sk, ValidationPolicy::allow_documentation(),
-    ).unwrap();
+        &sample_teamkey(),
+        &sk,
+        ValidationPolicy::allow_documentation(),
+    )
+    .unwrap();
     let service = GuardService::with_hooks_and_terminator(
         build_test_service_config(dir, vk, vec![std::env::current_exe().unwrap()]),
-        Arc::new(probe), env, terminator,
-    ).unwrap().with_tun_diagnostic_sink(sink);
-    service.teamkey_import(TeamKeyImportParams {
-        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
-    }).await.unwrap();
+        Arc::new(probe),
+        env,
+        terminator,
+    )
+    .unwrap()
+    .with_tun_diagnostic_sink(sink);
+    service
+        .teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
     service
 }
 
@@ -5260,29 +5297,56 @@ fn item80_r2_mismatch_probe() -> ScriptedProbeRunner {
 async fn item80_r2_competing_routes_reject_normal_and_killswitch_replacement() {
     for replacement in [false, true] {
         let dir = TempDir::new().unwrap();
-        let env = Arc::new(MockEnvOps { item80_structured: true, ..MockEnvOps::clean() });
+        let env = Arc::new(MockEnvOps {
+            item80_structured: true,
+            ..MockEnvOps::clean()
+        });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let svc = item80_r2_service(
-            &dir, env.clone(), Arc::new(MockProcessTerminator::new()),
-            item80_r2_mismatch_probe(), move |message| { let _ = tx.send(message.to_owned()); },
-        ).await;
+            &dir,
+            env.clone(),
+            Arc::new(MockProcessTerminator::new()),
+            item80_r2_mismatch_probe(),
+            move |message| {
+                let _ = tx.send(message.to_owned());
+            },
+        )
+        .await;
         if replacement {
-            let start = svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap();
+            let start = svc
+                .tunnel_start(TunnelStartParams {
+                    personal_yaml_opt: None,
+                })
+                .await
+                .unwrap();
             assert_eq!(start.state, ServiceState::Ready);
         }
         env.item80_competing_route.store(true, Ordering::SeqCst);
         if replacement {
-            assert!(matches!(svc.run_probe_patrol_once().await.unwrap(), ProbeDecision::Alert(_)));
+            assert!(matches!(
+                svc.run_probe_patrol_once().await.unwrap(),
+                ProbeDecision::Alert(_)
+            ));
         } else {
-            let start = svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap();
+            let start = svc
+                .tunnel_start(TunnelStartParams {
+                    personal_yaml_opt: None,
+                })
+                .await
+                .unwrap();
             assert_eq!(start.state, ServiceState::Alert);
             assert!(!start.ok);
         }
         let status = svc.service_status().await;
-        assert!(status.killswitch_active && !status.tun_interface_confirmed && !status.process_alive);
+        assert!(
+            status.killswitch_active && !status.tun_interface_confirmed && !status.process_alive
+        );
         for report in [
             status.last_error.unwrap(),
-            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap(),
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
         ] {
             assert!(report.contains("竞争路由 1.1.1.0/24 经 utun10"), "{report}");
         }
@@ -5294,14 +5358,21 @@ struct Item80R2FailingTerminator;
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 impl guard_service::ManagedProcessTerminator for Item80R2FailingTerminator {
     fn terminate_managed_claude_apps(&self) -> Result<Vec<u32>, ServiceError> {
-        Err(ServiceError::Internal("synthetic failed termination".into()))
+        Err(ServiceError::Internal(
+            "synthetic failed termination".into(),
+        ))
     }
 }
 
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 async fn item80_r2_exercise_uplink_reload(unavailable: bool) {
     let expected = if unavailable { usize::MAX } else { 8 };
-    let paths = ["subscription", "in-place", "replace", "subscription-in-place"];
+    let paths = [
+        "subscription",
+        "in-place",
+        "replace",
+        "subscription-in-place",
+    ];
     for path in paths.into_iter().take(if unavailable { 4 } else { 3 }) {
         let dir = TempDir::new().unwrap();
         let env = Arc::new(MockEnvOps::clean());
@@ -5317,35 +5388,78 @@ async fn item80_r2_exercise_uplink_reload(unavailable: bool) {
             item80_r2_mismatch_probe()
         };
         let svc = item80_r2_service(&dir, env.clone(), term, probe, |_| {}).await;
-        assert_eq!(svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap().state, ServiceState::Ready);
+        assert_eq!(
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None
+            })
+            .await
+            .unwrap()
+            .state,
+            ServiceState::Ready
+        );
         let status = svc.service_status().await;
         let read_binding = || {
             // Only inspect the synthetic config's two expected fields.
             let yaml = fs::read_to_string(&svc.config().runtime_yaml_path).unwrap();
-            yaml.lines().map(str::trim).filter(|line| {
-                line.starts_with("interface-name:") || line.starts_with("auto-detect-interface:")
-            }).map(ToOwned::to_owned).collect::<Vec<_>>()
+            yaml.lines()
+                .map(str::trim)
+                .filter(|line| {
+                    line.starts_with("interface-name:")
+                        || line.starts_with("auto-detect-interface:")
+                })
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(read_binding(), ["interface-name: en0", "auto-detect-interface: false"]);
+        assert_eq!(
+            read_binding(),
+            ["interface-name: en0", "auto-detect-interface: false"]
+        );
         env.item80_uplink.store(expected, Ordering::SeqCst);
         if path == "subscription" || path == "subscription-in-place" {
-            let result = svc.subscription_apply(SubscriptionApplyParams {
-                personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
-            }).await;
+            let result = svc
+                .subscription_apply(SubscriptionApplyParams {
+                    personal_yaml: "rules:\n  - MATCH,DIRECT\n".into(),
+                })
+                .await;
             assert_eq!(result.is_ok(), !unavailable, "{path}");
         } else {
-            assert!(matches!(svc.run_probe_patrol_once().await.unwrap(), ProbeDecision::Alert(_)));
+            assert!(matches!(
+                svc.run_probe_patrol_once().await.unwrap(),
+                ProbeDecision::Alert(_)
+            ));
         }
         let after = svc.service_status().await;
         if unavailable {
             assert_eq!(after.state, ServiceState::Alert, "{path}");
-            assert!(after.killswitch_active && !after.tun_interface_confirmed, "{path}");
+            assert!(
+                after.killswitch_active && !after.tun_interface_confirmed,
+                "{path}"
+            );
             assert!(after.last_error.unwrap().contains("物理上联"), "{path}");
-            assert_eq!(after.mihomo_pid, if path.ends_with("in-place") { status.mihomo_pid } else { None }, "{path}");
-            assert_eq!(read_binding(), ["interface-name: en0", "auto-detect-interface: false"], "{path}");
+            assert_eq!(
+                after.mihomo_pid,
+                if path.ends_with("in-place") {
+                    status.mihomo_pid
+                } else {
+                    None
+                },
+                "{path}"
+            );
+            assert_eq!(
+                read_binding(),
+                ["interface-name: en0", "auto-detect-interface: false"],
+                "{path}"
+            );
         } else {
-            assert_eq!(read_binding(), ["interface-name: en7", "auto-detect-interface: false"], "{path}");
-            assert!(after.process_alive && after.tun_interface_confirmed, "{path}");
+            assert_eq!(
+                read_binding(),
+                ["interface-name: en7", "auto-detect-interface: false"],
+                "{path}"
+            );
+            assert!(
+                after.process_alive && after.tun_interface_confirmed,
+                "{path}"
+            );
             if path == "replace" {
                 assert_ne!(after.mihomo_pid, status.mihomo_pid);
             } else {
@@ -5361,10 +5475,14 @@ async fn item80_r2_exercise_uplink_reload(unavailable: bool) {
                     while svc.service_status().await.process_alive {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
             }
         } else {
-            svc.tunnel_stop(TunnelStopParams { force: true }).await.unwrap();
+            svc.tunnel_stop(TunnelStopParams { force: true })
+                .await
+                .unwrap();
         }
     }
 }
@@ -5676,7 +5794,12 @@ async fn item80_r4_wait_gate(svc: &GuardService, phase: &str) -> PathBuf {
 #[tokio::test]
 async fn item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_stale_owner() {
     use guard_service::peer_auth::RpcSessionContext;
-    for scenario in ["revoked", "revoked-write-failure", "revoked-during-put", "stale-child"] {
+    for scenario in [
+        "revoked",
+        "revoked-write-failure",
+        "revoked-during-put",
+        "stale-child",
+    ] {
         let dir = TempDir::new().unwrap();
         let env = Arc::new(MockEnvOps::clean());
         env.item80_uplink.store(1, Ordering::SeqCst);
@@ -5717,7 +5840,11 @@ async fn item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_sta
             let svc = Arc::clone(&svc);
             async move {
                 let ctx = RpcSessionContext::new(0, session_rx);
-                let params = item80_r4_node(if in_put { "R4PutSuccess" } else { "R4ValidateGate" });
+                let params = item80_r4_node(if in_put {
+                    "R4PutSuccess"
+                } else {
+                    "R4ValidateGate"
+                });
                 let req = RpcRequest::new(
                     RpcId::Number(4),
                     methods::SUBSCRIPTION_APPLY,
@@ -5757,7 +5884,9 @@ async fn item80_r4_revoked_rebind_before_put_protects_same_child_and_ignores_sta
         // For the in-flight PUT, deliberately leave the controller response
         // blocked; revocation must trigger protection without that response.
         let response = tokio::time::timeout(Duration::from_secs(2), apply)
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             response.error().unwrap().code,
             error_codes::UNAUTHORIZED_PEER
@@ -6234,7 +6363,10 @@ async fn item80_r3_stdout_lifecycle_records_success_and_redacted_failure() {
 #[tokio::test]
 async fn item80_r2_blocked_log_sink_does_not_delay_failure_cleanup() {
     let dir = TempDir::new().unwrap();
-    let env = Arc::new(MockEnvOps { item80_structured: true, ..MockEnvOps::clean() });
+    let env = Arc::new(MockEnvOps {
+        item80_structured: true,
+        ..MockEnvOps::clean()
+    });
     env.item80_competing_route.store(true, Ordering::SeqCst);
     let (entered, wait_for_sink) = tokio::sync::oneshot::channel();
     let (release_sink, blocked) = std::sync::mpsc::channel::<()>();
@@ -6242,24 +6374,37 @@ async fn item80_r2_blocked_log_sink_does_not_delay_failure_cleanup() {
     let (stdout_entered, wait_for_stdout) = tokio::sync::oneshot::channel();
     let (release_stdout, blocked_stdout) = std::sync::mpsc::channel::<()>();
     let mut stdout_entered = Some(stdout_entered);
-    let svc = Arc::new(item80_r2_service(
-        &dir, env.clone(), Arc::new(MockProcessTerminator::new()), item80_r2_mismatch_probe(),
-        move |message| {
-            if let Some(entered) = entered.take() {
-                let _ = entered.send(message.to_owned());
+    let svc = Arc::new(
+        item80_r2_service(
+            &dir,
+            env.clone(),
+            Arc::new(MockProcessTerminator::new()),
+            item80_r2_mismatch_probe(),
+            move |message| {
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(message.to_owned());
+                }
+                let _ = blocked.recv();
+            },
+        )
+        .await
+        .with_tun_lifecycle_sink(move |_| {
+            if let Some(entered) = stdout_entered.take() {
+                let _ = entered.send(());
             }
-            let _ = blocked.recv();
-        },
-    ).await.with_tun_lifecycle_sink(move |_| {
-        if let Some(entered) = stdout_entered.take() {
-            let _ = entered.send(());
-        }
-        let _ = blocked_stdout.recv();
-        Ok(())
-    }));
+            let _ = blocked_stdout.recv();
+            Ok(())
+        }),
+    );
     let task = tokio::spawn({
         let svc = Arc::clone(&svc);
-        async move { svc.tunnel_start(TunnelStartParams { personal_yaml_opt: None }).await.unwrap() }
+        async move {
+            svc.tunnel_start(TunnelStartParams {
+                personal_yaml_opt: None,
+            })
+            .await
+            .unwrap()
+        }
     });
     let pid = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -6269,8 +6414,13 @@ async fn item80_r2_blocked_log_sink_does_not_delay_failure_cleanup() {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(1), wait_for_stdout).await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), wait_for_stdout)
+        .await
+        .unwrap()
+        .unwrap();
     // Let the parser snapshot arrive before interrupting convergence. The
     // child is still live, so the service must actually terminate and reap it.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -6281,14 +6431,24 @@ async fn item80_r2_blocked_log_sink_does_not_delay_failure_cleanup() {
         assert!(message.contains("竞争路由 1.1.1.0/24 经 utun10"));
         assert_eq!(task.await.unwrap().state, ServiceState::Alert);
         let status = svc.service_status().await;
-        assert!(!status.process_alive && !status.tun_interface_confirmed && status.killswitch_active);
-        assert!(status.last_error.unwrap().contains("竞争路由 1.1.1.0/24 经 utun10"));
+        assert!(
+            !status.process_alive && !status.tun_interface_confirmed && status.killswitch_active
+        );
+        assert!(status
+            .last_error
+            .unwrap()
+            .contains("竞争路由 1.1.1.0/24 经 utun10"));
         assert!(!guard_service::mihomo::mihomo_state_file_path(&svc.config().data_dir).exists());
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let diag = svc.diagnostics_bundle().await;
-    assert!(diag.checks.iter().any(|check| check.name == "last_tun_confirmation_failure"
-        && check.detail.contains("竞争路由 1.1.1.0/24 经 utun10")));
+    assert!(diag
+        .checks
+        .iter()
+        .any(|check| check.name == "last_tun_confirmation_failure"
+            && check.detail.contains("竞争路由 1.1.1.0/24 经 utun10")));
     drop(release_sink);
     drop(release_stdout);
 }
@@ -6299,8 +6459,8 @@ async fn item80_r2_blocked_log_sink_does_not_delay_failure_cleanup() {
 /// explicit missing TUN/route diagnostics in both `service.status` and `diagnostics.bundle`.
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_never_reports_ready_or_tun_up()
-{
+async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_never_reports_ready_or_tun_up(
+) {
     let (sk, vk) = generate_keypair().unwrap();
     let tk = sample_teamkey();
     let sealed =
@@ -6333,7 +6493,10 @@ async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_neve
             })
             .await
             .unwrap();
-        assert!(!res.ok, "tunnel.start must not report ok=true without TUN evidence");
+        assert!(
+            !res.ok,
+            "tunnel.start must not report ok=true without TUN evidence"
+        );
         assert_eq!(
             res.state,
             ServiceState::Alert,
@@ -6343,7 +6506,10 @@ async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_neve
         let st = svc.service_status().await;
         assert_ne!(st.state, ServiceState::Ready);
         assert_eq!(st.state, ServiceState::Alert);
-        assert!(!st.tun_up, "tun_up MUST be false when TUN interface is absent");
+        assert!(
+            !st.tun_up,
+            "tun_up MUST be false when TUN interface is absent"
+        );
         assert!(!st.tun_interface_confirmed);
         assert!(
             st.last_error
@@ -6415,8 +6581,8 @@ async fn def_np_01_controller_ready_without_tun_interface_or_route_evidence_neve
 /// affirmatively confirms process exit.
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn def_np_02_cancelled_tunnel_stop_revokes_ready_latches_stop_unconfirmed_blocks_start_and_recovers_after_confirmed_stop()
-{
+async fn def_np_02_cancelled_tunnel_stop_revokes_ready_latches_stop_unconfirmed_blocks_start_and_recovers_after_confirmed_stop(
+) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
@@ -6561,8 +6727,7 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
     };
     use shared_types::{
         generate_keypair, seal_teamkey_to_json_with_policy, DnsProfile, RelayConfig,
-        TeamConstraints, TeamKey, ValidationPolicy, DEFAULT_CLAUDE_DOMAINS,
-        TEAMKEY_SCHEMA_VERSION,
+        TeamConstraints, TeamKey, ValidationPolicy, DEFAULT_CLAUDE_DOMAINS, TEAMKEY_SCHEMA_VERSION,
     };
     use tokio::sync::watch;
     use uuid::Uuid;
@@ -6615,7 +6780,10 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
         seal_teamkey_to_json_with_policy(&tk, &sk, ValidationPolicy::allow_documentation())
             .unwrap();
 
-    let pipe_name = format!(r"\\.\pipe\claude-guard-ci-smoke-{}", Uuid::new_v4().simple());
+    let pipe_name = format!(
+        r"\\.\pipe\claude-guard-ci-smoke-{}",
+        Uuid::new_v4().simple()
+    );
     let valid_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     let cfg = ServiceConfig {
@@ -6723,7 +6891,8 @@ async fn p1_1_windows_named_pipe_ipc_smoke_mutual_handshake_and_rpcs() {
     assert!(
         matches!(
             env_res.system_proxy_state,
-            shared_types::ipc::DetectionState::Disabled | shared_types::ipc::DetectionState::Enabled
+            shared_types::ipc::DetectionState::Disabled
+                | shared_types::ipc::DetectionState::Enabled
         ),
         "Windows env.inspect must resolve real proxy state from registry, got {:?}",
         env_res.system_proxy_state
@@ -6863,7 +7032,9 @@ rules:
         while !svc.service_status().await.killswitch_active {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     fs::write(release_validation, []).unwrap();
 
     let apply_res = apply_task.await.unwrap();
@@ -6898,8 +7069,8 @@ rules:
 /// it MUST immediately invoke `ManagedProcessTerminator` fallback.
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_kernel_and_falls_back_on_spawn_failure()
-{
+async fn p0_b_and_p0_c_killswitch_terminates_old_mihomo_spawns_clean_killswitch_kernel_and_falls_back_on_spawn_failure(
+) {
     let dir = TempDir::new().unwrap();
     let (sk, vk) = generate_keypair().unwrap();
     let tk = sample_teamkey();
@@ -7346,8 +7517,8 @@ async fn p1_c_unconfirmed_orphan_preserves_state_file_and_blocks_next_tunnel_sta
 /// or newer `Ready` session!
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation()
-{
+async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_late_fallback_respects_generation(
+) {
     struct SlowProcessTerminator {
         delay: Duration,
         calls: AtomicUsize,
@@ -7776,8 +7947,8 @@ rules:
 ///    `SIGKILL` with ZERO incoming RPCs auto-reaps and runs `ManagedProcessTerminator` within <1s!
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn r3_p0_c_killswitch_replacement_tun_failure_stops_new_kernel_and_replacement_crash_auto_reaps_within_1s()
-{
+async fn r3_p0_c_killswitch_replacement_tun_failure_stops_new_kernel_and_replacement_crash_auto_reaps_within_1s(
+) {
     let dir = TempDir::new().unwrap();
     let (sk, vk) = generate_keypair().unwrap();
     let tk = sample_teamkey();
@@ -8066,8 +8237,8 @@ async fn r3_p1_a_pre_spawn_baseline_failure_blocks_tunnel_start_fail_closed() {
 /// THEN force-stop the old kernel to close indeterminate `PUT` tail work with an explicit warning!
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn r4_p0_b_desync_teardown_runs_terminator_strictly_before_stopping_old_tun_and_attempts_inplace_ks_on_term_err()
-{
+async fn r4_p0_b_desync_teardown_runs_terminator_strictly_before_stopping_old_tun_and_attempts_inplace_ks_on_term_err(
+) {
     use std::sync::atomic::AtomicU32;
 
     struct OrderingCheckTerminator {
@@ -8156,13 +8327,12 @@ rules:
         .pid_alive_during_term
         .store(false, Ordering::SeqCst);
 
-    assert!(
-        svc.subscription_apply(SubscriptionApplyParams {
+    assert!(svc
+        .subscription_apply(SubscriptionApplyParams {
             personal_yaml: drop_yaml.into(),
         })
         .await
-        .is_err()
-    );
+        .is_err());
     assert!(
         terminator.pid_alive_during_term.load(Ordering::SeqCst),
         "r4 P0-B ORDERING: ManagedProcessTerminator MUST run strictly BEFORE old mihomo PID {old_pid_1} is stopped!"
@@ -8198,13 +8368,12 @@ rules:
         .pid_alive_during_term
         .store(false, Ordering::SeqCst);
 
-    assert!(
-        svc.subscription_apply(SubscriptionApplyParams {
+    assert!(svc
+        .subscription_apply(SubscriptionApplyParams {
             personal_yaml: drop_yaml.into(),
         })
         .await
-        .is_err()
-    );
+        .is_err());
     assert!(
         terminator.pid_alive_during_term.load(Ordering::SeqCst),
         "r4/r5 P0-B ORDERING (Err path): ManagedProcessTerminator MUST run strictly BEFORE touching old mihomo PID {old_pid_2}!"
@@ -8241,7 +8410,10 @@ rules:
     );
     // Verify 200ms crash watcher is attached to preserved PID: SIGKILL old_pid_2 -> auto-reap + retry terminator!
     let calls_before_crash = terminator.calls.load(Ordering::SeqCst);
-    assert_eq!(unsafe { libc::kill(old_pid_2 as libc::pid_t, libc::SIGKILL) }, 0);
+    assert_eq!(
+        unsafe { libc::kill(old_pid_2 as libc::pid_t, libc::SIGKILL) },
+        0
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
     while tokio::time::Instant::now() < deadline {
         if terminator.calls.load(Ordering::SeqCst) > calls_before_crash {
@@ -8461,7 +8633,10 @@ async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on
 
     // Verify 200ms crash watcher is attached to preserved old_pid_2: SIGKILL -> auto-reap + retry terminator!
     let calls_before_crash = terminator.calls.load(Ordering::SeqCst);
-    assert_eq!(unsafe { libc::kill(old_pid_2 as libc::pid_t, libc::SIGKILL) }, 0);
+    assert_eq!(
+        unsafe { libc::kill(old_pid_2 as libc::pid_t, libc::SIGKILL) },
+        0
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
     while tokio::time::Instant::now() < deadline {
         if terminator.calls.load(Ordering::SeqCst) > calls_before_crash {
@@ -8481,8 +8656,8 @@ async fn r4_p0_c_handover_terminator_error_preserves_old_tun_inplace_or_stops_on
 /// dispatch `ManagedProcessTerminator` rather than swallowing it as `TerminatedByService`!
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits_without_sigterm_signal()
-{
+async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits_without_sigterm_signal(
+) {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
@@ -8564,8 +8739,8 @@ async fn r5_p0_d_implicit_tunnel_start_triggers_terminator_when_old_mihomo_exits
 /// terminator is retried within 900ms with consistent session generation and Alert writeback!
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn r6_p0_b_desync_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms()
-{
+async fn r6_p0_b_desync_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms(
+) {
     use std::sync::atomic::AtomicU32;
 
     struct KillKernelOnFirstFailureTerminator {
@@ -8644,13 +8819,12 @@ proxy-groups:
 rules:
   - MATCH,Daily
 "#;
-    assert!(
-        svc.subscription_apply(SubscriptionApplyParams {
+    assert!(svc
+        .subscription_apply(SubscriptionApplyParams {
             personal_yaml: drop_yaml.into(),
         })
         .await
-        .is_err()
-    );
+        .is_err());
 
     // Wait up to 900ms for the crash fallback dispatched inside the handover lock to retry terminator!
     let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
@@ -8689,8 +8863,8 @@ rules:
 /// same `runtime` lock so the terminator is retried within 900ms!
 #[cfg(all(unix, not(feature = "release-trust-root")))]
 #[tokio::test]
-async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms()
-{
+async fn r6_p0_c_killswitch_old_kernel_exits_during_failing_terminator_dispatches_crash_fallback_within_900ms(
+) {
     use std::sync::atomic::AtomicU32;
 
     struct KillKernelOnFirstFailureTerminator {
@@ -8931,7 +9105,9 @@ async fn step5_scm_session_change_and_shutdown_wake_ipc_immediately() {
             recorded_clone.lock().unwrap().push(st);
         }),
     ));
-    bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+    bridge
+        .report_start_pending(DEFAULT_SCM_WAIT_HINT_MS)
+        .unwrap();
     bridge.attach_service(Arc::clone(&svc));
     bridge.report_running().unwrap();
 
@@ -9077,7 +9253,9 @@ async fn p1_03_ipc_task_panic_still_runs_bounded_force_shutdown_stop_and_cleans_
     )
     .await;
 
-    let server_err = server_res.as_ref().expect_err("IPC panic must surface as Err");
+    let server_err = server_res
+        .as_ref()
+        .expect_err("IPC panic must surface as Err");
     assert!(
         server_err.to_string().contains("panicked"),
         "unexpected IPC error: {server_err}"
@@ -9150,7 +9328,10 @@ async fn r2_p1_03_stop_signal_aborts_hung_ipc_within_budget_and_runs_bounded_cle
     );
     let err = server_res.expect_err("aborted hung IPC task must report grace-period error");
     assert!(err.to_string().contains("STOP grace period"), "got {err}");
-    assert!(stop_res.is_ok(), "bounded stop cleanup must succeed: {stop_res:?}");
+    assert!(
+        stop_res.is_ok(),
+        "bounded stop cleanup must succeed: {stop_res:?}"
+    );
     assert!(svc.is_shutting_down());
 }
 
@@ -9183,10 +9364,7 @@ fn p1_05_cli_binary_print_build_info_emits_valid_json() {
             "dev"
         })
     );
-    assert_eq!(
-        parsed["pubkey_sha256"].as_str().map(|s| s.len()),
-        Some(64)
-    );
+    assert_eq!(parsed["pubkey_sha256"].as_str().map(|s| s.len()), Some(64));
     assert!(!parsed["builtin_pubkey_b64"].as_str().unwrap().is_empty());
 }
 

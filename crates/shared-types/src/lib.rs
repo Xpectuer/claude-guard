@@ -16,9 +16,9 @@ pub use error::TeamKeyError;
 pub use ipc::DetectionState;
 pub use teamkey::{
     is_documentation_ipv4, is_public_ipv4, merge_claude_domains, parse_probe_host,
-    redact_probe_url_host, validate_domain, validate_reality_public_key,
-    validate_reality_short_id, DnsProfile, RelayConfig, TeamConstraints, TeamKey, TeamKeySummary,
-    ValidationPolicy, ALLOWED_REALITY_FINGERPRINTS, ALLOWED_REALITY_FLOWS, DEFAULT_CLAUDE_DOMAINS,
+    redact_probe_url_host, validate_domain, validate_reality_public_key, validate_reality_short_id,
+    DnsProfile, RelayConfig, TeamConstraints, TeamKey, TeamKeySummary, ValidationPolicy,
+    ALLOWED_REALITY_FINGERPRINTS, ALLOWED_REALITY_FLOWS, DEFAULT_CLAUDE_DOMAINS,
     OPTIONAL_THIRD_PARTY_CLAUDE_HOSTS, REQUIRED_CORE_CLAUDE_DOMAINS, TEAMKEY_CONTAINER_VERSION,
     TEAMKEY_SCHEMA_VERSION, TEAM_EXIT_PROXY_NAME,
 };
@@ -78,8 +78,8 @@ mod tests {
             let tk = sample_teamkey(profile);
             let sealed_json =
                 seal_teamkey_to_json_with_policy(&tk, &sk, policy).expect("seal must succeed");
-            let opened =
-                open_teamkey_from_json_with_policy(&sealed_json, &vk, policy).expect("open must succeed");
+            let opened = open_teamkey_from_json_with_policy(&sealed_json, &vk, policy)
+                .expect("open must succeed");
             assert_eq!(opened, tk);
             assert_eq!(
                 opened.probe_hosts().unwrap(),
@@ -152,7 +152,13 @@ mod tests {
 
         // Even under allow_documentation policy, private/loopback/link-local MUST still be rejected.
         let doc_policy = ValidationPolicy::allow_documentation();
-        for bad_ip in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254"] {
+        for bad_ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+        ] {
             let mut t = sample_teamkey(DnsProfile::Cn);
             t.relay.server = bad_ip.into();
             assert!(t.validate_with_policy(doc_policy).is_err());
@@ -533,7 +539,10 @@ mod tests {
         )
         .unwrap();
         assert!(empty_obj.params.is_some());
-        assert_eq!(empty_obj.parse_typed().unwrap(), TypedRpcCall::ServiceStatus);
+        assert_eq!(
+            empty_obj.parse_typed().unwrap(),
+            TypedRpcCall::ServiceStatus
+        );
 
         // Explicit params: null MUST be rejected (even for zero-param or optional-param methods)
         assert!(serde_json::from_str::<RpcRequest>(
