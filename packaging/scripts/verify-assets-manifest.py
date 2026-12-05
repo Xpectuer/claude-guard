@@ -192,6 +192,11 @@ def main() -> int:
         help="Skip verifying .gz/.zip archive files (verify extracted binaries and Geo DBs only)",
     )
     parser.add_argument(
+        "--mihomo-only",
+        action="store_true",
+        help="Verify and report only the pinned mihomo inputs for formal user-mode packaging",
+    )
+    parser.add_argument(
         "--print-pins",
         action="store_true",
         help="Print verified target pins as JSON to stdout after verification succeeds",
@@ -218,7 +223,7 @@ def main() -> int:
 
     targets_map = manifest["mihomo"]["targets"]
     selected_targets = list(targets_map.keys()) if args.target == "all" else [args.target]
-    geo_assets = manifest["geo_databases"]["assets"]
+    geo_assets = {} if args.mihomo_only else manifest["geo_databases"]["assets"]
 
     verified_records = []
     errors = []
@@ -295,12 +300,15 @@ def main() -> int:
             "mihomo_version": manifest["mihomo"]["version"],
             "mihomo_binary_path": os.fspath(bin_path),
             "mihomo_sha256": spec["binary_sha256"],
-            "geoip_path": os.fspath(stage_dir / geo_assets["geoip.metadb"]["filename"]),
-            "geoip_sha256": geo_assets["geoip.metadb"]["sha256"],
-            "geosite_path": os.fspath(stage_dir / geo_assets["geosite.dat"]["filename"]),
-            "geosite_sha256": geo_assets["geosite.dat"]["sha256"],
             "release_gate": spec.get("release_gate", "standard"),
         }
+        if geo_assets:
+            out.update({
+                "geoip_path": os.fspath(stage_dir / geo_assets["geoip.metadb"]["filename"]),
+                "geoip_sha256": geo_assets["geoip.metadb"]["sha256"],
+                "geosite_path": os.fspath(stage_dir / geo_assets["geosite.dat"]["filename"]),
+                "geosite_sha256": geo_assets["geosite.dat"]["sha256"],
+            })
         print(json.dumps(out, indent=2))
         return 0
 

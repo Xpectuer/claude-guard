@@ -26,15 +26,13 @@ APP_FILES=(
     'Contents/Resources/ClaudeGuard.icns'
     'Contents/Resources/asset-sources.json'
     'Contents/Resources/build-manifest.json'
-    'Contents/Resources/geo/geoip.metadb'
-    'Contents/Resources/geo/geosite.dat'
+    'Contents/Resources/Mihomo-LICENSE.txt'
     'Contents/_CodeSignature/CodeResources'
 )
 APP_DIRS=(
     'Contents'
     'Contents/MacOS'
     'Contents/Resources'
-    'Contents/Resources/geo'
     'Contents/_CodeSignature'
 )
 

@@ -8,7 +8,9 @@
 ## Release 构建和验证
 
 每种架构使用相应的 macOS 构建机、冻结提交、Cargo.lock、已发布的资产钉扎清单和已获准的 Ed25519 公钥。
-使用已有 [资产校验器](../../scripts/verify-assets-manifest.py) 所需的解压资产和原始归档。
+准备钉扎的 mihomo 解压二进制、原始归档及同源 `Mihomo-LICENSE.txt`。构建器按原始字节检查许可文本。
+Release 归档对应源码的发布位置和版本，随签名包记录所分发 mihomo 的版本与来源。
+[资产校验器](../../scripts/verify-assets-manifest.py) · [钉扎版 GPL 文本](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE)
 将 `CLAUDE_GUARD_ADMIN_PUBKEY_B64` 设为正式验证公钥。下列变量由 Release 按本次发布填写，
 构建号应大于既有 user-mode 发行版，输出目录为仓库外一个尚不存在的位置。
 
@@ -24,7 +26,7 @@ python3 packaging/macos/usermode/release.py build \
 
 构建器从内向外签两个嵌套 Mach-O 和 app，最后用 Developer ID Installer 签包。保留冻结源、
 工具链、feature 图、strip 命令、同次编译未 strip 的 user-connect、三个正式二进制摘要以及
-同源 Geo 的摘要、源版本和许可。构建器对实际 pkg 重新展开校验，运行解包内的参数检查并核符号和字符串。
+mihomo 的源版本和 GPL 文本。构建器对实际 pkg 重新展开校验，运行解包内的参数检查并核符号和字符串。
 签前的 UI 摘要存于 app 内，最终签后的 UI、user-connect 和 mihomo 摘要存于外部发布清单。
 
 仅在批准的放行流程中提交并装订公证。使用已配置的 Xcode Keychain profile，保存输出为
@@ -40,6 +42,17 @@ python3 packaging/macos/usermode/release.py verify "$PACKAGE" \
 
 [Apple 安装包签名](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
 · [Apple 公证流程](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+
+## R5 的 Geo 边界
+
+正式 user-mode 包的载荷、清单与 BOM 移除了两份 Geo 文件。CONNECT 保持域名判定和末尾拒绝，
+原有 DNS 和路由保持原样。`geo-auto-update: false` 关闭定时更新。按需加载与补下载由配置约束，
+正式 CONNECT 不启用 Geo 匹配器、Geo DNS fallback 或 Geo 规则提供方。旧版和独立 QA
+继续使用各自签收的资产。
+
+工件验证核解包及安装读回的载荷、BOM、签名和清单。正式运行验收使用同一签名 pkg，在获批的干净环境从
+启动前追踪到正常退出。按进程身份独立核文件打开及失败尝试，并独立核归属外联、DNS 及失败的连接尝试。
+两条观察都要覆盖初始化、正常 CONNECT、校准拒绝和退出，且包含各自可验证的正例。观测断档时标未验证。
 
 ## 从 legacy 切换
 

@@ -88,6 +88,25 @@ mod tests {
         ] {
             assert!(doc.get(forbidden).is_none());
         }
+        assert_connect_kernel_accepts(yaml);
+    }
+
+    #[test]
+    fn formal_connect_only_adds_explicit_geo_update_disable() {
+        let mut key = sample_teamkey(DnsProfile::Global);
+        key.relay.server = "1.1.1.1".into();
+        key.constraints.expected_exit_ip = "8.8.8.8".into();
+        let password = "1a".repeat(32);
+        let yaml = compiler::compile_formal_connect_transport(&key, 28441, &password).unwrap();
+        let mut formal: Value = serde_yaml::from_str(&yaml).unwrap();
+        let periodic_update = formal.as_mapping_mut().unwrap().remove("geo-auto-update");
+        assert_eq!(periodic_update, Some(Value::Bool(false)));
+        let normal = compiler::compile_connect_transport(&key, 28441, &password).unwrap();
+        assert_eq!(formal, serde_yaml::from_str::<Value>(&normal).unwrap());
+        assert_connect_kernel_accepts(yaml);
+    }
+
+    fn assert_connect_kernel_accepts(yaml: String) {
         if let Some(bin) = resolve_test_mihomo_binary().unwrap() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("config.yaml");

@@ -89,14 +89,6 @@ impl Bundle {
         self.file("Contents/MacOS/mihomo")
     }
 
-    pub fn geoip(&self) -> io::Result<PathBuf> {
-        self.file("Contents/Resources/geo/geoip.metadb")
-    }
-
-    pub fn geosite(&self) -> io::Result<PathBuf> {
-        self.file("Contents/Resources/geo/geosite.dat")
-    }
-
     pub fn manifest(&self) -> io::Result<PathBuf> {
         self.file("Contents/Resources/build-manifest.json")
     }

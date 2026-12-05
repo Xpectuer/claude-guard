@@ -862,6 +862,26 @@ pub fn compile_connect_transport(
     port: u16,
     password: &str,
 ) -> Result<String, CompileError> {
+    compile_private_connect(key, port, password, false)
+}
+
+/// Formal user-mode never schedules Geo updates. The pinned kernel has no
+/// switch covering on-demand downloads, so this configuration also omits
+/// the Geo rules, fallback and providers that could invoke those loaders.
+pub fn compile_formal_connect_transport(
+    key: &TeamKey,
+    port: u16,
+    password: &str,
+) -> Result<String, CompileError> {
+    compile_private_connect(key, port, password, true)
+}
+
+fn compile_private_connect(
+    key: &TeamKey,
+    port: u16,
+    password: &str,
+    explicit_geo_update_policy: bool,
+) -> Result<String, CompileError> {
     key.validate_with_policy(ValidationPolicy::strict())?;
     if port == 0 || password.len() != 64 || !password.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(CompileError::InvalidOptions(
@@ -874,6 +894,9 @@ pub fn compile_connect_transport(
     insert_str(&mut config, "bind-address", "127.0.0.1");
     insert_str(&mut config, "mode", "rule");
     insert_str(&mut config, "find-process-mode", "off");
+    if explicit_geo_update_policy {
+        insert_bool(&mut config, "geo-auto-update", false);
+    }
     config.insert(
         str_val("authentication"),
         Value::Sequence(vec![str_val(&format!("guard:{password}"))]),

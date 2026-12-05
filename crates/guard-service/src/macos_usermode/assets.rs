@@ -12,7 +12,6 @@ struct BuildManifest {
     schema: u16,
     arch: String,
     programs: Programs,
-    geo: Geo,
 }
 
 #[derive(Deserialize)]
@@ -24,14 +23,6 @@ struct Programs {
 struct Program {
     digest_stage: String,
     sha256: String,
-}
-
-#[derive(Deserialize)]
-struct Geo {
-    #[serde(rename = "geoip.metadb")]
-    geoip: String,
-    #[serde(rename = "geosite.dat")]
-    geosite: String,
 }
 
 pub fn stage(bundle: &Bundle, work: &Path) -> io::Result<PathBuf> {
@@ -69,41 +60,12 @@ pub fn stage(bundle: &Bundle, work: &Path) -> io::Result<PathBuf> {
             "signed asset manifest does not match the bundle build",
         ));
     }
-    let locked: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../packaging/assets-manifest.json"))?;
-    for (name, digest) in [
-        ("geoip.metadb", &manifest.geo.geoip),
-        ("geosite.dat", &manifest.geo.geosite),
-    ] {
-        if locked["geo_databases"]["assets"][name]["sha256"].as_str() != Some(digest) {
-            return Err(io::Error::other(
-                "bundled Geo differs from the frozen asset pin",
-            ));
-        }
-    }
     let kernel = work.join("mihomo");
-    copy_verified(
-        &bundle.mihomo()?,
-        &kernel,
-        &manifest.programs.mihomo.sha256,
-        true,
-    )?;
-    copy_verified(
-        &bundle.geoip()?,
-        &work.join("geoip.metadb"),
-        &manifest.geo.geoip,
-        false,
-    )?;
-    copy_verified(
-        &bundle.geosite()?,
-        &work.join("geosite.dat"),
-        &manifest.geo.geosite,
-        false,
-    )?;
+    copy_verified(&bundle.mihomo()?, &kernel, &manifest.programs.mihomo.sha256)?;
     Ok(kernel)
 }
 
-fn copy_verified(src: &Path, dst: &Path, digest: &str, executable: bool) -> io::Result<()> {
+fn copy_verified(src: &Path, dst: &Path, digest: &str) -> io::Result<()> {
     if !crate::is_valid_sha256_hex(digest) {
         return Err(io::Error::other("invalid bundled asset digest"));
     }
@@ -117,7 +79,7 @@ fn copy_verified(src: &Path, dst: &Path, digest: &str, executable: bool) -> io::
     let mut dest = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(if executable { 0o700 } else { 0o600 })
+        .mode(0o700)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
     io::copy(&mut source, &mut dest)?;
@@ -144,12 +106,12 @@ mod tests {
         let bytes = b"synthetic signed asset";
         let digest = hex::encode(Sha256::digest(bytes));
         fs::write(&source, bytes).unwrap();
-        copy_verified(&source, &dest, &digest, false).unwrap();
+        copy_verified(&source, &dest, &digest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), bytes);
-        assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o777, 0o700);
         let link = root.join("link");
         std::os::unix::fs::symlink(&source, &link).unwrap();
-        assert!(copy_verified(&link, &root.join("other-file"), &digest, false).is_err());
-        assert!(copy_verified(&source, &root.join("mismatch"), &"a".repeat(64), false).is_err());
+        assert!(copy_verified(&link, &root.join("other-file"), &digest).is_err());
+        assert!(copy_verified(&source, &root.join("mismatch"), &"a".repeat(64)).is_err());
     }
 }

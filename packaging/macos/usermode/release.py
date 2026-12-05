@@ -30,7 +30,11 @@ PROGRAMS = {
     "user-connect": "managed entry runner",
     "mihomo": "private CONNECT relay",
 }
-GEO = ("geoip.metadb", "geosite.dat")
+MIHOMO_VERSION = "v1.19.34"
+MIHOMO_SOURCE = "0455d0d28c4526937380505153e65a843d8612e8"
+MIHOMO_LICENSE = "Mihomo-LICENSE.txt"
+MIHOMO_LICENSE_SHA256 = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+RESOURCES = ("ClaudeGuard.icns", "asset-sources.json", "build-manifest.json", MIHOMO_LICENSE)
 ARCHES = {"arm64": ("aarch64-apple-darwin", "darwin-arm64"), "x86_64": ("x86_64-apple-darwin", "darwin-amd64")}
 BAD_TOKEN = re.compile(
     r"qa[-_](?:baseline|stimulus|launch[-_]deadline)|DeadlineBarrier|Reproduce dc372786 revocation"
@@ -204,7 +208,21 @@ def check_builds(args):
 def build_inputs(stage, target):
     verifier = ROOT / "packaging/scripts/verify-assets-manifest.py"
     return json.loads(out("python3", verifier, "--stage-dir", stage, "--target", target,
-                          "--manifest", ASSETS, "--print-pins"))
+                          "--manifest", ASSETS, "--mihomo-only", "--print-pins"))
+
+
+def asset_sources(target):
+    specs = read(ASSETS)["mihomo"]
+    require(specs["version"] == MIHOMO_VERSION, "pinned mihomo version and corresponding source differ")
+    return {"mihomo": {
+        "release": specs["release_url"],
+        "version": specs["version"],
+        "source": f"https://github.com/MetaCubeX/mihomo/tree/{MIHOMO_SOURCE}",
+        "license": f"https://github.com/MetaCubeX/mihomo/blob/{MIHOMO_SOURCE}/LICENSE",
+        "bundled_license": MIHOMO_LICENSE,
+        "license_sha256": MIHOMO_LICENSE_SHA256,
+        "pinned_binary_sha256": specs["targets"][target]["binary_sha256"],
+    }}
 
 
 def stage_asset(src, dst, expected):
@@ -227,6 +245,10 @@ def build(args):
     source = out("git", "rev-parse", "HEAD")
     rust_target, asset_target = ARCHES[args.arch]
     pins = build_inputs(args.stage.resolve(), asset_target)
+    sources = asset_sources(asset_target)
+    license_input = args.stage.resolve() / MIHOMO_LICENSE
+    require(license_input.is_file() and not license_input.is_symlink()
+            and sha(license_input) == MIHOMO_LICENSE_SHA256, "missing or changed pinned mihomo license")
     env = dict(os.environ, CLAUDE_GUARD_DEVELOPER_TEAM_ID=args.team)
     build_key = "CLAUDE_GUARD_ADMIN_PUBKEY_B64"
     require(bool(env.get(build_key)), f"{build_key} must supply the release trust root")
@@ -252,7 +274,7 @@ def build(args):
         commands = app / "Contents/MacOS"
         resources = app / "Contents/Resources"
         commands.mkdir(parents=True)
-        (resources / "geo").mkdir(parents=True)
+        resources.mkdir()
         compiled = target / rust_target / "release"
         symbols = result / "user-connect.unstripped"
         shutil.copyfile(compiled / "user-connect", symbols)
@@ -264,23 +286,8 @@ def build(args):
             (commands / name).chmod(0o755)
             run("/usr/bin/strip", "-S", "-x", commands / name)
         stage_asset(pins["mihomo_binary_path"], commands / "mihomo", pins["mihomo_sha256"])
-        for name, prefix in zip(GEO, ("geoip", "geosite")):
-            stage_asset(pins[f"{prefix}_path"], resources / "geo" / name, pins[f"{prefix}_sha256"])
-        assets = read(ASSETS)
-        revision = assets["geo_databases"]["upstream"]["commit"]
-        save(resources / "asset-sources.json", {
-            "mihomo": {
-                "release": assets["mihomo"]["release_url"],
-                "source": f"https://github.com/MetaCubeX/mihomo/tree/{pins['mihomo_version']}",
-                "license": f"https://github.com/MetaCubeX/mihomo/blob/{pins['mihomo_version']}/LICENSE",
-                "pinned_binary_sha256": pins["mihomo_sha256"],
-            },
-            "geo": {
-                "source": f"https://github.com/MetaCubeX/meta-rules-dat/tree/{revision}",
-                "license": f"https://github.com/MetaCubeX/meta-rules-dat/blob/{revision}/LICENSE",
-                "frozen_release": assets["geo_databases"],
-            },
-        })
+        stage_asset(license_input, resources / MIHOMO_LICENSE, MIHOMO_LICENSE_SHA256)
+        save(resources / "asset-sources.json", sources)
         run("/usr/bin/sips", "-s", "format", "icns",
             ROOT / "apps/desktop/src-tauri/icons/icon.png", "--out", resources / "ClaudeGuard.icns")
         for name in ("user-connect", "mihomo"):
@@ -308,7 +315,6 @@ def build(args):
                 }
                 for name, purpose in PROGRAMS.items()
             },
-            "geo": {name: sha(resources / "geo" / name) for name in GEO},
         }
         save(resources / "build-manifest.json", manifest)
         with (app / "Contents/Info.plist").open("wb") as plist:
@@ -406,8 +412,7 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
     files = {
         app / "Contents/Info.plist", app / "Contents/_CodeSignature/CodeResources",
         *(commands / name for name in PROGRAMS),
-        *(resources / "geo" / name for name in GEO),
-        *(resources / name for name in ("ClaudeGuard.icns", "asset-sources.json", "build-manifest.json")),
+        *(resources / name for name in RESOURCES),
     }
     dirs = {parent for file in files for parent in file.parents if parent.is_relative_to(payload)} - {payload}
     require(set(payload.rglob("*")) == files | dirs, "payload paths differ from the exact BOM")
@@ -439,8 +444,12 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
             verify_signature(binary, team)
             require(record["digest_stage"] == "signed" and record["sha256"] == sha(binary),
                     f"signed binary digest mismatch: {name}")
-    for name in GEO:
-        require(manifest["geo"][name] == sha(resources / "geo" / name), f"Geo digest mismatch: {name}")
+    expected_sources = asset_sources(ARCHES[manifest["arch"]][1])
+    require("geo" not in manifest
+            and read(resources / "asset-sources.json") == expected_sources
+            and manifest["programs"]["mihomo"]["version"] == expected_sources["mihomo"]["version"]
+            and sha(resources / MIHOMO_LICENSE) == MIHOMO_LICENSE_SHA256,
+            "formal asset manifest or pinned mihomo license does not match")
     reject_qa(unstripped, True)
     final_scan = reject_qa(commands / "user-connect", False)
     check_ui(commands / "claude-guard-ui")
