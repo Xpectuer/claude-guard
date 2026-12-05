@@ -8,9 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use shared_types::ipc::{error_codes, RpcRequest, RpcResponse};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, watch, Notify};
 #[cfg(unix)]
 use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::JoinSet;
 
 use crate::config::DEFAULT_MAX_IPC_FRAME_BYTES;
@@ -109,11 +109,7 @@ impl SessionRefreshSignal {
     /// Deliver an exact SCM session change notice (non-blocking).
     pub fn notify_session_change(&self, notice: SessionChangeNotice) {
         if notice.kind.is_teardown() {
-            let hook_opt = self
-                .immediate_hook
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
+            let hook_opt = self.immediate_hook.lock().ok().and_then(|g| g.clone());
             if let Some(hook) = hook_opt {
                 let cleared_opt = match notice.kind {
                     SessionChangeKind::ConsoleDisconnect => {
@@ -589,12 +585,8 @@ async fn serve_rpc_connection_stream<S>(
         )
         .await
         {
-            let resp = RpcResponse::failure(
-                None,
-                error_codes::UNAUTHORIZED_PEER,
-                err.to_string(),
-                None,
-            );
+            let resp =
+                RpcResponse::failure(None, error_codes::UNAUTHORIZED_PEER, err.to_string(), None);
             let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
             return;
         }
@@ -656,12 +648,8 @@ async fn serve_rpc_connection_stream<S>(
         }
 
         if let Err(err) = verify_peer_session_still_active(&peer, &service.config().peer_auth) {
-            let resp = RpcResponse::failure(
-                None,
-                error_codes::UNAUTHORIZED_PEER,
-                err.to_string(),
-                None,
-            );
+            let resp =
+                RpcResponse::failure(None, error_codes::UNAUTHORIZED_PEER, err.to_string(), None);
             let _ = write_json_line_timeout(&mut stream, &resp, write_timeout).await;
             break;
         }
@@ -1206,11 +1194,14 @@ mod unix_ipc {
             }
         }
 
-        fs::set_permissions(&staged_sock, fs::Permissions::from_mode(socket_mode & 0o777))
-            .map_err(|source| ServiceError::Io {
-                path: staged_sock.clone(),
-                source,
-            })?;
+        fs::set_permissions(
+            &staged_sock,
+            fs::Permissions::from_mode(socket_mode & 0o777),
+        )
+        .map_err(|source| ServiceError::Io {
+            path: staged_sock.clone(),
+            source,
+        })?;
 
         fs::rename(&staged_sock, socket_path).map_err(|source| ServiceError::Io {
             path: socket_path.to_path_buf(),
@@ -1671,7 +1662,8 @@ mod windows_ipc {
         }
     }
 
-    const ISOLATION_REJECT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+    const ISOLATION_REJECT_WRITE_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_millis(500);
 
     #[allow(clippy::too_many_arguments)]
     fn refresh_windows_session_and_pipe(
@@ -1716,10 +1708,8 @@ mod windows_ipc {
 
         // Tighten pipe DACL to `SYSTEM`-only immediately on disconnect/logoff even before WTS query settles.
         if coordinator.is_isolated() || saw_teardown {
-            let isolated_sddl = build_windows_pipe_sddl_for_session(
-                &coordinator.current_effective(),
-                current_sid,
-            );
+            let isolated_sddl =
+                build_windows_pipe_sddl_for_session(&coordinator.current_effective(), current_sid);
             apply_windows_pipe_sddl_update(
                 pipe_name,
                 isolated_sddl,
@@ -1735,8 +1725,8 @@ mod windows_ipc {
 
         if update.isolated {
             service.suspend_handshakes_immediately();
-            let rotated_ok = service
-                .rotate_handshake_token_for_session_with_isolation(&update.effective, true);
+            let rotated_ok =
+                service.rotate_handshake_token_for_session_with_isolation(&update.effective, true);
             *token_rotation_dirty = !rotated_ok;
             session_tx.send_if_modified(|cur| {
                 if *cur != update.effective {
@@ -1747,8 +1737,8 @@ mod windows_ipc {
                 }
             });
         } else if update.session_changed || *token_rotation_dirty {
-            let rotated_ok = service
-                .rotate_handshake_token_for_session_with_isolation(&update.effective, false);
+            let rotated_ok =
+                service.rotate_handshake_token_for_session_with_isolation(&update.effective, false);
             *token_rotation_dirty = !rotated_ok;
             if update.session_changed {
                 let _ = session_tx.send(update.effective.clone());
@@ -2123,9 +2113,8 @@ async fn read_client_bounded_line<R: AsyncBufReadExt + Unpin>(
     })?;
 
     match res {
-        BoundedLine::Line => String::from_utf8(buf).map_err(|_| {
-            ServiceError::Internal("IPC server sent non-UTF-8 response frame".into())
-        }),
+        BoundedLine::Line => String::from_utf8(buf)
+            .map_err(|_| ServiceError::Internal("IPC server sent non-UTF-8 response frame".into())),
         BoundedLine::Eof => Err(ServiceError::Io {
             path: endpoint_label.into(),
             source: std::io::Error::new(
@@ -2444,12 +2433,13 @@ pub async fn send_windows_pipe_rpc_with_handshake(
             path: pipe_name.into(),
             source,
         })?;
-    let client = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }.map_err(
-        |source| ServiceError::Io {
-            path: pipe_name.into(),
-            source,
-        },
-    )?;
+    let client =
+        unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }.map_err(|source| {
+            ServiceError::Io {
+                path: pipe_name.into(),
+                source,
+            }
+        })?;
     client_exchange_over_stream(client, pipe_name, handshake_token, request).await
 }
 
@@ -2599,8 +2589,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r4_05_client_splits_slow_rpc_timeout_and_rejects_oversized_outbound_frame_before_write()
-    {
+    async fn r4_05_client_splits_slow_rpc_timeout_and_rejects_oversized_outbound_frame_before_write(
+    ) {
         assert!(
             rpc_response_timeout_for_method(shared_types::ipc::methods::TUNNEL_START)
                 >= Duration::from_secs(90)

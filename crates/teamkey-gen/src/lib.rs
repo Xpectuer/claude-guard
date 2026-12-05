@@ -20,7 +20,11 @@ use zeroize::Zeroizing;
 /// Offline administrator CLI for issuing and verifying Claude Guard `.teamkey` credentials
 /// bound to the Singapore fixed exit.
 #[derive(Debug, Parser)]
-#[command(name = "teamkey-gen", version, about = "Offline Claude Guard .teamkey issuer & verifier")]
+#[command(
+    name = "teamkey-gen",
+    version,
+    about = "Offline Claude Guard .teamkey issuer & verifier"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -135,7 +139,10 @@ impl fmt::Debug for IssueArgs {
             .field("member_name", &self.member_name)
             .field("issued_at", &self.issued_at)
             .field("dns_profile", &self.dns_profile)
-            .field("relay_server", &self.relay_server.as_ref().map(|_| "<redacted>"))
+            .field(
+                "relay_server",
+                &self.relay_server.as_ref().map(|_| "<redacted>"),
+            )
             .field("relay_port", &self.relay_port)
             .field("uuid", &self.uuid.as_ref().map(|_| "<redacted>"))
             .field("flow", &self.flow)
@@ -244,9 +251,12 @@ pub fn run_keygen(args: &KeygenArgs) -> Result<KeygenOutput, CliError> {
     write_file_atomic(&args.private_out, priv_content.as_bytes(), args.force, true)?;
 
     if let Some(ref pub_out) = args.public_out {
-        if let Err(err) =
-            write_file_atomic(pub_out, format!("{pub_b64}\n").as_bytes(), args.force, false)
-        {
+        if let Err(err) = write_file_atomic(
+            pub_out,
+            format!("{pub_b64}\n").as_bytes(),
+            args.force,
+            false,
+        ) {
             // Roll back newly created private key if step 2 (writing public key) fails.
             if !priv_existed_before {
                 let _ = fs::remove_file(&args.private_out);
@@ -286,12 +296,13 @@ pub fn run_issue(args: &IssueArgs) -> Result<TeamKeySummary, CliError> {
         ValidationPolicy::strict()
     };
 
-    let priv_raw = Zeroizing::new(fs::read_to_string(&args.private_key).map_err(|source| {
-        CliError::Io {
-            path: args.private_key.clone(),
-            source,
-        }
-    })?);
+    let priv_raw =
+        Zeroizing::new(
+            fs::read_to_string(&args.private_key).map_err(|source| CliError::Io {
+                path: args.private_key.clone(),
+                source,
+            })?,
+        );
     let signing_key = decode_signing_key(&priv_raw)?;
 
     let teamkey = build_teamkey_from_args(args, policy)?;
@@ -342,12 +353,13 @@ fn build_teamkey_from_args(
         .collect();
 
     let mut teamkey = if let Some(ref template_path) = args.template {
-        let raw = Zeroizing::new(fs::read_to_string(template_path).map_err(|source| {
-            CliError::Io {
-                path: template_path.clone(),
-                source,
-            }
-        })?);
+        let raw =
+            Zeroizing::new(
+                fs::read_to_string(template_path).map_err(|source| CliError::Io {
+                    path: template_path.clone(),
+                    source,
+                })?,
+            );
         serde_json::from_str::<TeamKey>(&raw)?
     } else {
         let claude_domains = if args.claude_domains.is_empty() {
@@ -702,8 +714,7 @@ fn canonical_path_key(path: &Path) -> Result<PathBuf, CliError> {
             }
         }
 
-        let mut resolved =
-            fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        let mut resolved = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
         for comp in suffix.into_iter().rev() {
             resolved.push(comp);
         }
@@ -1133,10 +1144,7 @@ mod windows_acl {
         })
     }
 
-    pub(super) fn apply_protected_dacl_to_path(
-        path: &Path,
-        is_dir: bool,
-    ) -> Result<(), CliError> {
+    pub(super) fn apply_protected_dacl_to_path(path: &Path, is_dir: bool) -> Result<(), CliError> {
         let mut wide_path: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -1237,7 +1245,9 @@ mod tests {
             ]
         );
         // Custom --claude-domain merges with mandatory core/default domains instead of replacing them.
-        assert!(summary.claude_domains.contains(&"extra.example.com".to_string()));
+        assert!(summary
+            .claude_domains
+            .contains(&"extra.example.com".to_string()));
         for required in REQUIRED_CORE_CLAUDE_DOMAINS {
             assert!(
                 summary.claude_domains.contains(&(*required).to_string()),
@@ -1372,7 +1382,11 @@ mod tests {
                     .collect(),
             },
         };
-        fs::write(&template_path, serde_json::to_string_pretty(&template_tk).unwrap()).unwrap();
+        fs::write(
+            &template_path,
+            serde_json::to_string_pretty(&template_tk).unwrap(),
+        )
+        .unwrap();
 
         let summary = run_issue(&IssueArgs {
             private_key: priv_path,
@@ -1491,8 +1505,14 @@ mod tests {
             let link_dir = dir.path().join("link");
             symlink(&real_dir, &link_dir).unwrap();
 
-            let p1 = real_dir.join("missing_a").join("missing_b").join("admin.key");
-            let p2 = link_dir.join("missing_a").join("missing_b").join("admin.key");
+            let p1 = real_dir
+                .join("missing_a")
+                .join("missing_b")
+                .join("admin.key");
+            let p2 = link_dir
+                .join("missing_a")
+                .join("missing_b")
+                .join("admin.key");
             let err = run_keygen(&KeygenArgs {
                 private_out: p1,
                 public_out: Some(p2),

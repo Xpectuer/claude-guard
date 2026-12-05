@@ -86,13 +86,13 @@ pub fn decode_verifying_key(encoded: &str) -> Result<VerifyingKey, TeamKeyError>
             field: "verifying_key",
             source,
         })?;
-    let arr: [u8; 32] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| TeamKeyError::InvalidKeyMaterial {
-            field: "verifying_key",
-            reason: format!("expected 32 bytes, got {}", raw.len()),
-        })?;
+    let arr: [u8; 32] =
+        raw.as_slice()
+            .try_into()
+            .map_err(|_| TeamKeyError::InvalidKeyMaterial {
+                field: "verifying_key",
+                reason: format!("expected 32 bytes, got {}", raw.len()),
+            })?;
     VerifyingKey::from_bytes(&arr).map_err(|e| TeamKeyError::InvalidKeyMaterial {
         field: "verifying_key",
         reason: e.to_string(),
@@ -105,7 +105,11 @@ pub fn decode_verifying_key(encoded: &str) -> Result<VerifyingKey, TeamKeyError>
 /// `SIGNING_DOMAIN || u32_be(v) || u32_be(nonce.len()) || nonce || u32_be(ciphertext.len()) || ciphertext`
 ///
 /// Fixed-width version and length prefixes prevent any concatenation ambiguity.
-pub fn build_signing_payload(v: u32, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, TeamKeyError> {
+pub fn build_signing_payload(
+    v: u32,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, TeamKeyError> {
     let nonce_len = u32::try_from(nonce.len()).map_err(|_| TeamKeyError::Validation {
         field: "nonce",
         reason: "nonce exceeds u32 length".into(),
@@ -165,8 +169,8 @@ pub fn seal_teamkey_with_policy(
     let plaintext = Zeroizing::new(serde_json::to_vec(teamkey)?);
     let verifying_key = signing_key.verifying_key();
     let aes_key = derive_aes_key(&verifying_key);
-    let cipher = Aes256Gcm::new_from_slice(aes_key.as_ref())
-        .map_err(|_| TeamKeyError::EncryptionFailed)?;
+    let cipher =
+        Aes256Gcm::new_from_slice(aes_key.as_ref()).map_err(|_| TeamKeyError::EncryptionFailed)?;
 
     let mut nonce_bytes = Zeroizing::new([0u8; NONCE_LEN]);
     OsRng
@@ -229,12 +233,13 @@ pub fn open_teamkey_with_policy(
     verifying_key: &VerifyingKey,
     policy: ValidationPolicy,
 ) -> Result<TeamKey, TeamKeyError> {
-    let nonce_bytes = BASE64
-        .decode(&envelope.nonce)
-        .map_err(|source| TeamKeyError::Base64Decode {
-            field: "nonce",
-            source,
-        })?;
+    let nonce_bytes =
+        BASE64
+            .decode(&envelope.nonce)
+            .map_err(|source| TeamKeyError::Base64Decode {
+                field: "nonce",
+                source,
+            })?;
     let ciphertext =
         BASE64
             .decode(&envelope.ciphertext)
@@ -256,8 +261,8 @@ pub fn open_teamkey_with_policy(
             actual: signature_bytes.len(),
         });
     }
-    let signature = Signature::from_slice(&signature_bytes)
-        .map_err(|_| TeamKeyError::InvalidSignature)?;
+    let signature =
+        Signature::from_slice(&signature_bytes).map_err(|_| TeamKeyError::InvalidSignature)?;
 
     // Always verify Ed25519 signature before trusting `v`, `nonce`, or attempting decryption.
     let signing_payload = build_signing_payload(envelope.v, &nonce_bytes, &ciphertext)?;
@@ -280,8 +285,8 @@ pub fn open_teamkey_with_policy(
     }
 
     let aes_key = derive_aes_key(verifying_key);
-    let cipher = Aes256Gcm::new_from_slice(aes_key.as_ref())
-        .map_err(|_| TeamKeyError::DecryptionFailed)?;
+    let cipher =
+        Aes256Gcm::new_from_slice(aes_key.as_ref()).map_err(|_| TeamKeyError::DecryptionFailed)?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let aad = build_aad(envelope.v);
 

@@ -55,8 +55,7 @@ pub const DEFAULT_MACOS_RUNTIME_YAML_PATH: &str =
     "/Library/Application Support/ClaudeGuard/runtime.yaml";
 
 /// Default protected cached `.teamkey` path on macOS (owned by service, 0600).
-pub const DEFAULT_MACOS_TEAMKEY_PATH: &str =
-    "/Library/Application Support/ClaudeGuard/teamkey.bin";
+pub const DEFAULT_MACOS_TEAMKEY_PATH: &str = "/Library/Application Support/ClaudeGuard/teamkey.bin";
 
 include!(concat!(env!("OUT_DIR"), "/release_trust_root.rs"));
 
@@ -628,10 +627,12 @@ mod tests {
                 Err(ServiceError::SecurityBoundary { .. })
             ));
         }
-        assert!(
-            validate_protected_teamkey_path_separation(good_service_path, true, Some(user_home))
-                .is_ok()
-        );
+        assert!(validate_protected_teamkey_path_separation(
+            good_service_path,
+            true,
+            Some(user_home)
+        )
+        .is_ok());
         // Heuristic catches per-user directories even when console user is not yet logged in at boot.
         assert!(matches!(
             validate_protected_teamkey_path_separation(bad_user_path, true, None),

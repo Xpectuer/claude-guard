@@ -372,7 +372,10 @@ pub fn classify_scm_control(control: u32, event_type: u32) -> (ScmControlAction,
                 (ScmControlAction::IgnoreSessionEvent(event_type), NO_ERROR)
             }
         }
-        other => (ScmControlAction::Unsupported(other), ERROR_CALL_NOT_IMPLEMENTED),
+        other => (
+            ScmControlAction::Unsupported(other),
+            ERROR_CALL_NOT_IMPLEMENTED,
+        ),
     }
 }
 
@@ -487,11 +490,7 @@ impl ScmStatusPublisher {
         Ok(())
     }
 
-    fn run_actor(
-        mut self,
-        rx: mpsc::Receiver<PublisherCmd>,
-        stop_requested: Arc<AtomicBool>,
-    ) {
+    fn run_actor(mut self, rx: mpsc::Receiver<PublisherCmd>, stop_requested: Arc<AtomicBool>) {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 PublisherCmd::StartPending {
@@ -688,11 +687,7 @@ impl ScmRuntimeBridge {
     }
 
     fn send_cmd(&self, cmd: PublisherCmd) -> Result<(), ScmError> {
-        let tx_opt = self
-            .cmd_tx
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned());
+        let tx_opt = self.cmd_tx.lock().ok().and_then(|g| g.as_ref().cloned());
         let Some(tx) = tx_opt else {
             return Err(ScmError::PublisherUnavailable);
         };
@@ -765,11 +760,7 @@ impl ScmRuntimeBridge {
                 return snap;
             }
         }
-        (
-            ScmLifecycleState::Stopped,
-            ScmStatusReport::default(),
-            None,
-        )
+        (ScmLifecycleState::Stopped, ScmStatusReport::default(), None)
     }
 
     pub fn current_state(&self) -> ScmLifecycleState {
@@ -815,7 +806,11 @@ impl ScmRuntimeBridge {
             wait_hint_ms,
             reply,
         })?;
-        self.recv_publish_ack(rx, ScmLifecycleState::StartPending, self.timeouts.status_ack)
+        self.recv_publish_ack(
+            rx,
+            ScmLifecycleState::StartPending,
+            self.timeouts.status_ack,
+        )
     }
 
     pub fn report_running(&self) -> Result<(), ScmError> {
@@ -893,10 +888,11 @@ impl ScmRuntimeBridge {
                     WtsSessionEvent::SessionLogon => SessionChangeKind::SessionLogon,
                     WtsSessionEvent::SessionLogoff => SessionChangeKind::SessionLogoff,
                 };
-                self.session_refresh.notify_session_change(SessionChangeNotice {
-                    kind,
-                    wts_session_id,
-                });
+                self.session_refresh
+                    .notify_session_change(SessionChangeNotice {
+                        kind,
+                        wts_session_id,
+                    });
             }
             ScmControlAction::IgnoreSessionEvent(_) | ScmControlAction::Unsupported(_) => {}
         }
@@ -913,10 +909,9 @@ mod win32_scm {
     use tokio::sync::watch;
 
     use super::{
-        ScmRuntimeBridge, ScmStatusReport, DEFAULT_SCM_WAIT_HINT_MS,
-        ERROR_CALL_NOT_IMPLEMENTED, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
-        ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_CONTROL_SESSIONCHANGE,
-        SERVICE_EXIT_CODE_INIT_FAILED, WINDOWS_SERVICE_NAME,
+        ScmRuntimeBridge, ScmStatusReport, DEFAULT_SCM_WAIT_HINT_MS, ERROR_CALL_NOT_IMPLEMENTED,
+        ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_SPECIFIC_ERROR,
+        SERVICE_CONTROL_SESSIONCHANGE, SERVICE_EXIT_CODE_INIT_FAILED, WINDOWS_SERVICE_NAME,
     };
     use crate::error::ServiceError;
     use crate::ipc::SessionRefreshSignal;
@@ -1053,10 +1048,7 @@ mod win32_scm {
     }
 
     fn service_main_inner(fallback_cell: Option<&SharedResultCell>) {
-        let launch_opt = pending_launch_slot()
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let launch_opt = pending_launch_slot().lock().ok().and_then(|mut g| g.take());
         let result_cell = launch_opt
             .as_ref()
             .map(|p| Arc::clone(&p.result_cell))
@@ -1091,9 +1083,7 @@ mod win32_scm {
         let bridge = Arc::new(ScmRuntimeBridge::with_fallible_sink(
             shutdown_tx,
             session_refresh,
-            Box::new(move |status| {
-                set_win32_service_status(status_addr as *mut c_void, status)
-            }),
+            Box::new(move |status| set_win32_service_status(status_addr as *mut c_void, status)),
         ));
 
         if let Ok(mut slot) = active_bridge_slot().lock() {
@@ -1108,10 +1098,8 @@ mod win32_scm {
             if !bridge.has_publish_timed_out() {
                 let _ = bridge.report_stop_pending(DEFAULT_SCM_WAIT_HINT_MS);
             }
-            let _ = bridge.report_stopped(
-                ERROR_SERVICE_SPECIFIC_ERROR,
-                SERVICE_EXIT_CODE_INIT_FAILED,
-            );
+            let _ =
+                bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED);
             if let Ok(mut slot) = active_bridge_slot().lock() {
                 *slot = None;
             }
@@ -1204,10 +1192,7 @@ mod win32_scm {
         _dw_num_services_args: u32,
         _lp_service_arg_vectors: *mut *mut u16,
     ) {
-        let fallback_cell = active_result_slot()
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let fallback_cell = active_result_slot().lock().ok().and_then(|mut g| g.take());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             service_main_inner(fallback_cell.as_ref());
         }));
@@ -1461,7 +1446,10 @@ mod tests {
         );
         assert_eq!(
             classify_scm_control(0xFF, 0),
-            (ScmControlAction::Unsupported(0xFF), ERROR_CALL_NOT_IMPLEMENTED)
+            (
+                ScmControlAction::Unsupported(0xFF),
+                ERROR_CALL_NOT_IMPLEMENTED
+            )
         );
     }
 
@@ -1546,10 +1534,7 @@ mod tests {
         );
 
         // Unknown control code returns ERROR_CALL_NOT_IMPLEMENTED.
-        assert_eq!(
-            bridge.handle_control(0x77, 0),
-            ERROR_CALL_NOT_IMPLEMENTED
-        );
+        assert_eq!(bridge.handle_control(0x77, 0), ERROR_CALL_NOT_IMPLEMENTED);
 
         // SERVICE_CONTROL_STOP transitions immediately to StopPending and wakes shutdown_rx.
         assert_eq!(bridge.handle_control(SERVICE_CONTROL_STOP, 0), NO_ERROR);
@@ -1606,7 +1591,9 @@ mod tests {
             }),
         ));
 
-        bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+        bridge
+            .report_start_pending(DEFAULT_SCM_WAIT_HINT_MS)
+            .unwrap();
         bridge.report_running().unwrap();
 
         let barrier = Arc::new(std::sync::Barrier::new(4));
@@ -1677,7 +1664,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r2_p1_03_report_running_sink_failure_returns_err_immediately_and_handlerex_is_nonblocking() {
+    async fn r2_p1_03_report_running_sink_failure_returns_err_immediately_and_handlerex_is_nonblocking(
+    ) {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let session_refresh = SessionRefreshSignal::new();
         let events = Arc::new(Mutex::new(Vec::<u32>::new()));
@@ -1702,7 +1690,9 @@ mod tests {
             }),
         ));
 
-        bridge.report_start_pending(DEFAULT_SCM_WAIT_HINT_MS).unwrap();
+        bridge
+            .report_start_pending(DEFAULT_SCM_WAIT_HINT_MS)
+            .unwrap();
         slow_or_fail_sink.store(true, Ordering::SeqCst);
 
         // 1. report_running() MUST return Err(ScmError::StatusPublishFailed) immediately, NOT Ok(())!
@@ -1733,7 +1723,8 @@ mod tests {
             .unwrap();
         assert!(*shutdown_rx.borrow());
 
-        bridge.report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED)
+        bridge
+            .report_stopped(ERROR_SERVICE_SPECIFIC_ERROR, SERVICE_EXIT_CODE_INIT_FAILED)
             .unwrap();
         assert_eq!(bridge.current_state(), ScmLifecycleState::Stopped);
         let seq = events.lock().unwrap().clone();
@@ -1741,8 +1732,8 @@ mod tests {
     }
 
     #[test]
-    fn r3_p1_02_blocked_status_sink_returns_publish_timeout_across_running_stop_pending_and_stopped()
-    {
+    fn r3_p1_02_blocked_status_sink_returns_publish_timeout_across_running_stop_pending_and_stopped(
+    ) {
         use std::sync::Condvar;
 
         // 1. Test `report_running()` returning Err(PublishTimeout) within bounded status_ack budget.
@@ -1829,7 +1820,10 @@ mod tests {
         bridge_stop.report_running().unwrap();
 
         let stop_started = Instant::now();
-        assert_eq!(bridge_stop.handle_control(SERVICE_CONTROL_STOP, 0), NO_ERROR);
+        assert_eq!(
+            bridge_stop.handle_control(SERVICE_CONTROL_STOP, 0),
+            NO_ERROR
+        );
         assert!(
             stop_started.elapsed() < Duration::from_millis(30),
             "HandlerEx must remain non-blocking even when STOP_PENDING sink will block"

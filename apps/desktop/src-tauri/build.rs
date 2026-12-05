@@ -10,9 +10,7 @@ fn validate_sha256_hex(raw: &str) -> Result<String, String> {
     }
     let normalized = trimmed.to_ascii_lowercase();
     if normalized.bytes().all(|b| b == b'0') {
-        return Err(
-            "CLAUDE_GUARD_SERVICE_SHA256 cannot be all zeros".to_string(),
-        );
+        return Err("CLAUDE_GUARD_SERVICE_SHA256 cannot be all zeros".to_string());
     }
     Ok(normalized)
 }
@@ -21,8 +19,7 @@ fn write_pinned_service_sha256() {
     println!("cargo:rerun-if-env-changed=CLAUDE_GUARD_SERVICE_SHA256");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_RELEASE_SERVICE_IDENTITY");
 
-    let release_identity =
-        std::env::var_os("CARGO_FEATURE_RELEASE_SERVICE_IDENTITY").is_some();
+    let release_identity = std::env::var_os("CARGO_FEATURE_RELEASE_SERVICE_IDENTITY").is_some();
     let raw_env = std::env::var("CLAUDE_GUARD_SERVICE_SHA256").ok();
 
     let pinned = if release_identity {
@@ -46,14 +43,12 @@ fn write_pinned_service_sha256() {
         None
     };
 
-    let out_dir = PathBuf::from(
-        std::env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"),
-    );
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let dest = out_dir.join("pinned_service_sha256.rs");
     let contents = match pinned {
-        Some(digest) => format!(
-            "pub const PINNED_SERVICE_SHA256: Option<&str> = Some({digest:?});\n"
-        ),
+        Some(digest) => {
+            format!("pub const PINNED_SERVICE_SHA256: Option<&str> = Some({digest:?});\n")
+        }
         None => "pub const PINNED_SERVICE_SHA256: Option<&str> = None;\n".to_string(),
     };
     std::fs::write(&dest, contents)

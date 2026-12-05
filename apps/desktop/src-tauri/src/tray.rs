@@ -84,9 +84,8 @@ pub fn evaluate_launch_readiness(
     let win_conflict = win_proxy.applicable && win_proxy.state == DetectionState::Enabled;
     let win_unknown = win_proxy.applicable && win_proxy.state == DetectionState::Unknown;
 
-    let svc_proxy_conflict = env.is_some_and(|e| {
-        e.system_proxy_enabled || e.system_proxy_state == DetectionState::Enabled
-    });
+    let svc_proxy_conflict = env
+        .is_some_and(|e| e.system_proxy_enabled || e.system_proxy_state == DetectionState::Enabled);
     let svc_proc_conflict = env.is_some_and(|e| !e.conflict_processes.is_empty());
 
     let svc_unknown = env_inspect_failed
@@ -118,10 +117,7 @@ pub fn evaluate_launch_readiness(
         if st.state == ServiceState::Alert || st.killswitch_active || st.stop_unconfirmed {
             TrafficLight::Red
         } else if st.state == ServiceState::Ready {
-            if !st.tun_up
-                || !st.tun_interface_confirmed
-                || env_state == EnvCheckState::Conflict
-            {
+            if !st.tun_up || !st.tun_interface_confirmed || env_state == EnvCheckState::Conflict {
                 TrafficLight::Red
             } else if env_state == EnvCheckState::Unknown
                 || early_needs_restart
@@ -288,9 +284,8 @@ pub fn evaluate_exit_plan(
     let killswitch_active = status_opt.is_some_and(|s| s.killswitch_active);
     let stop_unconfirmed = status_opt.is_some_and(|s| s.stop_unconfirmed);
 
-    let has_apps = !claude_desktop_pids.is_empty()
-        || !isolated_chrome_pids.is_empty()
-        || blocked_by_cli;
+    let has_apps =
+        !claude_desktop_pids.is_empty() || !isolated_chrome_pids.is_empty() || blocked_by_cli;
     let requires_confirmation = status_unknown
         || tunnel_active
         || has_apps
@@ -314,11 +309,15 @@ pub fn evaluate_exit_plan(
             };
             parts.push(detail);
         } else {
-            parts.push("当前新加坡固定出口专线仍在运行，退出前将调用停止专线并确认退出".to_string());
+            parts
+                .push("当前新加坡固定出口专线仍在运行，退出前将调用停止专线并确认退出".to_string());
         }
     }
     if !claude_desktop_pids.is_empty() || !isolated_chrome_pids.is_empty() {
-        parts.push("退出前将关闭 Claude 桌面端与工作浏览器并确认进程退出（不会关闭日常个人浏览器）".to_string());
+        parts.push(
+            "退出前将关闭 Claude 桌面端与工作浏览器并确认进程退出（不会关闭日常个人浏览器）"
+                .to_string(),
+        );
     }
     if blocked_by_cli {
         parts.push("检测到终端中仍有运行中的 claude CLI 会话：为防直连泄漏，请先手动关闭终端中的 claude CLI 后再确认退出".to_string());
@@ -483,8 +482,7 @@ impl<R: Runtime> TrayController<R> {
             false,
             None::<&str>,
         )?;
-        let show_item =
-            MenuItem::with_id(app, MENU_ID_SHOW, "显示主窗口", true, None::<&str>)?;
+        let show_item = MenuItem::with_id(app, MENU_ID_SHOW, "显示主窗口", true, None::<&str>)?;
         let open_chrome_item = MenuItem::with_id(
             app,
             MENU_ID_OPEN_CHROME,
@@ -693,13 +691,22 @@ mod tests {
         };
 
         // 1. Clean + Ready + no early launch -> Green + ready_for_launch
-        let ok = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false, false);
+        let ok = evaluate_launch_readiness(
+            Some(&ready),
+            false,
+            Some(&clean_env),
+            false,
+            &clean_win,
+            false,
+            false,
+        );
         assert_eq!(ok.traffic_light, TrafficLight::Green);
         assert!(ok.ready_for_launch);
         assert!(!ok.ready_for_restart);
 
         // 2. env.inspect failed -> NOT Green, launch BLOCKED!
-        let env_fail = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, false, false);
+        let env_fail =
+            evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, false, false);
         assert_ne!(env_fail.traffic_light, TrafficLight::Green);
         assert!(!env_fail.ready_for_launch);
         assert!(!env_fail.ready_for_restart);
@@ -708,38 +715,77 @@ mod tests {
         // 3. Windows HKCU proxy Unknown -> NOT Green, launch BLOCKED!
         let mut unknown_win = clean_win.clone();
         unknown_win.state = DetectionState::Unknown;
-        let win_unk = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &unknown_win, false, false);
+        let win_unk = evaluate_launch_readiness(
+            Some(&ready),
+            false,
+            Some(&clean_env),
+            false,
+            &unknown_win,
+            false,
+            false,
+        );
         assert_ne!(win_unk.traffic_light, TrafficLight::Green);
         assert!(!win_unk.ready_for_launch);
 
         // 4. Service env conflict_detection_state Unknown -> NOT Green, launch BLOCKED!
         let mut unk_env = clean_env.clone();
         unk_env.conflict_detection_state = DetectionState::Unknown;
-        let proc_unk = evaluate_launch_readiness(Some(&ready), false, Some(&unk_env), false, &clean_win, false, false);
+        let proc_unk = evaluate_launch_readiness(
+            Some(&ready),
+            false,
+            Some(&unk_env),
+            false,
+            &clean_win,
+            false,
+            false,
+        );
         assert_ne!(proc_unk.traffic_light, TrafficLight::Green);
         assert!(!proc_unk.ready_for_launch);
 
         // 5. Early launch pending: Yellow + ordinary launch BLOCKED + explicit restart ALLOWED ONLY when env is clean!
-        let early = evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true, false);
+        let early = evaluate_launch_readiness(
+            Some(&ready),
+            false,
+            Some(&clean_env),
+            false,
+            &clean_win,
+            true,
+            false,
+        );
         assert_eq!(early.traffic_light, TrafficLight::Yellow);
         assert!(!early.ready_for_launch);
         assert!(early.ready_for_restart);
 
         // 6. Early launch pending + Unknown env -> BOTH launch AND restart blocked!
-        let early_unk = evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, true, false);
+        let early_unk =
+            evaluate_launch_readiness(Some(&ready), false, None, true, &clean_win, true, false);
         assert!(!early_unk.ready_for_launch);
         assert!(!early_unk.ready_for_restart);
 
         // 7. Claude Desktop process scan failed -> NOT Green, ordinary launch BLOCKED,
         //    and explicit restart stays available if early_needs_restart was already true!
-        let scan_err_no_early =
-            evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, false, true);
+        let scan_err_no_early = evaluate_launch_readiness(
+            Some(&ready),
+            false,
+            Some(&clean_env),
+            false,
+            &clean_win,
+            false,
+            true,
+        );
         assert_eq!(scan_err_no_early.traffic_light, TrafficLight::Yellow);
         assert!(!scan_err_no_early.ready_for_launch);
         assert!(scan_err_no_early.ready_for_restart);
 
-        let scan_err_with_early =
-            evaluate_launch_readiness(Some(&ready), false, Some(&clean_env), false, &clean_win, true, true);
+        let scan_err_with_early = evaluate_launch_readiness(
+            Some(&ready),
+            false,
+            Some(&clean_env),
+            false,
+            &clean_win,
+            true,
+            true,
+        );
         assert_eq!(scan_err_with_early.traffic_light, TrafficLight::Yellow);
         assert!(!scan_err_with_early.ready_for_launch);
         assert!(scan_err_with_early.ready_for_restart);
@@ -785,12 +831,8 @@ mod tests {
                 let safe = state == ServiceState::Stopped && flags == 0;
                 assert_eq!(can_exit_without_tunnel_risk(&status), safe, "{status:?}");
                 assert_eq!(is_tunnel_active(&status), !safe, "{status:?}");
-                let plan = evaluate_exit_plan(
-                    Ok(&status),
-                    Ok(vec![]),
-                    Ok(vec![]),
-                    Err("ENOENT".into()),
-                );
+                let plan =
+                    evaluate_exit_plan(Ok(&status), Ok(vec![]), Ok(vec![]), Err("ENOENT".into()));
                 assert_eq!(plan.tunnel_active, !safe, "{status:?}");
                 assert_eq!(plan.process_scan_errors.is_empty(), safe, "{status:?}");
                 assert!(plan.requires_confirmation);

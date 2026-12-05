@@ -454,10 +454,12 @@ fn validate_exit_or_relay_ipv4(
     raw: &str,
     policy: ValidationPolicy,
 ) -> Result<Ipv4Addr, TeamKeyError> {
-    let ip = raw.parse::<Ipv4Addr>().map_err(|_| TeamKeyError::Validation {
-        field,
-        reason: "must be a valid IPv4 address".into(),
-    })?;
+    let ip = raw
+        .parse::<Ipv4Addr>()
+        .map_err(|_| TeamKeyError::Validation {
+            field,
+            reason: "must be a valid IPv4 address".into(),
+        })?;
 
     if is_public_ipv4(ip) {
         return Ok(ip);
@@ -515,9 +517,7 @@ pub fn validate_reality_public_key(raw: &str) -> Result<(), TeamKeyError> {
 
 /// Validate a Reality `short_id`: 0..=16 even-length ASCII hexadecimal characters (0..=8 bytes).
 pub fn validate_reality_short_id(raw: &str) -> Result<(), TeamKeyError> {
-    if raw.len() > 16
-        || !raw.len().is_multiple_of(2)
-        || !raw.bytes().all(|b| b.is_ascii_hexdigit())
+    if raw.len() > 16 || !raw.len().is_multiple_of(2) || !raw.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(TeamKeyError::Validation {
             field: "relay.short_id",

@@ -104,7 +104,9 @@ fn is_valid_windows_sid_literal(sid: &str) -> bool {
     sid.starts_with("S-1-")
         && sid.len() >= 6
         && sid.len() <= 128
-        && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
 }
 
 /// Verify the ENTIRE existing ancestor directory chain from filesystem root down to `dir`
@@ -359,9 +361,10 @@ fn check_unix_host_system_dir_candidate(
         effective.get(..2),
         Some(["Library", "LaunchDaemons" | "LaunchAgents"]) | Some(["var", "run" | "db"])
     );
-    let forbidden_exact =
-        matches!(effective, ["var", "tmp"] | ["tmp"] | ["var"] | ["var", "folders"])
-            || matches!(parts.as_slice(), ["Library", "Preferences" | "Caches"]);
+    let forbidden_exact = matches!(
+        effective,
+        ["var", "tmp"] | ["tmp"] | ["var"] | ["var", "folders"]
+    ) || matches!(parts.as_slice(), ["Library", "Preferences" | "Caches"]);
 
     if forbidden_prefix || forbidden_exact {
         return Err(CompileError::SecurityBoundary {
@@ -430,14 +433,18 @@ pub fn reject_host_system_dir_target(dir: &Path, label: &str) -> Result<(), Comp
     Ok(())
 }
 
-fn leaf_matches_allowed_names(dir: &Path, allowed_leaf_names: &[&str], label: &str) -> Result<(), CompileError> {
-    let leaf = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| CompileError::SecurityBoundary {
-            path: dir.to_path_buf(),
-            reason: format!("{label} has no valid UTF-8 leaf directory name"),
-        })?;
+fn leaf_matches_allowed_names(
+    dir: &Path,
+    allowed_leaf_names: &[&str],
+    label: &str,
+) -> Result<(), CompileError> {
+    let leaf =
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| CompileError::SecurityBoundary {
+                path: dir.to_path_buf(),
+                reason: format!("{label} has no valid UTF-8 leaf directory name"),
+            })?;
     let leaf_ok = if cfg!(windows) {
         allowed_leaf_names
             .iter()
@@ -537,9 +544,7 @@ struct ResolvedPathParts {
     existing_len: usize,
 }
 
-fn resolve_existing_prefix_and_tail_parts(
-    norm: &Path,
-) -> Result<ResolvedPathParts, CompileError> {
+fn resolve_existing_prefix_and_tail_parts(norm: &Path) -> Result<ResolvedPathParts, CompileError> {
     let mut cur: &Path = norm;
     let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
 
@@ -905,7 +910,12 @@ fn verify_macos_dir_fd_acl(dir_path: &Path, label: &str) -> Result<(), CompileEr
             reason: format!("{label} has unsafe permissions {mode:04o}"),
         });
     }
-    verify_macos_fd_extended_acl(dir_file.as_raw_fd(), dir_path, label, MacosAclPolicy::ForbidAll)
+    verify_macos_fd_extended_acl(
+        dir_file.as_raw_fd(),
+        dir_path,
+        label,
+        MacosAclPolicy::ForbidAll,
+    )
 }
 
 fn verify_legacy_dir_security(dir_path: &Path, label: &str) -> Result<(), CompileError> {
@@ -1118,8 +1128,14 @@ fn inspect_legacy_subdir_entries(
                 name.as_str(),
                 "claude-guard-service" | "claude-guard-service.exe" | "mihomo" | "mihomo.exe"
             );
-        if open_and_verify_legacy_file_handle(&path, "legacy subdir entry", require_exec, is_secret, false)
-            .is_err()
+        if open_and_verify_legacy_file_handle(
+            &path,
+            "legacy subdir entry",
+            require_exec,
+            is_secret,
+            false,
+        )
+        .is_err()
         {
             return false;
         }
@@ -1181,7 +1197,8 @@ fn verify_native_executable_from_fd(f: &mut File, file_len: u64) -> bool {
 }
 
 fn is_valid_native_executable(path: &Path) -> bool {
-    let Ok((mut f, len)) = open_and_verify_legacy_file_handle(path, "native executable", true, false, false)
+    let Ok((mut f, len)) =
+        open_and_verify_legacy_file_handle(path, "native executable", true, false, false)
     else {
         return false;
     };
@@ -1214,7 +1231,8 @@ fn file_sha256_hex_matches(path: &Path, expected_hexes: &[&str]) -> bool {
     if expected_hexes.is_empty() {
         return false;
     }
-    let Ok((mut f, _)) = open_and_verify_legacy_file_handle(path, "pinned asset file", false, false, false)
+    let Ok((mut f, _)) =
+        open_and_verify_legacy_file_handle(path, "pinned asset file", false, false, false)
     else {
         return false;
     };
@@ -1262,9 +1280,13 @@ fn verify_pinned_official_assets(root_dir: &Path) -> bool {
         return false;
     }
 
-    let Ok((mut geosite_fd, _)) =
-        open_and_verify_legacy_file_handle(&geosite_path, "legacy geosite.dat", false, false, false)
-    else {
+    let Ok((mut geosite_fd, _)) = open_and_verify_legacy_file_handle(
+        &geosite_path,
+        "legacy geosite.dat",
+        false,
+        false,
+        false,
+    ) else {
         return false;
     };
     sha256_matches_from_fd(&mut geosite_fd, &[PINNED_GEOSITE_DAT_SHA256])
@@ -1438,10 +1460,16 @@ where
             let is_secret = name == "teamkey.bin"
                 || is_exact_hex24_temp_name(&name, ".claude-guard-protected.tmp.")
                 || is_exact_hex24_temp_name(&name, ".cg-root-marker.");
-            let is_token = name == "ipc-handshake.token"
-                || is_exact_hex24_temp_name(&name, ".cg-hs-token.");
-            if open_and_verify_legacy_file_handle(&path, "legacy root file", false, is_secret, is_token)
-                .is_err()
+            let is_token =
+                name == "ipc-handshake.token" || is_exact_hex24_temp_name(&name, ".cg-hs-token.");
+            if open_and_verify_legacy_file_handle(
+                &path,
+                "legacy root file",
+                false,
+                is_secret,
+                is_token,
+            )
+            .is_err()
             {
                 return false;
             }
@@ -1529,9 +1557,13 @@ where
 
     if let Some(trusted_vk) = trusted_verifying_key {
         let teamkey_path = root_dir.join("teamkey.bin");
-        if let Ok((tk_file, tk_len)) =
-            open_and_verify_legacy_file_handle(&teamkey_path, "legacy teamkey.bin", false, true, false)
-        {
+        if let Ok((tk_file, tk_len)) = open_and_verify_legacy_file_handle(
+            &teamkey_path,
+            "legacy teamkey.bin",
+            false,
+            true,
+            false,
+        ) {
             if tk_len > 0 && tk_len <= 1024 * 1024 {
                 use std::io::Read as _;
                 let mut teamkey_bytes = Vec::new();
@@ -1562,8 +1594,11 @@ pub fn write_product_root_marker(root_dir: &Path) -> Result<(), CompileError> {
     )?;
 
     let marker_path = root_dir.join(PRODUCT_ROOT_MARKER_FILENAME);
-    let mut tmp =
-        ProtectedTempFile::create_in(root_dir, ".cg-root-marker.", ProtectedFileAclPolicy::ServiceOnly)?;
+    let mut tmp = ProtectedTempFile::create_in(
+        root_dir,
+        ".cg-root-marker.",
+        ProtectedFileAclPolicy::ServiceOnly,
+    )?;
     tmp.write_all_and_sync(PRODUCT_ROOT_MARKER_CONTENT)?;
     tmp.persist_to(&marker_path)?;
     Ok(())
@@ -1597,10 +1632,12 @@ pub fn verify_product_root_marker(root_dir: &Path, label: &str) -> Result<(), Co
         }
     }
     let mut buf = Vec::new();
-    file.take(257).read_to_end(&mut buf).map_err(|source| CompileError::Io {
-        path: marker_path.clone(),
-        source,
-    })?;
+    file.take(257)
+        .read_to_end(&mut buf)
+        .map_err(|source| CompileError::Io {
+            path: marker_path.clone(),
+            source,
+        })?;
     if buf.as_slice() != PRODUCT_ROOT_MARKER_CONTENT {
         return Err(CompileError::SecurityBoundary {
             path: root_dir.to_path_buf(),
@@ -1709,7 +1746,11 @@ pub fn validate_dedicated_product_dir_identity(
     label: &str,
 ) -> Result<(), CompileError> {
     if let Some(root) = explicit_product_root {
-        validate_state_root_identity(root, allowed_existing_unix_modes, "Claude Guard product root")?;
+        validate_state_root_identity(
+            root,
+            allowed_existing_unix_modes,
+            "Claude Guard product root",
+        )?;
     }
 
     match role {
@@ -1753,7 +1794,8 @@ pub fn validate_dedicated_product_dir_identity(
                 }
             }
 
-            let data_exists = verify_existing_dir_metadata(dir, allowed_existing_unix_modes, label)?;
+            let data_exists =
+                verify_existing_dir_metadata(dir, allowed_existing_unix_modes, label)?;
             if data_exists && fs::symlink_metadata(parent_root).is_err() {
                 return Err(CompileError::SecurityBoundary {
                     path: dir.to_path_buf(),
@@ -1877,12 +1919,18 @@ where
     }
 
     if token_parent.starts_with(&norm_data)
-        || resolved_paths_overlap_prefix_with_probe(&parts_token_parent, &parts_data, true, case_probe)
+        || resolved_paths_overlap_prefix_with_probe(
+            &parts_token_parent,
+            &parts_data,
+            true,
+            case_probe,
+        )
     {
         return Err(CompileError::SecurityBoundary {
             path: handshake_token_path.to_path_buf(),
-            reason: "handshake_token_file parent directory coincides with or resides inside data_dir"
-                .into(),
+            reason:
+                "handshake_token_file parent directory coincides with or resides inside data_dir"
+                    .into(),
         });
     }
 
@@ -1909,7 +1957,12 @@ where
     #[cfg(not(unix))]
     let same_token_and_teamkey =
         resolved_paths_overlap_prefix_with_probe(&parts_token, &parts_teamkey, true, case_probe)
-            && resolved_paths_overlap_prefix_with_probe(&parts_teamkey, &parts_token, true, case_probe);
+            && resolved_paths_overlap_prefix_with_probe(
+                &parts_teamkey,
+                &parts_token,
+                true,
+                case_probe,
+            );
 
     if same_token_and_teamkey {
         return Err(CompileError::SecurityBoundary {
@@ -1979,12 +2032,11 @@ fn apply_verified_unix_dir_mode_fd_inner(
         reject_host_system_dir_target(dir, label)?;
     }
 
-    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
-        CompileError::SecurityBoundary {
+    let c_path =
+        CString::new(dir.as_os_str().as_bytes()).map_err(|_| CompileError::SecurityBoundary {
             path: dir.to_path_buf(),
             reason: format!("{label} contains interior NUL byte"),
-        }
-    })?;
+        })?;
 
     let raw_fd = unsafe {
         libc::open(
@@ -2018,9 +2070,7 @@ fn apply_verified_unix_dir_mode_fd_inner(
     if owner != euid && owner != 0 {
         return Err(CompileError::SecurityBoundary {
             path: dir.to_path_buf(),
-            reason: format!(
-                "{label} owned by untrusted uid {owner} (expected {euid} or root)"
-            ),
+            reason: format!("{label} owned by untrusted uid {owner} (expected {euid} or root)"),
         });
     }
 
@@ -2064,11 +2114,7 @@ fn apply_verified_unix_dir_mode_fd_inner(
     Ok(())
 }
 
-fn create_dir_chain_with_mode(
-    dir: &Path,
-    unix_mode: u32,
-    label: &str,
-) -> Result<(), CompileError> {
+fn create_dir_chain_with_mode(dir: &Path, unix_mode: u32, label: &str) -> Result<(), CompileError> {
     create_dir_chain_with_mode_with(dir, unix_mode, label, |_| Ok(()))
 }
 
@@ -2430,11 +2476,8 @@ impl ProtectedTempFile {
 
         // Verify persisted file via handle-anchored open (checks non-symlink/reparse, owner,
         // mode/DACL, and macOS extended ACL).
-        let _verified = open_and_verify_protected_file(
-            target,
-            "persisted protected file",
-            &self.policy,
-        )?;
+        let _verified =
+            open_and_verify_protected_file(target, "persisted protected file", &self.policy)?;
         Ok(())
     }
 
@@ -2650,10 +2693,7 @@ pub fn verify_unix_ancestor_meta_with_gid(
         false
     };
 
-    if !is_allowed_nonroot_sticky_tmp
-        && !is_allowed_macos_system_run_dir
-        && (mode & 0o022) != 0
-    {
+    if !is_allowed_nonroot_sticky_tmp && !is_allowed_macos_system_run_dir && (mode & 0o022) != 0 {
         return Err(CompileError::SecurityBoundary {
             path: ancestor.to_path_buf(),
             reason: format!(
@@ -2719,9 +2759,7 @@ fn apply_unix_fd_acl(
             verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
         }
         ProtectedFileAclPolicy::ReadableByPrincipal {
-            unix_uid,
-            unix_gid,
-            ..
+            unix_uid, unix_gid, ..
         } => {
             // Tighten mode to 0600 FIRST before any ownership/ACL change so there is zero window.
             file.set_permissions(fs::Permissions::from_mode(0o600))
@@ -2747,7 +2785,12 @@ fn apply_unix_fd_acl(
                         source,
                     })?;
                 #[cfg(target_os = "macos")]
-                verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
+                verify_macos_fd_extended_acl(
+                    fd,
+                    path,
+                    "protected file",
+                    MacosAclPolicy::ForbidAll,
+                )?;
             } else if euid == 0 {
                 if let Some(uid) = *unix_uid {
                     // R3-03: Keep ownership on root:0 with POSIX mode 0400 so the interactive
@@ -2790,7 +2833,12 @@ fn apply_unix_fd_acl(
                 }
             } else {
                 #[cfg(target_os = "macos")]
-                verify_macos_fd_extended_acl(fd, path, "protected file", MacosAclPolicy::ForbidAll)?;
+                verify_macos_fd_extended_acl(
+                    fd,
+                    path,
+                    "protected file",
+                    MacosAclPolicy::ForbidAll,
+                )?;
             }
         }
     }
@@ -2855,9 +2903,7 @@ fn open_and_verify_unix_protected_file(
             verify_macos_fd_extended_acl(file.as_raw_fd(), path, label, MacosAclPolicy::ForbidAll)?;
         }
         ProtectedFileAclPolicy::ReadableByPrincipal {
-            unix_uid,
-            unix_gid,
-            ..
+            unix_uid, unix_gid, ..
         } => {
             // World permissions or group write are NEVER allowed.
             if (mode & 0o027) != 0 {
@@ -2873,7 +2919,9 @@ fn open_and_verify_unix_protected_file(
             if owner != euid && owner != 0 {
                 return Err(CompileError::SecurityBoundary {
                     path: path.to_path_buf(),
-                    reason: format!("{label} owned by untrusted uid {owner} (expected {euid} or root)"),
+                    reason: format!(
+                        "{label} owned by untrusted uid {owner} (expected {euid} or root)"
+                    ),
                 });
             }
 
@@ -3107,11 +3155,7 @@ mod macos_acl {
         fn acl_init(count: libc::c_int) -> *mut c_void;
         fn acl_create_entry(acl_p: *mut *mut c_void, entry_p: *mut *mut c_void) -> libc::c_int;
         fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut c_void;
-        fn acl_set_fd_np(
-            fd: libc::c_int,
-            acl: *mut c_void,
-            acl_type: libc::c_int,
-        ) -> libc::c_int;
+        fn acl_set_fd_np(fd: libc::c_int, acl: *mut c_void, acl_type: libc::c_int) -> libc::c_int;
         fn acl_get_link_np(path_p: *const libc::c_char, acl_type: libc::c_int) -> *mut c_void;
         fn acl_get_entry(
             acl: *mut c_void,
@@ -3128,8 +3172,11 @@ mod macos_acl {
         fn acl_get_perm_np(permset_d: *mut c_void, perm: u32) -> libc::c_int;
         fn acl_free(obj_p: *mut c_void) -> libc::c_int;
         fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> libc::c_int;
-        fn mbr_uuid_to_id(uu: *const c_void, id: *mut libc::uid_t, id_type: *mut libc::c_int)
-            -> libc::c_int;
+        fn mbr_uuid_to_id(
+            uu: *const c_void,
+            id: *mut libc::uid_t,
+            id_type: *mut libc::c_int,
+        ) -> libc::c_int;
     }
 
     struct AclGuard(*mut c_void);
@@ -3218,12 +3265,14 @@ mod macos_acl {
                 MacosAclPolicy::ForbidAll
                 | MacosAclPolicy::AllowDenyOnly
                 | MacosAclPolicy::OptionalAnySingleUserReadOnly => Ok(()),
-                MacosAclPolicy::ExactSingleUidReadOnly(uid) => Err(CompileError::SecurityBoundary {
-                    path: path.to_path_buf(),
-                    reason: format!(
-                        "{label} is missing required read-only macOS ACL for uid {uid}"
-                    ),
-                }),
+                MacosAclPolicy::ExactSingleUidReadOnly(uid) => {
+                    Err(CompileError::SecurityBoundary {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "{label} is missing required read-only macOS ACL for uid {uid}"
+                        ),
+                    })
+                }
             };
         }
         let _guard = AclGuard(acl);
@@ -3433,8 +3482,7 @@ mod windows_trust {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
 
-    const DANGEROUS_ANCESTOR_MODIFY_MASK: u32 =
-        0x0000_0040 // FILE_DELETE_CHILD
+    const DANGEROUS_ANCESTOR_MODIFY_MASK: u32 = 0x0000_0040 // FILE_DELETE_CHILD
         | 0x0001_0000 // DELETE
         | 0x0004_0000 // WRITE_DAC
         | 0x0008_0000 // WRITE_OWNER
@@ -3890,7 +3938,9 @@ mod windows_trust {
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return Err(CompileError::SecurityBoundary {
                     path: current,
-                    reason: format!("{label} ancestor must not be a Windows reparse point/junction"),
+                    reason: format!(
+                        "{label} ancestor must not be a Windows reparse point/junction"
+                    ),
                 });
             }
             if !meta.is_dir() {
@@ -4252,10 +4302,11 @@ mod windows_trust {
         const RRF_RT_REG_SZ: u32 = 0x0000_0002;
         const HKEY_LOCAL_MACHINE: *mut c_void = (-2147483646i32 as isize) as *mut c_void;
 
-        let subkey: Vec<u16> = std::ffi::OsStr::new(r"SYSTEM\CurrentControlSet\Services\ClaudeGuardService")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let subkey: Vec<u16> =
+            std::ffi::OsStr::new(r"SYSTEM\CurrentControlSet\Services\ClaudeGuardService")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
         let value_name: Vec<u16> = std::ffi::OsStr::new("ImagePath")
             .encode_wide()
             .chain(std::iter::once(0))
@@ -4344,7 +4395,9 @@ mod tests {
         let sddl = build_windows_protected_file_sddl(false, Some("S-1-5-18"), Some(alice));
         assert!(sddl.starts_with("D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
         assert!(
-            sddl.contains(&format!("(A;;{WINDOWS_FILE_READONLY_ACCESS_MASK_HEX};;;{alice})")),
+            sddl.contains(&format!(
+                "(A;;{WINDOWS_FILE_READONLY_ACCESS_MASK_HEX};;;{alice})"
+            )),
             "expected interactive user read-only ACE, got: {sddl}"
         );
         assert!(!sddl.contains(";;;AU"));
@@ -4407,12 +4460,9 @@ mod tests {
         fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
 
         let secret_file = leaf.join("secret.bin");
-        let mut tmp = ProtectedTempFile::create_in(
-            &leaf,
-            ".test-acl.",
-            ProtectedFileAclPolicy::ServiceOnly,
-        )
-        .unwrap();
+        let mut tmp =
+            ProtectedTempFile::create_in(&leaf, ".test-acl.", ProtectedFileAclPolicy::ServiceOnly)
+                .unwrap();
         tmp.write_all_and_sync(b"synthetic-secret").unwrap();
         tmp.persist_to(&secret_file).unwrap();
 
@@ -4458,7 +4508,10 @@ mod tests {
         );
 
         // Clean ACLs before TempDir drop.
-        let _ = Command::new("/bin/chmod").arg("-N").arg(&secret_file).status();
+        let _ = Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(&secret_file)
+            .status();
         let _ = Command::new("/bin/chmod").arg("-N").arg(&leaf).status();
     }
 
@@ -4732,7 +4785,11 @@ mod tests {
             Err(CompileError::SecurityBoundary { .. })
         ));
         assert_eq!(
-            fs::symlink_metadata(&foreign_state).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&foreign_state)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
 
@@ -4744,7 +4801,11 @@ mod tests {
             Err(CompileError::SecurityBoundary { .. })
         ));
         assert_eq!(
-            fs::symlink_metadata(&foreign_data).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&foreign_data)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
 
@@ -4763,7 +4824,11 @@ mod tests {
         ));
         assert!(apply_traversable_service_dir_acl_for_euid(&unmarked_cg, 0).is_err());
         assert_eq!(
-            fs::symlink_metadata(&unmarked_cg).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&unmarked_cg)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
         // `init_verified_product_root` must also refuse to claim a pre-existing unmarked dir!
@@ -4783,7 +4848,11 @@ mod tests {
             Err(CompileError::SecurityBoundary { .. })
         ));
         assert_eq!(
-            fs::symlink_metadata(&real_data).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&real_data)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
 
@@ -4868,11 +4937,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            let leaf_mode = fs::symlink_metadata(&target)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let leaf_mode = fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(sub_mode, 0o700);
             assert_eq!(leaf_mode, 0o700);
             return;
@@ -4980,14 +5045,26 @@ mod tests {
         fs::create_dir_all(foreign.join("data")).unwrap();
         fs::write(foreign.join("bin").join("claude-guard-service"), b"stub").unwrap();
         fs::write(foreign.join("teamkey.bin"), b"stub-key").unwrap();
-        fs::write(foreign.join("data").join("runtime.yaml"), b"mixed-port: 0\n").unwrap();
-        fs::set_permissions(foreign.join("data").join("runtime.yaml"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            foreign.join("data").join("runtime.yaml"),
+            b"mixed-port: 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            foreign.join("data").join("runtime.yaml"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         assert!(!official_legacy_root_looks_genuine(&foreign));
         assert!(init_verified_product_root(&foreign).is_err());
         assert!(!foreign.join(PRODUCT_ROOT_MARKER_FILENAME).exists());
         assert_eq!(fs::read(&unrelated).unwrap(), b"keep-intact");
         assert_eq!(
-            fs::symlink_metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&unrelated)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         assert_eq!(
@@ -5002,7 +5079,11 @@ mod tests {
         let hex24_b = "fedcba987654321001234567";
         let plain_yaml_only = dir.path().join("plain_yaml_only").join("ClaudeGuard");
         fs::create_dir_all(plain_yaml_only.join("data")).unwrap();
-        fs::set_permissions(plain_yaml_only.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            plain_yaml_only.join("data"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         let plain_yaml = plain_yaml_only.join("data").join("runtime.yaml");
         let plain_mihomo_state = plain_yaml_only.join("data").join("mihomo.state.json");
         let plain_cache = plain_yaml_only.join("data").join("cache.db");
@@ -5041,11 +5122,19 @@ mod tests {
         assert!(!plain_yaml_only.join(PRODUCT_ROOT_MARKER_FILENAME).exists());
         assert_eq!(fs::read(&plain_yaml).unwrap(), b"mixed-port: 7890\n");
         assert_eq!(
-            fs::symlink_metadata(&plain_yaml).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&plain_yaml)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         assert_eq!(
-            fs::symlink_metadata(&plain_yaml_only).unwrap().permissions().mode() & 0o777,
+            fs::symlink_metadata(&plain_yaml_only)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
 
@@ -5076,7 +5165,11 @@ mod tests {
             Ok(st) if st.success() => canary_bin.clone(),
             _ => std::env::current_exe().unwrap(),
         };
-        fs::copy(&native_svc_fixture, foreign.join("bin").join("claude-guard-service")).unwrap();
+        fs::copy(
+            &native_svc_fixture,
+            foreign.join("bin").join("claude-guard-service"),
+        )
+        .unwrap();
         fs::set_permissions(
             foreign.join("bin").join("claude-guard-service"),
             fs::Permissions::from_mode(0o755),
@@ -5088,10 +5181,8 @@ mod tests {
         // from candidate binary!), alongside exact 24-hex temp files + `data/cache.db`.
         let (sk, vk) = shared_types::generate_keypair().unwrap();
         let (other_sk, _) = shared_types::generate_keypair().unwrap();
-        let pub_b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            [7u8; 32],
-        );
+        let pub_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 32]);
         let tk = shared_types::TeamKey {
             schema_version: shared_types::TEAMKEY_SCHEMA_VERSION,
             member_name: "member-legacy-test".into(),
@@ -5124,26 +5215,36 @@ mod tests {
             .into_bytes();
 
         fs::write(foreign.join("teamkey.bin"), &wrong_signed_bytes).unwrap();
-        fs::set_permissions(foreign.join("teamkey.bin"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(
+            foreign.join("teamkey.bin"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         assert!(
-            !official_legacy_root_looks_genuine_with(
-                &foreign,
-                |_| false,
-                |_| false,
-                Some(&vk),
-            ),
+            !official_legacy_root_looks_genuine_with(&foreign, |_| false, |_| false, Some(&vk),),
             "teamkey signed by untrusted key must not validate legacy ownership"
         );
-        assert!(!canary_sentinel.exists(), "candidate binary MUST NEVER be executed");
+        assert!(
+            !canary_sentinel.exists(),
+            "candidate binary MUST NEVER be executed"
+        );
 
         // Permissive `0644` teamkey.bin OR group-writable `bin`/`data` subdir MUST be rejected even with valid signature!
         fs::write(foreign.join("teamkey.bin"), &signed_bytes).unwrap();
-        fs::set_permissions(foreign.join("teamkey.bin"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(
+            foreign.join("teamkey.bin"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         assert!(
             !official_legacy_root_looks_genuine_with(&foreign, |_| false, |_| false, Some(&vk)),
             "0644 teamkey.bin must fail verified FD permission check"
         );
-        fs::set_permissions(foreign.join("teamkey.bin"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(
+            foreign.join("teamkey.bin"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         fs::set_permissions(foreign.join("data"), fs::Permissions::from_mode(0o775)).unwrap();
         assert!(
             !official_legacy_root_looks_genuine_with(&foreign, |_| false, |_| false, Some(&vk)),
@@ -5152,8 +5253,12 @@ mod tests {
         fs::set_permissions(foreign.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
 
         let cache_p = foreign.join("data").join("cache.db");
-        let tmp_yaml_p = foreign.join("data").join(format!("runtime.yaml.tmp.{hex24_a}"));
-        let tmp_state_p = foreign.join("data").join(format!(".claude-guard-protected.tmp.{hex24_b}"));
+        let tmp_yaml_p = foreign
+            .join("data")
+            .join(format!("runtime.yaml.tmp.{hex24_a}"));
+        let tmp_state_p = foreign
+            .join("data")
+            .join(format!(".claude-guard-protected.tmp.{hex24_b}"));
         let tmp_hs_p = foreign.join(format!(".cg-hs-token.{hex24_a}"));
         let tmp_tk_p = foreign.join(format!(".claude-guard-protected.tmp.{hex24_b}"));
         let tmp_mrk_p = foreign.join(format!(".cg-root-marker.{hex24_a}"));
@@ -5223,7 +5328,10 @@ mod tests {
             |_| true,
             None,
         ));
-        assert!(!canary_sentinel.exists(), "candidate binary MUST NEVER be executed");
+        assert!(
+            !canary_sentinel.exists(),
+            "candidate binary MUST NEVER be executed"
+        );
 
         // Adding a foreign sibling alongside cache.db + signed teamkey MUST still reject!
         fs::write(foreign.join("data").join("unexpected-foreign.bin"), b"nope").unwrap();
@@ -5248,13 +5356,17 @@ mod tests {
         let mut fake_bytes = vec![0u8; 2048];
         fake_bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com\0");
         fs::write(&fake_mmdb, &fake_bytes).unwrap();
-        assert!(!file_sha256_hex_matches(&fake_mmdb, &[PINNED_GEOIP_METADB_SHA256]));
+        assert!(!file_sha256_hex_matches(
+            &fake_mmdb,
+            &[PINNED_GEOIP_METADB_SHA256]
+        ));
         assert!(!verify_pinned_official_assets(&foreign));
     }
 
     #[cfg(unix)]
     #[test]
-    fn deep_nested_private_dir_creation_succeeds_from_shallow_missing_root_and_rolls_back_on_error() {
+    fn deep_nested_private_dir_creation_succeeds_from_shallow_missing_root_and_rolls_back_on_error()
+    {
         use std::os::unix::fs::PermissionsExt;
 
         struct CleanupDir(PathBuf);
@@ -5300,7 +5412,10 @@ mod tests {
             "injected rollback test",
             |created| {
                 created_intermediate_count += 1;
-                assert!(created.exists(), "intermediate dir must exist before failure injection");
+                assert!(
+                    created.exists(),
+                    "intermediate dir must exist before failure injection"
+                );
                 assert_eq!(created, first_missing.as_path());
                 Err(CompileError::SecurityBoundary {
                     path: created.to_path_buf(),
@@ -5367,10 +5482,30 @@ mod tests {
         // exclusion (`fold_when_unknown=true`) vs affirmative identity (`fold_when_unknown=false`).
         let p_lower = Path::new("/tmp/root/ClaudeGuard/data");
         let p_upper = Path::new("/tmp/root/ClaudeGuard/DATA/ipc-handshake.token");
-        assert!(!path_starts_with_case_policy(p_upper, p_lower, Some(true), true));
-        assert!(!path_starts_with_case_policy(p_upper, p_lower, Some(true), false));
-        assert!(path_starts_with_case_policy(p_upper, p_lower, Some(false), true));
-        assert!(path_starts_with_case_policy(p_upper, p_lower, Some(false), false));
+        assert!(!path_starts_with_case_policy(
+            p_upper,
+            p_lower,
+            Some(true),
+            true
+        ));
+        assert!(!path_starts_with_case_policy(
+            p_upper,
+            p_lower,
+            Some(true),
+            false
+        ));
+        assert!(path_starts_with_case_policy(
+            p_upper,
+            p_lower,
+            Some(false),
+            true
+        ));
+        assert!(path_starts_with_case_policy(
+            p_upper,
+            p_lower,
+            Some(false),
+            false
+        ));
         assert!(path_starts_with_case_policy(p_upper, p_lower, None, true));
         assert!(!path_starts_with_case_policy(p_upper, p_lower, None, false));
 
@@ -5383,7 +5518,13 @@ mod tests {
         let miss_b = missing_case_base.join("claudeguard");
         let mut ci_probe_miss = |_: &Path| Some(false);
         let mut unknown_probe_miss = |_: &Path| None;
-        assert!(same_directory_target_with_probe(&miss_a, &miss_b, "ci missing", &mut ci_probe_miss).unwrap());
+        assert!(same_directory_target_with_probe(
+            &miss_a,
+            &miss_b,
+            "ci missing",
+            &mut ci_probe_miss
+        )
+        .unwrap());
         assert!(
             !same_directory_target_with_probe(&miss_a, &miss_b, "unknown case missing", &mut unknown_probe_miss).unwrap(),
             "unknown volume case sensitivity (`None`) must NEVER affirm two differing-case missing targets are identical"
@@ -5453,7 +5594,8 @@ mod tests {
             assert_eq!(file_cs, macos_path_is_case_sensitive(&reg_vol_dir));
         }
         let canon_vol_dir = fs::canonicalize(&reg_vol_dir).unwrap();
-        let parts_existing_file = resolve_existing_prefix_and_tail_parts(&existing_upper_file).unwrap();
+        let parts_existing_file =
+            resolve_existing_prefix_and_tail_parts(&existing_upper_file).unwrap();
         let parts_missing_lower_data = ResolvedPathParts {
             resolved: canon_vol_dir.join("data"),
             existing_len: canon_vol_dir.components().count(),
@@ -5502,11 +5644,15 @@ mod tests {
         // Also verify real on-disk `ensure_distinct_service_dirs` honors host volume case policy.
         let missing_lower_data = reg_vol_dir.join("data");
         let reg_tok = reg_vol_dir.join("tokens").join("ipc-handshake.token");
-        let real_reg_sep = ensure_distinct_service_dirs(&missing_lower_data, &reg_tok, &existing_upper_file);
+        let real_reg_sep =
+            ensure_distinct_service_dirs(&missing_lower_data, &reg_tok, &existing_upper_file);
         #[cfg(target_os = "macos")]
         match macos_path_is_case_sensitive(&existing_upper_file) {
             Some(true) => assert!(real_reg_sep.is_ok()),
-            Some(false) | None => assert!(matches!(real_reg_sep, Err(CompileError::SecurityBoundary { .. }))),
+            Some(false) | None => assert!(matches!(
+                real_reg_sep,
+                Err(CompileError::SecurityBoundary { .. })
+            )),
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         assert!(real_reg_sep.is_ok());
@@ -5531,7 +5677,8 @@ mod tests {
             }
         };
         // Differing existing inodes (`MountA` vs `MountB`) NEVER fold even if one mount returns `Some(false)`!
-        let parts_mount_a_sub = resolve_existing_prefix_and_tail_parts(&canon_mount_a.join("sub")).unwrap();
+        let parts_mount_a_sub =
+            resolve_existing_prefix_and_tail_parts(&canon_mount_a.join("sub")).unwrap();
         let parts_sibling_b_sub = ResolvedPathParts {
             resolved: fs::canonicalize(&sibling_b).unwrap().join("sub"),
             existing_len: canon_mount_a.components().count(),
@@ -5602,15 +5749,13 @@ mod tests {
         // is ASCII, deterministic inode identity succeeds cleanly.
         let existing_non_ascii_parent = reg_vol_dir.join("caf\u{00e9}_existing");
         fs::create_dir_all(&existing_non_ascii_parent).unwrap();
-        assert!(
-            ensure_distinct_service_dirs_with_case_probe(
-                &ascii_data,
-                &existing_non_ascii_parent.join("ipc-handshake.token"),
-                &existing_non_ascii_parent.join("teamkey.bin"),
-                true,
-                &mut cs_probe,
-            )
-            .is_ok()
-        );
+        assert!(ensure_distinct_service_dirs_with_case_probe(
+            &ascii_data,
+            &existing_non_ascii_parent.join("ipc-handshake.token"),
+            &existing_non_ascii_parent.join("teamkey.bin"),
+            true,
+            &mut cs_probe,
+        )
+        .is_ok());
     }
 }

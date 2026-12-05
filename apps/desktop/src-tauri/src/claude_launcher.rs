@@ -10,7 +10,9 @@ use crate::os_proc;
 
 #[derive(Debug, Error)]
 pub enum ClaudeLaunchError {
-    #[error("未在本机找到 Claude Desktop 安装路径（请确认已安装 Claude.app 或 Windows 版 Claude）")]
+    #[error(
+        "未在本机找到 Claude Desktop 安装路径（请确认已安装 Claude.app 或 Windows 版 Claude）"
+    )]
     NotInstalled,
 
     #[error("启动或重启 Claude Desktop 失败：{0}")]
@@ -57,9 +59,9 @@ impl From<ClaudeLaunchError> for DesktopScanFailure {
         match error {
             #[cfg(target_os = "macos")]
             ClaudeLaunchError::DesktopScan(failure) => failure,
-            ClaudeLaunchError::Scan(_) | ClaudeLaunchError::Process(_) | ClaudeLaunchError::NotInstalled => {
-                Self::Platform
-            }
+            ClaudeLaunchError::Scan(_)
+            | ClaudeLaunchError::Process(_)
+            | ClaudeLaunchError::NotInstalled => Self::Platform,
         }
     }
 }
@@ -201,7 +203,8 @@ pub fn macos_claude_candidates(home_dir: Option<&Path>) -> Vec<PathBuf> {
 pub fn discover_claude_macos_in(candidates: &[PathBuf]) -> Option<ClaudeInstall> {
     for bundle in candidates {
         let bin = bundle.join("Contents").join("MacOS").join("Claude");
-        if bundle.is_dir() && (bin.is_file() || bundle.join("Contents").join("Info.plist").is_file())
+        if bundle.is_dir()
+            && (bin.is_file() || bundle.join("Contents").join("Info.plist").is_file())
         {
             return Some(ClaudeInstall::MacApp {
                 bundle_path: bundle.clone(),
@@ -524,11 +527,7 @@ where
                 && !id.chars().any(char::is_whitespace)
         })
         .map(|s| s.to_string())
-        .or_else(|| {
-            manifest_app
-                .as_ref()
-                .map(|m| format!("{pfn}!{}", m.app_id))
-        })
+        .or_else(|| manifest_app.as_ref().map(|m| format!("{pfn}!{}", m.app_id)))
         .unwrap_or_else(|| format!("{pfn}!App"));
 
     Some(VerifiedMsixClaudeTarget {
@@ -623,7 +622,10 @@ where
             });
         }
         if let Some(local) = local_app_data {
-            let winapps_alias = local.join("Microsoft").join("WindowsApps").join("Claude.exe");
+            let winapps_alias = local
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("Claude.exe");
             if winapps_alias.is_file() {
                 return Some(ClaudeInstall::WindowsExe {
                     exe_path: winapps_alias,
@@ -692,7 +694,11 @@ pub fn discover_claude_desktop() -> Option<ClaudeInstall> {
     {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
-        discover_claude_windows_with(local.as_deref(), pf.as_deref(), query_verified_windows_msix_target)
+        discover_claude_windows_with(
+            local.as_deref(),
+            pf.as_deref(),
+            query_verified_windows_msix_target,
+        )
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -743,8 +749,9 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            cmd.spawn()
-                .map_err(|e| ClaudeLaunchError::Process(format!("macOS launch failed: {}", e.kind())))?;
+            cmd.spawn().map_err(|e| {
+                ClaudeLaunchError::Process(format!("macOS launch failed: {}", e.kind()))
+            })?;
             Ok(())
         }
         ClaudeInstall::WindowsExe { exe_path } => {
@@ -753,8 +760,9 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            cmd.spawn()
-                .map_err(|e| ClaudeLaunchError::Process(format!("Windows launch failed: {}", e.kind())))?;
+            cmd.spawn().map_err(|e| {
+                ClaudeLaunchError::Process(format!("Windows launch failed: {}", e.kind()))
+            })?;
             Ok(())
         }
         ClaudeInstall::WindowsMsix { apps_folder_id } => {
@@ -769,8 +777,9 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            cmd.spawn()
-                .map_err(|e| ClaudeLaunchError::Process(format!("MSIX launch failed: {}", e.kind())))?;
+            cmd.spawn().map_err(|e| {
+                ClaudeLaunchError::Process(format!("MSIX launch failed: {}", e.kind()))
+            })?;
             Ok(())
         }
         ClaudeInstall::LinuxBin { exe_path } => {
@@ -779,8 +788,9 @@ pub fn launch_claude_install(install: &ClaudeInstall) -> Result<(), ClaudeLaunch
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            cmd.spawn()
-                .map_err(|e| ClaudeLaunchError::Process(format!("Linux launch failed: {}", e.kind())))?;
+            cmd.spawn().map_err(|e| {
+                ClaudeLaunchError::Process(format!("Linux launch failed: {}", e.kind()))
+            })?;
             Ok(())
         }
     }
@@ -1046,7 +1056,10 @@ fn find_js_runtime_entrypoint_arg<'a>(exe_base: &str, argv: &'a [String]) -> Opt
         let tok = argv[idx].as_str();
         if tok == "--" {
             // `--` terminates runtime flags: the very next token (if non-empty) IS the entrypoint.
-            return argv.get(idx + 1).map(String::as_str).filter(|s| !s.is_empty());
+            return argv
+                .get(idx + 1)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
         }
         if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
             return None;
@@ -1700,13 +1713,12 @@ pub fn detect_running_claude_desktop_instances(
             if meta.uid() != my_uid {
                 continue;
             }
-            let stamp = match os_proc::query_linux_proc_starttime(pid)
-                .map_err(ClaudeLaunchError::Scan)?
-            {
-                os_proc::ProcInspectStatus::Alive(s) => s,
-                os_proc::ProcInspectStatus::Gone
-                | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
-            };
+            let stamp =
+                match os_proc::query_linux_proc_starttime(pid).map_err(ClaudeLaunchError::Scan)? {
+                    os_proc::ProcInspectStatus::Alive(s) => s,
+                    os_proc::ProcInspectStatus::Gone
+                    | os_proc::ProcInspectStatus::ForeignOrNonTarget => continue,
+                };
             let exe_path = match fs::read_link(entry.path().join("exe")) {
                 Ok(p) => p.to_string_lossy().to_string(),
                 Err(e)
@@ -1770,10 +1782,9 @@ pub fn detect_running_claude_desktop_instances(
                 out.status
             )));
         }
-        let rows = parse_json_list::<WinClaudeRow>(&String::from_utf8_lossy(&out.stdout))
-            .map_err(|e| {
-                ClaudeLaunchError::Scan(format!("malformed Windows Claude Desktop scan JSON: {e}"))
-            })?;
+        let rows = parse_json_list::<WinClaudeRow>(&String::from_utf8_lossy(&out.stdout)).map_err(
+            |e| ClaudeLaunchError::Scan(format!("malformed Windows Claude Desktop scan JSON: {e}")),
+        )?;
         let mut matched = Vec::new();
         for row in rows {
             let pid = row.process_id;
@@ -2024,32 +2035,34 @@ fn scan_claude_cli_on_host() -> Result<CliScanOutcome, String> {
         let rows = parse_json_list::<WinCliRow>(&String::from_utf8_lossy(&out.stdout))
             .map_err(|e| format!("malformed Windows Claude CLI scan JSON: {e}"))?;
 
-        Ok(CliScanOutcome::from_inspections(rows.into_iter().map(|row| {
-            let pid = row.process_id;
-            if pid == 0 || pid == std::process::id() {
-                return Ok(None);
-            }
-            let details = match os_proc::inspect_windows_process_strict(
-                pid,
-                &my_sid,
-                my_session,
-                row.session_id,
-                row.creation_file_time,
-            )? {
-                os_proc::ProcInspectStatus::Alive(d) => d,
-                os_proc::ProcInspectStatus::Gone
-                | os_proc::ProcInspectStatus::ForeignOrNonTarget => return Ok(None),
-            };
-            evaluate_windows_cli_row_details(
-                &details.image_path,
-                row.command_line.as_deref(),
-                row.creation_file_time,
-                details.creation_filetime,
-                &desktop_layout,
-            )
-            .map(|matched| matched.then_some(pid))
-            .map_err(|error| error.to_string())
-        })))
+        Ok(CliScanOutcome::from_inspections(rows.into_iter().map(
+            |row| {
+                let pid = row.process_id;
+                if pid == 0 || pid == std::process::id() {
+                    return Ok(None);
+                }
+                let details = match os_proc::inspect_windows_process_strict(
+                    pid,
+                    &my_sid,
+                    my_session,
+                    row.session_id,
+                    row.creation_file_time,
+                )? {
+                    os_proc::ProcInspectStatus::Alive(d) => d,
+                    os_proc::ProcInspectStatus::Gone
+                    | os_proc::ProcInspectStatus::ForeignOrNonTarget => return Ok(None),
+                };
+                evaluate_windows_cli_row_details(
+                    &details.image_path,
+                    row.command_line.as_deref(),
+                    row.creation_file_time,
+                    details.creation_filetime,
+                    &desktop_layout,
+                )
+                .map(|matched| matched.then_some(pid))
+                .map_err(|error| error.to_string())
+            },
+        )))
     }
 }
 
@@ -2243,7 +2256,11 @@ mod tests {
         let sys_app = dir.path().join("SysApps").join("Claude.app");
         let usr_app = dir.path().join("UserApps").join("Claude.app");
         fs::create_dir_all(usr_app.join("Contents").join("MacOS")).unwrap();
-        fs::write(usr_app.join("Contents").join("MacOS").join("Claude"), b"bin").unwrap();
+        fs::write(
+            usr_app.join("Contents").join("MacOS").join("Claude"),
+            b"bin",
+        )
+        .unwrap();
 
         assert_eq!(
             discover_claude_macos_in(&[sys_app.clone(), usr_app.clone()]),
@@ -2253,7 +2270,11 @@ mod tests {
         );
 
         fs::create_dir_all(sys_app.join("Contents").join("MacOS")).unwrap();
-        fs::write(sys_app.join("Contents").join("MacOS").join("Claude"), b"bin").unwrap();
+        fs::write(
+            sys_app.join("Contents").join("MacOS").join("Claude"),
+            b"bin",
+        )
+        .unwrap();
         assert_eq!(
             discover_claude_macos_in(&[sys_app.clone(), usr_app]),
             Some(ClaudeInstall::MacApp {
@@ -2410,7 +2431,8 @@ mod tests {
             name: "Claude".into(),
             publisher: r#"CN=Anthropic, O="Anthropic, PBC", C=US"#.into(),
             package_family_name: "Claude_pzs8sxrjxfjjc".into(),
-            install_location: r"C:\Program Files\WindowsApps\Claude_1.0.0_x64__pzs8sxrjxfjjc".into(),
+            install_location: r"C:\Program Files\WindowsApps\Claude_1.0.0_x64__pzs8sxrjxfjjc"
+                .into(),
         };
         assert!(is_verified_anthropic_msix_package(&quoted_real_pkg));
 
@@ -2421,20 +2443,20 @@ mod tests {
         assert_eq!(parsed_app.executable.as_deref(), Some(r"app\Claude.exe"));
 
         // Single-package binding ignores spoof package and reads ONLY the verified package's location.
-        let selected = select_verified_msix_claude_target_with(
-            &[spoof_dn_pkg, quoted_real_pkg],
-            &[],
-            |loc| {
+        let selected =
+            select_verified_msix_claude_target_with(&[spoof_dn_pkg, quoted_real_pkg], &[], |loc| {
                 assert_eq!(
                     loc,
                     Path::new(r"C:\Program Files\WindowsApps\Claude_1.0.0_x64__pzs8sxrjxfjjc")
                 );
                 Some(manifest.to_string())
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         assert_eq!(selected.apps_folder_id, "Claude_pzs8sxrjxfjjc!ClaudeApp");
-        assert_eq!(selected.manifest_executable.as_deref(), Some(r"app\Claude.exe"));
+        assert_eq!(
+            selected.manifest_executable.as_deref(),
+            Some(r"app\Claude.exe")
+        );
 
         let layout = TrustedWindowsClaudeLayout::from_msix_target(
             Some(Path::new(r"C:\Users\Alice\AppData\Local")),
@@ -2512,22 +2534,18 @@ mod tests {
         );
 
         // 3. Windows JS runtime whose entrypoint ITSELF is `claude-guard` stays excluded (`Ok(false)`).
-        assert!(
-            !evaluate_windows_cli_candidate(
-                r"C:\Program Files\nodejs\node.exe",
-                Some(r#""C:\Program Files\nodejs\node.exe" "C:\repo\claude-guard\build.js""#),
-                &layout
-            )
-            .unwrap()
-        );
-
-        // 4. Active Windows JS runtime with `command_line: None` MUST fail closed (`Err`), NEVER `Ok(false)`!
-        assert!(evaluate_windows_cli_candidate(
+        assert!(!evaluate_windows_cli_candidate(
             r"C:\Program Files\nodejs\node.exe",
-            None,
+            Some(r#""C:\Program Files\nodejs\node.exe" "C:\repo\claude-guard\build.js""#),
             &layout
         )
-        .is_err());
+        .unwrap());
+
+        // 4. Active Windows JS runtime with `command_line: None` MUST fail closed (`Err`), NEVER `Ok(false)`!
+        assert!(
+            evaluate_windows_cli_candidate(r"C:\Program Files\nodejs\node.exe", None, &layout)
+                .is_err()
+        );
 
         // 5. Unix native `claude` & JS runtime carrying `claude-guard` or `--type=renderer` in prompt args
         //    MUST classify as CLI (`true`).
@@ -2623,14 +2641,12 @@ mod tests {
                 "claude".into(),
             ]
         ));
-        assert!(
-            !evaluate_windows_cli_candidate(
-                r"C:\Users\Alice\.bun\bin\bun.exe",
-                Some(r#""C:\Users\Alice\.bun\bin\bun.exe" run C:\tmp\unrelated.js --prompt claude"#),
-                &layout
-            )
-            .unwrap()
-        );
+        assert!(!evaluate_windows_cli_candidate(
+            r"C:\Users\Alice\.bun\bin\bun.exe",
+            Some(r#""C:\Users\Alice\.bun\bin\bun.exe" run C:\tmp\unrelated.js --prompt claude"#),
+            &layout
+        )
+        .unwrap());
 
         // 4. Windows blank/whitespace CommandLine AND missing/mismatched CreationDate MUST fail closed (Err)!
         assert!(evaluate_windows_cli_candidate(
@@ -2787,7 +2803,10 @@ mod tests {
         ));
         assert!(!classify_unix_claude_cli_exe_and_argv(
             "/opt/homebrew/bin/bunx",
-            &["bunx".into(), "@anthropic-ai/claude-code-tools@1.0.0".into()]
+            &[
+                "bunx".into(),
+                "@anthropic-ai/claude-code-tools@1.0.0".into()
+            ]
         ));
 
         // 5. Windows standalone value options & `--` terminator consistency check.
@@ -2827,7 +2846,15 @@ mod tests {
         let positive_unix: Vec<(&str, Vec<&str>)> = vec![
             (
                 "/opt/homebrew/bin/deno",
-                vec!["deno", "run", "--cached-only", "--lock", "--config", "/tmp/deno.json", cli_js],
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--lock",
+                    "--config",
+                    "/tmp/deno.json",
+                    cli_js,
+                ],
             ),
             (
                 "/opt/homebrew/bin/deno",
@@ -2835,7 +2862,13 @@ mod tests {
             ),
             (
                 "/opt/homebrew/bin/deno",
-                vec!["deno", "run", "--cached-only", "--v8-flags=--max-old-space-size=4096", cli_js],
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--v8-flags=--max-old-space-size=4096",
+                    cli_js,
+                ],
             ),
             (
                 "/opt/homebrew/bin/deno",
@@ -2851,7 +2884,13 @@ mod tests {
             ),
             (
                 "/opt/homebrew/bin/deno",
-                vec!["deno", "run", "--cached-only", "--env-file=/tmp/.env", cli_js],
+                vec![
+                    "deno",
+                    "run",
+                    "--cached-only",
+                    "--env-file=/tmp/.env",
+                    cli_js,
+                ],
             ),
             // 2. Node mandatory separate-value flags (`--debug-port`, `--report-directory`, etc.)
             (
@@ -2877,12 +2916,19 @@ mod tests {
             // 3. Bun mandatory separate-value flags and defensive `--inspect` handling
             (
                 "/opt/homebrew/bin/bun",
-                vec!["bun", "run", "--shell", "bun", "--elide-lines", "10", "-F", "@anthropic-ai/app", cli_js],
+                vec![
+                    "bun",
+                    "run",
+                    "--shell",
+                    "bun",
+                    "--elide-lines",
+                    "10",
+                    "-F",
+                    "@anthropic-ai/app",
+                    cli_js,
+                ],
             ),
-            (
-                "/opt/homebrew/bin/node",
-                vec!["node", "--inspect", cli_js],
-            ),
+            ("/opt/homebrew/bin/node", vec!["node", "--inspect", cli_js]),
             (
                 "/opt/homebrew/bin/bun",
                 vec!["bun", "--inspect", "-unknown", cli_js],
@@ -3083,8 +3129,12 @@ mod tests {
         }
 
         // Scan error variant formats cleanly without misleading launch prefix.
-        let scan_err = ClaudeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
-        assert_eq!(scan_err.to_string(), "proc_pidpath failed for pid 42 (errno=Some(1))");
+        let scan_err =
+            ClaudeLaunchError::Scan("proc_pidpath failed for pid 42 (errno=Some(1))".into());
+        assert_eq!(
+            scan_err.to_string(),
+            "proc_pidpath failed for pid 42 (errno=Some(1))"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -3104,7 +3154,8 @@ mod tests {
         let pid = process.id();
         let identity = os_proc::capture_proc_instance_id(pid).unwrap();
         fs::remove_file(&executable).unwrap();
-        let direct_path = os_proc::query_macos_proc_path_checked(pid, my_uid, &identity.start_stamp);
+        let direct_path =
+            os_proc::query_macos_proc_path_checked(pid, my_uid, &identity.start_stamp);
         let scan = scan_macos_claude_desktop_instances_in_pids(my_uid, &[1, pid]);
         let running = process.try_wait();
         finish_macos_fixture(process);
@@ -3138,7 +3189,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let process = spawn_macos_fixture(&dir.path().join(relative_path));
         let pid = process.id();
-        let actual = scan_macos_claude_desktop_instances_in_pids(unsafe { libc::geteuid() }, &[pid]);
+        let actual =
+            scan_macos_claude_desktop_instances_in_pids(unsafe { libc::geteuid() }, &[pid]);
         finish_macos_fixture(process);
         (pid, actual.unwrap())
     }
@@ -3222,8 +3274,8 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         let dir = TempDir::new().unwrap();
         for name in [
-            "claude", "node", "nodejs", "bun", "bunx", "deno", "ClAuDe", "NoDe", "NoDeJs",
-            "BuN", "BuNx", "DeNo",
+            "claude", "node", "nodejs", "bun", "bunx", "deno", "ClAuDe", "NoDe", "NoDeJs", "BuN",
+            "BuNx", "DeNo",
         ] {
             let exe = dir.path().join(name);
             let child = spawn_macos_fixture(&exe);

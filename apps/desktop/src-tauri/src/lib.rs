@@ -218,7 +218,10 @@ pub fn sanitize_proxy_groups_with_map(
 
         if safe_now.is_empty() && !raw_now.is_empty() && !is_forbidden_proxy_name(&raw_now) {
             safe_now = sanitize_display_text(&raw_now);
-            map.insert((safe_group.clone(), safe_now.clone()), (g.name.clone(), raw_now));
+            map.insert(
+                (safe_group.clone(), safe_now.clone()),
+                (g.name.clone(), raw_now),
+            );
         }
 
         sanitized_groups.push(ProxyGroupInfo {
@@ -490,7 +493,8 @@ pub fn build_alert_items(
             || env_info.conflict_detection_state == DetectionState::Unknown
         {
             let detail = if env_info.conflict_processes.is_empty() {
-                "系统冲突代理进程检测未确认（已阻止启动），请检查是否有其他代理工具正在运行。".into()
+                "系统冲突代理进程检测未确认（已阻止启动），请检查是否有其他代理工具正在运行。"
+                    .into()
             } else {
                 let names: Vec<String> = env_info
                     .conflict_processes
@@ -543,7 +547,10 @@ pub fn build_alert_items(
     }
 
     if early_launch.scan_error {
-        let diagnostic = early_launch.scan_diagnostic.as_deref().unwrap_or("未提供诊断");
+        let diagnostic = early_launch
+            .scan_diagnostic
+            .as_deref()
+            .unwrap_or("未提供诊断");
         alerts.push(AlertItem {
             code: "claude_scan_failed".into(),
             title: "Claude 桌面端进程状态未确认（已暂停普通启动）".into(),
@@ -593,7 +600,9 @@ pub fn assemble_ui_snapshot(
     let sanitized_ipc_err = ipc_error.as_deref().map(sanitize_display_text);
     let sanitized_env_err = raw_env_err.as_deref().map(sanitize_display_text);
 
-    let orphan_unconfirmed = sanitized_status.as_ref().is_some_and(detect_orphan_unconfirmed);
+    let orphan_unconfirmed = sanitized_status
+        .as_ref()
+        .is_some_and(detect_orphan_unconfirmed);
     let alerts = build_alert_items(
         sanitized_status.as_ref(),
         sanitized_env.as_ref(),
@@ -688,8 +697,11 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
         Err(err) => {
             // If identity policy itself is unconfigured fail-closed (e.g. missing release SHA-256),
             // surface it immediately as identity alert rather than generic offline gray.
-            if let Err(IpcClientError::ServerIdentityRejected(cfg_msg)) =
-                state.ipc.config().identity_policy.validate_policy_configuration()
+            if let Err(IpcClientError::ServerIdentityRejected(cfg_msg)) = state
+                .ipc
+                .config()
+                .identity_policy
+                .validate_policy_configuration()
             {
                 ipc_identity_error = Some(cfg_msg);
             } else {
@@ -700,13 +712,7 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
     };
 
     let env_res = if status.is_some() {
-        Some(
-            state
-                .ipc
-                .env_inspect()
-                .await
-                .map_err(|e| e.to_string()),
-        )
+        Some(state.ipc.env_inspect().await.map_err(|e| e.to_string()))
     } else {
         None
     };
@@ -788,7 +794,9 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
                         auto_config_url_set: false,
                         detail: String::new(),
                     },
-                    guard.early_tracker.observe(true, Err(&DesktopScanFailure::Task)),
+                    guard
+                        .early_tracker
+                        .observe(true, Err(&DesktopScanFailure::Task)),
                     has_personal_yaml,
                     personal_yaml_bytes,
                     Vec::new(),
@@ -999,9 +1007,8 @@ pub fn validate_subscription_redirect_target(
     let next = current
         .join(location.trim())
         .map_err(|_| format!("拉取个人订阅失败（来源：{redacted_label}，原因：重定向地址无效）"))?;
-    let (validated, _) = validate_and_redact_subscription_url(next.as_str()).map_err(|reason| {
-        format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）")
-    })?;
+    let (validated, _) = validate_and_redact_subscription_url(next.as_str())
+        .map_err(|reason| format!("拉取个人订阅失败（来源：{redacted_label}，原因：{reason}）"))?;
     if validated.origin() != current.origin() {
         return Err(format!(
             "拉取个人订阅失败（来源：{redacted_label}，原因：禁止跨站重定向）"
@@ -1172,7 +1179,8 @@ async fn sync_subscription_url(
     subscription_url: String,
 ) -> Result<SubscriptionSyncResult, String> {
     const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
-    let (mut current_url, redacted_label) = validate_and_redact_subscription_url(&subscription_url)?;
+    let (mut current_url, redacted_label) =
+        validate_and_redact_subscription_url(&subscription_url)?;
     let start_gen = state.subscription_gen.load(Ordering::SeqCst);
     let label_for_fetch = redacted_label.clone();
 
@@ -1275,10 +1283,7 @@ async fn sync_subscription_url(
 }
 
 #[tauri::command]
-async fn clear_subscription(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+async fn clear_subscription(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let _guard = state.lifecycle_lock.lock().await;
     user_storage::clear_personal_yaml()
         .map_err(|e| sanitize_display_text(&format!("清除本地个人订阅失败：{e}")))?;
@@ -1379,7 +1384,10 @@ async fn verify_live_ready_and_clean_before_spawn(ipc: &IpcClient) -> Result<(),
 async fn perform_launch_isolated_chrome(state: &AppState) -> Result<u32, String> {
     let snap = collect_snapshot(state).await;
     if !snap.ready_for_launch {
-        return Err("新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动隔离浏览器".into());
+        return Err(
+            "新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动隔离浏览器"
+                .into(),
+        );
     }
     let known_managed = {
         let guard = state.managed_chrome_instances.lock().await;
@@ -1410,7 +1418,10 @@ async fn perform_launch_isolated_chrome(state: &AppState) -> Result<u32, String>
 async fn perform_launch_claude_desktop(state: &AppState) -> Result<String, String> {
     let snap = collect_snapshot(state).await;
     if !snap.ready_for_launch {
-        return Err("新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动 Claude 桌面端".into());
+        return Err(
+            "新加坡固定出口专线尚未就绪、存在未确认环境检查或待重启应用，已阻止启动 Claude 桌面端"
+                .into(),
+        );
     }
     verify_live_ready_and_clean_before_spawn(&state.ipc).await?;
 
@@ -1422,10 +1433,7 @@ async fn perform_launch_claude_desktop(state: &AppState) -> Result<String, Strin
 }
 
 #[tauri::command]
-async fn launch_isolated_chrome(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<u32, String> {
+async fn launch_isolated_chrome(app: AppHandle, state: State<'_, AppState>) -> Result<u32, String> {
     let _guard = state.lifecycle_lock.lock().await;
     let pid = perform_launch_isolated_chrome(&state).await?;
     let _ = refresh_and_emit(&app, &state).await;
@@ -1451,7 +1459,10 @@ async fn restart_claude_desktop(
     let _guard = state.lifecycle_lock.lock().await;
     let snap = collect_snapshot(&state).await;
     if !(snap.ready_for_restart || snap.ready_for_launch) {
-        return Err("新加坡固定出口专线尚未就绪或存在系统代理/环境异常，禁止在此状态下重启 Claude 桌面端".into());
+        return Err(
+            "新加坡固定出口专线尚未就绪或存在系统代理/环境异常，禁止在此状态下重启 Claude 桌面端"
+                .into(),
+        );
     }
 
     tokio::task::spawn_blocking(|| {
@@ -1586,7 +1597,11 @@ pub fn build_sanitized_diagnostics_report(
     });
 
     summary_text = sanitize_display_text(&summary_text);
-    let mut lines = vec![summary_text.clone(), String::new(), "检查明细：".to_string()];
+    let mut lines = vec![
+        summary_text.clone(),
+        String::new(),
+        "检查明细：".to_string(),
+    ];
     for chk in &checks {
         let icon = if chk.ok { "PASS" } else { "WARN" };
         lines.push(format!("- [{icon}] {}: {}", chk.name, chk.detail));
@@ -1654,9 +1669,7 @@ fn write_system_clipboard(text: &str) -> Result<(), String> {
                 .write_all(text.as_bytes())
                 .map_err(|e| format!("写入剪贴板失败：{e}"))?;
         }
-        let status = child
-            .wait()
-            .map_err(|e| format!("等待 pbcopy 失败：{e}"))?;
+        let status = child.wait().map_err(|e| format!("等待 pbcopy 失败：{e}"))?;
         if !status.success() {
             return Err("pbcopy 返回非零状态".into());
         }
@@ -1752,14 +1765,31 @@ async fn build_exit_prompt_payload(state: &AppState) -> ExitPromptPayload {
         )
     });
 
-    evaluate_exit_plan(status_res.as_ref().map_err(|e| e.as_str()), claude_res, chrome_res, cli_res)
+    evaluate_exit_plan(
+        status_res.as_ref().map_err(|e| e.as_str()),
+        claude_res,
+        chrome_res,
+        cli_res,
+    )
 }
 
 /// Fail-closed exit pipeline (P1-3): never trusts unverified frontend hints or swallowed errors.
 /// Guarantees managed apps exit and ZERO terminal `claude` CLI sessions are running BEFORE stopping TUN,
 /// and permits an unreadable CLI scan only after confirming the tunnel is stopped.
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_confirmed_exit_with<FStatus, FCli, FScanApps, FTerminateApps, FStop, FStatusFut, FCliFut, FScanFut, FTermFut, FStopFut, CliResult>(
+pub async fn execute_confirmed_exit_with<
+    FStatus,
+    FCli,
+    FScanApps,
+    FTerminateApps,
+    FStop,
+    FStatusFut,
+    FCliFut,
+    FScanFut,
+    FTermFut,
+    FStopFut,
+    CliResult,
+>(
     force_stop: bool,
     mut query_status: FStatus,
     mut scan_cli: FCli,
@@ -1832,9 +1862,9 @@ where
         .await
         .map_err(|e| format!("无法确认受管应用进程状态，已阻止退出：{e}"))?;
     if !desktop_pids.is_empty() || !chrome_pids.is_empty() {
-        terminate_apps()
-            .await
-            .map_err(|e| format!("未能安全关闭 Claude 桌面端或工作浏览器，已保留专线与主窗口：{e}"))?;
+        terminate_apps().await.map_err(|e| {
+            format!("未能安全关闭 Claude 桌面端或工作浏览器，已保留专线与主窗口：{e}")
+        })?;
         let (rem_desktop, rem_chrome) = scan_apps()
             .await
             .map_err(|e| format!("关闭后复检应用进程失败，已保留专线与主窗口：{e}"))?;
@@ -1844,9 +1874,9 @@ where
     }
 
     if cli_scan_degraded {
-        let rechecked_status = query_status().await.map_err(|error| {
-            format!("退出前无法重新确认守护服务状态，已保留主窗口：{error}")
-        })?;
+        let rechecked_status = query_status()
+            .await
+            .map_err(|error| format!("退出前无法重新确认守护服务状态，已保留主窗口：{error}"))?;
         if !can_exit_without_tunnel_risk(&rechecked_status) {
             return Err("退出前检测到专线状态变化，请重新检查后再退出。已保留主窗口。".into());
         }
@@ -2151,8 +2181,14 @@ mod tests {
         let (filtered, map) = sanitize_proxy_groups_with_map(raw);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "日常节点");
-        assert!(!filtered[0].all.iter().any(|n| n.to_ascii_lowercase().contains("clash")));
-        assert!(!filtered[0].all.iter().any(|n| n.to_ascii_lowercase().contains("dmit")));
+        assert!(!filtered[0]
+            .all
+            .iter()
+            .any(|n| n.to_ascii_lowercase().contains("clash")));
+        assert!(!filtered[0]
+            .all
+            .iter()
+            .any(|n| n.to_ascii_lowercase().contains("dmit")));
         let first_display = filtered[0].all[0].clone();
         assert_eq!(
             map.get(&("日常节点".into(), first_display)),
@@ -2990,7 +3026,10 @@ mod tests {
             )
             .await;
             let error = result.unwrap_err();
-            assert!(error.contains(diagnostic) && error.contains("已保留主窗口"), "{error}");
+            assert!(
+                error.contains(diagnostic) && error.contains("已保留主窗口"),
+                "{error}"
+            );
             assert_eq!(status_reads.get(), 2);
             assert_eq!(stop_calls.get(), 0);
         }
@@ -3161,7 +3200,9 @@ mod tests {
         assert!(validate_and_redact_subscription_url("").is_err());
         assert!(validate_and_redact_subscription_url("file:///etc/passwd").is_err());
         assert!(validate_and_redact_subscription_url("http://sub.example.com/a").is_err());
-        assert!(validate_and_redact_subscription_url("https://user:pass@sub.example.com/a").is_err());
+        assert!(
+            validate_and_redact_subscription_url("https://user:pass@sub.example.com/a").is_err()
+        );
         assert!(validate_and_redact_subscription_url("https://localhost/sub").is_err());
         assert!(validate_and_redact_subscription_url("https://127.0.0.1/sub").is_err());
         assert!(validate_and_redact_subscription_url("https://10.0.0.1/sub").is_err());
@@ -3174,9 +3215,10 @@ mod tests {
         assert!(validate_and_redact_subscription_url("https://[fe80::1]/sub").is_err());
         assert!(validate_and_redact_subscription_url("https://[::ffff:127.0.0.1]/sub").is_err());
 
-        let (parsed, redacted) =
-            validate_and_redact_subscription_url("https://sub.example.com/api/v1/client/subscribe?token=supersecret123")
-                .unwrap();
+        let (parsed, redacted) = validate_and_redact_subscription_url(
+            "https://sub.example.com/api/v1/client/subscribe?token=supersecret123",
+        )
+        .unwrap();
         assert_eq!(parsed.scheme(), "https");
         assert!(!redacted.contains("supersecret123"));
         assert!(!redacted.contains("subscribe"));
@@ -3212,11 +3254,9 @@ mod tests {
         // Client builder with referer disabled + redirect::Policy::none + resolved public SocketAddr builds cleanly.
         let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
         assert!(!is_forbidden_subscription_ip(public_ip));
-        let built = subscription_client_builder(
-            "sub.example.com",
-            &[SocketAddr::new(public_ip, 443)],
-        )
-        .build();
+        let built =
+            subscription_client_builder("sub.example.com", &[SocketAddr::new(public_ip, 443)])
+                .build();
         assert!(built.is_ok());
     }
 
@@ -3459,8 +3499,9 @@ mod tests {
             ),
             (&diagnostic, "proc_pidinfo(PROC_PIDTBSDINFO)", libc::EPERM),
         ] {
-            let early =
-                tracing::dispatcher::with_default(&dispatch, || tracker.observe(true, Err(failure)));
+            let early = tracing::dispatcher::with_default(&dispatch, || {
+                tracker.observe(true, Err(failure))
+            });
             let snapshot = assemble_ui_snapshot(
                 1,
                 Some(ServiceStatusResult {
@@ -3517,7 +3558,10 @@ mod tests {
             let output = log.0.lock().unwrap();
             for diagnostic in [&alert.detail, std::str::from_utf8(&output).unwrap()] {
                 assert!(diagnostic.contains(operation), "{diagnostic}");
-                assert!(diagnostic.contains(&format!("errno={errno}")), "{diagnostic}");
+                assert!(
+                    diagnostic.contains(&format!("errno={errno}")),
+                    "{diagnostic}"
+                );
                 assert!(diagnostic.contains(&std::io::Error::from_raw_os_error(errno).to_string()));
                 if errno == libc::EPERM {
                     assert!(diagnostic.contains(&pid.to_string()), "{diagnostic}");
@@ -3937,11 +3981,9 @@ mod tests {
     #[tokio::test]
     async fn r3_p2_3_subscription_client_no_proxy_and_unified_total_deadline() {
         let public_ip: IpAddr = "93.184.216.34".parse().unwrap();
-        let client = subscription_client_builder(
-            "sub.example.com",
-            &[SocketAddr::new(public_ip, 443)],
-        )
-        .build();
+        let client =
+            subscription_client_builder("sub.example.com", &[SocketAddr::new(public_ip, 443)])
+                .build();
         assert!(client.is_ok());
 
         let err = with_subscription_total_timeout(
@@ -4273,7 +4315,13 @@ mod tests {
         let res_r7_neg = execute_confirmed_exit_with(
             false,
             || async { Ok(ready.clone()) },
-            || async move { Ok(if r7_negative_detected { vec![712] } else { vec![] }) },
+            || async move {
+                Ok(if r7_negative_detected {
+                    vec![712]
+                } else {
+                    vec![]
+                })
+            },
             || async { Ok((vec![], vec![])) },
             || async { Ok(()) },
             move |_| {
@@ -4288,7 +4336,10 @@ mod tests {
             },
         )
         .await;
-        assert!(res_r7_neg.is_ok(), "unrelated script with Claude-named lockfile must allow exit");
+        assert!(
+            res_r7_neg.is_ok(),
+            "unrelated script with Claude-named lockfile must allow exit"
+        );
         assert_eq!(stop_called.load(Ordering::SeqCst), 1);
     }
 
@@ -4450,9 +4501,7 @@ mod tests {
         let err_zero = execute_confirmed_exit_with(
             false,
             || async { Ok(ready.clone()) },
-            || async {
-                os_proc::collect_macos_uid_pids_with(501, Some(100), 64, 4, |_| Ok(0))
-            },
+            || async { os_proc::collect_macos_uid_pids_with(501, Some(100), 64, 4, |_| Ok(0)) },
             || async { Ok((vec![], vec![])) },
             || async { Ok(()) },
             move |_| {
@@ -4530,7 +4579,10 @@ mod tests {
             false,
             || async { Ok(ready.clone()) },
             || async {
-                Err("proc_pidpath failed with ENOENT (2) while live process pid 9999 still present".into())
+                Err(
+                    "proc_pidpath failed with ENOENT (2) while live process pid 9999 still present"
+                        .into(),
+                )
             },
             || async { Ok((vec![], vec![])) },
             || async { Ok(()) },
@@ -4571,7 +4623,10 @@ mod tests {
             },
         )
         .await;
-        assert!(ok_res.is_ok(), "clean controlled scan must stop tunnel: {ok_res:?}");
+        assert!(
+            ok_res.is_ok(),
+            "clean controlled scan must stop tunnel: {ok_res:?}"
+        );
         assert_eq!(stop_ok_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -4624,9 +4679,7 @@ mod tests {
             if unlink {
                 std::fs::remove_file(&exe).unwrap();
             }
-            let scan_cli = || {
-                claude_launcher::scan_macos_claude_cli_pids_in_pids(uid, &[pid])
-            };
+            let scan_cli = || claude_launcher::scan_macos_claude_cli_pids_in_pids(uid, &[pid]);
             let plan = evaluate_exit_plan(Ok(&ready), Ok(vec![]), Ok(vec![]), scan_cli());
             let stop_calls = Cell::new(0);
             let scan_calls = Cell::new(0);
@@ -4717,37 +4770,38 @@ mod tests {
 
         let stop_calls = Arc::new(AtomicU64::new(0));
         let stop_c = Arc::clone(&stop_calls);
-        let err = execute_confirmed_exit_with(
-            false,
-            || async { Ok(ready.clone()) },
-            || async move {
-                claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[child_pid])
-            },
-            || async move {
-                let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
-                    my_uid,
-                    &[child_pid],
-                )
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|i| i.pid)
-                .collect();
-                Ok((d, vec![]))
-            },
-            || async { Ok(()) },
-            move |_| {
-                let c = Arc::clone(&stop_c);
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    Ok(TunnelStopResult {
-                        ok: true,
-                        state: ServiceState::Stopped,
-                    })
-                }
-            },
-        )
-        .await
-        .unwrap_err();
+        let err =
+            execute_confirmed_exit_with(
+                false,
+                || async { Ok(ready.clone()) },
+                || async move {
+                    claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[child_pid])
+                },
+                || async move {
+                    let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
+                        my_uid,
+                        &[child_pid],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|i| i.pid)
+                    .collect();
+                    Ok((d, vec![]))
+                },
+                || async { Ok(()) },
+                move |_| {
+                    let c = Arc::clone(&stop_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(TunnelStopResult {
+                            ok: true,
+                            state: ServiceState::Stopped,
+                        })
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
         assert!(err.contains("ENOENT"));
         assert_eq!(
             stop_calls.load(Ordering::SeqCst),
@@ -4772,36 +4826,37 @@ mod tests {
 
         let stop_after = Arc::new(AtomicU64::new(0));
         let stop_ca = Arc::clone(&stop_after);
-        let ok_res = execute_confirmed_exit_with(
-            false,
-            || async { Ok(ready.clone()) },
-            || async move {
-                claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[zombie_pid])
-            },
-            || async move {
-                let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
-                    my_uid,
-                    &[zombie_pid],
-                )
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|i| i.pid)
-                .collect();
-                Ok((d, vec![]))
-            },
-            || async { Ok(()) },
-            move |_| {
-                let c = Arc::clone(&stop_ca);
-                async move {
-                    c.fetch_add(1, Ordering::SeqCst);
-                    Ok(TunnelStopResult {
-                        ok: true,
-                        state: ServiceState::Stopped,
-                    })
-                }
-            },
-        )
-        .await;
+        let ok_res =
+            execute_confirmed_exit_with(
+                false,
+                || async { Ok(ready.clone()) },
+                || async move {
+                    claude_launcher::scan_macos_claude_cli_pids_in_pids(my_uid, &[zombie_pid])
+                },
+                || async move {
+                    let d: Vec<u32> = claude_launcher::scan_macos_claude_desktop_instances_in_pids(
+                        my_uid,
+                        &[zombie_pid],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|i| i.pid)
+                    .collect();
+                    Ok((d, vec![]))
+                },
+                || async { Ok(()) },
+                move |_| {
+                    let c = Arc::clone(&stop_ca);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(TunnelStopResult {
+                            ok: true,
+                            state: ServiceState::Stopped,
+                        })
+                    }
+                },
+            )
+            .await;
         let _ = zombie.wait();
         assert!(
             ok_res.is_ok(),
