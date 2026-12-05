@@ -1,0 +1,340 @@
+//! Storage and lifetime of the fixed, user-owned persistent Chrome profile.
+//! The caller still owns proof verification and the process creation boundary.
+use super::PrivateDir;
+use serde::{Deserialize, Serialize};
+use shared_types::managed_session::{valid_id, ProcessIdentity};
+use std::ffi::CStr;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const PROFILE: &str = "managed-chrome";
+const OWNER: &CStr = c"managed-chrome.owner";
+const FIRST_RELEASE: &CStr = c"managed-chrome.first-release";
+const ACTIVE: &CStr = c"managed-chrome.active";
+const LOCK: &CStr = c"managed-chrome.lock";
+const RESET_PENDING: &CStr = c"managed-chrome.reset-pending";
+const SCHEMA: u16 = 1;
+const MAX_RECORD: usize = 4096;
+const CHROME_HOLDERS: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie"];
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Ownership {
+    schema: u16,
+    uid: u32,
+    dev: u64,
+    inode: u64,
+    canonical: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Active {
+    profile: Ownership,
+    run_id: String,
+    generation: String,
+    owner: ProcessIdentity,
+}
+
+#[derive(Serialize)]
+struct ResetRecord<'a> {
+    schema: u16,
+    reset_at_ms: i64,
+    old_profile: &'a Ownership,
+    new_profile: Option<&'a Ownership>,
+    needs_initial_sign_in: bool,
+    result: &'static str,
+}
+
+pub struct ManagedPersistent {
+    root: PrivateDir,
+    profile: PrivateDir,
+    owner: Ownership,
+    active: File,
+    _lock: File,
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(file: &File) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    file.take((MAX_RECORD + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RECORD {
+        return Err(io::Error::other("user-mode profile record is oversized"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn write_record<T: Serialize>(root: &PrivateDir, name: &CStr, data: &T) -> io::Result<File> {
+    let bytes = serde_json::to_vec(data)?;
+    if bytes.len() > MAX_RECORD {
+        return Err(io::Error::other("user-mode profile record is oversized"));
+    }
+    let temp = std::ffi::CString::new(format!(
+        ".profile.{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ))
+    .expect("temporary profile record name is hexadecimal");
+    let mut file = root.open_private(&temp, true)?;
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        root.commit_new(&temp, name, &file)
+    })();
+    if let Err(error) = result {
+        root.unlink_if_same(&temp, &file)?;
+        return Err(error);
+    }
+    Ok(file)
+}
+
+fn absent(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn no_chrome_holders(profile: &PrivateDir) -> io::Result<()> {
+    profile.recheck()?;
+    for name in CHROME_HOLDERS {
+        if !absent(&profile.path().join(name))? {
+            return Err(io::Error::other("Chrome profile holder is present"));
+        }
+    }
+    Ok(())
+}
+
+fn no_active_session(root: &PrivateDir) -> io::Result<()> {
+    for marker in [ACTIVE, RESET_PENDING] {
+        if !absent(&root.path().join(marker.to_str().unwrap()))? {
+            return Err(io::Error::other(
+                "previous managed Chrome cleanup or reset is unconfirmed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn lock(root: &PrivateDir) -> io::Result<File> {
+    let lock = match root.open_private(LOCK, true) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            root.open_private(LOCK, false)?
+        }
+        Err(error) => return Err(error),
+    };
+    lock.try_lock()
+        .map_err(|_| io::Error::other("managed Chrome profile is occupied"))?;
+    Ok(lock)
+}
+
+fn profile_and_ownership(root: &PrivateDir, create: bool) -> io::Result<(PrivateDir, Ownership)> {
+    let uid = unsafe { libc::geteuid() };
+    let path = root.path().join(PROFILE);
+    let new_profile = absent(&path)?;
+    if new_profile {
+        if !create
+            || !absent(&root.path().join(OWNER.to_str().unwrap()))?
+            || !absent(&root.path().join(FIRST_RELEASE.to_str().unwrap()))?
+        {
+            return Err(io::Error::other("profile ownership cannot be determined"));
+        }
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+    }
+    let profile = PrivateDir::open(&path, uid)?;
+    let meta = fs::symlink_metadata(&path)?;
+    let actual = Ownership {
+        schema: SCHEMA,
+        uid,
+        dev: meta.dev(),
+        inode: meta.ino(),
+        canonical: path,
+    };
+    if new_profile {
+        write_record(root, OWNER, &actual)?;
+    } else if read_record::<Ownership>(&root.open_private(OWNER, false)?)? != actual {
+        return Err(io::Error::other(
+            "managed Chrome profile ownership does not match",
+        ));
+    }
+    profile.recheck()?;
+    Ok((profile, actual))
+}
+
+fn first_release(root: &PrivateDir, owner: &Ownership) -> io::Result<bool> {
+    match root.open_private(FIRST_RELEASE, false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+        Ok(file) if read_record::<Ownership>(&file)? == *owner => Ok(true),
+        Ok(_) => Err(io::Error::other(
+            "first-release record does not match profile",
+        )),
+    }
+}
+
+pub fn needs_initial_sign_in() -> io::Result<bool> {
+    let root = match PrivateDir::product(false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        result => result?,
+    };
+    no_active_session(&root)?;
+    if absent(&root.path().join(PROFILE))? && absent(&root.path().join("managed-chrome.owner"))? {
+        return Ok(true);
+    }
+    let (_, owner) = profile_and_ownership(&root, false)?;
+    Ok(!first_release(&root, &owner)?)
+}
+
+impl ManagedPersistent {
+    pub fn reserve(run_id: &str, generation: &str, owner: ProcessIdentity) -> io::Result<Self> {
+        if !valid_id(run_id) || !valid_id(generation) {
+            return Err(io::Error::other("invalid managed Chrome run identity"));
+        }
+        let root = PrivateDir::product(true)?;
+        let exclusive = lock(&root)?;
+        no_active_session(&root)?;
+        let (profile, ownership) = profile_and_ownership(&root, true)?;
+        first_release(&root, &ownership)?;
+        no_chrome_holders(&profile)?;
+        let record = Active {
+            profile: ownership.clone(),
+            run_id: run_id.into(),
+            generation: generation.into(),
+            owner,
+        };
+        let active = write_record(&root, ACTIVE, &record)?;
+        Ok(Self {
+            root,
+            profile,
+            owner: ownership,
+            active,
+            _lock: exclusive,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.profile.path()
+    }
+
+    pub fn recheck_for_spawn(&self) -> io::Result<()> {
+        self.root.recheck()?;
+        no_chrome_holders(&self.profile)
+    }
+
+    pub fn record_release(&self) -> io::Result<()> {
+        if !first_release(&self.root, &self.owner)? {
+            write_record(&self.root, FIRST_RELEASE, &self.owner)?;
+        }
+        Ok(())
+    }
+
+    /// Invoke only after independent process and listener checks for this run.
+    pub fn finish(self) -> io::Result<()> {
+        no_chrome_holders(&self.profile)?;
+        self.root.recheck()?;
+        self.root.remove_record(ACTIVE, &self.active)
+    }
+}
+
+/// Only the explicitly confirmed reset entry point calls this. The durable
+/// pending marker keeps an interrupted reset from silently becoming first use.
+pub fn reset() -> io::Result<()> {
+    let root = PrivateDir::product(false)?;
+    reset_in(&root)
+}
+
+fn reset_in(root: &PrivateDir) -> io::Result<()> {
+    let _exclusive = lock(root)?;
+    no_active_session(root)?;
+    let (old_profile, old_owner) = profile_and_ownership(root, false)?;
+    no_chrome_holders(&old_profile)?;
+    let owner_file = root.open_private(OWNER, false)?;
+    let first = first_release(root, &old_owner)?
+        .then(|| root.open_private(FIRST_RELEASE, false))
+        .transpose()?;
+    let id = hex::encode(rand::random::<[u8; 16]>());
+    let retired = std::ffi::CString::new(format!(".managed-chrome-retired-{id}")).unwrap();
+    let record = std::ffi::CString::new(format!("managed-chrome.reset-{id}")).unwrap();
+    let reset_at_ms = chrono::Utc::now().timestamp_millis();
+    let pending = write_record(
+        root,
+        RESET_PENDING,
+        &ResetRecord {
+            schema: SCHEMA,
+            reset_at_ms,
+            old_profile: &old_owner,
+            new_profile: None,
+            needs_initial_sign_in: true,
+            result: "pending",
+        },
+    )?;
+    root.move_owned_dir(c"managed-chrome", &retired, &old_profile)?;
+    if let Some(first) = first {
+        root.remove_record(FIRST_RELEASE, &first)?;
+    }
+    root.remove_record(OWNER, &owner_file)?;
+    let (_, new_owner) = profile_and_ownership(root, true)?;
+    let retired_path = root.path().join(retired.to_str().unwrap());
+    let retired_dir = PrivateDir::open(&retired_path, old_owner.uid)?;
+    let meta = fs::symlink_metadata(retired_dir.path())?;
+    if meta.dev() != old_owner.dev || meta.ino() != old_owner.inode {
+        return Err(io::Error::other(
+            "retired profile identity changed during reset",
+        ));
+    }
+    no_chrome_holders(&retired_dir)?;
+    fs::remove_dir_all(retired_dir.path())?;
+    write_record(
+        root,
+        &record,
+        &ResetRecord {
+            schema: SCHEMA,
+            reset_at_ms,
+            old_profile: &old_owner,
+            new_profile: Some(&new_owner),
+            needs_initial_sign_in: true,
+            result: "reset",
+        },
+    )?;
+    root.remove_record(RESET_PENDING, &pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn owned_profile_is_reusable_only_after_ownership_and_holders_check() {
+        let fixture = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = PrivateDir::open(&fixture.path().canonicalize().unwrap(), unsafe {
+            libc::geteuid()
+        })
+        .unwrap();
+        let path = root.path().join(PROFILE);
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(path.join("foreign"), "unowned content").unwrap();
+        assert!(profile_and_ownership(&root, true).is_err());
+        fs::remove_dir_all(&path).unwrap();
+        let (profile, owner) = profile_and_ownership(&root, true).unwrap();
+        assert!(!first_release(&root, &owner).unwrap());
+        fs::write(path.join("session"), "profile content").unwrap();
+        write_record(&root, FIRST_RELEASE, &owner).unwrap();
+        assert!(first_release(&root, &owner).unwrap());
+        assert!(profile_and_ownership(&root, true).is_ok());
+        fs::write(path.join("SingletonLock"), "browser holder").unwrap();
+        assert!(no_chrome_holders(&profile).is_err());
+        assert!(reset_in(&root).is_err());
+        fs::remove_file(path.join("SingletonLock")).unwrap();
+        reset_in(&root).unwrap();
+        let (_, reset) = profile_and_ownership(&root, false).unwrap();
+        assert_ne!(reset.inode, owner.inode);
+        assert!(!first_release(&root, &reset).unwrap());
+        assert!(!path.join("session").exists());
+    }
+}

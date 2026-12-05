@@ -2646,6 +2646,18 @@ pub fn open_and_verify_protected_file(
     }
 }
 
+/// Apply the existing macOS ACL check to a descriptor opened relative to a
+/// verified directory. Ownership, Unix mode and file type are caller policy.
+#[cfg(target_os = "macos")]
+pub fn verify_macos_handle_has_no_acl(
+    file: &File,
+    path: &Path,
+    label: &str,
+) -> Result<(), CompileError> {
+    use std::os::fd::AsRawFd;
+    verify_macos_fd_extended_acl(file.as_raw_fd(), path, label, MacosAclPolicy::ForbidAll)
+}
+
 /// Pure, testable Unix ancestor-component trust validator (R-03, R-08).
 #[cfg(unix)]
 pub fn verify_unix_ancestor_meta(
