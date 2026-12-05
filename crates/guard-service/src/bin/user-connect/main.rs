@@ -1,16 +1,28 @@
 //! Isolated user-mode entry. The legacy service binary and its TUN configuration
 //! are separate entry points; this process never asks the service to stop a tunnel.
 #[cfg(target_os = "macos")]
+mod cli;
+#[cfg(target_os = "macos")]
 mod gateway;
 #[cfg(target_os = "macos")]
 mod runtime;
 
 #[cfg(target_os = "macos")]
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     use clap::Parser;
     let options = runtime::Options::parse();
-    runtime::run(options).await
+    let launching = options.launch_cli;
+    match runtime::run(options).await {
+        Ok(code) => code.into(),
+        Err(error) => {
+            let code = error
+                .downcast_ref::<cli::Denied>()
+                .map_or(if launching { 69 } else { 1 }, |e| e.code());
+            eprintln!("user-connect [{code}] {error}");
+            code.into()
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

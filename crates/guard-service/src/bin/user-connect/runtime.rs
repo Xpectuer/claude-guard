@@ -1,3 +1,4 @@
+use super::cli;
 use super::gateway::{self, Gateway, Proof};
 use clap::Parser;
 use guard_service::{
@@ -47,6 +48,9 @@ pub struct Options {
     /// Public loopback port. Zero selects an available port, reported on stdout.
     #[arg(long, default_value_t = 0)]
     port: u16,
+    /// Start an interactive Claude Code child after this generation's first exit check.
+    #[arg(long)]
+    pub launch_cli: bool,
 }
 
 fn migration_clear() -> io::Result<()> {
@@ -155,7 +159,7 @@ fn proof(outcome: ProbeRoundOutcome, generation: u128) -> Option<Proof> {
     })
 }
 
-pub async fn run(opts: Options) -> Result<(), Error> {
+pub async fn run(opts: Options) -> Result<u8, Error> {
     if unsafe { libc::geteuid() } == 0 {
         return Err("run as the ordinary user".into());
     }
@@ -231,64 +235,100 @@ pub async fn run(opts: Options) -> Result<(), Error> {
     let mut monitor = tokio::time::interval(Duration::from_millis(500));
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let urls = Arc::new(key.constraints.probe_urls);
-    let current = || -> io::Result<()> {
+    let current = || -> Result<(), Error> {
         migration_clear()?;
-        if version(&fs::symlink_metadata(&opts.teamkey)?) != original {
-            return Err(io::Error::other(
-                "credential generation changed; restart user-connect",
-            ));
+        if !fs::symlink_metadata(&opts.teamkey).is_ok_and(|m| version(&m) == original) {
+            if opts.launch_cli {
+                return Err(cli::Denied::Credential.into());
+            }
+            return Err("credential generation changed; restart user-connect".into());
         }
         Ok(())
     };
+    let mut launch_pending = opts.launch_cli;
+    let mut cli_child = None::<tokio::process::Child>;
+    let mut exit_code = 0;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("CONNECT http://{public} (pending exit verification)");
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    loop {
-        tokio::select! {
-            biased;
-            _ = term.recv() => break,
-            _ = &mut interrupt => break,
-            status = child.wait() => {
-                status?;
-                return Err("private relay exited".into());
-            }
-            _ = monitor.tick() => current()?,
-            Some(result) = checks.join_next(), if !checks.is_empty() => {
-                current()?;
-                let next = result?;
-                if next.is_none() {
-                    traffic.abort_all();
+    let session_result: Result<(), Error> = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = term.recv() => break,
+                _ = &mut interrupt, if cli_child.is_none() => break,
+                status = async { cli_child.as_mut().expect("guarded child").wait().await }, if cli_child.is_some() => {
+                    use std::os::unix::process::ExitStatusExt;
+                    let status = status?;
+                    exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
+                    break;
                 }
-                tx.send_replace(next);
-            }
-            _ = tick.tick(), if checks.is_empty() => {
-                let urls = urls.clone();
-                let proxy = proxy.clone();
-                checks.spawn(async move {
-                    legacy_jobs_absent().await.ok()?;
-                    verify_loopback_listener_owned_by_pid(port, pid).ok()?;
-                    let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
-                    let round = runner.execute_via_proxy(proxy, &urls, expected);
-                    let result = timeout(Duration::from_secs(8), round).await.ok()?;
-                    verify_loopback_listener_owned_by_pid(port, pid).ok()?;
-                    proof(result, generation)
-                });
-            }
-            _ = traffic.join_next(), if !traffic.is_empty() => (),
-            accepted = listener.accept() => {
-                let (client, _) = accepted?;
-                current()?;
-                if traffic.len() < 64 {
-                    traffic.spawn(gateway::serve(client, gate.clone(), rx.clone()));
+                status = child.wait() => {
+                    status?;
+                    return Err("private relay exited".into());
+                }
+                _ = monitor.tick() => current()?,
+                Some(result) = checks.join_next(), if !checks.is_empty() => {
+                    current()?;
+                    let next = result?;
+                    if launch_pending {
+                        let owned = verify_loopback_listener_owned_by_pid(public.port(), std::process::id()).is_ok()
+                            && verify_loopback_listener_owned_by_pid(port, pid).is_ok();
+                        let credential_current = fs::symlink_metadata(&opts.teamkey)
+                            .is_ok_and(|metadata| version(&metadata) == original);
+                        let mut command = cli::command(public.port(), std::env::vars_os());
+                        let child = cli::launch(owned, credential_current, next, generation, || command.spawn())?;
+                        eprintln!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI"));
+                        cli_child = Some(child);
+                        launch_pending = false;
+                    }
+                    if next.is_none() {
+                        traffic.abort_all();
+                    }
+                    tx.send_replace(next);
+                }
+                _ = tick.tick(), if checks.is_empty() => {
+                    let urls = urls.clone();
+                    let proxy = proxy.clone();
+                    checks.spawn(async move {
+                        legacy_jobs_absent().await.ok()?;
+                        verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                        let runner = HttpExitProbeRunner::new(Duration::from_secs(4));
+                        let round = runner.execute_via_proxy(proxy, &urls, expected);
+                        let result = timeout(Duration::from_secs(8), round).await.ok()?;
+                        verify_loopback_listener_owned_by_pid(port, pid).ok()?;
+                        proof(result, generation)
+                    });
+                }
+                _ = traffic.join_next(), if !traffic.is_empty() => (),
+                accepted = listener.accept() => {
+                    let (client, _) = accepted?;
+                    current()?;
+                    if traffic.len() < 64 {
+                        traffic.spawn(gateway::serve(client, gate.clone(), rx.clone()));
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
+    // Converge SIGTERM, child exit and every ? in the event loop before
+    // dismantling the relay. Keep the original failure if cleanup also fails.
+    if let Err(error) = cli::stop_owned(cli_child.as_mut()).await {
+        eprintln!("本次 Guard 启动的 Claude Code 未确认终止，请检查该终端：{error}");
+        session_result?;
+        return Err(error.into());
+    }
+    session_result?;
     traffic.shutdown().await;
     checks.shutdown().await;
     child.kill().await?;
-    Ok(())
+    if launch_pending {
+        return Err("启动前已取消".into());
+    }
+    Ok(exit_code)
 }
 
 #[cfg(test)]
