@@ -2,6 +2,8 @@ use super::{valid_id, Event, Frame, ProcessIdentity, VERSION};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 /// The PID has to be obtained from a child handle or from the system observer.
 /// Only ESRCH or a zombie conclusively indicates that it is gone.
@@ -46,6 +48,32 @@ pub fn process_identity(pid: u32, expected_uid: u32) -> io::Result<Option<Proces
         return Err(io::Error::other("invalid process identity"));
     }
     Ok(Some(identity))
+}
+
+pub fn process_path(identity: ProcessIdentity, expected_uid: u32) -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let length = unsafe {
+        libc::proc_pidpath(
+            identity.pid as libc::pid_t,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if length <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&buf)
+        .map_err(|_| io::Error::other("truncated process executable path"))?;
+    if path.to_bytes().len() != length as usize
+        || process_identity(identity.pid, expected_uid)? != Some(identity)
+    {
+        return Err(io::Error::other("process executable identity changed"));
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+    if !path.is_absolute() {
+        return Err(io::Error::other("unresolved process executable path"));
+    }
+    Ok(path.to_owned())
 }
 
 pub struct StatusWriter {
@@ -153,5 +181,9 @@ mod tests {
         let identity = process_identity(pid, uid).unwrap().unwrap();
         assert_eq!(identity.pid, pid);
         assert_eq!(process_identity(pid, uid).unwrap(), Some(identity));
+        assert_eq!(
+            process_path(identity, uid).unwrap(),
+            std::env::current_exe().unwrap()
+        );
     }
 }

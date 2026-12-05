@@ -5,6 +5,8 @@ use std::io;
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
+pub mod bundle;
+#[cfg(target_os = "macos")]
 pub mod macos;
 
 pub const VERSION: u16 = 1;
@@ -77,6 +79,7 @@ pub enum Event {
         round: u64,
         expires_at_ms: i64,
     },
+    ProofLost,
     TargetCreated {
         process: ProcessIdentity,
         creation_id: String,
@@ -222,6 +225,10 @@ impl Observation {
                 && *expires_at_ms > 0 =>
             {
                 self.proof = true;
+                true
+            }
+            Event::ProofLost if !self.stopping && self.generation.is_some() => {
+                self.proof = false;
                 true
             }
             Event::TargetCreated {
