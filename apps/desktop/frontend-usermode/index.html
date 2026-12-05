@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Claude Guard · 用户模式</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Claude Guard</h1>
+    <p>本版仅作用于经 Guard 启动的 Claude Code 与隔离 Chrome，不接管其他应用；如需系统级接管，请使用旧版。</p>
+    <dl>
+      <div><dt>隔离 Chrome</dt><dd id="chrome">未启动</dd></div>
+      <div><dt>受管 Claude Code</dt><dd id="cli">未验证</dd></div>
+    </dl>
+    <p id="detail" role="status"></p>
+    <p id="notice" role="status"></p>
+    <div class="actions">
+      <button id="managed" type="button">打开隔离 Chrome</button>
+      <button id="daily" type="button">打开日常 Chrome（不受保护）</button>
+    </div>
+    <div class="actions">
+      <button id="stop" type="button" disabled>结束隔离会话</button>
+      <button id="reset" type="button" disabled>重置隔离资料</button>
+      <button id="import" type="button">导入签名凭据</button>
+      <input id="credential-file" type="file" hidden>
+    </div>
+    <dialog id="first">
+      <h2>首次使用隔离 Chrome</h2>
+      <p>首次需要重新登录一次，之后保持登录。</p>
+      <div class="actions">
+        <button id="confirm-first" type="button">确认并启动</button>
+        <button id="cancel-first" type="button">取消</button>
+      </div>
+    </dialog>
+    <dialog id="reset-confirm">
+      <h2>重置隔离资料</h2>
+      <p>这会清除隔离 Chrome 的本地资料。下次打开时需要重新登录。</p>
+      <div class="actions">
+        <button id="confirm-reset" type="button">确认重置</button>
+        <button id="cancel-reset" type="button">取消</button>
+      </div>
+    </dialog>
+  </main>
+</body>
+</html>

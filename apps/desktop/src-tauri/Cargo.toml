@@ -9,7 +9,7 @@ description = "Claude Guard desktop UI (unprivileged Tauri v2 client)"
 
 [lib]
 name = "claude_guard_ui_lib"
-path = "src/lib.rs"
+path = "src/edition.rs"
 
 [[bin]]
 name = "claude-guard-ui"
@@ -18,6 +18,7 @@ path = "src/main.rs"
 [features]
 default = []
 release-service-identity = []
+usermode-edition = []
 
 [dependencies]
 base64.workspace = true
