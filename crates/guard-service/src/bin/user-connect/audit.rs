@@ -9,6 +9,7 @@ use std::{
     sync::mpsc::{self, SyncSender},
     time::Duration,
 };
+#[cfg(any(test, not(feature = "release-channel")))]
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
@@ -315,6 +316,7 @@ pub fn stderr(args: std::fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr().lock(), "{args}");
 }
 
+#[cfg(any(test, not(feature = "release-channel")))]
 pub fn spawn(command: &mut Command, audit: Option<&mut Audit>) -> io::Result<Child> {
     record_spawn(audit, || command.spawn(), Child::id)
 }
@@ -327,7 +329,7 @@ pub fn spawn_cli(
     record_spawn(audit, || command.spawn(), |child| Some(child.id()))
 }
 
-fn record_spawn<T>(
+pub(super) fn record_spawn<T>(
     audit: Option<&mut Audit>,
     spawn: impl FnOnce() -> io::Result<T>,
     id: impl FnOnce(&T) -> Option<u32>,

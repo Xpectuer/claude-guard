@@ -652,7 +652,7 @@ pub async fn run(
     );
     let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
-    let mut app_child = None::<tokio::process::Child>;
+    let mut app_child = None::<chrome::Child>;
     #[cfg(feature = "release-channel")]
     let mut formal_cli = None::<(
         super::cli_lifecycle::ManagedCli,
@@ -843,7 +843,7 @@ pub async fn run(
                                     || audit::spawn(&mut command, audit.as_deref_mut())
                                 ).await?;
                                 let pid = child.id().expect("freshly spawned CLI");
-                                app_child = Some(child);
+                                app_child = Some(chrome::Child::Tokio(child));
                                 pid
                             };
                             audit::stderr(format_args!("Guard 已启动 Claude Code（PID {cli_pid}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。"));
@@ -997,7 +997,7 @@ pub async fn run(
 
 async fn reap_run_children(
     pending_browser: Option<chrome::Browser>,
-    app_child: Option<tokio::process::Child>,
+    app_child: Option<chrome::Child>,
     kernel: &mut tokio::process::Child,
     #[cfg(feature = "release-channel")] expected_chrome: Option<
         shared_types::managed_session::ProcessIdentity,
@@ -1028,7 +1028,17 @@ async fn reap_run_children(
             let _ = timeout(Duration::from_secs(3), target.wait()).await;
         }
     }
-    let target_stopped = cli::stop_owned(target.as_mut()).await;
+    let target_stopped = match target.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => timeout(Duration::from_secs(3), child.kill())
+                .await
+                .map_err(io::Error::from)
+                .and_then(|result| result),
+            Err(error) => Err(error),
+        },
+        None => Ok(()),
+    };
     let kernel_stopped = cli::stop_owned(Some(kernel)).await;
     #[cfg(feature = "release-channel")]
     if missing_target_handle {
