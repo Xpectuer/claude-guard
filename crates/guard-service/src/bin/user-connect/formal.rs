@@ -82,6 +82,7 @@ pub struct Session {
     pub broken: watch::Receiver<bool>,
     pub target: Option<ProcessIdentity>,
     pub unidentified_target: bool,
+    target_reported: bool,
     delivery: Delivery,
     stopping: bool,
     pub closed: bool,
@@ -126,6 +127,7 @@ impl Session {
             broken,
             target: None,
             unidentified_target: false,
+            target_reported: false,
             delivery: Delivery::Unknown,
             stopping: false,
             closed: false,
@@ -150,15 +152,21 @@ impl Session {
             owner,
         })
     }
-    pub fn created(&mut self, pid: u32) -> io::Result<()> {
+    pub fn identify_target(&mut self, pid: u32) -> io::Result<ProcessIdentity> {
         self.unidentified_target = true;
         let process = identity(pid)?;
         self.unidentified_target = false;
         self.target = Some(process);
+        Ok(process)
+    }
+
+    pub fn report_target_created(&mut self, process: ProcessIdentity) -> io::Result<()> {
         self.send(Event::TargetCreated {
             process,
             creation_id: self.run_id.clone(),
-        })
+        })?;
+        self.target_reported = true;
+        Ok(())
     }
     pub fn released(&mut self) -> io::Result<()> {
         self.send(Event::TargetReleased)?;
@@ -170,7 +178,9 @@ impl Session {
             return Ok(());
         }
         if self.target.is_some() && self.delivery == Delivery::Unknown {
-            self.send(Event::TargetHeld)?;
+            if self.target_reported {
+                self.send(Event::TargetHeld)?;
+            }
             self.delivery = Delivery::Withheld;
         }
         self.send(Event::Stopping)?;
@@ -502,7 +512,8 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        session.created(target.id().unwrap()).unwrap();
+        let target_id = session.identify_target(target.id().unwrap()).unwrap();
+        session.report_target_created(target_id).unwrap();
         session.released().unwrap();
         let (gate, active) = watch::channel(Some(crate::gateway::Proof {
             generation: 3,

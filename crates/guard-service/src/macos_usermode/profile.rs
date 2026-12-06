@@ -38,7 +38,7 @@ struct Ownership {
     volume_uuid: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Active {
     profile: Ownership,
@@ -64,6 +64,35 @@ enum Target {
     Reserved,
     Spawning,
     Created(ProcessIdentity),
+}
+
+impl Active {
+    fn check_closure_identity(&self, closed: &Closed) -> io::Result<()> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| io::Error::other("记录缺少运行资源"))?;
+        let matches_target = match resources.target {
+            Target::Reserved => closed.target.is_none(),
+            Target::Created(target) => closed.target == Some(target),
+            Target::Spawning => closed.target.is_some(),
+        };
+        if closed.run_id != self.run_id
+            || closed.runner != self.owner
+            || closed.kernel != resources.kernel
+            || closed.ports != resources.ports
+            || closed.workspace != resources.workspace
+            || !matches_target
+            || closed.target.is_some_and(|target| {
+                !target.valid() || target == self.owner || target == resources.kernel
+            })
+        {
+            return Err(io::Error::other(
+                "活动记录与关闭回执的会话、资源或目标身份不符",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -92,6 +121,8 @@ struct StartupRecord {
     workspace: Option<PathBuf>,
     relay_port: Option<u16>,
     relay: Option<ProcessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_reaped: Option<u32>,
 }
 
 pub struct Starting {
@@ -126,6 +157,7 @@ impl Starting {
             workspace: None,
             relay_port: None,
             relay: None,
+            relay_reaped: None,
         };
         let active = write_record(&root, ACTIVE, &record)?;
         Ok(Self {
@@ -235,7 +267,8 @@ impl Starting {
         }
     }
 
-    pub fn finish(self) -> io::Result<bool> {
+    /// A relay PID here comes from a retained child handle whose wait succeeded.
+    pub fn finish(mut self, reaped_relay: Option<u32>) -> io::Result<bool> {
         let active = self.root.open_private(ACTIVE, false)?;
         let (expected, current) = (self.active.metadata()?, active.metadata()?);
         if (expected.dev(), expected.ino()) != (current.dev(), current.ino())
@@ -243,11 +276,25 @@ impl Starting {
         {
             return Err(io::Error::other("初始化记录已变更，不能写入初始化关闭回执"));
         }
+        if self.record.pending == Some(StartupOperation::RelayProcess) {
+            if let Some(pid) = reaped_relay.filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
+                let mut completed = self.record.clone();
+                completed.pending = None;
+                completed.relay_reaped = Some(pid);
+                // Persist successful wait only after all other resources have
+                // been independently verified released.
+                completed.check(false)?;
+                self.complete(StartupOperation::RelayProcess, |record| {
+                    record.relay_reaped = Some(pid);
+                })?;
+            }
+        }
         self.record.check(false)?;
         let untouched = self.record.public.is_none()
             && self.record.workspace.is_none()
             && self.record.relay_port.is_none()
-            && self.record.relay.is_none();
+            && self.record.relay.is_none()
+            && self.record.relay_reaped.is_none();
         self.record.record_closed(&self.root)?;
         self.root.remove_record(ACTIVE, &self.active)?;
         Ok(untouched)
@@ -261,6 +308,14 @@ impl StartupRecord {
             || !valid_id(&self.run_id)
             || !valid_id(&self.generation)
             || !self.runner.valid()
+            || self.relay_reaped.is_some_and(|pid| {
+                pid == 0
+                    || pid > i32::MAX as u32
+                    || self.relay.is_some()
+                    || self.public.is_none()
+                    || self.relay_port.is_none()
+                    || self.workspace.is_none()
+            })
         {
             return Err(io::Error::other("初始化中的资源身份未确认"));
         }
@@ -668,16 +723,30 @@ impl ManagedPersistent {
     }
 
     fn update_target(&mut self, target: Target) -> io::Result<()> {
-        self.record
+        let mut record = self.record.clone();
+        record
             .resources
             .as_mut()
             .expect("new reservation has resources")
             .target = target;
-        self.active = replace_active(&self.root, &self.active, &self.record)?;
+        self.active = replace_active(&self.root, &self.active, &record)?;
+        self.record = record;
         Ok(())
     }
     pub fn spawning(&mut self) -> io::Result<()> {
         self.update_target(Target::Spawning)
+    }
+    /// The final gate never invoked the already-prepared spawn closure.
+    pub fn spawn_refused(&mut self) -> io::Result<()> {
+        if !self
+            .record
+            .resources
+            .as_ref()
+            .is_some_and(|resources| matches!(resources.target, Target::Spawning))
+        {
+            return Err(io::Error::other("Chrome 启动阶段不匹配"));
+        }
+        self.update_target(Target::Reserved)
     }
     pub fn created(&mut self, target: ProcessIdentity) -> io::Result<()> {
         self.update_target(Target::Created(target))
@@ -708,6 +777,10 @@ impl ManagedPersistent {
             let _ = write_record(&self.root, &file, &record);
             io::Error::other(format!("{name}: {e}"))
         };
+        let active: Active = read_record(&self.root.open_private(ACTIVE, false)?)?;
+        active
+            .check_closure_identity(closed)
+            .map_err(|e| stage("target_identity", e))?;
         closed
             .check(false)
             .map_err(|e| stage("process_or_port", e))?;
@@ -791,6 +864,18 @@ fn reset_in(root: &PrivateDir) -> io::Result<()> {
         },
     )?;
     root.remove_record(RESET_PENDING, &pending)
+}
+
+#[cfg(test)]
+fn await_fixture_release(mut probe: impl FnMut() -> io::Result<()>) {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while let Err(error) = probe() {
+        assert!(
+            std::time::Instant::now() < limit,
+            "fixture resource is still held: {error}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[cfg(test)]
@@ -881,11 +966,78 @@ mod tests {
         assert!(!path.join("managed-chrome.active").exists());
         assert!(path.join(format!("closed-{run}")).exists());
     }
+
+    #[test]
+    fn spawning_without_an_owned_target_never_becomes_a_no_target_receipt() {
+        for proved_no_exec in [false, true] {
+            let fixture = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let uid = unsafe { libc::geteuid() };
+            let path = fixture.path().canonicalize().unwrap();
+            let root = PrivateDir::open(&path, uid).unwrap();
+            let owner = process_identity(std::process::id(), uid).unwrap().unwrap();
+            let mut relay = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let kernel = process_identity(relay.id(), uid).unwrap().unwrap();
+            let a = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let b = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let ports = [
+                a.local_addr().unwrap().port(),
+                b.local_addr().unwrap().port(),
+            ];
+            let run = "a".repeat(32);
+            let mut active =
+                ManagedPersistent::reserve_in(root, &run, &"b".repeat(32), owner, ports, kernel)
+                    .unwrap();
+            active.spawning().unwrap();
+            if proved_no_exec {
+                active.spawn_refused().unwrap();
+            }
+            relay.kill().unwrap();
+            relay.wait().unwrap();
+            drop((a, b));
+            let close = Closed {
+                run_id: run.clone(),
+                runner: owner,
+                target: None,
+                kernel,
+                ports,
+                workspace: None,
+            };
+            let mut untracked = (!proved_no_exec).then(|| {
+                // The harness knows exec succeeded, but the production
+                // cleanup path has no handle or identity for this process.
+                std::process::Command::new("/bin/sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap()
+            });
+            assert!(!path.join(PROFILE).join("SingletonLock").exists());
+            await_fixture_release(|| close.check(false));
+            let result = active.finish(&close);
+            if proved_no_exec {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("target_identity"));
+            }
+            assert_eq!(path.join("managed-chrome.active").exists(), !proved_no_exec);
+            assert_eq!(path.join(format!("closed-{run}")).exists(), proved_no_exec);
+            if let Some(child) = &mut untracked {
+                assert!(child.try_wait().unwrap().is_none());
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
+    }
 }
 
 /// A successful close can only be re-read for the run that wrote the record.
 /// Check the original processes, ports, persistent profile and exclusive slot again.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Closed {
     pub run_id: String,
     pub runner: ProcessIdentity,

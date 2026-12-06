@@ -226,17 +226,40 @@ fn recover_locked(
         check_marker(root, FIRST_RELEASE, &owner, boot, false)?;
     }
     let mut closed = None;
-    let basis=match r.resources {
-        Some(ref res)=>{
-            if res.ports.contains(&0) || res.ports[0]==res.ports[1] {return Err(io::Error::other("端口证据无效"));}
-            let target=match res.target {Target::Created(id)=>Some(id),Target::Reserved=>None,Target::Spawning if older_boot=>None,Target::Spawning=>return Err(io::Error::other("Chrome 创建期间记录中断；请保存现场并重启本机后重新检查占用"))};
-            let evidence=Closed{run_id:r.run_id.clone(),runner:r.owner,target,kernel:res.kernel,ports:res.ports,workspace:res.workspace.clone()};
+    let basis = match &r.resources {
+        Some(res) => {
+            if res.ports.contains(&0) || res.ports[0] == res.ports[1] {
+                return Err(io::Error::other("端口证据无效"));
+            }
+            let target = match res.target {
+                Target::Created(id) => Some(id),
+                Target::Reserved => None,
+                Target::Spawning => match root.open_private(&closed_name(&r.run_id)?, false) {
+                    Ok(file) => {
+                        let existing: Closed = read_record(&file)?;
+                        r.check_closure_identity(&existing)?;
+                        existing.target
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && older_boot => None,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(io::Error::other("Chrome 创建期间记录中断；请保存现场并重启本机后重新检查占用"));
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+            let evidence = Closed {
+                run_id: r.run_id.clone(), runner: r.owner, target,
+                kernel: res.kernel, ports: res.ports, workspace: res.workspace.clone(),
+            };
             evidence.check(true)?;
-            if !matches!(res.target,Target::Spawning) {closed=Some(evidence);}
-            if closed.is_some() {"recorded_processes_and_ports"} else {"reboot_after_spawn_gap"}
+            if target.is_some() || !matches!(res.target, Target::Spawning) {
+                r.check_closure_identity(&evidence)?;
+                closed = Some(evidence);
+            }
+            if closed.is_some() { "recorded_processes_and_ports" } else { "reboot_after_spawn_gap" }
         }
-        None if older_boot=>"legacy_after_reboot",
-        None=>return Err(io::Error::other("旧版记录缺少端口及中继身份；请保存现场并重启此 guest 或 Mac，再点重新检查占用。登录资料将保留。")),
+        None if older_boot => "legacy_after_reboot",
+        None => return Err(io::Error::other("旧版记录缺少端口及中继身份；请保存现场并重启此 guest 或 Mac，再点重新检查占用。登录资料将保留。")),
     };
     if expected_run.is_some() && closed.is_none() {
         return Err(io::Error::other("本轮缺少可复核的关闭证据"));
@@ -308,6 +331,7 @@ mod tests {
     use std::os::unix::{
         fs::{symlink, PermissionsExt},
         net::UnixListener,
+        process::CommandExt,
     };
     use std::process::Command;
     fn fixture() -> (tempfile::TempDir, PrivateDir, PrivateDir, Active) {
@@ -449,7 +473,7 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
         startup.rejected(StartupOperation::PublicListener).unwrap();
-        assert!(startup.finish().unwrap());
+        assert!(startup.finish(None).unwrap());
         assert!(recover_in(&root, 0, Some(&expected)).is_ok());
         assert_eq!(
             TcpListener::bind(addr).unwrap_err().kind(),
@@ -536,7 +560,7 @@ mod tests {
         });
         replace_active(&root, &start.active, &active).unwrap();
         drop((first, second));
-        assert!(start.finish().is_err());
+        assert!(start.finish(None).is_err());
         assert!(!root
             .path()
             .join(
@@ -548,6 +572,161 @@ mod tests {
             .exists());
         recover_in(&root, 0, Some(&expected)).unwrap();
         recover_in(&root, 0, Some(&expected)).unwrap();
+    }
+
+    #[test]
+    fn pending_relay_is_only_resolved_by_confirmed_wait_and_other_resource_checks() {
+        for (held_child, release_listener) in [(false, true), (true, false), (true, true)] {
+            let (_t, root, _p, active) = fixture();
+            let uid = unsafe { libc::geteuid() };
+            let expected = SupervisedRun {
+                run_id: active.run_id.clone(),
+                runner: active.owner,
+            };
+            let mut journal = Starting::reserve_in(
+                PrivateDir::open(root.path(), uid).unwrap(),
+                &active.run_id,
+                &active.generation,
+                active.owner,
+            )
+            .unwrap();
+            journal.begin(StartupOperation::PublicListener).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            journal
+                .public(listener.local_addr().unwrap().port())
+                .unwrap();
+            journal.begin(StartupOperation::Workspace).unwrap();
+            let workspace = tempfile::tempdir_in(root.path()).unwrap();
+            journal.workspace(workspace.path().to_owned()).unwrap();
+            journal.begin(StartupOperation::RelayPort).unwrap();
+            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+            journal
+                .relay_port(reservation.local_addr().unwrap().port())
+                .unwrap();
+            drop(reservation);
+            journal.begin(StartupOperation::RelayProcess).unwrap();
+            let reaped = held_child.then(|| {
+                let mut relay = Command::new("/usr/bin/true").spawn().unwrap();
+                let pid = relay.id();
+                assert!(relay.wait().unwrap().success());
+                pid
+            });
+            let held_listener = if release_listener {
+                drop(listener);
+                None
+            } else {
+                Some(listener)
+            };
+            workspace.close().unwrap();
+            let outcome = journal.finish(reaped);
+            if let Some(pid) = reaped.filter(|_| release_listener) {
+                assert!(!outcome.unwrap());
+                let receipt: StartupRecord = read_record(
+                    &root
+                        .open_private(&startup_closed_name(&expected.run_id).unwrap(), false)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(receipt.relay_reaped, Some(pid));
+                assert!(receipt.relay.is_none());
+                recover_in(&root, 0, Some(&expected)).unwrap();
+            } else {
+                assert!(outcome.is_err());
+                assert!(recover_in(&root, 0, Some(&expected)).is_err());
+                assert!(root.path().join("managed-chrome.active").exists());
+            }
+            drop(held_listener);
+        }
+    }
+
+    #[test]
+    fn retained_spawning_only_reenters_with_a_matching_target_receipt() {
+        for fault in [
+            "no_target",
+            "runner",
+            "kernel",
+            "port",
+            "live_target",
+            "none",
+        ] {
+            let (_t, root, _p, mut active) = fixture();
+            let (_, _, _, prior) = fixture();
+            let uid = unsafe { libc::geteuid() };
+            let mut browser = Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let target = process_identity(browser.id(), uid).unwrap().unwrap();
+            if fault != "live_target" {
+                browser.kill().unwrap();
+                browser.wait().unwrap();
+            }
+            let first = TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = TcpListener::bind("127.0.0.1:0").unwrap();
+            let ports = [
+                first.local_addr().unwrap().port(),
+                second.local_addr().unwrap().port(),
+            ];
+            drop((first, second));
+            active.resources = Some(Resources {
+                ports,
+                kernel: prior.owner,
+                target: Target::Spawning,
+                workspace: None,
+            });
+            write_record(&root, ACTIVE, &active).unwrap();
+            let expected = SupervisedRun {
+                run_id: active.run_id.clone(),
+                runner: active.owner,
+            };
+            let closed = Closed {
+                run_id: active.run_id.clone(),
+                runner: if fault == "runner" {
+                    prior.owner
+                } else {
+                    active.owner
+                },
+                kernel: if fault == "kernel" {
+                    active.owner
+                } else {
+                    prior.owner
+                },
+                ports: if fault == "port" {
+                    [ports[1], ports[0]]
+                } else {
+                    ports
+                },
+                target: (fault != "no_target").then_some(target),
+                workspace: None,
+            };
+            closed.record_in(&root).unwrap();
+            let result = recover_in(&root, 0, Some(&expected));
+            if fault == "none" {
+                result.unwrap();
+                recover_in(&root, 0, Some(&expected)).unwrap();
+                assert!(!root.path().join("managed-chrome.active").exists());
+                assert_eq!(
+                    read_record::<Closed>(
+                        &root
+                            .open_private(&closed_name(&expected.run_id).unwrap(), false)
+                            .unwrap()
+                    )
+                    .unwrap(),
+                    closed
+                );
+            } else {
+                assert!(result.is_err(), "{fault}");
+                assert!(
+                    root.path().join("managed-chrome.active").exists(),
+                    "{fault}"
+                );
+            }
+            if browser.try_wait().unwrap().is_none() {
+                browser.kill().unwrap();
+            }
+            browser.wait().unwrap();
+        }
     }
     #[test]
     fn legacy_requires_boot_boundary_and_refuses_a_live_socket_then_preserves_data() {
@@ -572,6 +751,7 @@ mod tests {
         assert!(recover_in(&root, later, None).is_err());
         assert!(root.path().join("managed-chrome.active").exists());
         drop(socket);
+        await_fixture_release(|| socket_idle(&outside, unsafe { libc::geteuid() }));
         recover_in(&root, later, None).unwrap();
         assert!(outside.exists());
         assert_eq!(fs::read(p.path().join("login-sentinel")).unwrap(), b"keep");
@@ -664,7 +844,8 @@ mod tests {
             .to_string()
             .contains("live"));
         root.remove_record(ACTIVE, &file).unwrap();
-        r.resources.as_mut().unwrap().target = Target::Created(r.owner);
+        let (_, _, _, exited_target) = fixture();
+        r.resources.as_mut().unwrap().target = Target::Created(exited_target.owner);
         write_record(&root, ACTIVE, &r).unwrap();
         assert!(recover_in(&root, 0, None)
             .unwrap_err()
@@ -676,7 +857,7 @@ mod tests {
             runner: r.owner,
             kernel: r.owner,
             ports,
-            target: Some(r.owner),
+            target: Some(exited_target.owner),
             workspace: None,
         }
         .record_in(&root)

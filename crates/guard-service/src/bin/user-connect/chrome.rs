@@ -101,7 +101,18 @@ pub struct Browser {
     seq: u64,
 }
 
+#[cfg(feature = "release-channel")]
+pub(super) struct PreparedBrowser(Command, cdp::Pipe);
+
+#[cfg(feature = "release-channel")]
+impl PreparedBrowser {
+    pub(super) fn launch(self, audit: Option<&mut audit::Audit>) -> io::Result<Browser> {
+        Browser::spawn_prepared(Ok((self.0, self.1)), audit)
+    }
+}
+
 impl Browser {
+    #[cfg(any(test, not(feature = "release-channel")))]
     pub fn spawn(
         profile: &Profile,
         port: u16,
@@ -112,6 +123,23 @@ impl Browser {
             Self::prepare(Path::new(BROWSER), profile, port, headless),
             audit,
         )
+    }
+
+    #[cfg(feature = "release-channel")]
+    pub(super) fn prepare_managed(
+        profile: &Profile,
+        port: u16,
+        audit: Option<&mut audit::Audit>,
+    ) -> io::Result<PreparedBrowser> {
+        match Self::prepare(Path::new(BROWSER), profile, port, false) {
+            Ok((command, pipe)) => Ok(PreparedBrowser(command, pipe)),
+            Err(error) => {
+                if let Some(audit) = audit {
+                    audit.setup_failed();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn spawn_prepared(

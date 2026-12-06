@@ -291,22 +291,37 @@ impl LaunchCheck<'_> {
 struct InitialResources {
     listener: Option<TcpListener>,
     relay: Option<tokio::process::Child>,
+    relay_pid: Option<u32>,
     directory: Option<tempfile::TempDir>,
 }
 
 impl InitialResources {
-    async fn close(mut self) -> io::Result<()> {
+    async fn close(mut self) -> io::Result<Option<u32>> {
         drop(self.listener.take());
-        if let Err(error) = cli::stop_owned(self.relay.as_mut()).await {
+        let closed = async {
+            let Some(relay) = self.relay.as_mut() else {
+                return Ok(None);
+            };
+            let observed = relay.id();
+            let pid = match (self.relay_pid, observed) {
+                (Some(saved), Some(actual)) if saved != actual => None,
+                (saved, actual) => saved.or(actual),
+            };
+            cli::stop_owned(Some(relay)).await?;
+            timeout(Duration::from_secs(3), relay.wait()).await??;
+            Ok(pid)
+        }
+        .await;
+        if closed.is_err() {
             if let Some(dir) = self.directory.take() {
                 let _ = dir.keep();
             }
-            return Err(error);
+            return closed;
         }
         if let Some(dir) = self.directory.take() {
             dir.close()?;
         }
-        Ok(())
+        closed
     }
 }
 
@@ -497,6 +512,7 @@ pub async fn run(
         held.relay = Some(command.spawn()?);
         let relay = held.relay.as_mut().expect("owns the relay");
         let pid = relay.id().ok_or("missing child PID")?;
+        held.relay_pid = Some(pid);
         #[cfg(feature = "release-channel")]
         let kernel_identity = {
             let identity = super::formal::identity(pid)?;
@@ -551,9 +567,9 @@ pub async fn run(
             }
             let cleanup = held.close().await;
             #[cfg(feature = "release-channel")]
-            let cleanup = cleanup.and_then(|()| {
+            let cleanup = cleanup.and_then(|reaped_relay| {
                 if let (Some(journal), Some(session)) = (starting, session.as_deref_mut()) {
-                    session.initialization_closed(journal.finish()?);
+                    session.initialization_closed(journal.finish(reaped_relay)?);
                 }
                 Ok(())
             });
@@ -706,21 +722,41 @@ pub async fn run(
                             credential: &opts.teamkey, credential_version: &original,
                         };
                         if let Some(profile) = &mut profile {
+                            #[cfg(feature="release-channel")]
+                            {
+                                let prepared = check.check_and_launch(next, || {
+                                    chrome::Browser::prepare_managed(profile, public.port(), audit.as_deref_mut())
+                                })?;
+                                profile.managed_mut()?.spawning()?;
+                                if let Err(error) = profile.managed_mut()?.recheck_for_spawn() {
+                                    profile.managed_mut()?.spawn_refused()?;
+                                    return Err(error.into());
+                                }
+                                let mut attempted = false;
+                                let launched = check.launch(next, || {
+                                    attempted = true;
+                                    prepared.launch(audit.as_deref_mut())
+                                }).await;
+                                if !attempted {
+                                    profile.managed_mut()?.spawn_refused()?;
+                                }
+                                pending_browser = Some(launched?);
+                            }
+                            #[cfg(not(feature="release-channel"))]
+                            {
                             pending_browser = Some(check.launch(
                                 next,
                                 #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
-                                || {
-                                    #[cfg(feature="release-channel")]
-                                    profile.managed_mut()?.spawning()?;
-                                    chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
-                                }
+                                || chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
                             ).await?);
+                            }
                             let browser = pending_browser.as_mut().expect("owned Chrome");
                             #[cfg(feature="release-channel")]
                             if let Some(s)=session.as_deref_mut(){
                                 let target_pid = browser.child.id().ok_or("missing Chrome child")?;
-                                s.created(target_pid)?;
-                                profile.managed_mut()?.created(s.target.ok_or("missing Chrome identity")?)?;
+                                let identity = s.identify_target(target_pid)?;
+                                profile.managed_mut()?.created(identity)?;
+                                s.report_target_created(identity)?;
                             }
                             let attest = async {
                                 let (target, session) = browser.verify(profile, &listener).await?;
@@ -955,6 +991,8 @@ async fn reap_run_children(
         .map(chrome::Browser::into_child)
         .or(app_child);
     #[cfg(feature = "release-channel")]
+    let missing_target_handle = expected_chrome.is_some() && target.is_none();
+    #[cfg(feature = "release-channel")]
     if let (Some(expected), Some(target)) = (expected_chrome, target.as_mut()) {
         if target.try_wait().is_ok_and(|status| status.is_none())
             && target
@@ -974,6 +1012,10 @@ async fn reap_run_children(
     }
     let target_stopped = cli::stop_owned(target.as_mut()).await;
     let kernel_stopped = cli::stop_owned(Some(kernel)).await;
+    #[cfg(feature = "release-channel")]
+    if missing_target_handle {
+        return Err(io::Error::other("缺少已识别 Chrome 的原子进程句柄"));
+    }
     target_stopped.and(kernel_stopped)
 }
 
@@ -992,6 +1034,17 @@ mod lifecycle_tests {
 
     #[cfg(feature = "release-channel")]
     #[tokio::test]
+    async fn an_identified_chrome_without_its_child_handle_is_not_confirmed_closed() {
+        let mut kernel = sleeper();
+        let absent = super::super::formal::identity(std::process::id()).unwrap();
+        assert!(reap_run_children(None, None, &mut kernel, Some(absent))
+            .await
+            .is_err());
+        assert!(kernel.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(feature = "release-channel")]
+    #[tokio::test]
     async fn occupied_first_bind_has_no_owned_listener_to_cleanup() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = occupied.local_addr().unwrap();
@@ -1003,7 +1056,7 @@ mod lifecycle_tests {
             io::ErrorKind::AddrInUse
         );
         assert!(held.listener.is_none());
-        held.close().await.unwrap();
+        assert_eq!(held.close().await.unwrap(), None);
         assert_eq!(occupied.local_addr().unwrap(), addr);
     }
 
@@ -1026,10 +1079,38 @@ mod lifecycle_tests {
             .to_string()
             .contains("missing config pipe"));
         assert_eq!(process_identity(pid, uid).unwrap(), Some(identity));
-        held.close().await.unwrap();
+        assert_eq!(held.close().await.unwrap(), Some(pid));
         assert_ne!(process_identity(pid, uid).unwrap(), Some(identity));
         assert!(!path.exists());
         TcpListener::bind(addr).await.unwrap();
+    }
+
+    #[cfg(feature = "release-channel")]
+    #[tokio::test]
+    async fn relay_that_exited_before_identity_registration_still_requires_owned_wait() {
+        let mut held = InitialResources::default();
+        let relay = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = relay.id().unwrap();
+        held.relay_pid = Some(pid);
+        held.relay = Some(relay);
+        let uid = unsafe { libc::geteuid() };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // Observe the loss of live identity without waiting on the child.
+        while process_identity(pid, uid).unwrap().is_some() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(held.close().await.unwrap(), Some(pid));
+        assert_eq!(
+            InitialResources {
+                relay_pid: Some(pid),
+                ..InitialResources::default()
+            }
+            .close()
+            .await
+            .unwrap(),
+            None
+        );
     }
 
     #[cfg(feature = "release-channel")]
