@@ -133,8 +133,9 @@ impl Session {
         self.delivery = Delivery::Released;
         Ok(())
     }
-    fn finish(&mut self, ok: bool) -> io::Result<()> {
+    async fn finish(&mut self, ok: bool) -> io::Result<()> {
         self.beat.abort();
+        let _ = (&mut self.beat).await;
         if self.target.is_some() && self.delivery == Delivery::Unknown {
             self.send(Event::TargetHeld)?;
             self.delivery = Delivery::Withheld;
@@ -225,7 +226,7 @@ pub async fn run() -> Result<u8> {
             .map_or(69, |e| e.code()),
     };
     if let Some(session) = session.as_mut() {
-        session.finish(result.is_ok())?;
+        session.finish(result.is_ok()).await?;
     }
     if let Some(audit) = audit {
         audit.finish(code).await;
