@@ -11,11 +11,13 @@ use guard_service::{
 };
 use shared_types::entry_status::PROBE_INTERVAL_MS;
 use shared_types::open_teamkey_from_bytes;
+#[cfg(not(feature = "release-channel"))]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     io::{self, Read, Write},
     net::Ipv4Addr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -250,10 +252,13 @@ pub async fn run(
     #[cfg(feature = "release-channel")]
     let dir = guard_service::macos_usermode::assets::private_run_dir(&std::env::temp_dir())?;
     #[cfg(not(feature = "release-channel"))]
-    let dir = tempfile::Builder::new()
-        .prefix("claude-guard-connect-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let dir = {
+        let dir = tempfile::Builder::new()
+            .prefix("claude-guard-connect-")
+            .tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        dir
+    };
     #[cfg(feature = "release-channel")]
     let kernel = guard_service::macos_usermode::assets::stage(bundle, dir.path())?;
     #[cfg(not(feature = "release-channel"))]
