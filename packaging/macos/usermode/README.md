@@ -93,3 +93,23 @@ Guard 确认受管 CLI 未创建，或从执行前起核实该进程退出且未
 核实新版 app 和收据移除后，重新安装原来对应的 legacy pkg，按该版已验证的恢复步骤读入备份。
 新装失败或导入失败同样按此顺序回退。复核真实旧服务、socket owner、凭据验证、路由／代理、
 隔离资料与日志后才确认回退完成。
+
+### 内部 Beta 身份核对
+
+`release.py build-internal-beta` 只构建 arm64 未签名安装包。安装前管理员须从独立可信渠道取得预期整包 SHA-256，核对后才运行 Installer。每一版都重新核准。ad-hoc 签名能核对内容，无法识别发布者。首次手工放行 Gatekeeper 仅影响系统启动许可。内部 Beta 的卸载脚本位于展开后的组件包 `Scripts/usermode-uninstall.sh`。
+
+安装脚本把本次 App 的精确 CDHash 写入 root 管理的 `/private/var/db/com.claudeguard.usermode-beta.cdhash`。Beta UI 与 runner 在标准安装位置核对该值、bundle 标识和代码资源封印；签名凭据仍由编译时的管理员公钥验证。复制或重签替换件无法通过同一组校验。管理员、首装批准渠道与安装包摘要均属信任前提。普通用户应从 UI 选择其有权读取的已签原件。
+
+正式打包使用 `release.py build`，保留 Developer ID Application 与 Installer 核验；正式 runner 的 `--print-build-info` 标识 `developer-id`，内部件标识 `internal-beta`。切换校验模式需要重新编译。
+
+### 隔离 Chrome 的关闭与恢复（构建 384）
+
+点击「重新检查占用」或以登录用户运行包内 `user-connect --recover-chrome-profile`。普通调用缺少资料目录时返回非零。首次使用可显式加 `--allow-uninitialized`，仅在父目录可信、前后两次确认资料目录缺席且进程清单证实无占用时成功。取证失败可重新执行，每次重新核验。传入会话身份时始终核对该会话的关闭或启动前拒绝证据。操作取得资料槽独占锁，保留资料、首次放行记录和凭据。成功后仍须重新走启动门槛。若显示 socket 仍可连接、进程仍在、端口被占或资料归属不匹配，保留现场；不要手动移除 active 或 Singleton 文件。
+
+记录在用户私有的 `ClaudeGuardUserMode/com.team.claude-guard` 目录。新版 `managed-chrome.active` 在 reserve 时包含 run、generation、profile 归属、runner 和 mihomo 的 PID 与启动戳、两个回环端口；spawn 前原子改为 Spawning，创建后原子补 Chrome PID 与启动戳。进程核对不确定或端口无法重新绑定时停止。
+
+正常结束先回收目标和中继，释放监听，核原进程、两端口、资料与 Singleton，再写 `closed-<run>`，最后清匹配的 active。外部确认还需要原 runner 已退出。进入上述持久化收尾阶段后发生的首个进程/端口、Singleton、回执写入或 active 删除错误尽力写入 `close-failure-<run>`；更早的异常或无法落盘时可能没有该文件。恢复重跑可复用内容相符的回执。成功恢复还写 `recovered-<run>`，记录依据。只移除经过核对、位于 profile 内的三个失效符号链接，不删除外部 socket 文件。
+
+383 的 active 缺端口和中继身份。保留原件，获准后正常重启**同一 guest**，再点击「重新检查占用」。以 guest 内核开机时间晚于旧记录和原 runner 启动时间为额外依据，仍检查当前实例及 Singleton 是否活跃。此例只记 `legacy_after_reboot` 的恢复回执。新版若恰在 Spawning 与写入子进程身份之间崩溃，也需跨开机再核查，记录 `reboot_after_spawn_gap`。中断的资料重置（reset-pending）仍须单独处理。
+
+构建 385 起，profile 归属记录、首次放行记录和新 active 的 profile 均记录 macOS boot session UUID 和文件系统卷 UUID。同次启动严格核 st_dev；跨启动仍核 UID、inode、规范路径和已有的卷 UUID，允许挂载设备号变化。383/384 的旧记录没有 UUID，使用内核开机时间与记录修改时间判断；旧 active 还要求原 runner 的启动戳早于本次开机。缺乏跨启动依据时仍要求设备号相同。升级后的恢复在独占锁内刷新 owner 及已存在的 first-release，保留登录数据。恢复回执的 recorded_profile 和 profile 分别给出旧、新身份，boot_relation 与 identity_rule 给出本轮采用的依据。旧卷 UUID 从未记录，不能追溯验证。若重启时系统已清掉外部 SingletonSocket，只核剩余链接和当前占用，不宣称保留了已不存在的外部实体。
