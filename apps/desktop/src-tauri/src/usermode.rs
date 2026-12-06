@@ -912,6 +912,26 @@ mod tests {
     }
 
     #[test]
+    fn early_refusal_recovery_allows_a_retry_or_one_pending_exit() {
+        let run = "e".repeat(32);
+        let recovered = Ok("本轮会话已确认关闭".into());
+        for wants_quit in [false, true] {
+            let mut model = Model {
+                phase: Phase::Unconfirmed,
+                unconfirmed_run: Some(run.clone()),
+                wants_quit,
+                ..Model::default()
+            };
+            assert_eq!(model.begin_recovery().unwrap(), Some(run.clone()));
+            assert_eq!(model.finish_recovery(&recovered), wants_quit);
+            assert!(!model.wants_quit);
+            assert!(model.unconfirmed_run.is_none());
+            assert_eq!(model.can_change_profile(), !wants_quit);
+            assert!(!model.finish_recovery(&recovered));
+        }
+    }
+
+    #[test]
     fn failed_recovery_keeps_window_recoverable_and_quit_waiting() {
         let run = "a".repeat(32);
         let mut model = Model {

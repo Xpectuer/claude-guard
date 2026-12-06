@@ -93,7 +93,7 @@ pub(super) struct CliRecord {
 }
 
 /// Reserve a same-boot uninstall hold before entering the final launch gate.
-/// PATH wrappers can detach descendants, so a wrapper's exit cannot clear it.
+/// PATH wrappers can detach descendants, so their direct exit alone cannot clear it.
 pub struct CliActive {
     root: PrivateDir,
     name: std::ffi::CString,
@@ -119,8 +119,9 @@ impl CliActive {
         Ok(Self { root, name, active })
     }
 
-    /// The caller has observed that the final gate never invoked the spawn closure.
-    pub fn clear_unattempted(self) -> io::Result<()> {
+    /// The caller proved that the CLI never started or that its observed
+    /// lifetime ended without creating descendants.
+    pub fn clear_confirmed(self) -> io::Result<()> {
         self.root.remove_record(&self.name, &self.active)
     }
 }
@@ -720,6 +721,42 @@ fn closed_name(run: &str) -> io::Result<std::ffi::CString> {
     }
     Ok(std::ffi::CString::new(format!("closed-{run}")).unwrap())
 }
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct EarlyRefusal {
+    run_id: String,
+    runner: ProcessIdentity,
+}
+
+fn early_refusal_name(run: &str) -> io::Result<std::ffi::CString> {
+    if !valid_id(run) {
+        return Err(io::Error::other("invalid refused run"));
+    }
+    Ok(std::ffi::CString::new(format!("refused-{run}")).unwrap())
+}
+
+/// Record an authenticated runner's rejection before it acquired session resources.
+pub fn record_early_refusal(
+    root: &PrivateDir,
+    run: &str,
+    runner: ProcessIdentity,
+) -> io::Result<()> {
+    use shared_types::managed_session::macos::process_identity;
+    let uid = unsafe { libc::geteuid() };
+    if runner.pid != std::process::id() || process_identity(runner.pid, uid)? != Some(runner) {
+        return Err(io::Error::other("unexpected refusal runner identity"));
+    }
+    recovery::put_once(
+        root,
+        &early_refusal_name(run)?,
+        &EarlyRefusal {
+            run_id: run.into(),
+            runner,
+        },
+    )
+}
+
 pub fn verify_closed(run: &str) -> io::Result<()> {
     let root = PrivateDir::product(false)?;
     let _lock = lock(&root)?;
@@ -727,10 +764,28 @@ pub fn verify_closed(run: &str) -> io::Result<()> {
 }
 
 fn verify_closed_locked(root: &PrivateDir, run: &str) -> io::Result<()> {
+    use shared_types::managed_session::macos::process_identity;
     no_active_session(root)?;
+    let closed_name = closed_name(run)?;
+    match root.open_private(&early_refusal_name(run)?, false) {
+        Ok(file) => {
+            let refused: EarlyRefusal = read_record(&file)?;
+            let uid = unsafe { libc::geteuid() };
+            if refused.run_id != run
+                || !refused.runner.valid()
+                || !absent(&root.path().join(closed_name.to_str().unwrap()))?
+                || process_identity(refused.runner.pid, uid)? == Some(refused.runner)
+            {
+                return Err(io::Error::other("本轮早拒回执与运行者或关闭证据不符"));
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
     let (profile, _) = profile_and_ownership(root, false)?;
     no_chrome_holders(&profile)?;
-    let closed: Closed = read_record(&root.open_private(&closed_name(run)?, false)?)?;
+    let closed: Closed = read_record(&root.open_private(&closed_name, false)?)?;
     if closed.run_id != run {
         return Err(io::Error::other("closure record belongs to another run"));
     }

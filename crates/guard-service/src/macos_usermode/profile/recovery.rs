@@ -150,7 +150,15 @@ fn recover_product(root: io::Result<PrivateDir>, expected_run: Option<&str>) -> 
 }
 
 fn recover_in(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> io::Result<String> {
-    let _slot = lock(root)?;
+    let slot = lock(root)?;
+    let result = recover_locked(root, boot, expected_run);
+    // A concurrent fork may still hold a copy of this descriptor until exec.
+    // The recovery critical section has ended, so release the lock explicitly.
+    let unlocked = slot.unlock();
+    result.and_then(|detail| unlocked.map(|()| detail))
+}
+
+fn recover_locked(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> io::Result<String> {
     if !absent(&root.path().join("managed-chrome.reset-pending"))? {
         return Err(io::Error::other("资料重置尚未完成；已保留现场"));
     }
@@ -313,6 +321,45 @@ mod tests {
             .join(format!("closed-{}", active.run_id))
             .exists());
     }
+
+    #[test]
+    fn early_refusal_can_be_rechecked_only_for_the_bound_reaped_runner() {
+        const FIXTURE: &str = "CG_TEST_EARLY_REFUSAL_FIXTURE_DIR";
+        let run = "f".repeat(32);
+        let uid = unsafe { libc::geteuid() };
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            let root = PrivateDir::open(Path::new(&path), uid).unwrap();
+            let runner = process_identity(std::process::id(), uid).unwrap().unwrap();
+            record_early_refusal(&root, &run, runner).unwrap();
+            assert!(
+                recover_product(Ok(root), Some(&run)).is_err(),
+                "runner is still alive"
+            );
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let fixture = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "macos_usermode::profile::recovery::tests::early_refusal_can_be_rechecked_only_for_the_bound_reaped_runner"])
+            .env(FIXTURE, &path).output().unwrap();
+        assert!(
+            fixture.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fixture.stdout)
+        );
+        let root = PrivateDir::open(&path, uid).unwrap();
+        let boot = boot_time().unwrap();
+        assert!(recover_in(&root, boot, Some(&"1".repeat(32))).is_err());
+        recover_in(&root, boot, Some(&run)).unwrap();
+        recover_in(&root, boot, Some(&run)).unwrap();
+        assert!(!root.path().join(PROFILE).exists());
+        let active = root.open_private(ACTIVE, true).unwrap();
+        assert!(recover_in(&root, boot, Some(&run)).is_err());
+        drop(active);
+    }
     #[test]
     fn legacy_requires_boot_boundary_and_refuses_a_live_socket_then_preserves_data() {
         let (_t, root, p, mut r) = fixture();
@@ -420,6 +467,7 @@ mod tests {
         let file = write_record(&root, ACTIVE, &r).unwrap();
         let slot = lock(&root).unwrap();
         assert!(recover_in(&root, 0, None).is_err());
+        slot.unlock().unwrap();
         drop(slot);
         assert!(recover_in(&root, 0, None)
             .unwrap_err()

@@ -74,6 +74,8 @@ impl Stream {
 }
 pub struct Session {
     pub run_id: String,
+    runner: ProcessIdentity,
+    resource_setup_started: bool,
     stream: Arc<Mutex<Stream>>,
     beat: tokio::task::JoinHandle<()>,
     pub broken: watch::Receiver<bool>,
@@ -90,10 +92,11 @@ impl Session {
     }
 
     fn open_with_writer(run_id: String, mut writer: StatusWriter) -> io::Result<Self> {
+        let runner = identity(std::process::id())?;
         writer.send(
             None,
             Event::Hello {
-                process: identity(std::process::id())?,
+                process: runner,
                 entry: Entry::Chrome,
             },
         )?;
@@ -114,6 +117,8 @@ impl Session {
         });
         Ok(Self {
             run_id,
+            runner,
+            resource_setup_started: false,
             stream,
             beat,
             broken,
@@ -123,6 +128,9 @@ impl Session {
             stopping: false,
             closed: false,
         })
+    }
+    pub fn begin_resource_setup(&mut self) {
+        self.resource_setup_started = true;
     }
     pub fn send(&self, event: Event) -> io::Result<()> {
         self.stream.lock().unwrap().send(event)
@@ -164,23 +172,48 @@ impl Session {
         Ok(())
     }
 
-    async fn finish(&mut self, ok: bool) -> io::Result<()> {
+    async fn finish(
+        &mut self,
+        ok: bool,
+        record_refusal: impl FnOnce(&str, ProcessIdentity) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.beat.abort();
         let _ = (&mut self.beat).await;
+        let refused = !ok
+            && !self.resource_setup_started
+            && self.target.is_none()
+            && !self.unidentified_target;
+        let early_closed = refused
+            && match record_refusal(&self.run_id, self.runner) {
+                Ok(()) => true,
+                Err(error) => {
+                    audit::stderr(format_args!("无法记录启动前拒绝：{error}"));
+                    false
+                }
+            };
         self.stop()?;
         self.send(Event::Finished {
-            creation: if self.target.is_some() {
+            creation: if early_closed {
+                Creation::Absent
+            } else if self.target.is_some() {
                 Creation::Created
             } else {
                 Creation::Unknown
             },
             delivery: self.delivery,
-            cleanup: if self.closed {
+            cleanup: if self.closed || early_closed {
                 Cleanup::Confirmed
             } else {
                 Cleanup::Unconfirmed
             },
-            reason: if ok { "session_ended" } else { "session_error" }.into(),
+            reason: if early_closed {
+                "pre_resource_refused"
+            } else if ok {
+                "session_ended"
+            } else {
+                "session_error"
+            }
+            .into(),
         })
     }
 }
@@ -262,7 +295,11 @@ pub async fn run() -> Result<u8> {
             .map_or(69, |e| e.code()),
     };
     if let Some(session) = session.as_mut() {
-        session.finish(result.is_ok()).await?;
+        session
+            .finish(result.is_ok(), |run, runner| {
+                profile::record_early_refusal(&PrivateDir::product(false)?, run, runner)
+            })
+            .await?;
     }
     if let Some(audit) = audit {
         audit.finish(code).await;
@@ -302,6 +339,101 @@ mod tests {
         assert!(
             Args::try_parse_from(["uc", "--launch-cli", "--recover-chrome-profile", run]).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn real_early_credential_error_only_confirms_after_binding_its_run_receipt() {
+        use shared_types::managed_session::{Frame, Observation};
+        use std::{
+            fs::File,
+            io::{BufRead, BufReader},
+            os::fd::FromRawFd,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // The production credential read fails before the resource boundary.
+        assert!(runtime::read_credential_for_fixture(&dir.path().join("missing.teamkey")).is_err());
+        for (touched_resources, storage_available) in [(false, true), (false, false), (true, true)]
+        {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let reader = BufReader::new(unsafe { File::from_raw_fd(fds[0]) });
+            let writer = unsafe { File::from_raw_fd(fds[1]) };
+            let run = "5".repeat(32);
+            let writer = StatusWriter::from_owned_pipe(writer, run.clone()).unwrap();
+            let runner = identity(std::process::id()).unwrap();
+            let mut session = Session::open_with_writer(run.clone(), writer).unwrap();
+            if touched_resources {
+                session.begin_resource_setup();
+            }
+            session
+                .finish(false, |recorded_run, recorded_runner| {
+                    assert!(!touched_resources);
+                    assert_eq!((recorded_run, recorded_runner), (run.as_str(), runner));
+                    if storage_available {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("test receipt unavailable"))
+                    }
+                })
+                .await
+                .unwrap();
+            drop(session);
+            let mut observation = Observation::new(run, runner, Entry::Chrome).unwrap();
+            let last = reader
+                .lines()
+                .map(|line| {
+                    observation
+                        .accept(Frame::decode(format!("{}\n", line.unwrap()).as_bytes()).unwrap())
+                        .unwrap()
+                })
+                .last()
+                .unwrap();
+            if !touched_resources && storage_available {
+                assert!(matches!(
+                    last,
+                    Event::Finished {
+                        creation: Creation::Absent,
+                        cleanup: Cleanup::Confirmed,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    last,
+                    Event::Finished {
+                        creation: Creation::Unknown,
+                        cleanup: Cleanup::Unconfirmed,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn early_refusal_records_before_reporting_on_the_lost_pipe() {
+        use std::{fs::File, os::fd::FromRawFd};
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { File::from_raw_fd(fds[0]) };
+        let writer = unsafe { File::from_raw_fd(fds[1]) };
+        let run = "6".repeat(32);
+        let mut session = Session::open_with_writer(
+            run.clone(),
+            StatusWriter::from_owned_pipe(writer, run.clone()).unwrap(),
+        )
+        .unwrap();
+        drop(reader);
+        let mut recorded = false;
+        let result = session
+            .finish(false, |id, _| {
+                assert_eq!(id, run);
+                recorded = true;
+                Ok(())
+            })
+            .await;
+        assert!(recorded);
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -376,7 +508,10 @@ mod tests {
             .await
             .is_err());
         target.kill().await.unwrap();
-        session.finish(true).await.unwrap();
+        session
+            .finish(true, |_, _| panic!("run acquired resources"))
+            .await
+            .unwrap();
         assert!(matches!(next(), Event::Finished { .. }));
     }
 }

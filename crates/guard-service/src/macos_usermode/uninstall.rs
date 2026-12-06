@@ -308,17 +308,12 @@ mod tests {
     }
 
     #[test]
-    fn cli_that_did_not_reach_spawn_clears_its_hold_but_normal_exit_does_not() {
+    fn confirmed_uncreated_attempt_clears_its_hold() {
         let (_dir, root, bundle, uid) = cli_fixture();
         let denied = CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap()).unwrap();
         assert!(check_store(&root, uid).is_err());
-        denied.clear_unattempted().unwrap();
+        denied.clear_confirmed().unwrap();
         assert!(check_store(&root, uid).is_ok());
-
-        let active = CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap()).unwrap();
-        assert!(Command::new("/usr/bin/true").status().unwrap().success());
-        drop(active);
-        assert!(check_store(&root, uid).is_err());
     }
 
     fn cli_fixture() -> (

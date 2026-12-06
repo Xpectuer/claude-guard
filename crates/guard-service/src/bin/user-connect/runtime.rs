@@ -166,6 +166,11 @@ fn read_credential(path: &Path) -> io::Result<(Zeroizing<Vec<u8>>, FileVersion)>
     Ok((data, version(&meta)))
 }
 
+#[cfg(all(test, feature = "release-channel"))]
+pub(super) fn read_credential_for_fixture(path: &Path) -> io::Result<()> {
+    read_credential(path).map(drop)
+}
+
 async fn bind(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
 }
@@ -259,6 +264,14 @@ impl LaunchCheck<'_> {
         if let (Some(barrier), Some(proof)) = (barrier, proof) {
             barrier.wait(proof.expires).await;
         }
+        self.check_and_launch(proof, spawn)
+    }
+
+    fn check_and_launch<T>(
+        &self,
+        proof: Option<gateway::Proof>,
+        spawn: impl FnOnce() -> io::Result<T>,
+    ) -> Result<T, cli::Denied> {
         let owned = verify_loopback_listener_owned_by_pid(self.public_port, std::process::id())
             .is_ok()
             && verify_loopback_listener_owned_by_pid(self.relay_port, self.relay_pid).is_ok();
@@ -288,6 +301,10 @@ pub async fn run(
         default_builtin_verifying_key()?.as_bytes(),
     )?;
     let key = open_teamkey_from_bytes(&sealed, &signer)?;
+    #[cfg(feature = "release-channel")]
+    if let Some(session) = session.as_deref_mut() {
+        session.begin_resource_setup();
+    }
     let listener = bind(opts.port).await?;
     let public = listener.local_addr()?;
     #[cfg(feature = "release-channel")]
@@ -419,6 +436,11 @@ pub async fn run(
     let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
+    #[cfg(feature = "release-channel")]
+    let mut formal_cli = None::<(
+        super::cli_lifecycle::ManagedCli,
+        guard_service::macos_usermode::profile::CliActive,
+    )>;
     let mut pending_browser = None::<chrome::Browser>;
     let mut exit_code = 0;
     let _ = writeln!(
@@ -431,6 +453,9 @@ pub async fn run(
         }
         let source = Source::open(generation)?;
         loop {
+            let has_child = app_child.is_some();
+            #[cfg(feature="release-channel")]
+            let has_child = has_child || formal_cli.is_some();
             tokio::select! {
                 biased;
                 _ = term.recv() => break,
@@ -440,7 +465,17 @@ pub async fn run(
                     #[cfg(not(feature = "release-channel"))]
                     std::future::pending::<()>().await;
                 } => break,
-                _ = interrupt.recv(), if app_child.is_none() => break,
+                _ = interrupt.recv(), if !has_child => break,
+                status = async {
+                    #[cfg(feature="release-channel")]
+                    if let Some((cli, _)) = formal_cli.as_mut() { return cli.wait().await; }
+                    std::future::pending::<io::Result<std::process::ExitStatus>>().await
+                } => {
+                    use std::os::unix::process::ExitStatusExt;
+                    let status = status?;
+                    exit_code = status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
+                    break;
+                }
                 status = async { app_child.as_mut().expect("guarded child").wait().await }, if app_child.is_some() => {
                     use std::os::unix::process::ExitStatusExt;
                     if let Some((pid, observation)) = &mut chrome_observation {
@@ -541,27 +576,41 @@ pub async fn run(
                             chrome_observation = process.id().map(|pid| (pid, observation));
                             app_child = Some(process);
                         } else {
-                            let mut command = cli::command(public.port(), std::env::vars_os());
                             #[cfg(feature="release-channel")]
-                            let active = guard_service::macos_usermode::profile::CliActive::reserve()?;
-                            #[cfg(feature="release-channel")]
-                            let mut attempted = false;
-                            let launched = check.launch(
-                                next,
-                                #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
-                                || {
-                                    #[cfg(feature="release-channel")]
-                                    { attempted = true; }
-                                    audit::spawn(&mut command, audit.as_deref_mut())
+                            let cli_pid = {
+                                let active = guard_service::macos_usermode::profile::CliActive::reserve()?;
+                                let launched = check.launch(next, || {
+                                    let command = cli::command(public.port(), std::env::vars_os()).into_std();
+                                    let deadline = next.expect("launch gate requires proof").expires;
+                                    super::cli_lifecycle::ManagedCli::spawn(command, deadline, audit.as_deref_mut(), || {
+                                        check.check_and_launch(next, || Ok(())).map_err(io::Error::other)
+                                    })
+                                }).await;
+                                match launched {
+                                    Ok(cli) => {
+                                        let pid = cli.id();
+                                        formal_cli = Some((cli, active));
+                                        pid
+                                    }
+                                    Err(error) => {
+                                        active.clear_confirmed()?;
+                                        return Err(error.into());
+                                    }
                                 }
-                            ).await;
-                            #[cfg(feature="release-channel")]
-                            if !attempted {
-                                active.clear_unattempted()?;
-                            }
-                            let child = launched?;
-                            audit::stderr(format_args!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI")));
-                            app_child = Some(child);
+                            };
+                            #[cfg(not(feature="release-channel"))]
+                            let cli_pid = {
+                                let mut command = cli::command(public.port(), std::env::vars_os());
+                                let child = check.launch(
+                                    next,
+                                    #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
+                                    || audit::spawn(&mut command, audit.as_deref_mut())
+                                ).await?;
+                                let pid = child.id().expect("freshly spawned CLI");
+                                app_child = Some(child);
+                                pid
+                            };
+                            audit::stderr(format_args!("Guard 已启动 Claude Code（PID {cli_pid}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。"));
                         }
                         launch_pending = false;
                     }
@@ -659,11 +708,27 @@ pub async fn run(
         &mut child,
         #[cfg(feature = "release-channel")]
         session.as_ref().and_then(|s| s.target),
-    )
-    .await;
+    );
+    #[cfg(not(feature = "release-channel"))]
+    let children = children.await;
+    #[cfg(feature = "release-channel")]
+    let (children, cli_closed) = tokio::join!(children, async {
+        if let Some((mut cli, active)) = formal_cli {
+            if cli.stop().await? {
+                active.clear_confirmed()?;
+            }
+        }
+        Ok::<(), io::Error>(())
+    });
     drop(chrome_observation);
     if let Err(error) = children {
         audit::stderr(format_args!("本轮子进程未确认终止：{error}"));
+        session_result?;
+        return Err(error.into());
+    }
+    #[cfg(feature = "release-channel")]
+    if let Err(error) = cli_closed {
+        audit::stderr(format_args!("受管 CLI 未确认关闭：{error}"));
         session_result?;
         return Err(error.into());
     }

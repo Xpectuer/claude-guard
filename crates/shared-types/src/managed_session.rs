@@ -30,7 +30,7 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         self.pid > 0
             && self.pid <= i32::MAX as u32
             && self.started_seconds > 0
