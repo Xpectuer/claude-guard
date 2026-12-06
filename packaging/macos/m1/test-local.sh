@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+xcrun swiftc -D SELFTEST main.swift approval-tests.swift -o "$tmp/approval-tests"
+"$tmp/approval-tests"
 python3 build.py "$tmp/base"
 python3 build.py "$tmp/upgrade" --version 1.0.1 --previous "$tmp/base"
 for dir in "$tmp/base" "$tmp/upgrade"; do

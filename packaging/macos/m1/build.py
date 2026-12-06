@@ -67,6 +67,7 @@ def build(out, tmp, version, previous):
     shutil.copy(SOURCE / "M0勘误.md", out)
     shutil.copy(SOURCE / "control.py", out)
     shutil.copy(SOURCE / "install-verified", out)
+    shutil.copy(SOURCE / "capture", out)
     (out / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(out.iterdir())))
 

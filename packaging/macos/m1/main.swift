@@ -70,9 +70,32 @@ struct Service {
         let persisted = SCNetworkProtocolGetConfiguration(liveProtocol)
         if persisted == nil { try require(SCError() == kSCStatusNoKey || SCError() == kSCStatusOK, "读取持久组失败") }
         let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? Group
-        return ["persistent": wrap(persisted), "effective": wrap(active), "primary": global?["PrimaryService"] as? String ?? ""]
+        guard let effective = SCDynamicStoreCopyProxies(store) as? Group else { throw Failure("读取系统生效代理失败") }
+        return ["persistent": wrap(persisted), "effective": wrap(active), "systemEffective": effective, "primary": global?["PrimaryService"] as? String ?? ""]
     }
     func wrap(_ value: Any?) -> Group { value.map { ["value": $0] } ?? [:] }
+}
+func bootID() throws -> String {
+    var value = [CChar](repeating: 0, count: 64)
+    var length = value.count
+    try require(sysctlbyname("kern.bootsessionuuid", &value, &length, nil, 0) == 0, "读取启动代次失败")
+    guard let uuid = UUID(uuidString: String(cString: value)) else { throw Failure("启动代次无效") }
+    return uuid.uuidString
+}
+func checkApproval(_ record: Group, _ nonce: String, _ now: Group) throws {
+    guard let review = record["review"] as? Group,
+          review["nonce"] as? String == nonce, review["boot"] as? String == (try bootID()),
+          review["phase"] as? String == record["phase"] as? String,
+          let issued = review["uptime"] as? Double,
+          (0...120).contains(ProcessInfo.processInfo.systemUptime - issued),
+          let reviewed = review["current"] as? Group, equal(reviewed, now)
+    else { throw Failure("授权已失效，请重新显示现状和目标") }
+}
+func validateBaseline(_ baseline: Group) throws {
+    for key in ["persistent", "effective"] {
+        guard let group = baseline[key] as? Group,
+              group.isEmpty || (group.count == 1 && group["value"] is Group) else { throw Failure("基线整组格式无效") }
+    }
 }
 func output(_ value: Group) throws {
     FileHandle.standardOutput.write(try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0))
@@ -95,6 +118,19 @@ func verifyResident() throws {
     try require(task.terminationStatus == 0, "独立恢复主体身份未核准")
 }
 #if GUEST
+func directSettings(_ settings: Group) -> Bool {
+    let flags: Set<String> = ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable", "FTPEnable", "GopherEnable", "RTSPEnable"]
+    return settings.allSatisfy { key, value in
+        switch key {
+        case "__SCOPED__":
+            guard let scopes = value as? [String: Group] else { return false }
+            return scopes.values.allSatisfy(directSettings)
+        case "ExceptionsList": return value is [String]
+        case "ExcludeSimpleHostnames", "FTPPassive": return value is NSNumber
+        default: return flags.contains(key) && (value as? NSNumber)?.doubleValue == 0
+        }
+    }
+}
 func requireGuest() throws {
     var size = 0
     try require(sysctlbyname("hw.model", nil, &size, nil, 0) == 0 && size > 1, "读取机器型号失败")
@@ -117,6 +153,13 @@ func run(_ args: [String]) throws {
     let id: String
     if command == "inspect" || command == "prepare" { id = args.count == 2 ? args[1] : "" }
     else { id = record["uuid"] as? String ?? "" }
+    if !record.isEmpty {
+        guard let generation = record["generation"] as? String,
+              UUID(uuidString: generation)?.uuidString == generation,
+              record["url"] as? String == "http://127.0.0.1:19876/" + generation + ".pac",
+              let baseline = record["before"] as? Group else { throw Failure("事务缺少有效代次或基线") }
+        try validateBaseline(baseline)
+    }
     let service = try Service(id)
     defer { SCPreferencesUnlock(service.prefs) }
     let now = try service.snapshot()
@@ -125,26 +168,32 @@ func run(_ args: [String]) throws {
     if command == "observe" {
         if phase != "manually-closed" {
             print(pending)
-            if let previous = record["observed"] as? Group, equal(previous, now) { return }
+            if let review = record["review"] as? Group, let reviewed = review["current"] as? Group, !equal(reviewed, now) {
+                record.removeValue(forKey: "review")
+            } else if let previous = record["observed"] as? Group, equal(previous, now) { return }
             record["observed"] = now; record["notice"] = pending
             try save(record)
         }
         return
     }
+    if command == "status" {
+        try output(["phase": phase, "uuid": id, "current": now, "record": record,
+                    "notice": phase == "manually-closed" ? "人工复核已登记" : pending]); return
+    }
+    try require(phase != "manually-closed" || command == "prepare", "已归档事务不能再次恢复")
     try verifyResident()
     if command == "review" {
         guard let target = record["before"] as? Group else { throw Failure("无可恢复事务") }
         let nonce = UUID().uuidString
-        record["review"] = ["nonce": nonce, "current": now]
+        record["review"] = ["nonce": nonce, "current": now, "boot": try bootID(), "phase": phase, "uptime": ProcessInfo.processInfo.systemUptime]
         try save(record)
         try output(["authorization": nonce, "uuid": id, "current": now, "target": target, "phase": phase, "notice": pending]); return
     }
     try require(now["primary"] as? String == id, "选定 UUID 当前非主服务，已暂停")
     if command == "close-manual" {
         guard args.count == 3, let evidence = UUID(uuidString: args[2]),
-              let baseline = record["before"] as? Group, equal(now, baseline),
-              let review = record["review"] as? Group, review["nonce"] as? String == args[1],
-              let reviewed = review["current"] as? Group, equal(reviewed, now) else { throw Failure("需核实当前整组、原管理者与请求证据后重新授权") }
+              let baseline = record["before"] as? Group, equal(now, baseline) else { throw Failure("需核实当前整组、原管理者与请求证据后重新授权") }
+        try checkApproval(record, args[1], now)
         record["phase"] = "manually-closed"; record["operatorEvidence"] = evidence.uuidString
         record.removeValue(forKey: "review"); try save(record)
         print("人工复核已登记"); return
@@ -155,13 +204,11 @@ func run(_ args: [String]) throws {
     #if GUEST
     if command == "prepare" {
         try require(record.isEmpty || phase == "manually-closed", "存在未结束事务")
+        guard let global = now["systemEffective"] as? Group else { throw Failure("系统生效组缺失") }
+        try require(directSettings(global), "系统生效代理未核实为直连")
         for name in ["persistent", "effective"] {
             guard let wrapped = now[name] as? Group else { throw Failure("基线缺项") }
-            let settings = wrapped["value"] as? Group ?? [:]
-            let inertKeys: Set<String> = ["ExceptionsList", "ExcludeSimpleHostnames", "FTPPassive"]
-            try require(settings.allSatisfy { key, value in
-                inertKeys.contains(key) || (["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable", "FTPEnable", "GopherEnable", "RTSPEnable"].contains(key) && (value as? NSNumber)?.intValue == 0)
-            }, "QA 演练只接受已核实的直连基线")
+            try require(directSettings(wrapped["value"] as? Group ?? [:]), "QA 演练只接受已核实的直连基线")
         }
         if phase == "manually-closed" {
             guard let old = record["generation"] as? String, let uuid = UUID(uuidString: old) else { throw Failure("旧事务代次无效") }
@@ -197,10 +244,10 @@ func run(_ args: [String]) throws {
     target = [:]; intent = "restore"
     #endif
     if !applying {
-        guard args.count == 2, let review = record["review"] as? Group, review["nonce"] as? String == args[1],
-              let reviewed = review["current"] as? Group, equal(reviewed, now),
+        guard args.count == 2,
               let baseline = record["before"] as? Group, let group = baseline["persistent"] as? Group
         else { throw Failure("需重新检查并授权当前整组恢复") }
+        try checkApproval(record, args[1], now)
         if ["handoff-intent", "handed-off"].contains(phase) {
             print("尚未写 PAC。重新打开原客户端系统代理 → 重新检查")
             return
@@ -259,6 +306,10 @@ func resident() -> Never {
 if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "serve" {
     do { try serve(CommandLine.arguments[2]) } catch { fputs("\(error)\n", stderr); exit(77) }
 }
+#endif
+#if SELFTEST
+do { try testApprovals(); exit(0) }
+catch { fputs("\(error)\n", stderr); exit(1) }
 #endif
 if CommandLine.arguments.dropFirst() == ["resident"] { resident() }
 do { try run(Array(CommandLine.arguments.dropFirst())) }

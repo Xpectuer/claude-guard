@@ -5,16 +5,24 @@ root='/Library/Application Support/ClaudeGuardRecovery'
 label=com.claudeguard.recovery
 job="/Library/LaunchDaemons/$label.plist"
 new="$root/@VERSION@/job.plist"
+old="$root/@OLD@/job.plist"
+
+# Anchor both configurations inside their private payload directories. If
+# registering the replacement fails, restore only our own directory entry.
 if [ -e "$job" ]; then
-    # preinstall checked the old version. Check again before withdrawing it.
-    old=$(/usr/bin/plutil -extract ProgramArguments.0 raw "$job")
-    case "$old" in "$root/@OLD@/recovery") ;; *) exit 77;; esac
-    dir=${old%/recovery}
-    /usr/bin/cmp "$job" "$dir/job.plist"
+    [ ! -L "$job" ] && [ "$old" -ef "$job" ] || exit 77
     "$(dirname "$0")/verify-prior"
     /bin/launchctl bootout "system/$label"
+    rollback() {
+        if [ "$job" -ef "$new" ]; then /bin/rm "$job"; fi
+        if [ ! -e "$job" ] && [ ! -L "$job" ]; then /bin/ln "$old" "$job"; fi
+        if [ "$job" -ef "$old" ]; then /bin/launchctl bootstrap system "$job"; fi
+    }
+    trap rollback EXIT
+    [ "$job" -ef "$old" ] || exit 77
     /bin/rm "$job"
 fi
 /bin/ln "$new" "$job"
 /bin/launchctl bootstrap system "$job"
+trap - EXIT
 echo '组件已注册。待 Installer 结束后独立核验收据、磁盘和运行映像。'

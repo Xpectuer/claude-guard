@@ -1,0 +1,33 @@
+#!/bin/sh
+# Read-only guest-side witness; preserves stdout, stderr and exit status per observation.
+set -eu
+[ "$(id -u)" = 0 ] || exit 77
+[ "$#" = 3 ] || { echo 'capture 选定服务UUID 旁路服务UUID 新证据目录' >&2; exit 64; }
+case "$1$2" in *[!A-Fa-f0-9-]*) exit 64;; esac
+[ "${#1}" = 36 ] && [ "${#2}" = 36 ] || exit 64
+umask 077
+out=$3
+mkdir "$out"
+take() {
+    name=$1
+    shift
+    result=0
+    "$@" >"$out/$name.out" 2>"$out/$name.err" || result=$?
+    echo "$result" >"$out/$name.exit"
+}
+/bin/date -u >"$out/utc"
+take boot /usr/sbin/sysctl kern.bootsessionuuid hw.model
+take receipts /usr/sbin/pkgutil --pkg-info-plist com.claudeguard.pkg.recovery
+take job /bin/launchctl print system/com.claudeguard.recovery
+take routes /usr/sbin/netstat -rn
+take listeners /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN
+take system-proxy /usr/sbin/scutil --proxy
+take interfaces /usr/sbin/scutil --nwi
+for id in "$1" "$2"; do
+    for tree in Setup State; do
+        take "$tree-$id" /usr/sbin/scutil <<QUERY
+show $tree:/Network/Service/$id/Proxies
+QUERY
+    done
+done
+take journal /bin/cat /private/var/db/com.claudeguard.recovery/transaction.plist
