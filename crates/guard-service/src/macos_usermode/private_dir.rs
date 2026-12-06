@@ -8,12 +8,12 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const STORAGE: &str = "Library/Application Support/ClaudeGuardUserMode";
-const BUNDLE: &str = "com.team.claude-guard";
+pub(super) const STORAGE: &str = "Library/Application Support/ClaudeGuardUserMode";
+pub(super) const BUNDLE: &str = "com.team.claude-guard";
 
 pub struct PrivateDir {
     path: PathBuf,
-    fd: File,
+    pub(super) fd: File,
     uid: u32,
 }
 
@@ -184,6 +184,21 @@ impl PrivateDir {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    // Callers hold the profile slot lock. Readers always see an entire record.
+    pub fn replace_record(&self, from: &CStr, to: &CStr, new: &File, old: &File) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
+        self.recheck()?;
+        if !self.same_inode(from, new)? || !self.same_inode(to, old)? {
+            return Err(io::Error::other("active record changed before replacement"));
+        }
+        let fd = self.fd.as_raw_fd();
+        if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.sync()
     }
 
     pub fn remove_record(&self, name: &CStr, file: &File) -> io::Result<()> {

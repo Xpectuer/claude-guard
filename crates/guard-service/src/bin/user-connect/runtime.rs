@@ -11,11 +11,13 @@ use guard_service::{
 };
 use shared_types::entry_status::PROBE_INTERVAL_MS;
 use shared_types::open_teamkey_from_bytes;
+#[cfg(not(feature = "release-channel"))]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     io::{self, Read, Write},
     net::Ipv4Addr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -238,6 +240,10 @@ pub async fn run(
     if unsafe { libc::geteuid() } == 0 {
         return Err("run as the ordinary user".into());
     }
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(feature = "release-channel")]
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     migration_clear()?;
     legacy_jobs_absent().await?;
     let (sealed, original) = read_credential(&opts.teamkey)?;
@@ -247,10 +253,16 @@ pub async fn run(
     let key = open_teamkey_from_bytes(&sealed, &signer)?;
     let listener = bind(opts.port).await?;
     let public = listener.local_addr()?;
-    let dir = tempfile::Builder::new()
-        .prefix("claude-guard-connect-")
-        .tempdir()?;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    #[cfg(feature = "release-channel")]
+    let dir = guard_service::macos_usermode::assets::private_run_dir(&std::env::temp_dir())?;
+    #[cfg(not(feature = "release-channel"))]
+    let dir = {
+        let dir = tempfile::Builder::new()
+            .prefix("claude-guard-connect-")
+            .tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        dir
+    };
     #[cfg(feature = "release-channel")]
     let kernel = guard_service::macos_usermode::assets::stage(bundle, dir.path())?;
     #[cfg(not(feature = "release-channel"))]
@@ -329,30 +341,31 @@ pub async fn run(
         Ok(())
     };
     #[cfg(feature = "release-channel")]
-    let profile = if let Some(s) = session.as_deref() {
+    let kernel_identity = super::formal::identity(pid)?;
+    #[cfg(feature = "release-channel")]
+    let runner_identity = super::formal::identity(std::process::id())?;
+    #[cfg(feature = "release-channel")]
+    let mut profile = if let Some(s) = session.as_deref() {
         verify_loopback_listener_owned_by_pid(public.port(), std::process::id())?;
         s.bound(public, generation)?;
-        Some(chrome::Profile::Managed(
+        Some(chrome::Profile::Managed(Box::new(
             guard_service::macos_usermode::profile::ManagedPersistent::reserve(
                 &s.run_id,
                 &format!("{generation:032x}"),
-                super::formal::identity(std::process::id())?,
+                runner_identity,
+                [public.port(), port],
+                kernel_identity,
             )?,
-        ))
+        )))
     } else {
         None
     };
-    #[cfg(feature = "release-channel")]
-    let kernel_identity = super::formal::identity(pid)?;
     #[cfg(not(feature = "release-channel"))]
-    let profile = opts
+    let mut profile = opts
         .launch_chrome
         .as_deref()
         .map(chrome::Profile::reserve)
         .transpose()?;
-    if profile.is_some() && !gateway::allowed("claude.ai", &gate.domains) {
-        return Err("目标清单未授权 claude.ai".into());
-    }
     let entry = if profile.is_some() {
         "chrome"
     } else if opts.launch_cli {
@@ -360,7 +373,6 @@ pub async fn run(
     } else {
         "gateway"
     };
-    let source = Source::open(generation)?;
     let mut evidence = Evidence::new(
         generation,
         entry,
@@ -370,20 +382,30 @@ pub async fn run(
     let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
+    let mut pending_browser = None::<chrome::Browser>;
+    #[cfg(feature = "release-channel")]
+    let mut cli_active = None;
     let mut exit_code = 0;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let _ = writeln!(
         io::stdout().lock(),
         "CONNECT http://{public} (pending exit verification)"
     );
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
     let session_result: Result<(), Error> = async {
+        if profile.is_some() && !gateway::allowed("claude.ai", &gate.domains) {
+            return Err("目标清单未授权 claude.ai".into());
+        }
+        let source = Source::open(generation)?;
         loop {
             tokio::select! {
                 biased;
                 _ = term.recv() => break,
-                _ = &mut interrupt, if app_child.is_none() => break,
+                _ = async {
+                    #[cfg(feature = "release-channel")]
+                    { hangup.recv().await; }
+                    #[cfg(not(feature = "release-channel"))]
+                    std::future::pending::<()>().await;
+                } => break,
+                _ = interrupt.recv(), if app_child.is_none() => break,
                 status = async { app_child.as_mut().expect("guarded child").wait().await }, if app_child.is_some() => {
                     use std::os::unix::process::ExitStatusExt;
                     if let Some((pid, observation)) = &mut chrome_observation {
@@ -433,14 +455,23 @@ pub async fn run(
                             public_port: public.port(), relay_port: port, relay_pid: pid, generation,
                             credential: &opts.teamkey, credential_version: &original,
                         };
-                        if let Some(profile) = &profile {
-                            let mut browser = check.launch(
+                        if let Some(profile) = &mut profile {
+                            pending_browser = Some(check.launch(
                                 next,
                                 #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
-                                || chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
-                            ).await?;
+                                || {
+                                    #[cfg(feature="release-channel")]
+                                    profile.managed_mut()?.spawning()?;
+                                    chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
+                                }
+                            ).await?);
+                            let browser = pending_browser.as_mut().expect("owned Chrome");
                             #[cfg(feature="release-channel")]
-                            if let Some(s)=session.as_deref_mut(){s.created(browser.child.id().ok_or("missing Chrome child")?)?;}
+                            if let Some(s)=session.as_deref_mut(){
+                                let target_pid = browser.child.id().ok_or("missing Chrome child")?;
+                                s.created(target_pid)?;
+                                profile.managed_mut()?.created(s.target.ok_or("missing Chrome identity")?)?;
+                            }
                             let attest = async {
                                 let (target, session) = browser.verify(profile, &listener).await?;
                                 current()?;
@@ -454,17 +485,30 @@ pub async fn run(
                             let (target, cdp_session) = tokio::select! {
                                 biased;
                                 _ = term.recv() => return Err("Chrome 启动已取消".into()),
-                                _ = &mut interrupt => return Err("Chrome 启动已取消".into()),
+                                _ = interrupt.recv() => return Err("Chrome 启动已取消".into()),
+                                _ = async {
+                                    #[cfg(feature = "release-channel")]
+                                    { hangup.recv().await; }
+                                    #[cfg(not(feature = "release-channel"))]
+                                    std::future::pending::<()>().await;
+                                } => return Err("Chrome 启动已取消".into()),
+                                _ = async {
+                                    #[cfg(feature = "release-channel")]
+                                    if let Some(s)=session.as_deref_mut(){let _ = s.broken.changed().await;return;}
+                                    std::future::pending::<()>().await;
+                                } => return Err("session reader disconnected".into()),
                                 status = child.wait() => return Err(format!("中继提前退出：{}",status?).into()),
                                 result = timeout(Duration::from_secs(10), attest) => result.map_err(|_|"Chrome 实例或代理验证超时")??,
                             };
                             #[cfg(feature="release-channel")]
                             if let Some(s)=session.as_deref_mut(){profile.record_release()?;s.released()?;}
-                            let (process, observation) = browser.into_parts(target, cdp_session);
+                            let (process, observation) = pending_browser.take().expect("owned Chrome").into_parts(target, cdp_session);
                             // verify() already matched the live child to the private profile.
                             chrome_observation = process.id().map(|pid| (pid, observation));
                             app_child = Some(process);
                         } else {
+                            #[cfg(feature="release-channel")]
+                            { cli_active = Some(guard_service::macos_usermode::profile::CliActive::reserve()?); }
                             let mut command = cli::command(public.port(), std::env::vars_os());
                             let child = check.launch(
                                 next,
@@ -556,50 +600,41 @@ pub async fn run(
         }
         audit.chrome(*pid, ChromeEvent::ObservationEnded);
     }
-    // A persistent Chrome profile needs an opportunity to release its Singleton files.
-    #[cfg(feature = "release-channel")]
-    if let (Some(s), Some(target)) = (session.as_ref(), app_child.as_mut()) {
-        if target.try_wait()?.is_none()
-            && target
-                .id()
-                .and_then(|pid| super::formal::identity(pid).ok())
-                .is_some_and(|id| Some(id) == s.target)
-        {
-            if let Some(pid) = target.id() {
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-            }
-            let _ = timeout(Duration::from_secs(3), target.wait()).await;
-        }
-    }
-    if let Err(error) = cli::stop_owned(app_child.as_mut()).await {
-        audit::stderr(format_args!(
-            "本次 Guard 启动的应用未确认终止，请检查该终端：{error}"
-        ));
+    tx.send_replace(None);
+    drop(listener);
+    traffic.shutdown().await;
+    checks.shutdown().await;
+    let children = reap_run_children(
+        pending_browser,
+        app_child,
+        &mut child,
+        #[cfg(feature = "release-channel")]
+        session.as_ref().and_then(|s| s.target),
+    )
+    .await;
+    drop(chrome_observation);
+    if let Err(error) = children {
+        audit::stderr(format_args!("本轮子进程未确认终止：{error}"));
         session_result?;
         return Err(error.into());
     }
-    drop(chrome_observation);
-    traffic.shutdown().await;
-    checks.shutdown().await;
-    if child.try_wait()?.is_none() {
-        child.kill().await?;
+    #[cfg(feature = "release-channel")]
+    if let Some(active) = cli_active {
+        active.finish()?;
     }
     #[cfg(feature = "release-channel")]
     if let (Some(s), Some(chrome::Profile::Managed(managed))) = (session, profile) {
         if s.unidentified_target {
             return Err("created target identity could not be established".into());
         }
-        drop(listener);
         let closed = guard_service::macos_usermode::profile::Closed {
             run_id: s.run_id.clone(),
-            runner: super::formal::identity(std::process::id())?,
+            runner: runner_identity,
             target: s.target,
             kernel: kernel_identity,
             ports: [public.port(), port],
         };
-        closed.check(false)?;
-        managed.finish()?;
-        closed.record()?;
+        managed.finish(&closed)?;
         s.closed = true;
     }
     session_result?;
@@ -607,6 +642,112 @@ pub async fn run(
         return Err("启动前已取消".into());
     }
     Ok(exit_code)
+}
+
+async fn reap_run_children(
+    pending_browser: Option<chrome::Browser>,
+    app_child: Option<tokio::process::Child>,
+    kernel: &mut tokio::process::Child,
+    #[cfg(feature = "release-channel")] expected_chrome: Option<
+        shared_types::managed_session::ProcessIdentity,
+    >,
+) -> io::Result<()> {
+    // Before CDP completes the same child is owned by Browser. Prefer its
+    // handle on failed status writes, verification errors and cancellation.
+    let mut target = pending_browser
+        .map(chrome::Browser::into_child)
+        .or(app_child);
+    #[cfg(feature = "release-channel")]
+    if let (Some(expected), Some(target)) = (expected_chrome, target.as_mut()) {
+        if target.try_wait().is_ok_and(|status| status.is_none())
+            && target
+                .id()
+                .and_then(|pid| super::formal::identity(pid).ok())
+                == Some(expected)
+        {
+            if let Some(pid) = target.id() {
+                // Chrome is the verified leader of its own group. Descendants
+                // inherit it, and the real child handle remains unreaped here.
+                if unsafe { libc::getpgid(pid as i32) } == pid as i32 {
+                    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+                }
+            }
+            let _ = timeout(Duration::from_secs(3), target.wait()).await;
+        }
+    }
+    let target_stopped = cli::stop_owned(target.as_mut()).await;
+    let kernel_stopped = cli::stop_owned(Some(kernel)).await;
+    target_stopped.and(kernel_stopped)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use shared_types::managed_session::macos::process_identity;
+
+    fn sleeper() -> tokio::process::Child {
+        Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn source_initialization_failure_reaps_the_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-directory");
+        fs::write(&path, b"fixture").unwrap();
+        assert!(Source::open_in(path, unsafe { libc::geteuid() }, 1).is_err());
+        let mut relay = sleeper();
+        reap_run_children(
+            None,
+            None,
+            &mut relay,
+            #[cfg(feature = "release-channel")]
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(relay.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_handshakes_reap_pending_chrome_and_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = chrome::Profile::reserve(&dir.path().join("profile")).unwrap();
+        let listener = bind(0).await.unwrap();
+        let uid = unsafe { libc::geteuid() };
+        for cancel in [false, true] {
+            let (mut browser, peer) = chrome::Browser::handshake_fixture();
+            let id = process_identity(browser.child.id().unwrap(), uid)
+                .unwrap()
+                .unwrap();
+            let mut relay = sleeper();
+            if cancel {
+                assert!(timeout(
+                    Duration::from_millis(20),
+                    browser.verify(&profile, &listener)
+                )
+                .await
+                .is_err());
+            } else {
+                drop(peer);
+                assert!(browser.verify(&profile, &listener).await.is_err());
+            }
+            reap_run_children(
+                Some(browser),
+                None,
+                &mut relay,
+                #[cfg(feature = "release-channel")]
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(process_identity(id.pid, uid).unwrap(), None);
+            assert!(relay.try_wait().unwrap().is_some());
+        }
+    }
 }
 
 #[cfg(all(test, any(feature = "qa-launch-deadline", feature = "qa-stimulus")))]

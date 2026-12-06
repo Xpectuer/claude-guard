@@ -19,6 +19,7 @@ async function refresh() {
     el("managed").disabled = !state.can_start;
     el("stop").disabled = !state.can_stop;
     el("reset").disabled = !state.can_reset;
+    el("recover").disabled = !state.can_recover;
     if (state.confirm_first && !el("first").open) el("first").showModal();
     if (!state.confirm_first && el("first").open) el("first").close();
   } catch {
@@ -32,6 +33,7 @@ async function refresh() {
 el("managed").onclick = () => action("usermode_prepare_chrome");
 el("daily").onclick = () => action("usermode_daily_chrome");
 el("stop").onclick = () => action("usermode_stop_chrome");
+el("recover").onclick = () => action("usermode_recover_chrome");
 el("import").onclick = () => el("credential-file").click();
 el("credential-file").onchange = async () => {
   const picker = el("credential-file");

@@ -32,6 +32,7 @@ struct Model {
     phase: Phase,
     detail: Option<String>,
     stop: Option<oneshot::Sender<()>>,
+    supervising: bool,
     tray: Option<TrayIcon>,
     wants_quit: bool,
     exit_ready: bool,
@@ -42,6 +43,7 @@ enum Phase {
     #[default]
     Idle,
     Preparing,
+    Recovering,
     Resetting,
     Confirm(PathBuf),
     Connecting,
@@ -61,6 +63,7 @@ struct Snapshot {
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
+    can_recover: bool,
     can_start: bool,
     can_stop: bool,
 }
@@ -74,6 +77,7 @@ impl Model {
         let chrome = match self.phase {
             Phase::Idle => "未启动",
             Phase::Preparing | Phase::Confirm(_) => "首用检查",
+            Phase::Recovering => "正在核对占用",
             Phase::Resetting => "正在重置",
             Phase::Connecting => "等待本代证明",
             Phase::Created => "已创建，待放行",
@@ -90,9 +94,21 @@ impl Model {
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
+            can_recover: !self.supervising
+                && matches!(
+                    self.phase,
+                    Phase::Idle | Phase::Finished | Phase::Unconfirmed
+                ),
             can_start: self.can_change_profile(),
             can_stop: self.stop.is_some(),
         }
+    }
+}
+
+fn revoke_stream_proof(store: &Store) {
+    let mut model = store.lock().unwrap_or_else(|e| e.into_inner());
+    if model.phase == Phase::Released {
+        model.phase = Phase::Unverified;
     }
 }
 
@@ -194,6 +210,48 @@ async fn usermode_prepare_chrome(app: AppHandle) -> Result<(), String> {
             Err(error)
         }
     }
+}
+
+#[tauri::command]
+async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
+    let store = app.state::<Store>();
+    {
+        let mut model = store.lock().map_err(|e| e.to_string())?;
+        if !model.snapshot("未验证").can_recover {
+            return Err("会话正在运行或资料操作尚未结束".into());
+        }
+        model.phase = Phase::Recovering;
+    }
+    let result: io::Result<String> = async {
+        let path = verified_runner().await?;
+        let output = timeout(
+            WAIT_FOR_EXIT,
+            configure_runner(&path)
+                .arg("--recover-chrome-profile")
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+    .await;
+    let mut model = store.lock().map_err(|e| e.to_string())?;
+    model.phase = if result.is_ok() {
+        Phase::Idle
+    } else {
+        Phase::Unconfirmed
+    };
+    model.detail = Some(match &result {
+        Ok(detail) => detail.clone(),
+        Err(error) => error.to_string(),
+    });
+    result.map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -322,6 +380,7 @@ fn utc_ms() -> i64 {
 fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     let (send, recv) = oneshot::channel();
     state.stop = Some(send);
+    state.supervising = true;
     state.phase = Phase::Connecting;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -333,6 +392,7 @@ fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
         state.phase = phase;
         state.detail = Some(detail);
         state.stop = None;
+        state.supervising = false;
         if state.wants_quit && state.phase == Phase::Finished {
             state.exit_ready = true;
             drop(state);
@@ -470,6 +530,7 @@ async fn supervise(
         }
     }
     drop(reader);
+    revoke_stream_proof(&app.state::<Store>());
     if !observation.is_finished() && !stop_seen {
         let _ = terminate(&child, identity, uid);
     }
@@ -595,6 +656,7 @@ pub fn run() {
             usermode_import_credential,
             usermode_stop_chrome,
             usermode_reset_profile,
+            usermode_recover_chrome,
         ])
         .build(tauri::generate_context!("tauri.usermode.conf.json"))
         .expect("error while building user-mode UI")
@@ -608,4 +670,28 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_stream_loses_proof_before_waiting_for_live_child() {
+        let store = Store::new(Model {
+            phase: Phase::Released,
+            ..Model::default()
+        });
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        revoke_stream_proof(&store);
+        assert!(timeout(Duration::from_millis(20), child.wait())
+            .await
+            .is_err());
+        assert_eq!(store.lock().unwrap().snapshot("未验证").chrome, "未验证");
+        child.kill().await.unwrap();
+    }
 }

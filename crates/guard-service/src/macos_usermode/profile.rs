@@ -9,6 +9,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod recovery;
+pub(super) use recovery::boot_time;
+pub use recovery::recover;
+
 const PROFILE: &str = "managed-chrome";
 const OWNER: &CStr = c"managed-chrome.owner";
 const FIRST_RELEASE: &CStr = c"managed-chrome.first-release";
@@ -19,7 +23,7 @@ const SCHEMA: u16 = 1;
 const MAX_RECORD: usize = 4096;
 const CHROME_HOLDERS: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie"];
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Ownership {
     schema: u16,
@@ -27,6 +31,10 @@ struct Ownership {
     dev: u64,
     inode: u64,
     canonical: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_uuid: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +44,23 @@ struct Active {
     run_id: String,
     generation: String,
     owner: ProcessIdentity,
+    #[serde(default)]
+    resources: Option<Resources>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Resources {
+    ports: [u16; 2],
+    kernel: ProcessIdentity,
+    target: Target,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+enum Target {
+    Reserved,
+    Spawning,
+    Created(ProcessIdentity),
 }
 
 #[derive(Serialize)]
@@ -53,7 +78,29 @@ pub struct ManagedPersistent {
     profile: PrivateDir,
     owner: Ownership,
     active: File,
+    record: Active,
     _lock: File,
+}
+
+/// Durable hold for a foreground CLI even if its runner dies before reaping it.
+pub struct CliActive {
+    root: PrivateDir,
+    name: std::ffi::CString,
+    active: File,
+}
+
+impl CliActive {
+    pub fn reserve() -> io::Result<Self> {
+        let root = PrivateDir::product(true)?;
+        let id = hex::encode(rand::random::<[u8; 16]>());
+        let name = std::ffi::CString::new(format!("cli-{id}.active")).unwrap();
+        let active = write_record(&root, &name, &serde_json::json!({"boot": boot_uuid()?}))?;
+        Ok(Self { root, name, active })
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        self.root.remove_record(&self.name, &self.active)
+    }
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(file: &File) -> io::Result<T> {
@@ -130,7 +177,138 @@ fn lock(root: &PrivateDir) -> io::Result<File> {
     Ok(lock)
 }
 
+pub(super) fn boot_uuid() -> io::Result<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let raw = buf
+        .get(..len)
+        .and_then(|b| CStr::from_bytes_with_nul(b).ok())
+        .and_then(|c| c.to_str().ok())
+        .ok_or_else(|| io::Error::other("invalid boot UUID"))?;
+    if !valid_boot_uuid(raw) {
+        return Err(io::Error::other("invalid boot UUID"));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+pub(super) fn valid_boot_uuid(raw: &str) -> bool {
+    raw.len() == 36
+        && raw.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn volume_uuid(dir: &PrivateDir) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
+    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    attrs.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+    let mut buf = [0u8; 20]; // u32 result length, then the volume's 16-byte UUID
+    if unsafe {
+        libc::fgetattrlist(
+            dir.fd.as_raw_fd(),
+            (&mut attrs as *mut libc::attrlist).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if u32::from_ne_bytes(buf[..4].try_into().unwrap()) != 20 || buf[4..].iter().all(|&b| b == 0) {
+        return Err(io::Error::other("missing profile volume UUID"));
+    }
+    Ok(hex::encode(&buf[4..]))
+}
+
+impl Ownership {
+    fn previous_boot(&self, current: &Self, legacy_before_boot: bool) -> bool {
+        match (&self.boot_uuid, &current.boot_uuid) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            (None, Some(_)) => legacy_before_boot,
+            _ => false,
+        }
+    }
+    fn matches(&self, current: &Self, legacy_before_boot: bool) -> bool {
+        self.schema == current.schema
+            && self.uid == current.uid
+            && self.inode == current.inode
+            && self.canonical == current.canonical
+            && self.boot_uuid.as_deref().is_none_or(valid_boot_uuid)
+            && self.boot_uuid.is_some() == self.volume_uuid.is_some()
+            && self
+                .volume_uuid
+                .as_ref()
+                .is_none_or(|id| Some(id) == current.volume_uuid.as_ref())
+            && (self.dev == current.dev || self.previous_boot(current, legacy_before_boot))
+    }
+}
+
+fn check_marker(
+    root: &PrivateDir,
+    name: &CStr,
+    actual: &Ownership,
+    boot: i64,
+    refresh: bool,
+) -> io::Result<()> {
+    let file = root.open_private(name, false)?;
+    let prior: Ownership = read_record(&file)?;
+    if !prior.matches(actual, file.metadata()?.mtime() < boot) {
+        return Err(io::Error::other(
+            "managed Chrome profile ownership does not match",
+        ));
+    }
+    if refresh && prior != *actual {
+        let tmp = std::ffi::CString::new(format!(
+            ".owner-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ))
+        .unwrap();
+        let new = write_record(root, &tmp, actual)?;
+        root.replace_record(&tmp, name, &new, &file)?;
+    }
+    Ok(())
+}
+
+// Call only while holding the exclusive profile slot. A retry after either
+// replacement accepts both the old validated marker and its new equivalent.
+fn refresh_markers(root: &PrivateDir, actual: &Ownership, boot: i64) -> io::Result<()> {
+    let first = !absent(&root.path().join(FIRST_RELEASE.to_str().unwrap()))?;
+    if first {
+        check_marker(root, FIRST_RELEASE, actual, boot, false)?;
+    }
+    check_marker(root, OWNER, actual, boot, true)?;
+    if first {
+        check_marker(root, FIRST_RELEASE, actual, boot, true)?;
+    }
+    Ok(())
+}
 fn profile_and_ownership(root: &PrivateDir, create: bool) -> io::Result<(PrivateDir, Ownership)> {
+    profile_at_boot(root, create, recovery::boot_time()?)
+}
+
+fn profile_at_boot(
+    root: &PrivateDir,
+    create: bool,
+    boot: i64,
+) -> io::Result<(PrivateDir, Ownership)> {
     let uid = unsafe { libc::geteuid() };
     let path = root.path().join(PROFILE);
     let new_profile = absent(&path)?;
@@ -151,13 +329,13 @@ fn profile_and_ownership(root: &PrivateDir, create: bool) -> io::Result<(Private
         dev: meta.dev(),
         inode: meta.ino(),
         canonical: path,
+        boot_uuid: Some(boot_uuid()?),
+        volume_uuid: Some(volume_uuid(&profile)?),
     };
     if new_profile {
         write_record(root, OWNER, &actual)?;
-    } else if read_record::<Ownership>(&root.open_private(OWNER, false)?)? != actual {
-        return Err(io::Error::other(
-            "managed Chrome profile ownership does not match",
-        ));
+    } else {
+        check_marker(root, OWNER, &actual, boot, false)?;
     }
     profile.recheck()?;
     Ok((profile, actual))
@@ -167,7 +345,12 @@ fn first_release(root: &PrivateDir, owner: &Ownership) -> io::Result<bool> {
     match root.open_private(FIRST_RELEASE, false) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-        Ok(file) if read_record::<Ownership>(&file)? == *owner => Ok(true),
+        Ok(file)
+            if read_record::<Ownership>(&file)?
+                .matches(owner, file.metadata()?.mtime() < recovery::boot_time()?) =>
+        {
+            Ok(true)
+        }
         Ok(_) => Err(io::Error::other(
             "first-release record does not match profile",
         )),
@@ -188,21 +371,50 @@ pub fn needs_initial_sign_in() -> io::Result<bool> {
 }
 
 impl ManagedPersistent {
-    pub fn reserve(run_id: &str, generation: &str, owner: ProcessIdentity) -> io::Result<Self> {
+    pub fn reserve(
+        run_id: &str,
+        generation: &str,
+        owner: ProcessIdentity,
+        ports: [u16; 2],
+        kernel: ProcessIdentity,
+    ) -> io::Result<Self> {
+        Self::reserve_in(
+            PrivateDir::product(true)?,
+            run_id,
+            generation,
+            owner,
+            ports,
+            kernel,
+        )
+    }
+
+    fn reserve_in(
+        root: PrivateDir,
+        run_id: &str,
+        generation: &str,
+        owner: ProcessIdentity,
+        ports: [u16; 2],
+        kernel: ProcessIdentity,
+    ) -> io::Result<Self> {
         if !valid_id(run_id) || !valid_id(generation) {
             return Err(io::Error::other("invalid managed Chrome run identity"));
         }
-        let root = PrivateDir::product(true)?;
         let exclusive = lock(&root)?;
         no_active_session(&root)?;
         let (profile, ownership) = profile_and_ownership(&root, true)?;
         first_release(&root, &ownership)?;
         no_chrome_holders(&profile)?;
+        refresh_markers(&root, &ownership, recovery::boot_time()?)?;
         let record = Active {
             profile: ownership.clone(),
             run_id: run_id.into(),
             generation: generation.into(),
             owner,
+            resources: Some(Resources {
+                ports,
+                kernel,
+                target: Target::Reserved,
+            }),
         };
         let active = write_record(&root, ACTIVE, &record)?;
         Ok(Self {
@@ -210,8 +422,33 @@ impl ManagedPersistent {
             profile,
             owner: ownership,
             active,
+            record,
             _lock: exclusive,
         })
+    }
+
+    fn update_target(&mut self, target: Target) -> io::Result<()> {
+        self.record
+            .resources
+            .as_mut()
+            .expect("new reservation has resources")
+            .target = target;
+        let tmp = std::ffi::CString::new(format!(
+            ".active-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ))
+        .unwrap();
+        let replacement = write_record(&self.root, &tmp, &self.record)?;
+        self.root
+            .replace_record(&tmp, ACTIVE, &replacement, &self.active)?;
+        self.active = replacement;
+        Ok(())
+    }
+    pub fn spawning(&mut self) -> io::Result<()> {
+        self.update_target(Target::Spawning)
+    }
+    pub fn created(&mut self, target: ProcessIdentity) -> io::Result<()> {
+        self.update_target(Target::Created(target))
     }
 
     pub fn path(&self) -> &Path {
@@ -231,10 +468,25 @@ impl ManagedPersistent {
     }
 
     /// Invoke only after independent process and listener checks for this run.
-    pub fn finish(self) -> io::Result<()> {
-        no_chrome_holders(&self.profile)?;
+    pub fn finish(self, closed: &Closed) -> io::Result<()> {
+        let stage = |name: &str, e: io::Error| {
+            let file = std::ffi::CString::new(format!("close-failure-{}", closed.run_id)).unwrap();
+            let record =
+                serde_json::json!({"run_id":closed.run_id,"stage":name,"error":e.to_string()});
+            let _ = write_record(&self.root, &file, &record);
+            io::Error::other(format!("{name}: {e}"))
+        };
+        closed
+            .check(false)
+            .map_err(|e| stage("process_or_port", e))?;
+        recovery::clear_idle_holders(&self.profile).map_err(|e| stage("singleton", e))?;
+        closed
+            .record_in(&self.root)
+            .map_err(|e| stage("closed_receipt", e))?;
         self.root.recheck()?;
-        self.root.remove_record(ACTIVE, &self.active)
+        self.root
+            .remove_record(ACTIVE, &self.active)
+            .map_err(|e| stage("active_removal", e))
     }
 }
 
@@ -304,6 +556,7 @@ fn reset_in(root: &PrivateDir) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared_types::managed_session::macos::process_identity;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -337,11 +590,61 @@ mod tests {
         assert!(!first_release(&root, &reset).unwrap());
         assert!(!path.join("session").exists());
     }
+
+    #[test]
+    fn startup_failure_cleanup_preserves_marker_until_children_and_ports_are_gone() {
+        let fixture = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let path = fixture.path().canonicalize().unwrap();
+        let root = PrivateDir::open(&path, uid).unwrap();
+        let owner = process_identity(std::process::id(), uid).unwrap().unwrap();
+        let mut kernel = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let kernel_identity = process_identity(kernel.id(), uid).unwrap().unwrap();
+        let sockets = [
+            std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+            std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+        ];
+        let ports = sockets
+            .each_ref()
+            .map(|socket| socket.local_addr().unwrap().port());
+        let run = "a".repeat(32);
+        let active = ManagedPersistent::reserve_in(
+            root,
+            &run,
+            &"b".repeat(32),
+            owner,
+            ports,
+            kernel_identity,
+        )
+        .unwrap();
+        let closed = Closed {
+            run_id: run.clone(),
+            runner: owner,
+            target: None,
+            kernel: kernel_identity,
+            ports,
+        };
+        assert!(closed.check(false).is_err());
+        assert!(path.join("managed-chrome.active").exists());
+        kernel.kill().unwrap();
+        kernel.wait().unwrap();
+        assert!(closed.check(false).is_err());
+        drop(sockets);
+        active.finish(&closed).unwrap();
+        assert!(!path.join("managed-chrome.active").exists());
+        assert!(path.join(format!("closed-{run}")).exists());
+    }
 }
 
 /// A successful close can only be re-read for the run that wrote the record.
 /// Check the original processes, ports, persistent profile and exclusive slot again.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Closed {
     pub run_id: String,
     pub runner: ProcessIdentity,
@@ -365,14 +668,28 @@ impl Closed {
                 return Err(io::Error::other("old process still live"));
             }
         }
+        if let Some(target) = self.target {
+            let group = i32::try_from(target.pid)
+                .ok()
+                .filter(|pid| *pid > 0)
+                .ok_or_else(|| io::Error::other("invalid Chrome process group"))?;
+            // A child in the original Chrome group can outlive its leader.
+            if unsafe { libc::kill(-group, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(io::Error::other(
+                    "managed Chrome group is still live or cannot be verified",
+                ));
+            }
+        }
         for port in self.ports {
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| io::Error::other(format!("回环端口 {port} 无法确认释放：{e}")))?;
         }
         Ok(())
     }
-    pub fn record(&self) -> io::Result<()> {
-        let root = PrivateDir::product(false)?;
-        write_record(&root, &closed_name(&self.run_id)?, self)?;
+    fn record_in(&self, root: &PrivateDir) -> io::Result<()> {
+        recovery::put_once(root, &closed_name(&self.run_id)?, self)?;
         Ok(())
     }
 }

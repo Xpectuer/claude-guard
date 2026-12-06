@@ -1,6 +1,7 @@
 //! Signed macOS user-mode bundle identity used by both public entry points.
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,6 +37,29 @@ impl Bundle {
     /// copy of the signed package before uninstalling the legacy edition.
     pub fn for_credential_import(team: &str) -> io::Result<Self> {
         Self::verify("user-connect", team, false)
+    }
+
+    /// Both checks must attest the same app and runner across the rename.
+    /// The caller supplies only numeric identity, never a verification path.
+    pub fn for_uninstall(team: &str, expected: &str) -> io::Result<Self> {
+        if unsafe { libc::getuid() } != 0 || unsafe { libc::geteuid() } != 0 {
+            return Err(io::Error::other(
+                "system idle verification requires administrator access",
+            ));
+        }
+        let actual = std::env::current_exe()?;
+        let root = actual
+            .ancestors()
+            .nth(3)
+            .ok_or_else(|| io::Error::other("unrecognized uninstall verifier location"))?;
+        check_uninstall_location(root, Path::new(APP_PATH), 0)?;
+        let bundle = Self::verify("user-connect", team, false)?;
+        if bundle.root != root || uninstall_identity(root, &actual, 0)? != expected {
+            return Err(io::Error::other(
+                "uninstall verifier no longer belongs to the same signed app",
+            ));
+        }
+        Ok(bundle)
     }
 
     fn verify(executable: &str, team: &str, require_installed: bool) -> io::Result<Self> {
@@ -110,10 +134,97 @@ impl Bundle {
     }
 }
 
+fn uninstall_identity(app: &Path, runner: &Path, owner: u32) -> io::Result<String> {
+    let root = fs::symlink_metadata(app)?;
+    let exec = fs::symlink_metadata(runner)?;
+    if !root.is_dir()
+        || !exec.is_file()
+        || root.uid() != owner
+        || exec.uid() != owner
+        || root.mode() & 0o022 != 0
+        || exec.mode() & 0o022 != 0
+    {
+        return Err(io::Error::other("untrusted app or runner for uninstall"));
+    }
+    Ok(format!(
+        "{}:{}:{}:{}",
+        root.dev(),
+        root.ino(),
+        exec.dev(),
+        exec.ino()
+    ))
+}
+
+fn check_uninstall_location(root: &Path, installed: &Path, owner: u32) -> io::Result<()> {
+    if root == installed {
+        return Ok(());
+    }
+    let stage = root
+        .parent()
+        .ok_or_else(|| io::Error::other("missing app staging parent"))?;
+    let name = stage
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".claude-guard-removal."));
+    if stage.parent() != installed.parent()
+        || root.file_name() != installed.file_name()
+        || !name.is_some_and(|suffix| {
+            suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
+        return Err(io::Error::other("unrecognized app staging location"));
+    }
+    let meta = fs::symlink_metadata(stage)?;
+    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::other("untrusted app staging directory"));
+    }
+    match fs::symlink_metadata(installed) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other(
+            "standard app still exists during staged verification",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn uninstall_binds_original_and_stage_to_same_app_and_runner() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        let fixture = tempfile::tempdir().unwrap();
+        let work = fixture.path().canonicalize().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let app = work.join("Claude Guard.app");
+        let member = "Contents/MacOS/user-connect";
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join(member), b"test runner").unwrap();
+        let identity = uninstall_identity(&app, &app.join(member), uid).unwrap();
+        check_uninstall_location(&app, &app, uid).unwrap();
+        let stage = work.join(".claude-guard-removal.12345678");
+        fs::DirBuilder::new().mode(0o700).create(&stage).unwrap();
+        let moved = stage.join("Claude Guard.app");
+        assert!(check_uninstall_location(&moved, &app, uid).is_err());
+        fs::rename(&app, &moved).unwrap();
+        check_uninstall_location(&moved, &app, uid).unwrap();
+        assert_eq!(
+            uninstall_identity(&moved, &moved.join(member), uid).unwrap(),
+            identity
+        );
+        let foreign = stage.join("different-runner");
+        fs::write(&foreign, b"different").unwrap();
+        fs::rename(&foreign, moved.join(member)).unwrap();
+        assert_ne!(
+            uninstall_identity(&moved, &moved.join(member), uid).unwrap(),
+            identity
+        );
+        let link = work.join(".claude-guard-removal.87654321");
+        symlink(&stage, &link).unwrap();
+        assert!(check_uninstall_location(&link.join("Claude Guard.app"), &app, uid).is_err());
+    }
 
     #[test]
     fn developer_id_check_passes_an_inline_requirement() {

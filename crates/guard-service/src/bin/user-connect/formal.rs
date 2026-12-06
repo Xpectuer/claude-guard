@@ -19,7 +19,7 @@ use tokio::sync::watch;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(group(ArgGroup::new("action").required(true).args(["launch_cli","launch_chrome","preflight_chrome","reset_chrome_profile","import_teamkey_stdin","import_legacy_teamkey","verify_closed_run","print_build_info"])))]
+#[command(group(ArgGroup::new("action").required(true).args(["launch_cli","launch_chrome","preflight_chrome","reset_chrome_profile","recover_chrome_profile","import_teamkey_stdin","import_legacy_teamkey","verify_closed_run","verify_system_idle_for_uninstall","print_build_info"])))]
 struct Args {
     #[arg(long)]
     launch_cli: bool,
@@ -34,11 +34,15 @@ struct Args {
     #[arg(long)]
     reset_chrome_profile: bool,
     #[arg(long)]
+    recover_chrome_profile: bool,
+    #[arg(long)]
     import_teamkey_stdin: bool,
     #[arg(long)]
     import_legacy_teamkey: bool,
     #[arg(long,value_parser=id)]
     verify_closed_run: Option<String>,
+    #[arg(long, value_name = "APP_AND_RUNNER_IDENTITY")]
+    verify_system_idle_for_uninstall: Option<String>,
     #[arg(long)]
     print_build_info: bool,
 }
@@ -169,6 +173,11 @@ pub async fn run() -> Result<u8> {
         return Ok(0);
     }
     let team = option_env!("CLAUDE_GUARD_DEVELOPER_TEAM_ID").unwrap_or("");
+    if let Some(identity) = args.verify_system_idle_for_uninstall {
+        Bundle::for_uninstall(team, &identity)?;
+        product::uninstall::verify_system_idle()?;
+        return Ok(0);
+    }
     if args.import_legacy_teamkey {
         Bundle::for_credential_import(team)?;
         credential::import_for_user(&guard_service::default_builtin_verifying_key()?)?;
@@ -184,6 +193,10 @@ pub async fn run() -> Result<u8> {
     }
     if args.reset_chrome_profile {
         profile::reset()?;
+        return Ok(0);
+    }
+    if args.recover_chrome_profile {
+        println!("{}", profile::recover()?);
         return Ok(0);
     }
     if args.preflight_chrome {
