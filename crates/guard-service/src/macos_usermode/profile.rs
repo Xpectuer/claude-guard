@@ -22,7 +22,7 @@ const SCHEMA: u16 = 1;
 const MAX_RECORD: usize = 4096;
 const CHROME_HOLDERS: &[&str] = &["SingletonLock", "SingletonSocket", "SingletonCookie"];
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Ownership {
     schema: u16,
@@ -30,6 +30,10 @@ struct Ownership {
     dev: u64,
     inode: u64,
     canonical: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_uuid: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,7 +155,134 @@ fn lock(root: &PrivateDir) -> io::Result<File> {
     Ok(lock)
 }
 
+fn boot_uuid() -> io::Result<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let raw = buf
+        .get(..len)
+        .and_then(|b| CStr::from_bytes_with_nul(b).ok())
+        .and_then(|c| c.to_str().ok())
+        .ok_or_else(|| io::Error::other("invalid boot UUID"))?;
+    if raw.len() != 36
+        || !raw.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(io::Error::other("invalid boot UUID"));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+fn volume_uuid(dir: &PrivateDir) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
+    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT as u16;
+    attrs.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+    let mut buf = [0u8; 20]; // u32 result length, then the volume's 16-byte UUID
+    if unsafe {
+        libc::fgetattrlist(
+            dir.fd.as_raw_fd(),
+            (&mut attrs as *mut libc::attrlist).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if u32::from_ne_bytes(buf[..4].try_into().unwrap()) != 20 || buf[4..].iter().all(|&b| b == 0) {
+        return Err(io::Error::other("missing profile volume UUID"));
+    }
+    Ok(hex::encode(&buf[4..]))
+}
+
+impl Ownership {
+    fn previous_boot(&self, current: &Self, legacy_before_boot: bool) -> bool {
+        match (&self.boot_uuid, &current.boot_uuid) {
+            (Some(a), Some(b)) => a != b,
+            (None, Some(_)) => legacy_before_boot,
+            _ => false,
+        }
+    }
+    fn matches(&self, current: &Self, legacy_before_boot: bool) -> bool {
+        self.schema == current.schema
+            && self.uid == current.uid
+            && self.inode == current.inode
+            && self.canonical == current.canonical
+            && self.boot_uuid.is_some() == self.volume_uuid.is_some()
+            && self
+                .volume_uuid
+                .as_ref()
+                .is_none_or(|id| Some(id) == current.volume_uuid.as_ref())
+            && (self.dev == current.dev || self.previous_boot(current, legacy_before_boot))
+    }
+}
+
+fn check_marker(
+    root: &PrivateDir,
+    name: &CStr,
+    actual: &Ownership,
+    boot: i64,
+    refresh: bool,
+) -> io::Result<()> {
+    let file = root.open_private(name, false)?;
+    let prior: Ownership = read_record(&file)?;
+    if !prior.matches(actual, file.metadata()?.mtime() < boot) {
+        return Err(io::Error::other(
+            "managed Chrome profile ownership does not match",
+        ));
+    }
+    if refresh && prior != *actual {
+        let tmp = std::ffi::CString::new(format!(
+            ".owner-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ))
+        .unwrap();
+        let new = write_record(root, &tmp, actual)?;
+        root.replace_record(&tmp, name, &new, &file)?;
+    }
+    Ok(())
+}
+
+// Call only while holding the exclusive profile slot. A retry after either
+// replacement accepts both the old validated marker and its new equivalent.
+fn refresh_markers(root: &PrivateDir, actual: &Ownership, boot: i64) -> io::Result<()> {
+    let first = !absent(&root.path().join(FIRST_RELEASE.to_str().unwrap()))?;
+    if first {
+        check_marker(root, FIRST_RELEASE, actual, boot, false)?;
+    }
+    check_marker(root, OWNER, actual, boot, true)?;
+    if first {
+        check_marker(root, FIRST_RELEASE, actual, boot, true)?;
+    }
+    Ok(())
+}
 fn profile_and_ownership(root: &PrivateDir, create: bool) -> io::Result<(PrivateDir, Ownership)> {
+    profile_at_boot(root, create, recovery::boot_time()?)
+}
+
+fn profile_at_boot(
+    root: &PrivateDir,
+    create: bool,
+    boot: i64,
+) -> io::Result<(PrivateDir, Ownership)> {
     let uid = unsafe { libc::geteuid() };
     let path = root.path().join(PROFILE);
     let new_profile = absent(&path)?;
@@ -172,13 +303,13 @@ fn profile_and_ownership(root: &PrivateDir, create: bool) -> io::Result<(Private
         dev: meta.dev(),
         inode: meta.ino(),
         canonical: path,
+        boot_uuid: Some(boot_uuid()?),
+        volume_uuid: Some(volume_uuid(&profile)?),
     };
     if new_profile {
         write_record(root, OWNER, &actual)?;
-    } else if read_record::<Ownership>(&root.open_private(OWNER, false)?)? != actual {
-        return Err(io::Error::other(
-            "managed Chrome profile ownership does not match",
-        ));
+    } else {
+        check_marker(root, OWNER, &actual, boot, false)?;
     }
     profile.recheck()?;
     Ok((profile, actual))
@@ -188,7 +319,12 @@ fn first_release(root: &PrivateDir, owner: &Ownership) -> io::Result<bool> {
     match root.open_private(FIRST_RELEASE, false) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-        Ok(file) if read_record::<Ownership>(&file)? == *owner => Ok(true),
+        Ok(file)
+            if read_record::<Ownership>(&file)?
+                .matches(owner, file.metadata()?.mtime() < recovery::boot_time()?) =>
+        {
+            Ok(true)
+        }
         Ok(_) => Err(io::Error::other(
             "first-release record does not match profile",
         )),
@@ -225,6 +361,7 @@ impl ManagedPersistent {
         let (profile, ownership) = profile_and_ownership(&root, true)?;
         first_release(&root, &ownership)?;
         no_chrome_holders(&profile)?;
+        refresh_markers(&root, &ownership, recovery::boot_time()?)?;
         let record = Active {
             profile: ownership.clone(),
             run_id: run_id.into(),

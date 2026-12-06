@@ -96,7 +96,7 @@ pub(super) fn clear_idle_holders(profile: &PrivateDir) -> io::Result<()> {
     no_chrome_holders(profile)
 }
 
-fn boot_time() -> io::Result<i64> {
+pub(super) fn boot_time() -> io::Result<i64> {
     let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of_val(&tv);
     if unsafe {
@@ -124,6 +124,12 @@ struct Receipt {
     profile: Ownership,
     owner: ProcessIdentity,
     basis: String,
+    #[serde(default)]
+    recorded_profile: Option<Ownership>,
+    #[serde(default)]
+    boot_relation: String,
+    #[serde(default)]
+    identity_rule: String,
 }
 
 pub fn recover() -> io::Result<String> {
@@ -140,24 +146,30 @@ fn recover_in(root: &PrivateDir, boot: i64) -> io::Result<String> {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if !absent(&root.path().join(PROFILE))? {
-                let (p, _) = profile_and_ownership(root, false)?;
+                let (p, owner) = profile_at_boot(root, false, boot)?;
                 no_chrome_holders(&p)?;
+                refresh_markers(root, &owner, boot)?;
             }
             return Ok("无活动记录；可以重新执行启动前检查。".into());
         }
         Err(e) => return Err(e),
     };
     let r: Active = read_record(&file)?;
-    let (profile, owner) = profile_and_ownership(root, false)?;
-    if owner != r.profile || !valid_id(&r.run_id) || !valid_id(&r.generation) {
+    let (profile, owner) = profile_at_boot(root, false, boot)?;
+    let legacy_prior = file.metadata()?.mtime() < boot
+        && r.owner.started_seconds > 0
+        && r.owner.started_seconds < boot as u64;
+    let older_boot = r.profile.previous_boot(&owner, legacy_prior);
+    if !r.profile.matches(&owner, legacy_prior) || !valid_id(&r.run_id) || !valid_id(&r.generation)
+    {
         return Err(io::Error::other("活动记录与资料身份不符"));
     }
     if process_identity(r.owner.pid, owner.uid)? == Some(r.owner) {
         return Err(io::Error::other("原 Guard 会话仍在运行"));
     }
-    let older_boot = file.metadata()?.mtime() < boot
-        && r.owner.started_seconds > 0
-        && r.owner.started_seconds < boot as u64;
+    if !absent(&root.path().join(FIRST_RELEASE.to_str().unwrap()))? {
+        check_marker(root, FIRST_RELEASE, &owner, boot, false)?;
+    }
     let mut closed = None;
     let basis=match r.resources {
         Some(ref res)=>{
@@ -176,18 +188,54 @@ fn recover_in(root: &PrivateDir, boot: i64) -> io::Result<String> {
         c.check(true)?;
         c.record_in(root)?;
     }
+    refresh_markers(root, &owner, boot)?;
     let name = CString::new(format!("recovered-{}", r.run_id)).unwrap();
-    put_once(
-        root,
-        &name,
-        &Receipt {
-            run_id: r.run_id.clone(),
-            generation: r.generation,
-            profile: owner,
-            owner: r.owner,
-            basis: basis.into(),
-        },
-    )?;
+    let receipt = Receipt {
+        run_id: r.run_id.clone(),
+        generation: r.generation,
+        profile: owner,
+        owner: r.owner,
+        basis: basis.into(),
+        boot_relation: if older_boot {
+            "prior_boot"
+        } else {
+            "same_or_unproven"
+        }
+        .into(),
+        identity_rule: match (older_boot, r.profile.volume_uuid.is_some()) {
+            (true, true) => "uid_inode_path_volume_uuid_dev_observed",
+            (true, false) => "legacy_uid_inode_path_dev_observed",
+            (false, true) => "uid_inode_path_volume_uuid_dev_required",
+            (false, false) => "legacy_uid_inode_path_dev_required",
+        }
+        .into(),
+        recorded_profile: Some(r.profile),
+    };
+    // An earlier attempt may have synced the receipt and stopped before unlinking active.
+    // Preserve its original boot observations after rechecking the current occupants.
+    match root.open_private(&name, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            write_record(root, &name, &receipt)?;
+        }
+        Err(e) => return Err(e),
+        Ok(f) => {
+            let prior: Receipt = read_record(&f)?;
+            if prior.run_id != receipt.run_id
+                || prior.generation != receipt.generation
+                || prior.owner != receipt.owner
+                || prior.basis != receipt.basis
+                || prior
+                    .recorded_profile
+                    .as_ref()
+                    .is_some_and(|o| Some(o) != receipt.recorded_profile.as_ref())
+                || !prior
+                    .profile
+                    .matches(&receipt.profile, f.metadata()?.mtime() < boot)
+            {
+                return Err(io::Error::other("已有恢复回执与活动记录不一致"));
+            }
+        }
+    }
     root.remove_record(ACTIVE, &file)?;
     Ok(format!(
         "已恢复隔离资料，登录数据已保留。回执 recovered-{}",
@@ -228,7 +276,9 @@ mod tests {
     }
     #[test]
     fn legacy_requires_boot_boundary_and_refuses_a_live_socket_then_preserves_data() {
-        let (_t, root, p, r) = fixture();
+        let (_t, root, p, mut r) = fixture();
+        r.profile.boot_uuid = None;
+        r.profile.volume_uuid = None;
         write_record(&root, ACTIVE, &r).unwrap();
         let outside = root.path().join("SingletonSocket");
         let socket = UnixListener::bind(&outside).unwrap();
@@ -254,6 +304,63 @@ mod tests {
         assert!(!root.path().join(format!("closed-{}", r.run_id)).exists());
         assert!(recover_in(&root, later).is_ok());
     }
+    #[test]
+    fn legacy_device_change_requires_reboot_and_preserves_first_release() {
+        let (_t, root, p, mut r) = fixture();
+        let actual = r.profile.clone();
+        r.profile.dev = actual.dev + 1;
+        r.profile.boot_uuid = None;
+        r.profile.volume_uuid = None;
+        let owner = root.open_private(OWNER, false).unwrap();
+        root.remove_record(OWNER, &owner).unwrap();
+        write_record(&root, OWNER, &r.profile).unwrap();
+        write_record(&root, FIRST_RELEASE, &r.profile).unwrap();
+        write_record(&root, ACTIVE, &r).unwrap();
+        symlink(
+            root.path().join("gone/SingletonSocket"),
+            p.path().join("SingletonSocket"),
+        )
+        .unwrap();
+        assert!(recover_in(&root, 0).is_err());
+        assert!(root.path().join("managed-chrome.active").exists());
+        let later = chrono::Utc::now().timestamp() + 10;
+        recover_in(&root, later).unwrap();
+        let (_, now) = profile_and_ownership(&root, false).unwrap();
+        assert!(first_release(&root, &now).unwrap());
+        assert_eq!(
+            read_record::<Ownership>(&root.open_private(OWNER, false).unwrap()).unwrap(),
+            actual
+        );
+        let name = CString::new(format!("recovered-{}", r.run_id)).unwrap();
+        let receipt: Receipt = read_record(&root.open_private(&name, false).unwrap()).unwrap();
+        assert_eq!(receipt.recorded_profile.unwrap().dev, r.profile.dev);
+        assert_eq!(receipt.profile.dev, actual.dev);
+        assert_eq!(receipt.identity_rule, "legacy_uid_inode_path_dev_observed");
+        assert!(!root.path().join(format!("closed-{}", r.run_id)).exists());
+        assert_eq!(fs::read(p.path().join("login-sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn recorded_boot_does_not_override_volume_or_stable_profile_identity() {
+        let (_t, _root, _p, r) = fixture();
+        let mut other = r.profile.clone();
+        other.dev += 1;
+        assert!(!r.profile.matches(&other, true));
+        other.boot_uuid = Some("a1a1a1a1-2222-3333-4444-555555555555".into());
+        assert!(r.profile.matches(&other, false));
+        other.volume_uuid = Some("00".repeat(16));
+        assert!(!r.profile.matches(&other, true));
+        other.volume_uuid = r.profile.volume_uuid.clone();
+        other.inode += 1;
+        assert!(!r.profile.matches(&other, true));
+        other.inode = r.profile.inode;
+        other.uid += 1;
+        assert!(!r.profile.matches(&other, true));
+        other.uid = r.profile.uid;
+        other.canonical.push("changed");
+        assert!(!r.profile.matches(&other, true));
+    }
+
     #[test]
     fn complete_record_checks_lock_process_and_ports_and_can_resume_after_receipt() {
         let (_t, root, p, mut r) = fixture();

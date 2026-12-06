@@ -104,3 +104,5 @@ GUI 错误语义须由验收矩阵在目标 macOS 上确认。旧版 pkg 直接�
 正常结束先回收目标和中继，释放监听，核原进程、两端口、资料与 Singleton，再写 `closed-<run>`，最后清匹配的 active。外部确认还需要原 runner 已退出。进入上述持久化收尾阶段后发生的首个进程/端口、Singleton、回执写入或 active 删除错误尽力写入 `close-failure-<run>`；更早的异常或无法落盘时可能没有该文件。恢复重跑可复用内容相符的回执。成功恢复还写 `recovered-<run>`，记录依据。只移除经过核对、位于 profile 内的三个失效符号链接，不删除外部 socket 文件。
 
 383 的 active 缺端口和中继身份。保留原件，获准后正常重启**同一 guest**，再点击「重新检查占用」。以 guest 内核开机时间晚于旧记录和原 runner 启动时间为额外依据，仍检查当前实例及 Singleton 是否活跃。此例只记 `legacy_after_reboot` 的恢复回执。新版若恰在 Spawning 与写入子进程身份之间崩溃，也需跨开机再核查，记录 `reboot_after_spawn_gap`。中断的资料重置（reset-pending）仍须单独处理。
+
+构建 385 起，profile 归属记录、首次放行记录和新 active 的 profile 均记录 macOS boot session UUID 和文件系统卷 UUID。同次启动严格核 st_dev；跨启动仍核 UID、inode、规范路径和已有的卷 UUID，允许挂载设备号变化。383/384 的旧记录没有 UUID，使用内核开机时间与记录修改时间判断；旧 active 还要求原 runner 的启动戳早于本次开机。缺乏跨启动依据时仍要求设备号相同。升级后的恢复在独占锁内刷新 owner 及已存在的 first-release，保留登录数据。恢复回执的 recorded_profile 和 profile 分别给出旧、新身份，boot_relation 与 identity_rule 给出本轮采用的依据。旧卷 UUID 从未记录，不能追溯验证。若重启时系统已清掉外部 SingletonSocket，只核剩余链接和当前占用，不宣称保留了已不存在的外部实体。

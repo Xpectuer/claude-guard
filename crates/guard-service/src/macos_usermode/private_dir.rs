@@ -13,7 +13,7 @@ const BUNDLE: &str = "com.team.claude-guard";
 
 pub struct PrivateDir {
     path: PathBuf,
-    fd: File,
+    pub(super) fd: File,
     uid: u32,
 }
 
