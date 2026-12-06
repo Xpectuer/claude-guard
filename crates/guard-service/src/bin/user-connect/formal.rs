@@ -36,6 +36,8 @@ struct Args {
     reset_chrome_profile: bool,
     #[arg(long)]
     recover_chrome_profile: bool,
+    #[arg(long, requires = "recover_chrome_profile")]
+    allow_uninitialized: bool,
     #[arg(long)]
     import_teamkey_stdin: bool,
     #[arg(long)]
@@ -190,7 +192,12 @@ pub async fn run() -> Result<u8> {
         return Ok(0);
     }
     if args.recover_chrome_profile {
-        println!("{}", profile::recover()?);
+        let result = if args.allow_uninitialized {
+            profile::recover_before_first_launch()
+        } else {
+            profile::recover()
+        }?;
+        println!("{result}");
         return Ok(0);
     }
     if args.reset_chrome_profile {

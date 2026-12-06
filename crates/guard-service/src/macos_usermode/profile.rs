@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 mod recovery;
-pub use recovery::recover;
+pub use recovery::{recover, recover_before_first_launch};
 
 const PROFILE: &str = "managed-chrome";
 const OWNER: &CStr = c"managed-chrome.owner";
@@ -246,7 +246,7 @@ fn check_marker(
     boot: i64,
     refresh: bool,
 ) -> io::Result<()> {
-    let file = root.open_private(name, false)?;
+    let mut file = root.open_private(name, false)?;
     let prior: Ownership = read_record(&file)?;
     if !prior.matches(actual, file.metadata()?.mtime() < boot) {
         return Err(io::Error::other(
@@ -260,7 +260,7 @@ fn check_marker(
         ))
         .unwrap();
         let new = write_record(root, &tmp, actual)?;
-        root.replace_record(&tmp, name, &new, &file)?;
+        root.replace_record(&tmp, name, new, &mut file)?;
     }
     Ok(())
 }
@@ -401,9 +401,7 @@ impl ManagedPersistent {
         .unwrap();
         let replacement = write_record(&self.root, &tmp, &self.record)?;
         self.root
-            .replace_record(&tmp, ACTIVE, &replacement, &self.active)?;
-        self.active = replacement;
-        Ok(())
+            .replace_record(&tmp, ACTIVE, replacement, &mut self.active)
     }
     pub fn spawning(&mut self) -> io::Result<()> {
         self.update_target(Target::Spawning)

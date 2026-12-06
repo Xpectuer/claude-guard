@@ -222,12 +222,30 @@ impl LaunchCheck<'_> {
         if let (Some(barrier), Some(proof)) = (barrier, proof) {
             barrier.wait(proof.expires).await;
         }
+        self.with_gate(proof, spawn)
+    }
+
+    fn launch_chrome<P, T>(
+        &self,
+        proof: Option<gateway::Proof>,
+        prepare: impl FnOnce() -> io::Result<P>,
+        spawn: impl FnOnce(P) -> io::Result<T>,
+    ) -> Result<T, cli::Denied> {
+        let prepared = self.with_gate(proof, prepare)?;
+        self.with_gate(proof, || spawn(prepared))
+    }
+
+    fn with_gate<T>(
+        &self,
+        proof: Option<gateway::Proof>,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> Result<T, cli::Denied> {
         let owned = verify_loopback_listener_owned_by_pid(self.public_port, std::process::id())
             .is_ok()
             && verify_loopback_listener_owned_by_pid(self.relay_port, self.relay_pid).is_ok();
         let current = fs::symlink_metadata(self.credential)
             .is_ok_and(|metadata| &version(&metadata) == self.credential_version);
-        cli::launch(owned, current, proof, self.generation, spawn)
+        cli::launch(owned, current, proof, self.generation, action)
     }
 }
 
@@ -445,15 +463,15 @@ pub async fn run(
                             credential: &opts.teamkey, credential_version: &original,
                         };
                         if let Some(profile) = &mut profile {
-                            pending_browser = Some(check.launch(
+                            pending_browser = Some(check.launch_chrome(
                                 next,
-                                #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
                                 || {
                                     #[cfg(feature="release-channel")]
                                     profile.managed_mut()?.spawning()?;
-                                    chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
-                                }
-                            ).await?);
+                                    Ok(chrome::Browser::prepare_installed(profile, public.port(), false))
+                                },
+                                |prepared| chrome::Browser::spawn_prepared(prepared, audit.as_deref_mut()),
+                            )?);
                             let browser = pending_browser.as_mut().expect("owned Chrome");
                             #[cfg(feature="release-channel")]
                             if let Some(s)=session.as_deref_mut(){
@@ -716,6 +734,45 @@ mod qa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chrome_expiry_during_preparation_prevents_process_creation() {
+        let public = bind(0).await.unwrap();
+        let relay = bind(0).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let credential = dir.path().join("credential");
+        fs::write(&credential, "fixture").unwrap();
+        let (_, version) = read_credential(&credential).unwrap();
+        let check = LaunchCheck {
+            public_port: public.local_addr().unwrap().port(),
+            relay_port: relay.local_addr().unwrap().port(),
+            relay_pid: std::process::id(),
+            generation: 1,
+            credential: &credential,
+            credential_version: &version,
+        };
+        let proof = gateway::Proof {
+            generation: 1,
+            expires: Instant::now() + Duration::from_secs(1),
+        };
+        let mut attempts = 0;
+        let result = check.launch_chrome(
+            Some(proof),
+            || {
+                let file = fs::File::create(dir.path().join("spawning"))?;
+                file.sync_all()?;
+                std::thread::sleep(proof.expires.saturating_duration_since(Instant::now()));
+                Ok(())
+            },
+            |()| {
+                attempts += 1;
+                Ok(())
+            },
+        );
+        assert!(dir.path().join("spawning").exists());
+        assert!(matches!(result, Err(cli::Denied::Expired)));
+        assert_eq!(attempts, 0);
+    }
 
     #[cfg(not(feature = "release-channel"))]
     #[tokio::test]

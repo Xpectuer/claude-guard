@@ -20,7 +20,7 @@ pub struct PrivateDir {
 }
 
 impl PrivateDir {
-    pub fn product(create: bool) -> io::Result<Self> {
+    fn product_location() -> io::Result<(PathBuf, u32)> {
         let uid = unsafe { libc::geteuid() };
         if uid == 0 || uid != unsafe { libc::getuid() } {
             return Err(io::Error::other(
@@ -29,13 +29,40 @@ impl PrivateDir {
         }
         let home = crate::platform_user::resolve_unix_home_dir_for_uid(uid)
             .ok_or_else(|| io::Error::other("user home could not be established"))?;
-        let root = home.join(STORAGE);
+        Ok((home.join(STORAGE), uid))
+    }
+
+    pub fn product(create: bool) -> io::Result<Self> {
+        let (root, uid) = Self::product_location()?;
         let bundle = root.join(BUNDLE);
         if create {
             create_private_dir_all_0700(&bundle, "user-mode storage").map_err(io::Error::other)?;
         }
         Self::open(&root, uid)?;
         Self::open(&bundle, uid)
+    }
+
+    pub(super) fn recovery_root() -> io::Result<Option<Self>> {
+        let (root, uid) = Self::product_location()?;
+        Self::recovery_root_at(&root, uid)
+    }
+
+    pub(super) fn recovery_root_at(root: &Path, uid: u32) -> io::Result<Option<Self>> {
+        verify_protected_dir_chain(root, "user-mode storage").map_err(io::Error::other)?;
+        if let Err(e) = fs::symlink_metadata(root) {
+            let parent = root
+                .parent()
+                .ok_or_else(|| io::Error::other("missing storage parent"))?;
+            if e.kind() == io::ErrorKind::NotFound
+                && parent.canonicalize()? == parent
+                && fs::metadata(parent)?.is_dir()
+            {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        Self::open(root, uid)?;
+        Self::open(&root.join(BUNDLE), uid).map(Some)
     }
 
     pub(super) fn open(path: &Path, uid: u32) -> io::Result<Self> {
@@ -191,15 +218,23 @@ impl PrivateDir {
     }
 
     // Callers hold the profile slot lock. Readers always see an entire record.
-    pub fn replace_record(&self, from: &CStr, to: &CStr, new: &File, old: &File) -> io::Result<()> {
+    pub fn replace_record(
+        &self,
+        from: &CStr,
+        to: &CStr,
+        new: File,
+        old: &mut File,
+    ) -> io::Result<()> {
         self.recheck()?;
-        if !self.same_inode(from, new)? || !self.same_inode(to, old)? {
+        if !self.same_inode(from, &new)? || !self.same_inode(to, old)? {
             return Err(io::Error::other("active record changed before replacement"));
         }
         let fd = self.fd.as_raw_fd();
         if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // rename has committed the new inode even if the directory sync now fails.
+        *old = new;
         #[cfg(test)]
         if self.fail_replacement_sync {
             return Err(io::Error::from_raw_os_error(libc::EIO));

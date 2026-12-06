@@ -33,6 +33,8 @@ struct Model {
     detail: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     tray: Option<TrayIcon>,
+    supervisor_generation: u64,
+    supervisor_running: bool,
     wants_quit: bool,
     exit_ready: bool,
 }
@@ -69,7 +71,51 @@ struct Snapshot {
 
 impl Model {
     fn can_change_profile(&self) -> bool {
-        !self.exit_ready && matches!(self.phase, Phase::Idle | Phase::Finished)
+        !self.exit_ready
+            && !self.supervisor_running
+            && matches!(self.phase, Phase::Idle | Phase::Finished)
+    }
+
+    fn can_recover(&self) -> bool {
+        !self.exit_ready
+            && !self.supervisor_running
+            && (self.can_change_profile() || self.phase == Phase::Unconfirmed)
+    }
+
+    fn begin_recovery(&mut self) -> Result<bool, String> {
+        if !self.can_recover() {
+            return Err("会话正在运行或资料操作尚未结束".into());
+        }
+        let allow_uninitialized = self.supervisor_generation == 0 && self.phase == Phase::Idle;
+        self.phase = Phase::Recovering;
+        Ok(allow_uninitialized)
+    }
+
+    fn begin_supervisor(&mut self, stop: oneshot::Sender<()>) -> u64 {
+        self.supervisor_generation += 1;
+        self.supervisor_running = true;
+        self.phase = Phase::Connecting;
+        self.stop = Some(stop);
+        self.supervisor_generation
+    }
+
+    fn owns_supervisor(&self, generation: u64) -> bool {
+        self.supervisor_running && self.supervisor_generation == generation
+    }
+
+    fn finish_supervisor(&mut self, generation: u64, phase: Phase, detail: String) -> bool {
+        if !self.owns_supervisor(generation) {
+            return false;
+        }
+        self.phase = phase;
+        self.detail = Some(detail);
+        self.stop = None;
+        self.supervisor_running = false;
+        if self.phase == Phase::Finished && std::mem::take(&mut self.wants_quit) {
+            self.exit_ready = true;
+            return true;
+        }
+        false
     }
 
     fn request_quit(&mut self) -> bool {
@@ -128,8 +174,7 @@ impl Model {
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
-            can_recover: self.stop.is_none()
-                && (self.can_change_profile() || self.phase == Phase::Unconfirmed),
+            can_recover: self.can_recover(),
             can_start: self.can_change_profile(),
             can_stop: self.stop.is_some(),
         }
@@ -206,21 +251,17 @@ async fn preflight() -> io::Result<(PathBuf, Preflight)> {
 #[tauri::command]
 async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
     let store = app.state::<Store>();
-    {
-        let mut model = store.lock().map_err(|e| e.to_string())?;
-        if model.stop.is_some()
-            || !(model.can_change_profile() || model.phase == Phase::Unconfirmed)
-        {
-            return Err("会话正在运行或资料操作尚未结束".into());
-        }
-        model.phase = Phase::Recovering;
-    }
+    let allow_uninitialized = store.lock().map_err(|e| e.to_string())?.begin_recovery()?;
     let result: io::Result<String> = async {
         let path = verified_runner().await?;
+        let mut command = configure_runner(&path);
+        command.arg("--recover-chrome-profile");
+        if allow_uninitialized {
+            command.arg("--allow-uninitialized");
+        }
         let output = timeout(
             WAIT_FOR_EXIT,
-            configure_runner(&path)
-                .arg("--recover-chrome-profile")
+            command
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
@@ -405,20 +446,15 @@ fn utc_ms() -> i64 {
 
 fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     let (send, recv) = oneshot::channel();
-    state.stop = Some(send);
-    state.phase = Phase::Connecting;
+    let generation = state.begin_supervisor(send);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = supervise(&app, path, recv).await;
+        let result = supervise(&app, path, recv, generation).await;
         let (phase, detail) =
             result.unwrap_or_else(|error| (Phase::Unconfirmed, error.to_string()));
         let state = app.state::<Store>();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        state.phase = phase;
-        state.detail = Some(detail);
-        state.stop = None;
-        if state.wants_quit && state.phase == Phase::Finished {
-            state.exit_ready = true;
+        if state.finish_supervisor(generation, phase, detail) {
             drop(state);
             app.exit(0);
         }
@@ -447,6 +483,7 @@ async fn supervise(
     app: &AppHandle,
     path: PathBuf,
     mut stop: oneshot::Receiver<()>,
+    generation: u64,
 ) -> io::Result<(Phase, String)> {
     let run_id = hex::encode(rand::random::<[u8; 16]>());
     let mut child = match configure_runner(&path)
@@ -522,6 +559,9 @@ async fn supervise(
         };
         let state = app.state::<Store>();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.owns_supervisor(generation) {
+            break;
+        }
         match event {
             Event::ProofVerified { expires_at_ms, .. } => proof_expiry = Some(expires_at_ms),
             Event::ProofLost => proof_expiry = None,
@@ -565,8 +605,10 @@ async fn supervise(
         {
             let state = app.state::<Store>();
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-            state.phase = Phase::Unconfirmed;
-            state.detail = Some("等待会话退出超时，仍持有进程句柄。".into());
+            if state.owns_supervisor(generation) {
+                state.phase = Phase::Unconfirmed;
+                state.detail = Some("等待会话退出超时，仍持有进程句柄。".into());
+            }
         }
         let _ = child.wait().await;
     }
@@ -618,6 +660,45 @@ fn quit(app: &AppHandle) {
 #[cfg(test)]
 mod recovery_quit_tests {
     use super::*;
+
+    #[test]
+    fn timeout_holds_generation_until_return_and_late_completion_is_ignored() {
+        let mut model = Model::default();
+        let (stop, _rx) = oneshot::channel();
+        let old = model.begin_supervisor(stop);
+        request_stop(&mut model);
+        model.phase = Phase::Unconfirmed;
+        assert!(model.stop.is_none());
+        assert!(!model.snapshot("空闲").can_recover);
+        assert!(model.begin_recovery().is_err());
+        assert!(!model.finish_supervisor(old, Phase::Unconfirmed, "旧会话已返回".into()));
+        assert_eq!(model.begin_recovery(), Ok(false));
+        assert!(!model.finish_supervisor(old, Phase::Finished, "迟到".into()));
+        assert!(model.phase == Phase::Recovering);
+        assert!(!model.finish_recovery(&Ok("已恢复".into())));
+        let (stop, mut rx) = oneshot::channel();
+        let new = model.begin_supervisor(stop);
+        assert!(model.owns_supervisor(new) && !model.owns_supervisor(old));
+        assert!(!model.finish_supervisor(old, Phase::Unconfirmed, "迟到".into()));
+        assert!(model.phase == Phase::Connecting);
+        request_stop(&mut model);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn first_use_recovery_without_storage_allows_quit() {
+        let mut model = Model::default();
+        assert_eq!(model.begin_recovery(), Ok(true));
+        assert!(!model.finish_recovery(&Ok("尚未初始化隔离资料，未发现遗留会话。".into())));
+        assert!(model.phase == Phase::Idle && model.request_quit());
+        let mut ambiguous = Model {
+            phase: Phase::Unconfirmed,
+            ..Default::default()
+        };
+        assert_eq!(ambiguous.begin_recovery(), Ok(false));
+        assert!(!ambiguous.finish_recovery(&Err(io::Error::other("读取失败"))));
+        assert!(!ambiguous.request_quit());
+    }
 
     #[test]
     fn pending_quit_consumed_once_after_success() {

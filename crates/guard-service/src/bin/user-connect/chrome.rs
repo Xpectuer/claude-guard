@@ -102,19 +102,15 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn spawn(
+    pub(super) fn prepare_installed(
         profile: &Profile,
         port: u16,
         headless: bool,
-        audit: Option<&mut audit::Audit>,
-    ) -> io::Result<Self> {
-        Self::spawn_prepared(
-            Self::prepare(Path::new(BROWSER), profile, port, headless),
-            audit,
-        )
+    ) -> io::Result<(Command, cdp::Pipe)> {
+        Self::prepare(Path::new(BROWSER), profile, port, headless)
     }
 
-    fn spawn_prepared(
+    pub(super) fn spawn_prepared(
         prepared: io::Result<(Command, cdp::Pipe)>,
         mut audit: Option<&mut audit::Audit>,
     ) -> io::Result<Self> {
@@ -439,8 +435,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::reserve(&root.path().join("slot")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut browser =
-            Browser::spawn(&profile, listener.local_addr().unwrap().port(), true, None).unwrap();
+        let mut browser = Browser::spawn_prepared(
+            Browser::prepare_installed(&profile, listener.local_addr().unwrap().port(), true),
+            None,
+        )
+        .unwrap();
         let wrong = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(
             timeout(Duration::from_secs(5), browser.verify(&profile, &wrong))

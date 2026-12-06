@@ -137,6 +137,75 @@ pub fn recover() -> io::Result<String> {
     recover_in(&root, boot_time()?)
 }
 
+pub fn recover_before_first_launch() -> io::Result<String> {
+    let Some(root) = PrivateDir::recovery_root()? else {
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let processes = ps(&["-ww", "-U", &uid, "-o", "pid=,comm="])?;
+        check_first_use_processes(&processes, std::process::id(), |pid| {
+            ps(&["-ww", "-p", &pid.to_string(), "-o", "args="])
+        })?;
+        if PrivateDir::recovery_root()?.is_some() {
+            return Err(io::Error::other("检查期间隔离资料发生变化，请重试"));
+        }
+        return Ok("尚未初始化隔离资料，未发现遗留会话。".into());
+    };
+    recover_in(&root, boot_time()?)
+}
+
+fn ps(args: &[&str]) -> io::Result<String> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(args)
+        .env_clear()
+        .output()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(io::Error::other("无法确认会话进程清单"));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+fn check_first_use_processes(
+    snapshot: &str,
+    verifier: u32,
+    chrome_args: impl Fn(u32) -> io::Result<String>,
+) -> io::Result<()> {
+    let mut saw_verifier = false;
+    for row in snapshot.lines() {
+        let (pid, executable) = row
+            .trim()
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| io::Error::other("无法解析会话进程清单"))?;
+        let pid = pid.parse::<u32>().map_err(io::Error::other)?;
+        if pid == verifier {
+            saw_verifier = true;
+            continue;
+        }
+        let executable = executable.trim_start();
+        let executable = executable.strip_suffix(" (deleted)").unwrap_or(executable);
+        let name = Path::new(executable).file_name().and_then(OsStr::to_str);
+        let occupied = match name {
+            Some("user-connect") => true,
+            Some("mihomo") => {
+                !executable.starts_with('/') || executable.contains("/claude-guard-connect-")
+            }
+            Some("Google Chrome") => {
+                let args = chrome_args(pid)?;
+                if args.trim().is_empty() {
+                    return Err(io::Error::other("无法确认 Chrome 启动参数"));
+                }
+                args.contains("/ClaudeGuardUserMode/com.team.claude-guard/managed-chrome")
+            }
+            _ => false,
+        };
+        if occupied {
+            return Err(io::Error::other("检测到仍在运行的 Guard 会话或隔离 Chrome"));
+        }
+    }
+    if !saw_verifier {
+        return Err(io::Error::other("会话进程清单不完整"));
+    }
+    Ok(())
+}
+
 fn recover_in(root: &PrivateDir, boot: i64) -> io::Result<String> {
     let _slot = lock(root)?;
     if !absent(&root.path().join("managed-chrome.reset-pending"))? {
@@ -362,6 +431,86 @@ mod tests {
     }
 
     #[test]
+    fn first_use_requires_absent_product_and_no_lingering_session() {
+        let (temp, _root, _p, _) = fixture();
+        let storage = temp.path().canonicalize().unwrap().join("unused-storage");
+        let uid = unsafe { libc::geteuid() };
+        assert!(PrivateDir::recovery_root_at(&storage, uid)
+            .unwrap()
+            .is_none());
+        assert!(PrivateDir::open(&storage, uid).is_err());
+        symlink("/nonexistent-fixture", &storage).unwrap();
+        assert!(PrivateDir::recovery_root_at(&storage, uid).is_err());
+        fs::remove_file(&storage).unwrap();
+        fs::create_dir(&storage).unwrap();
+        assert!(PrivateDir::recovery_root_at(&storage, uid).is_err());
+        let snapshot = "1 /app/user-connect\n2 /app/Google Chrome";
+        assert!(check_first_use_processes(snapshot, 1, |_| Ok("normal chrome".into())).is_ok());
+        assert!(check_first_use_processes(snapshot, 1, |_| Ok("--user-data-dir=/Users/u/Library/Application Support/ClaudeGuardUserMode/com.team.claude-guard/managed-chrome".into())).is_err());
+        assert!(
+            check_first_use_processes(snapshot, 1, |_| Err(io::Error::other("unreadable")))
+                .is_err()
+        );
+        assert!(check_first_use_processes(
+            "1 /app/user-connect\n3 /app/user-connect",
+            1,
+            |_| unreachable!()
+        )
+        .is_err());
+        assert!(check_first_use_processes("7 /app/unrelated", 1, |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn spawning_rename_sync_failure_can_close_and_reenter_on_same_boot() {
+        let (_temp, root, profile, mut record) = fixture();
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ports = [
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        ];
+        let closed = Closed {
+            run_id: record.run_id.clone(),
+            runner: record.owner,
+            kernel: record.owner,
+            ports,
+            target: None,
+        };
+        record.resources = Some(Resources {
+            ports,
+            kernel: record.owner,
+            target: Target::Reserved,
+        });
+        let mut managed = ManagedPersistent {
+            active: write_record(&root, ACTIVE, &record).unwrap(),
+            owner: record.profile.clone(),
+            _lock: lock(&root).unwrap(),
+            profile,
+            root: PrivateDir::open(root.path(), unsafe { libc::geteuid() }).unwrap(),
+            record,
+        };
+        managed.root.fail_replacement_sync = true;
+        assert_eq!(
+            managed.spawning().unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        let saved: Active = read_record(&root.open_private(ACTIVE, false).unwrap()).unwrap();
+        assert!(matches!(saved.resources.unwrap().target, Target::Spawning));
+        drop((a, b));
+        managed.finish(&closed).unwrap();
+        let receipt: Closed = read_record(
+            &root
+                .open_private(&closed_name(&closed.run_id).unwrap(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(receipt == closed);
+        recover_in(&root, boot_time().unwrap()).unwrap();
+        let _slot = lock(&root).unwrap();
+        no_active_session(&root).unwrap();
+    }
+
+    #[test]
     fn created_rename_survives_sync_error_and_recovers_with_matching_receipt() {
         for report_target in [true, false] {
             let (_temp, root, p, mut r) = fixture();
@@ -406,14 +555,18 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
             drop((a, b));
-            let error = managed.finish(&closed).unwrap_err().to_string();
+            let finished = managed.finish(&closed);
             let name = closed_name(&closed.run_id).unwrap();
             if report_target {
-                assert!(error.contains("active_removal"), "{error}");
+                finished.unwrap();
+                assert!(!root.path().join(ACTIVE.to_str().unwrap()).exists());
                 let prior: Closed = read_record(&root.open_private(&name, false).unwrap()).unwrap();
                 assert_eq!(prior.target, Some(target));
             } else {
-                assert!(error.contains("target_identity"), "{error}");
+                assert!(finished
+                    .unwrap_err()
+                    .to_string()
+                    .contains("target_identity"));
                 assert!(root.open_private(&name, false).is_err());
             }
             recover_in(&root, 0).unwrap();
