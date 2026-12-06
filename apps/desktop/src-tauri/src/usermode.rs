@@ -69,7 +69,42 @@ struct Snapshot {
 
 impl Model {
     fn can_change_profile(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Finished)
+        !self.exit_ready && matches!(self.phase, Phase::Idle | Phase::Finished)
+    }
+
+    fn request_quit(&mut self) -> bool {
+        if matches!(
+            self.phase,
+            Phase::Idle | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
+        ) {
+            self.exit_ready = true;
+            return true;
+        }
+        self.wants_quit = true;
+        request_stop(self);
+        false
+    }
+
+    fn finish_recovery(&mut self, result: &io::Result<String>) -> bool {
+        match result {
+            Ok(message) => {
+                self.phase = Phase::Idle;
+                self.detail = Some(message.clone());
+                if std::mem::take(&mut self.wants_quit) {
+                    self.exit_ready = true;
+                    return true;
+                }
+            }
+            Err(error) => {
+                self.phase = Phase::Unconfirmed;
+                self.detail = Some(if self.wants_quit {
+                    format!("退出仍在等待关闭确认。已保留登录资料，请重新检查占用。{error}")
+                } else {
+                    format!("已保留登录资料。{error}")
+                });
+            }
+        }
+        false
     }
 
     fn snapshot(&self, cli: &'static str) -> Snapshot {
@@ -200,16 +235,13 @@ async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
     .await;
-    let mut model = store.lock().map_err(|e| e.to_string())?;
-    model.phase = if result.is_ok() {
-        Phase::Idle
-    } else {
-        Phase::Unconfirmed
-    };
-    model.detail = Some(match &result {
-        Ok(msg) => msg.clone(),
-        Err(e) => format!("已保留登录资料。{e}"),
-    });
+    let exit = store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .finish_recovery(&result);
+    if exit {
+        app.exit(0);
+    }
     result.map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -571,18 +603,52 @@ async fn supervise(
 fn quit(app: &AppHandle) {
     let store = app.state::<Store>();
     let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(
-        state.phase,
-        Phase::Idle | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
-    ) {
-        state.exit_ready = true;
-        drop(state);
+    if state.exit_ready {
+        return;
+    }
+    let exit = state.request_quit();
+    drop(state);
+    if exit {
         app.exit(0);
     } else {
-        state.wants_quit = true;
-        request_stop(&mut state);
-        drop(state);
         display(app);
+    }
+}
+
+#[cfg(test)]
+mod recovery_quit_tests {
+    use super::*;
+
+    #[test]
+    fn pending_quit_consumed_once_after_success() {
+        let mut state = Model {
+            phase: Phase::Recovering,
+            ..Default::default()
+        };
+        assert!(!state.request_quit());
+        assert!(!state.request_quit());
+        let recovered = Ok("已恢复".to_string());
+        assert!(state.finish_recovery(&recovered));
+        assert!(state.exit_ready && !state.wants_quit);
+        assert!(!state.snapshot("空闲").can_start);
+        assert!(!state.finish_recovery(&recovered));
+    }
+
+    #[test]
+    fn failed_recovery_keeps_window_and_pending_quit_until_retry() {
+        let mut state = Model {
+            phase: Phase::Recovering,
+            ..Default::default()
+        };
+        assert!(!state.request_quit());
+        assert!(!state.finish_recovery(&Err(io::Error::other("仍被占用"))));
+        let view = state.snapshot("空闲");
+        assert!(view.can_recover && !view.can_start && !state.exit_ready);
+        assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
+        assert!(state.wants_quit);
+        state.phase = Phase::Recovering;
+        assert!(state.finish_recovery(&Ok("已恢复".to_string())));
+        assert!(!state.wants_quit);
     }
 }
 

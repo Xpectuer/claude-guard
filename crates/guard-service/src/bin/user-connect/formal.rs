@@ -121,15 +121,16 @@ impl Session {
             owner,
         })
     }
-    pub fn created(&mut self, pid: u32) -> io::Result<()> {
+    pub fn created(&mut self, pid: Option<u32>) -> io::Result<ProcessIdentity> {
         self.unidentified_target = true;
-        let process = identity(pid)?;
+        let process = identity(pid.ok_or_else(|| io::Error::other("missing Chrome child"))?)?;
         self.unidentified_target = false;
         self.target = Some(process);
         self.send(Event::TargetCreated {
             process,
             creation_id: self.run_id.clone(),
-        })
+        })?;
+        Ok(process)
     }
     pub fn released(&mut self) -> io::Result<()> {
         self.send(Event::TargetReleased)?;

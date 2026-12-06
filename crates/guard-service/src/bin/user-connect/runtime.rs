@@ -380,6 +380,7 @@ pub async fn run(
     let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
+    let mut pending_browser = None::<chrome::Browser>;
     let mut exit_code = 0;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let _ = writeln!(
@@ -444,7 +445,7 @@ pub async fn run(
                             credential: &opts.teamkey, credential_version: &original,
                         };
                         if let Some(profile) = &mut profile {
-                            let mut browser = check.launch(
+                            pending_browser = Some(check.launch(
                                 next,
                                 #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
                                 || {
@@ -452,11 +453,13 @@ pub async fn run(
                                     profile.managed_mut()?.spawning()?;
                                     chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
                                 }
-                            ).await?;
+                            ).await?);
+                            let browser = pending_browser.as_mut().expect("owned Chrome");
                             #[cfg(feature="release-channel")]
-                            if let Some(s)=session.as_deref_mut(){let target_pid=browser.child.id().ok_or("missing Chrome child")?;
-                                profile.managed_mut()?.created(super::formal::identity(target_pid)?)?;
-                                s.created(target_pid)?;}
+                            if let Some(s)=session.as_deref_mut(){
+                                let process = s.created(browser.child.id())?;
+                                profile.managed_mut()?.created(process)?;
+                            }
                             let attest = async {
                                 let (target, session) = browser.verify(profile, &listener).await?;
                                 current()?;
@@ -476,7 +479,7 @@ pub async fn run(
                             };
                             #[cfg(feature="release-channel")]
                             if let Some(s)=session.as_deref_mut(){profile.record_release()?;s.released()?;}
-                            let (process, observation) = browser.into_parts(target, cdp_session);
+                            let (process, observation) = pending_browser.take().expect("owned Chrome").into_parts(target, cdp_session);
                             // verify() already matched the live child to the private profile.
                             chrome_observation = process.id().map(|pid| (pid, observation));
                             app_child = Some(process);
@@ -573,6 +576,9 @@ pub async fn run(
         audit.chrome(*pid, ChromeEvent::ObservationEnded);
     }
     // A persistent Chrome profile needs an opportunity to release its Singleton files.
+    if let Some(browser) = pending_browser {
+        app_child = Some(browser.child);
+    }
     #[cfg(feature = "release-channel")]
     if let (Some(s), Some(target)) = (session.as_ref(), app_child.as_mut()) {
         if target.try_wait()?.is_none()

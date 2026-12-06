@@ -15,6 +15,8 @@ pub struct PrivateDir {
     path: PathBuf,
     pub(super) fd: File,
     uid: u32,
+    #[cfg(test)]
+    pub(super) fail_replacement_sync: bool,
 }
 
 impl PrivateDir {
@@ -49,6 +51,8 @@ impl PrivateDir {
             path: path.to_path_buf(),
             fd,
             uid,
+            #[cfg(test)]
+            fail_replacement_sync: false,
         };
         dir.recheck()?;
         Ok(dir)
@@ -195,6 +199,10 @@ impl PrivateDir {
         let fd = self.fd.as_raw_fd();
         if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        #[cfg(test)]
+        if self.fail_replacement_sync {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         self.sync()
     }

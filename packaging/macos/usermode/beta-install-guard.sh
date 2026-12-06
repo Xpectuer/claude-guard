@@ -1,5 +1,6 @@
 # Rendered only into the internal Beta installer and its matching removal tool.
 beta_pin=/private/var/db/com.claudeguard.usermode-beta.cdhash
+legacy_beta_hash=8d1434fc29eb7aba3a10eff0fa09eef42da7f660
 read_receipts() {
     RECEIPTS=$(/usr/sbin/pkgutil --volume / --pkgs) || stop 74 'receipt database unreadable'
 }
@@ -21,7 +22,7 @@ check_app_signature() {
     local expected
     if [[ "$(presence "$beta_pin")" = absent ]]; then
         # First superseded PR build had no external pin. Accept only its exact app.
-        expected=8d1434fc29eb7aba3a10eff0fa09eef42da7f660
+        expected=$legacy_beta_hash
     else
         expected=$(read_beta_pin) || return 1
     fi
@@ -48,3 +49,24 @@ verify_upgrade_source() {
 check_member_signature() {
     /usr/bin/codesign --verify --strict "$1"
 }
+
+beta_preinstall() (
+    preflight "$@"
+    has_receipt "$RECEIPT" || return 0
+    if [[ "$(presence "$beta_pin")" = absent ]]; then
+        # Only the authenticated predecessor may establish migration evidence.
+        verify_installed && check_beta_signature "$APP" "$legacy_beta_hash" ||
+            stop 74 'cannot establish legacy Beta identity'
+        tmp=$(mktemp "${beta_pin}.XXXXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s\n' "$legacy_beta_hash" > "$tmp"
+        chown root:wheel "$tmp"
+        chmod -N "$tmp"
+        chmod 0644 "$tmp"
+        /usr/bin/perl -MIO::Handle -e 'open(my $f, "+<", $ARGV[0]) or die $!; $f->sync or die $!' "$tmp"
+        mv -n "$tmp" "$beta_pin"
+        [[ "$(read_beta_pin)" = "$legacy_beta_hash" ]] || stop 74 'migration pin publication failed'
+    fi
+    # Also cover retry after publication but before the original directory sync.
+    /usr/bin/perl -MIO::Handle -e 'open(my $d, "<", $ARGV[0]) or die $!; $d->sync or die $!' "${beta_pin%/*}"
+)

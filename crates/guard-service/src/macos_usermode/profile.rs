@@ -437,11 +437,26 @@ impl ManagedPersistent {
             let _ = write_record(&self.root, &file, &record);
             io::Error::other(format!("{name}: {e}"))
         };
+        if let Some(Resources {
+            target: Target::Created(id),
+            ..
+        }) = &self.record.resources
+        {
+            if closed.target != Some(*id) {
+                return Err(stage(
+                    "target_identity",
+                    io::Error::other("closed target differs from created Chrome"),
+                ));
+            }
+        }
         closed
             .check(false)
             .map_err(|e| stage("process_or_port", e))?;
         recovery::clear_idle_holders(&self.profile).map_err(|e| stage("singleton", e))?;
-        closed.record().map_err(|e| stage("closed_receipt", e))?;
+        self.root.recheck()?;
+        closed
+            .record_in(&self.root)
+            .map_err(|e| stage("closed_receipt", e))?;
         self.root.recheck()?;
         self.root
             .remove_record(ACTIVE, &self.active)

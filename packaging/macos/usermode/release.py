@@ -365,7 +365,8 @@ def build(args):
         product_resources = work / "resources"
         product_resources.mkdir()
         preinstall = scripts / "preinstall"
-        preinstall.write_text(guard + '\npreflight "$@"\n', encoding="utf-8")
+        entry = "beta_preinstall" if beta else "preflight"
+        preinstall.write_text(guard + f'\n{entry} "$@"\n', encoding="utf-8")
         preinstall.chmod(0o755)
         companion = (scripts if beta else product_resources) / "usermode-uninstall.sh"
         companion.write_text(
@@ -437,7 +438,7 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False, beta=False):
     if beta:
         expected = cdhash(app)
         beta_guard = (HERE / "beta-install-guard.sh").read_text().replace("@CDHASH@", expected)
-        require((component / "Scripts/preinstall").read_text().endswith(beta_guard + '\npreflight "$@"\n'),
+        require((component / "Scripts/preinstall").read_text().endswith(beta_guard + '\nbeta_preinstall "$@"\n'),
                 "wrong installer recovery pin")
         require((component / "Scripts/postinstall").read_text() ==
                 (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", expected), "wrong installer pin")

@@ -362,6 +362,69 @@ mod tests {
     }
 
     #[test]
+    fn created_rename_survives_sync_error_and_recovers_with_matching_receipt() {
+        for report_target in [true, false] {
+            let (_temp, root, p, mut r) = fixture();
+            let uid = unsafe { libc::geteuid() };
+            let a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").unwrap();
+            let ports = [
+                a.local_addr().unwrap().port(),
+                b.local_addr().unwrap().port(),
+            ];
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let target = process_identity(child.id(), uid).unwrap().unwrap();
+            let closed = Closed {
+                run_id: r.run_id.clone(),
+                runner: r.owner,
+                kernel: r.owner,
+                ports,
+                target: report_target.then_some(target),
+            };
+            r.resources = Some(Resources {
+                ports,
+                kernel: r.owner,
+                target: Target::Spawning,
+            });
+            let mut managed = ManagedPersistent {
+                active: write_record(&root, ACTIVE, &r).unwrap(),
+                owner: r.profile.clone(),
+                _lock: lock(&root).unwrap(),
+                profile: p,
+                root: PrivateDir::open(root.path(), uid).unwrap(),
+                record: r,
+            };
+            managed.root.fail_replacement_sync = true;
+            assert_eq!(
+                managed.created(target).unwrap_err().raw_os_error(),
+                Some(libc::EIO)
+            );
+            let active: Active = read_record(&root.open_private(ACTIVE, false).unwrap()).unwrap();
+            assert!(
+                matches!(active.resources.unwrap().target, Target::Created(id) if id == target)
+            );
+            child.kill().unwrap();
+            child.wait().unwrap();
+            drop((a, b));
+            let error = managed.finish(&closed).unwrap_err().to_string();
+            let name = closed_name(&closed.run_id).unwrap();
+            if report_target {
+                assert!(error.contains("active_removal"), "{error}");
+                let prior: Closed = read_record(&root.open_private(&name, false).unwrap()).unwrap();
+                assert_eq!(prior.target, Some(target));
+            } else {
+                assert!(error.contains("target_identity"), "{error}");
+                assert!(root.open_private(&name, false).is_err());
+            }
+            recover_in(&root, 0).unwrap();
+            recover_in(&root, 0).unwrap();
+            let saved: Closed = read_record(&root.open_private(&name, false).unwrap()).unwrap();
+            assert_eq!(saved.target, Some(target));
+            assert!(!root.path().join(ACTIVE.to_str().unwrap()).exists());
+        }
+    }
+
+    #[test]
     fn complete_record_checks_lock_process_and_ports_and_can_resume_after_receipt() {
         let (_t, root, p, mut r) = fixture();
         let a = TcpListener::bind("127.0.0.1:0").unwrap();

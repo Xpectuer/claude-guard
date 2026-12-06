@@ -49,7 +49,10 @@ class BetaInstallRetry(unittest.TestCase):
         info = contents / "Info.plist"
         info.write_bytes(plistlib.dumps(metadata))
         self.sign(BUNDLE)
-        self.pin.write_text(release.cdhash(self.app) + "\n")
+        self.legacy_hash = release.cdhash(self.app)
+        self.legacy_app = self.root / "old.app"
+        shutil.copytree(self.app, self.legacy_app)
+        self.pin.write_text(self.legacy_hash + "\n")
         self.pin.chmod(0o644)
         metadata["CFBundleVersion"] = "2"
         info.write_bytes(plistlib.dumps(metadata))
@@ -66,6 +69,8 @@ class BetaInstallRetry(unittest.TestCase):
             "@DEVELOPER_TEAM_ID@", "INTERNAL").replace("/usr/sbin/pkgutil", "fixture_pkgutil")
         beta = (HERE / "beta-install-guard.sh").read_text().replace("@CDHASH@", self.incoming).replace(
             "0:644:1:41", f"{os.getuid()}:644:1:41").replace("/usr/sbin/pkgutil", "fixture_pkgutil")
+        beta = beta.replace("8d1434fc29eb7aba3a10eff0fa09eef42da7f660", self.legacy_hash).replace(
+            'chown root:wheel "$tmp"', ':')
         self.guard = shared + "\n" + beta + f"""
 APP={shlex.quote(str(self.app))}
 beta_pin={shlex.quote(str(self.pin))}
@@ -89,13 +94,11 @@ check_duplicate_bundle() {{ :; }}
         self.details.write_bytes(plistlib.dumps({"pkgid": RECEIPT, "volume": "/",
                                                 "install-location": "/", "pkg-version": version}))
 
-    def run_guard(self, expected, command="preflight pkg dst /"):
+    def run_guard(self, expected, command="beta_preinstall pkg dst /"):
         result = subprocess.run(["/bin/bash", "-c", self.guard + "\n" + command], capture_output=True)
         self.assertEqual(result.returncode, expected, result.stderr.decode())
 
-    def test_retry_and_pin_publication(self):
-        self.run_guard(1, "verify_installed")  # Uninstaller remains strict.
-        self.run_guard(0)
+    def postinstall(self):
         post = (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", self.incoming)
         post = post.replace("/private/var/db/com.claudeguard.usermode-beta.cdhash", str(self.pin))
         post = post.replace("/Applications/Claude Guard.app", str(self.app))
@@ -104,7 +107,32 @@ check_duplicate_bundle() {{ :; }}
         subprocess.run(["/bin/bash", "-c", post, "postinstall", "pkg", "dst", "/"], check=True,
                        capture_output=True)
         self.assertEqual(self.pin.read_text(), self.incoming + "\n")
+
+    def test_retry_and_pin_publication(self):
+        self.run_guard(1, "verify_installed")  # Uninstaller remains strict.
+        self.run_guard(0)
+        self.postinstall()
         self.run_guard(0)  # Pin published while receipt still old.
+        self.receipt("2")
+        self.run_guard(0, "verify_installed")
+
+    def test_unpinned_predecessor_migrates_before_payload_replacement(self):
+        self.pin.unlink()
+        incoming = self.app.rename(self.root / "incoming.app")
+        self.legacy_app.rename(self.app)
+        self.run_guard(74, 'check_duplicate_bundle() { stop 74 duplicate; }; beta_preinstall pkg dst /')
+        self.assertFalse(self.pin.exists())
+        self.receipt("9")
+        self.run_guard(74)
+        self.assertFalse(self.pin.exists())
+        self.receipt("1")
+        self.run_guard(0)
+        self.assertEqual(self.pin.read_text(), self.legacy_hash + "\n")
+        self.assertEqual(self.pin.stat().st_mode & 0o777, 0o644)
+        self.app.rename(self.legacy_app)
+        incoming.rename(self.app)  # Interrupted before postinstall or receipt update.
+        self.run_guard(0)
+        self.postinstall()
         self.receipt("2")
         self.run_guard(0, "verify_installed")
 
