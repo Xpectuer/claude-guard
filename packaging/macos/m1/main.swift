@@ -352,6 +352,9 @@ func resident() -> Never {
     }
 }
 #if GUEST
+if CommandLine.arguments.dropFirst() == ["identity-self"] {
+    do { _ = try attestSelf(); exit(0) } catch { fputs("\(error)\n",stderr); exit(77) }
+}
 if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "serve" {
     do { try serve(CommandLine.arguments[2]) } catch { fputs("\(error)\n", stderr); exit(77) }
 }

@@ -132,9 +132,7 @@ def build(bundle, out, tmp, *, sources=None):
         if flavor == "normal":
             for file in ["capture", "control.py", "guest-driver", "pins.json"]:
                 shutil.copy(origins[new] / file, dest)
-            guest_obj = tmp / "guest-identity.o"
-            run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13", "-c", BASE / "identity.c", "-o", guest_obj)
-            run(*SWIFT, "-D", "GUEST", BASE / "main.swift", BASE / "guest.swift", BASE / "observation.swift", guest_obj, "-o", dest / "guest-driver")
+            runpy.run_path(str(BASE / "driver-image/build.py"))["build_driver"](dest / "guest-driver")
             text = (BASE / "install-verified").read_text().replace("ClaudeGuard-Recovery.pkg", name).replace(
                 "/usr/sbin/installer -pkg", "trap 'echo \"异常时从访达的应用程序打开 Claude Guard 修复.app\" >&2' EXIT\n/usr/sbin/installer -pkg").replace(
                 "then exit 0; else", 'then ./installer-transaction finalize; trap - EXIT; exit 0; else')

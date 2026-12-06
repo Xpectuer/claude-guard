@@ -1,11 +1,39 @@
 #if GUEST
 import Darwin
+import CryptoKit
 import Foundation
 import Network
 
-@_silgen_name("running_image")
-private func image(_ pid: pid_t, _ path: UnsafePointer<CChar>, _ digest: UnsafeMutablePointer<UInt8>) -> Int32
-
+func signedDriverIdentity(_ path:String) throws -> (String,String) {
+    let url = URL(fileURLWithPath:path).deletingPathExtension().appendingPathExtension("identity")
+    let raw = try Data(contentsOf:url)
+    guard let wrapper = try JSONSerialization.jsonObject(with:raw) as? [String:String],
+          let message = Data(base64Encoded:wrapper["payload"] ?? "!"),
+          let signature = Data(base64Encoded:wrapper["signature"] ?? "!"),
+          let keyBytes = Data(base64Encoded:guestBuildKey),
+          try Curve25519.Signing.PublicKey(rawRepresentation:keyBytes).isValidSignature(signature,for:message),
+          let pin = try JSONSerialization.jsonObject(with:message) as? [String:String],
+          pin["role"] == "guest-driver", let sha = pin["sha256"], let cdhash = pin["cdhash"] else {
+        throw ImageStop("IDENTITY_SIGNATURE_INVALID","驱动构建身份证明无效")
+    }
+    return (sha,cdhash)
+}
+func attest(_ pid:Int32,role:String,path:String,pin:(String,String)) throws -> Fields {
+    var report = probeImage(pid:pid,expected:path,sha:pin.0,cdhash:pin.1)
+    report["role"] = role
+    report["bundle_raw"] = Bundle.main.executableURL?.path ?? "未取得"
+    report["bundle_resolved"] = Bundle.main.executableURL?.resolvingSymlinksInPath().path ?? "未取得"
+    fputs(reportImage(report) + "\n",stderr)
+    guard report["code"] as? String == "OK" else {
+        throw Failure("\(report["code"] ?? "IMAGE_UNAVAILABLE")：\(report["message"] ?? "映像未核准")")
+    }
+    return report
+}
+func attestSelf() throws -> (String,(String,String),Fields) {
+    guard let path = Bundle.main.executableURL?.path else { throw ImageStop("BUNDLE_PATH_UNAVAILABLE","无法取得当前驱动路径") }
+    let pin = try signedDriverIdentity(path)
+    return try (path,pin,attest(getpid(),role:"self",path:path,pin:pin))
+}
 private func capture(_ path: String, _ args: [String]) throws -> String {
     let tool = Process(), pipe = Pipe()
     tool.executableURL = URL(fileURLWithPath: path); tool.arguments = args
@@ -16,26 +44,30 @@ private func capture(_ path: String, _ args: [String]) throws -> String {
     return String(decoding: data, as: UTF8.self)
 }
 func witness(_ token: String) throws -> Group {
-    let path = Bundle.main.executableURL!.resolvingSymlinksInPath().path
-    var local = [UInt8](repeating: 0, count: 20)
-    try require(image(getpid(), path, &local) == 0, "QA 驱动映像未核准")
-    var observations = Group()
+    let (path,pin,local) = try attestSelf()
+    var observations: Group = ["boot":try bootID()]
     for port in [19876, 19877] {
         let result = try capture("/usr/sbin/lsof", ["-nP", "-a", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpn"])
         let lines = result.split(separator: "\n")
         let ids = lines.filter { $0.hasPrefix("p") }, names = lines.filter { $0.hasPrefix("n") }
         guard ids.count == 1, let pid = Int32(ids[0].dropFirst()), names == ["n127.0.0.1:\(port)"] else { throw Failure("实际回环监听不唯一") }
-        var peer = [UInt8](repeating: 0, count: 20)
-        try require(image(pid, path, &peer) == 0 && peer == local, "监听者映像已换主")
+        let peer = try attest(pid,role:"listener-\(port)",path:path,pin:pin)
+        try require((peer["expected_dev"] as? UInt64) == (local["expected_dev"] as? UInt64) &&
+                    (peer["expected_inode"] as? UInt64) == (local["expected_inode"] as? UInt64),"IMAGE_OBJECT_MISMATCH：自证与监听者不是同一文件")
         let owner = try capture("/bin/ps", ["-p", String(pid), "-o", "uid=,lstart=,command="]).trimmingCharacters(in: .whitespacesAndNewlines)
         try require(owner.split(separator: " ").first == "0" && owner.hasSuffix(" serve " + token), "监听者代次不符")
-        observations[String(port)] = ["pid": Int(pid), "owner": owner, "kernelCDHash": Data(peer), "path": path]
+        let again = try capture("/usr/sbin/lsof", ["-nP", "-a", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpn"])
+        try require(again == result,"监听所有者在复读时变化")
+        observations[String(port)] = ["pid":Int(pid),"uid":0,"generation":token,"start":peer["process_start_us"]!,
+                                      "kernelCDHash":pin.1,"inode":peer["expected_inode"]!,"device":peer["expected_dev"]!]
+
     }
     return observations
 }
 func serve(_ token: String) throws -> Never {
     try require(geteuid() == 0 && UUID(uuidString: token)?.uuidString == token, "需要本轮管理员代次")
     try requireGuest()
+    _ = try attestSelf()
     let queue = DispatchQueue(label: "qa.control")
     var listeners = [NWListener]()
     for port: UInt16 in [19876, 19877] {
