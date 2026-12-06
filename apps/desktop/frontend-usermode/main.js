@@ -10,11 +10,18 @@ async function action(command) {
   }
 }
 
+function showIndicator(id, { light, label }) {
+  const row = el(id);
+  row.dataset.light = light;
+  const text = row.querySelector(".label");
+  if (text.textContent !== label) text.textContent = label;
+}
+
 async function refresh() {
   try {
     const state = await invoke("usermode_snapshot");
-    el("chrome").textContent = state.chrome;
-    el("cli").textContent = state.cli;
+    showIndicator("chrome", state.chrome);
+    showIndicator("cli", state.cli);
     el("detail").textContent = state.detail || "";
     el("managed").disabled = !state.can_start;
     el("stop").disabled = !state.can_stop;
@@ -23,8 +30,7 @@ async function refresh() {
     if (state.confirm_first && !el("first").open) el("first").showModal();
     if (!state.confirm_first && el("first").open) el("first").close();
   } catch {
-    el("chrome").textContent = "未验证";
-    el("cli").textContent = "未验证";
+    for (const id of ["chrome", "cli"]) showIndicator(id, { light: "red", label: "状态读取失败，未验证" });
   } finally {
     window.setTimeout(refresh, 1000);
   }

@@ -30,11 +30,20 @@ const WAIT_FOR_EXIT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Model {
     phase: Phase,
+    proof: ProofState,
     detail: Option<String>,
     stop: Option<oneshot::Sender<()>>,
     tray: Option<TrayIcon>,
     wants_quit: bool,
     exit_ready: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+enum ProofState {
+    #[default]
+    Pending,
+    Lost,
+    VerifiedUntil(i64),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -48,17 +57,62 @@ enum Phase {
     Connecting,
     Created,
     Released,
-    Unverified,
     Held,
     Stopping,
     Finished,
+    Refused,
     Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Light {
+    Green,
+    Yellow,
+    Red,
+    Gray,
+}
+
+#[derive(Serialize)]
+struct Indicator {
+    light: Light,
+    label: &'static str,
+}
+
+fn cli_indicator(entries: &[shared_types::entry_status::EntryStatus], now: i64) -> Indicator {
+    let mut result = Indicator {
+        light: Light::Gray,
+        label: "未观测到受管会话",
+    };
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.entry == "cli" && !entry.baseline)
+    {
+        if entry.valid && entry.expires_ms.is_some_and(|expiry| expiry > now) {
+            return Indicator {
+                light: Light::Green,
+                label: "已验证",
+            };
+        }
+        if entry.outcome != "pending" {
+            result = Indicator {
+                light: Light::Red,
+                label: "未验证",
+            };
+        } else if result.light == Light::Gray {
+            result = Indicator {
+                light: Light::Yellow,
+                label: "等待本代证明",
+            };
+        }
+    }
+    result
 }
 
 #[derive(Serialize)]
 struct Snapshot {
-    chrome: &'static str,
-    cli: &'static str,
+    chrome: Indicator,
+    cli: Indicator,
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
@@ -69,26 +123,34 @@ struct Snapshot {
 
 impl Model {
     fn can_change_profile(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Finished)
+        matches!(self.phase, Phase::Idle | Phase::Finished | Phase::Refused)
     }
 
-    fn snapshot(&self, cli: &'static str) -> Snapshot {
-        let chrome = match self.phase {
-            Phase::Idle => "未启动",
-            Phase::Preparing | Phase::Confirm(_) => "首用检查",
-            Phase::Recovering => "正在检查占用",
-            Phase::Resetting => "正在重置",
-            Phase::Connecting => "等待本代证明",
-            Phase::Created => "已创建，待放行",
-            Phase::Released => "已验证",
-            Phase::Unverified => "未验证",
-            Phase::Held => "已创建，未放行",
-            Phase::Stopping => "正在结束",
-            Phase::Finished => "已关闭",
-            Phase::Unconfirmed => "关闭未证实",
+    fn snapshot(&self, cli: Indicator, now: i64) -> Snapshot {
+        use Light::*;
+        let fresh = matches!(self.proof, ProofState::VerifiedUntil(expiry) if expiry > now);
+        let (light, label) = match self.phase {
+            Phase::Idle => (Gray, "未启动"),
+            Phase::Finished => (Gray, "已关闭"),
+            Phase::Preparing | Phase::Confirm(_) => (Yellow, "首用检查"),
+            Phase::Recovering => (Yellow, "正在检查占用"),
+            Phase::Resetting => (Yellow, "正在重置"),
+            Phase::Connecting | Phase::Created
+                if !fresh && !matches!(self.proof, ProofState::Pending) =>
+            {
+                (Red, "未验证")
+            }
+            Phase::Connecting => (Yellow, "等待本代证明"),
+            Phase::Created => (Yellow, "已创建，待放行"),
+            Phase::Released if fresh => (Green, "已验证"),
+            Phase::Released => (Red, "未验证"),
+            Phase::Held => (Red, "已创建，未放行"),
+            Phase::Refused => (Red, "启动被拒绝"),
+            Phase::Stopping => (Yellow, "正在结束"),
+            Phase::Unconfirmed => (Red, "关闭未证实"),
         };
         Snapshot {
-            chrome,
+            chrome: Indicator { light, label },
             cli,
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
@@ -105,21 +167,10 @@ type Store = Mutex<Model>;
 
 #[tauri::command]
 async fn usermode_snapshot(state: State<'_, Store>) -> Result<Snapshot, String> {
+    let entries = crate::entry_observation::sessions().await;
+    let model = state.lock().map_err(|e| e.to_string())?;
     let now = utc_ms();
-    let cli = if crate::entry_observation::sessions()
-        .await
-        .iter()
-        .any(|entry| {
-            entry.entry == "cli"
-                && entry.valid
-                && !entry.baseline
-                && entry.expires_ms.is_some_and(|expiry| expiry > now)
-        }) {
-        "已验证"
-    } else {
-        "未验证"
-    };
-    Ok(state.lock().map_err(|e| e.to_string())?.snapshot(cli))
+    Ok(model.snapshot(cli_indicator(&entries, now), now))
 }
 
 fn display(app: &AppHandle) {
@@ -240,7 +291,7 @@ async fn usermode_prepare_chrome(app: AppHandle) -> Result<(), String> {
             Ok(())
         }
         Err(error) => {
-            state.phase = Phase::Idle;
+            state.phase = Phase::Refused;
             let error = format!("启动前检查失败：{error}");
             state.detail = Some(error.clone());
             Err(error)
@@ -374,6 +425,7 @@ fn utc_ms() -> i64 {
 fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     let (send, recv) = oneshot::channel();
     state.stop = Some(send);
+    state.proof = ProofState::Pending;
     state.phase = Phase::Connecting;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -385,7 +437,7 @@ fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
         state.phase = phase;
         state.detail = Some(detail);
         state.stop = None;
-        if state.wants_quit && state.phase == Phase::Finished {
+        if state.wants_quit && matches!(state.phase, Phase::Finished | Phase::Refused) {
             state.exit_ready = true;
             drop(state);
             app.exit(0);
@@ -425,7 +477,7 @@ async fn supervise(
         Ok(child) => child,
         Err(error) => {
             return Ok((
-                Phase::Finished,
+                Phase::Refused,
                 format!("无法启动会话运行器，未创建目标：{error}"),
             ))
         }
@@ -453,7 +505,6 @@ async fn supervise(
     let mut terminal = None;
     let mut line = Vec::with_capacity(512);
     let mut freshness = Instant::now() + STALE_AFTER;
-    let mut proof_expiry = None;
     let mut target = None;
     loop {
         let limit = stop_deadline.map_or(freshness, |stop: Instant| stop.min(freshness));
@@ -491,8 +542,10 @@ async fn supervise(
         let state = app.state::<Store>();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            Event::ProofVerified { expires_at_ms, .. } => proof_expiry = Some(expires_at_ms),
-            Event::ProofLost => proof_expiry = None,
+            Event::ProofVerified { expires_at_ms, .. } => {
+                state.proof = ProofState::VerifiedUntil(expires_at_ms)
+            }
+            Event::ProofLost => state.proof = ProofState::Lost,
             Event::TargetCreated { process, .. } => {
                 target = Some(process);
                 state.phase = Phase::Created;
@@ -513,15 +566,13 @@ async fn supervise(
             }
             _ => (),
         }
-        if matches!(state.phase, Phase::Released | Phase::Unverified) {
-            state.phase = if proof_expiry.is_some_and(|expiry| expiry > utc_ms()) {
-                Phase::Released
-            } else {
-                Phase::Unverified
-            };
-        }
     }
     drop(reader);
+    // Once the event stream ends it can no longer attest a running session.
+    app.state::<Store>()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .proof = ProofState::Lost;
     if !observation.is_finished() && !stop_seen {
         let _ = terminate(&child, identity, uid);
     }
@@ -557,7 +608,11 @@ async fn supervise(
                 outcome = "启动被拒绝，目标未创建".into();
             }
             return Ok((
-                Phase::Finished,
+                if creation == Creation::Absent {
+                    Phase::Refused
+                } else {
+                    Phase::Finished
+                },
                 format!("{outcome}。会话已关闭（{reason}）。"),
             ));
         }
@@ -573,7 +628,7 @@ fn quit(app: &AppHandle) {
     let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(
         state.phase,
-        Phase::Idle | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
+        Phase::Idle | Phase::Finished | Phase::Refused | Phase::Preparing | Phase::Confirm(_)
     ) {
         state.exit_ready = true;
         drop(state);
@@ -676,4 +731,57 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod indicator_tests {
+    use super::*;
+    use shared_types::entry_status::EntryStatus;
+
+    #[test]
+    fn chrome_requires_release_and_live_proof_at_snapshot_time() {
+        let mut state = Model {
+            phase: Phase::Created,
+            proof: ProofState::VerifiedUntil(100),
+            ..Default::default()
+        };
+        let light = |state: &Model, now| state.snapshot(cli_indicator(&[], now), now).chrome.light;
+        assert_eq!(light(&state, 99), Light::Yellow);
+        state.phase = Phase::Released;
+        assert_eq!(light(&state, 99), Light::Green);
+        assert_eq!(light(&state, 100), Light::Red);
+        state.proof = ProofState::Lost;
+        assert_eq!(light(&state, 99), Light::Red);
+        state.phase = Phase::Refused;
+        assert_eq!(light(&state, 99), Light::Red);
+        state.phase = Phase::Finished;
+        assert_eq!(light(&state, 99), Light::Gray);
+    }
+
+    #[test]
+    fn cli_uses_authenticated_nonbaseline_session_evidence() {
+        let mut entry = EntryStatus {
+            entry: "cli".into(),
+            generation: "a".repeat(32),
+            round: 0,
+            observed_at_ms: None,
+            outcome: "pending".into(),
+            last_success_ms: None,
+            expires_ms: None,
+            valid: false,
+            baseline: false,
+        };
+        let light =
+            |entry: &EntryStatus, now| cli_indicator(std::slice::from_ref(entry), now).light;
+        assert_eq!(light(&entry, 99), Light::Yellow);
+        entry.outcome = "wrong_exit".into();
+        assert_eq!(light(&entry, 99), Light::Red);
+        entry.valid = true;
+        entry.outcome = "matched".into();
+        entry.expires_ms = Some(100);
+        assert_eq!(light(&entry, 99), Light::Green);
+        assert_eq!(light(&entry, 100), Light::Red);
+        entry.baseline = true;
+        assert_eq!(light(&entry, 99), Light::Gray);
+    }
 }
