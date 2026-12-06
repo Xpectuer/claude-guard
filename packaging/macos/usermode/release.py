@@ -231,10 +231,25 @@ def stage_asset(src, dst, expected):
     dst.chmod(0o755 if dst.name == "mihomo" else 0o644)
 
 
+def adhoc(path):
+    run("/usr/bin/codesign", "--force", "--sign", "-", path)
+    run("/usr/bin/codesign", "--verify", "--strict", path)
+
+
+def cdhash(path):
+    result = run("/usr/bin/codesign", "-dv", "--verbose=4", path, capture=True)
+    match = re.search(r"^CDHash=([0-9a-f]{40})$", result.stderr, re.M)
+    require(match is not None and "Signature=adhoc" in result.stderr, "expected ad-hoc arm64 code")
+    return match[1]
+
+
 def build(args):
     require(platform.system() == "Darwin" and platform.machine() == args.arch,
             "build and static runtime checks require the requested native macOS architecture")
-    require(re.fullmatch(r"[A-Z0-9]{10}", args.team), "expected Developer ID team identifier")
+    beta = args.command == "build-internal-beta"
+    if not beta:
+        require(re.fullmatch(r"[A-Z0-9]{10}", args.team), "expected Developer ID team identifier")
+    features = FORMAL + ",internal-beta" if beta else FORMAL
     require(re.fullmatch(r"[1-9][0-9]{0,8}", args.build_number), "expected numeric CFBundleVersion")
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version)
             and tuple(map(int, args.version.split("."))) > (0, 1, 0), "version must advance legacy 0.1.0")
@@ -262,11 +277,11 @@ def build(args):
         target = work / "cargo"
         env["CARGO_TARGET_DIR"] = str(target)
         core = ["cargo", "build", "--locked", "--release", "--target", rust_target]
-        ui_cmd = [*core, "-p", "claude-guard-ui", "--bin", "claude-guard-ui", "--features", "usermode-edition"]
-        connect_cmd = [*core, "-p", "guard-service", "--bin", "user-connect", "--features", FORMAL]
+        ui_cmd = [*core, "-p", "claude-guard-ui", "--bin", "claude-guard-ui", "--features", "internal-beta" if beta else "usermode-edition"]
+        connect_cmd = [*core, "-p", "guard-service", "--bin", "user-connect", "--features", features]
         run(*ui_cmd, env=env)
         run(*connect_cmd, env=env)
-        feature_graph = assert_feature_graph(env, rust_target, FORMAL)
+        feature_graph = assert_feature_graph(env, rust_target, features)
         (result / "features.txt").write_text(feature_graph, encoding="utf-8")
         require(not BAD_TOKEN.search(feature_graph), "QA feature in the official feature graph")
         payload = work / "payload"
@@ -291,14 +306,17 @@ def build(args):
         run("/usr/bin/sips", "-s", "format", "icns",
             ROOT / "apps/desktop/src-tauri/icons/icon.png", "--out", resources / "ClaudeGuard.icns")
         for name in ("user-connect", "mihomo"):
-            sign(commands / name, args.application_identity, args.team)
+            if beta:
+                adhoc(commands / name)
+            else:
+                sign(commands / name, args.application_identity, args.team)
         manifest = {
             "schema": 1, "source_commit": source,
             "build_number": args.build_number, "version": args.version,
-            "arch": args.arch, "developer_team": args.team, "features": FORMAL.split(","),
+            "arch": args.arch, "developer_team": args.team, "features": features.split(","),
             "cargo_lock_sha256": sha(ROOT / "Cargo.lock"),
             "rustc": out("rustc", "-Vv"), "cargo": out("cargo", "-V"),
-            "xcode": out("/usr/bin/xcodebuild", "-version"),
+            "apple_clang": out("/usr/bin/clang", "--version"),
             "commands": [ui_cmd, connect_cmd],
             "release_trust_root_sha256": hashlib.sha256(
                 base64.b64decode(env[build_key].strip(), validate=True)
@@ -326,12 +344,21 @@ def build(args):
                 "ClaudeGuardEdition": "user-mode", "ClaudeGuardEditionSchema": 1,
                 "ClaudeGuardReceipt": RECEIPT, "ClaudeGuardDeveloperTeam": args.team,
             }, plist)
-        sign(app, args.application_identity, args.team, True)
+        if beta:
+            adhoc(app)
+        else:
+            sign(app, args.application_identity, args.team, True)
         template = (HERE / "install-guard.sh").read_text(encoding="utf-8")
         hint = re.search(r"^LEGACY_HINT='([^']+)'$", template, re.M)[1]
         guard = template.replace("@DEVELOPER_TEAM_ID@", args.team).replace("@BUILD_NUMBER@", args.build_number)
+        if beta:
+            guard += "\n" + (HERE / "beta-install-guard.sh").read_text()
         scripts = work / "scripts"
         scripts.mkdir()
+        if beta:
+            pin_script = (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", cdhash(app))
+            (scripts / "postinstall").write_text(pin_script)
+            (scripts / "postinstall").chmod(0o755)
         product_resources = work / "resources"
         product_resources.mkdir()
         preinstall = scripts / "preinstall"
@@ -364,10 +391,12 @@ def build(args):
         run("python3", PKG_METADATA, "normalize-component", expanded / "PackageInfo")
         run("/usr/sbin/pkgutil", "--flatten", expanded, components / COMPONENT)
         pkg = result / f"ClaudeGuardUserMode-{args.version}-macos-{args.arch}.pkg"
+        if beta:
+            pkg = result / f"ClaudeGuardUserMode-PR-{source[:8]}-{args.arch}-unsigned-internal.pkg"
         run("/usr/bin/productbuild", "--distribution", distribution, "--package-path", components,
             "--resources", product_resources,
-            "--sign", args.installer_identity, pkg)
-        report = verify_pkg(pkg, symbols, args.team, work / "expanded-product")
+            *([] if beta else ["--sign", args.installer_identity]), pkg)
+        report = verify_pkg(pkg, symbols, args.team, work / "expanded-product", beta=beta)
         save(result / "release-manifest.json", report)
         require(out("git", "rev-parse", "HEAD") == source and not out("git", "status", "--porcelain"),
                 "source changed during package build")
@@ -375,11 +404,16 @@ def build(args):
     print(args.output)
 
 
-def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
-    require(re.fullmatch(r"[A-Z0-9]{10}", team), "invalid release signing team")
-    signature = out("/usr/sbin/pkgutil", "--check-signature", pkg)
-    require("Developer ID Installer:" in signature and f"({team})" in signature
-            and "trusted timestamp" in signature, "installer signature or publisher mismatch")
+def verify_pkg(pkg, unstripped, team, expanded, ticket=False, beta=False):
+    if beta:
+        result = run("/usr/sbin/pkgutil", "--check-signature", pkg, capture=True, check=False)
+        require("no signature" in (result.stdout + result.stderr).lower(), "unexpected installer signature")
+        signature = "unsigned internal beta"
+    else:
+        require(re.fullmatch(r"[A-Z0-9]{10}", team), "invalid release signing team")
+        signature = out("/usr/sbin/pkgutil", "--check-signature", pkg)
+        require("Developer ID Installer:" in signature and f"({team})" in signature
+                and "trusted timestamp" in signature, "installer signature or publisher mismatch")
     run("/usr/sbin/pkgutil", "--expand-full", pkg, expanded)
     component = expanded / COMPONENT
     require(set(expanded.rglob("PackageInfo")) == {component / "PackageInfo"}, "wrong component count")
@@ -391,12 +425,18 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
     require({ref.get("id") for ref in dist.iter("pkg-ref")} == {RECEIPT}, "extra receipt in Distribution")
     require([(item.get("id"), Path(item.get("path"))) for item in info.findall("bundle")]
             == [(BUNDLE_ID, APP_PATH)], "package does not bind the standard app identity")
-    require({item.name for item in (component / "Scripts").iterdir()} == {"preinstall"}, "unexpected install scripts")
+    require({item.name for item in (component / "Scripts").iterdir()} == ({"preinstall", "postinstall"} if beta else {"preinstall"}), "unexpected install scripts")
     require({item.name for item in (expanded / "Resources").iterdir()} == {"usermode-uninstall.sh"},
             "unexpected signed product resources")
     payload = component / "Payload"
     app = payload / APP_PATH
-    verify_signature(app, team, True)
+    if beta:
+        expected = cdhash(app)
+        require((component / "Scripts/postinstall").read_text() ==
+                (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", expected), "wrong installer pin")
+        run("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", f"cdhash H'{expected}'", app)
+    else:
+        verify_signature(app, team, True)
     commands = app / "Contents/MacOS"
     resources = app / "Contents/Resources"
     with (app / "Contents/Info.plist").open("rb") as plist:
@@ -430,7 +470,7 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
     require(seen == modes, "BOM modes or paths differ from the exact schema")
     require(all(item.is_file() and not item.is_symlink() for item in files), "linked payload file")
     require(all(item.is_dir() and not item.is_symlink() for item in dirs), "linked payload directory")
-    require(manifest["developer_team"] == team and manifest["features"] == FORMAL.split(",")
+    require(manifest["developer_team"] == team and manifest["features"] == (FORMAL + (",internal-beta" if beta else "")).split(",")
             and manifest["build_number"] == info.get("version")
             and manifest["user_connect_unstripped_sha256"] == sha(unstripped), "compiler provenance mismatch")
     require(manifest["arch"] == platform.machine(), "need the matching native architecture for L3")
@@ -441,7 +481,11 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
         require(record["arch"] == manifest["arch"] and record["purpose"] == PROGRAMS[name],
                 f"missing Mach-O provenance: {name}")
         if name != "claude-guard-ui":
-            verify_signature(binary, team)
+            if beta:
+                cdhash(binary)
+                run("/usr/bin/codesign", "--verify", "--strict", binary)
+            else:
+                verify_signature(binary, team)
             require(record["digest_stage"] == "signed" and record["sha256"] == sha(binary),
                     f"signed binary digest mismatch: {name}")
     expected_sources = asset_sources(ARCHES[manifest["arch"]][1])
@@ -451,6 +495,8 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False):
             and sha(resources / MIHOMO_LICENSE) == MIHOMO_LICENSE_SHA256,
             "formal asset manifest or pinned mihomo license does not match")
     reject_qa(unstripped, True)
+    mode = json.loads(out(commands / "user-connect", "--print-build-info"))["identity_mode"]
+    require(mode == ("internal-beta" if beta else "developer-id"), "runner identity mode mismatch")
     final_scan = reject_qa(commands / "user-connect", False)
     check_ui(commands / "claude-guard-ui")
     report = {
@@ -475,6 +521,13 @@ def main():
     building.add_argument("--output", type=Path, required=True)
     for name in ("version", "build-number", "team", "application-identity", "installer-identity"):
         building.add_argument(f"--{name}", required=True)
+    internal = commands.add_parser("build-internal-beta", help="unsigned installer, pinned ad-hoc app")
+    internal.add_argument("--arch", required=True, choices=["arm64"])
+    internal.add_argument("--stage", required=True, type=Path)
+    internal.add_argument("--output", required=True, type=Path)
+    internal.add_argument("--version", required=True)
+    internal.add_argument("--build-number", required=True)
+    internal.set_defaults(team="", application_identity=None, installer_identity=None)
     checks = commands.add_parser("check-builds")
     checks.add_argument("--team", required=True)
     for mode in ("verify", "notarize"):
@@ -488,7 +541,7 @@ def main():
             command.add_argument("--require-ticket", action="store_true")
     args = parser.parse_args()
     try:
-        if args.command == "build":
+        if args.command in ("build", "build-internal-beta"):
             build(args)
         elif args.command == "check-builds":
             check_builds(args)

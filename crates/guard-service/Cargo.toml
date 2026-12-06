@@ -14,6 +14,7 @@ path = "src/main.rs"
 default = []
 release-trust-root = []
 release-channel = ["release-trust-root"]
+internal-beta = ["release-channel", "shared-types/internal-beta"]
 qa-stimulus = []
 # Historical 600-second QA reference policy, excluded from the default binary.
 qa-baseline = []

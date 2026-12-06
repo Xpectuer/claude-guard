@@ -86,3 +86,11 @@ GUI 错误语义须由验收矩阵在目标 macOS 上确认。旧版 pkg 直接�
 核实新版 app 和收据移除后，重新安装原来对应的 legacy pkg，按该版已验证的恢复步骤读入备份。
 新装失败或导入失败同样按此顺序回退。复核真实旧服务、socket owner、凭据验证、路由／代理、
 隔离资料与日志后才确认回退完成。
+
+### 内部 Beta 身份核对
+
+`release.py build-internal-beta` 只构建 arm64 未签名安装包。安装前管理员须从独立可信渠道取得预期整包 SHA-256，核对后才运行 Installer。每一版都重新核准。ad-hoc 签名能核对内容，无法识别发布者。首次手工放行 Gatekeeper 仅影响系统启动许可。
+
+安装脚本把本次 App 的精确 CDHash 写入 root 管理的 `/private/var/db/com.claudeguard.usermode-beta.cdhash`。Beta UI 与 runner 在标准安装位置核对该值、bundle 标识和代码资源封印；签名凭据仍由编译时的管理员公钥验证。复制或重签替换件无法通过同一组校验。管理员、首装批准渠道与安装包摘要均属信任前提。普通用户应从 UI 选择其有权读取的已签原件。
+
+正式打包使用 `release.py build`，保留 Developer ID Application 与 Installer 核验；正式 runner 的 `--print-build-info` 标识 `developer-id`，内部件标识 `internal-beta`。切换校验模式需要重新编译。

@@ -19,6 +19,7 @@ use tokio::sync::watch;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
+#[command(about = shared_types::managed_session::bundle::IDENTITY_MODE)]
 #[command(group(ArgGroup::new("action").required(true).args(["launch_cli","launch_chrome","preflight_chrome","reset_chrome_profile","import_teamkey_stdin","import_legacy_teamkey","verify_closed_run","print_build_info"])))]
 struct Args {
     #[arg(long)]
@@ -165,7 +166,10 @@ impl Drop for Session {
 pub async fn run() -> Result<u8> {
     let args = Args::parse();
     if args.print_build_info {
-        println!(r#"{{"edition":"user-mode","edition_schema":1}}"#);
+        println!(
+            "{}",
+            serde_json::json!({"edition":"user-mode","edition_schema":1,"identity_mode":shared_types::managed_session::bundle::IDENTITY_MODE})
+        );
         return Ok(0);
     }
     let team = option_env!("CLAUDE_GUARD_DEVELOPER_TEAM_ID").unwrap_or("");
