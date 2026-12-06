@@ -496,7 +496,15 @@ claude-guard/
 - **严禁提交任何真实凭证或密钥**：`claude-team-client.json`、`*.teamkey`、Ed25519 私钥、`team-rollout.zip` 等必须纳入 `.gitignore`；单元测试一律使用合成假数据（`<PLACEHOLDER>` 或随机生成的测试 UUID/密钥对），日志与诊断输出对敏感字段做脱敏处理。
 - **保留现有回退与运维材料勿删**：工作区中现有的旧版回退包（`team-rollout.zip` / `team-rollout/`）及历史运维/采购文档（如 `singapore-relay-procurement-plan.md`、`sop-jp-cn-claude-relay.md`）保持原样勿删；新项目 Rust Workspace 与 Tauri v2 直接建在当前 `claude-guard` 仓库根目录下。
 
+### 本轮发布范围
+
+本轮保护范围限于 macOS 上从 Guard 发起的 Claude Code CLI 和隔离 Chrome。Claude Desktop 仅观测，无保护承诺。Windows 列入 Backlog。全机 TUN、全机强杀和内核 IPv6 防漏另期验收。
+
+从 Guard 发起启动时，若本代代理未就绪、出口未匹配或证明过期，Guard 拒绝创建进程，也不向已有实例转交请求。
+
 ### Agent 交接契约：推荐执行顺序与每步完成定义（DoD）
+
+下表保留跨阶段开发约定。涉及 Windows、整机网络和 Claude Desktop 保护的条目供后续阶段使用。§1.2 的整机双平台矩阵后续独立排期，本轮发布以 §10 为准。
 
 | 阶段 | 目标模块 | 必须通过的客观验收（DoD） |
 | :--- | :--- | :--- |
@@ -513,20 +521,32 @@ claude-guard/
 
 ---
 
-## 10. 上线前真机验收矩阵（macOS + Windows 必测）
+## 10. macOS 双入口发布验收
 
-在推送给其他非技术同事前，必须在 **至少 1 台 macOS + 1 台 Windows 真机** 上实测通过下表全部验收项。
+本轮分别验收 Guard 的 CLI 与隔离 Chrome 入口。下表列出发布必过项和各项所需证据。
 
-| # | 验收项 | 验证方法 | 通过标准 |
-| :--- | :--- | :--- | :--- |
-| 1 | **0 代理环境变量** | 终端跑 `env \| grep -i proxy`；检查 Claude Desktop 进程参数与环境变量 | 无 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `--proxy-server` |
-| 2 | **三端出口一致** | 隔离 Chrome、Claude Desktop、Claude Code CLI 访问/请求并对照 DMIT 日志 | 均经 `TEAM-CLAUDE-EXIT` 出口 `<SG_EXIT_IPV4>`，DMIT 日志显示正确 `[member-name]` |
-| 3 | **日常网站不走中转** | 大陆测试机同时打开百度/B站 + YouTube（含 `rule-providers` 个人订阅），观察 DMIT `journalctl -u sing-box -f` | 国内直连正常、YouTube 走个人机场正常，DMIT 日志**零**相关流量记录 |
-| 4 | **关闭系统代理与手动恢复** | 在无历史代理归属记录的环境中启用已知的第三方系统代理配置，查看关闭前提示并点击「关闭系统代理」，核对系统代理状态。分别检查停止专线、退出及卸载后的代理状态，再手动恢复 | 产品把系统代理置为 `off`，并在关闭前明确提示该操作不备份或自动恢复原设置。停止专线或退出不恢复此次关闭前的设置，无有效历史归属记录时卸载也不恢复。macOS 已有历史记录时，卸载仅按 §8.1 的归属核对规则处理。用户可在系统设置或第三方代理工具中手动重新开启，必要时重新填写代理地址或 PAC URL |
-| 5 | **恶意/冲突订阅清洗** | 导入自带 `claude.ai,PROXY`、本地 `file` provider、`format: mrs`、`IP-ASN` 规则、纯 IPv6 代理节点、`mixed-port: 7890` 的测试订阅 | 编译/预拉取阶段自动剥离 Claude 规则、显式拒绝 `file`/`mrs`/`IP-ASN`/纯 IPv6 节点、保持 `ipv6: true` + `dns.ipv6: false` + 首两条 `SRC-IP-CIDR,::/0,REJECT` 与 `IP-CIDR6,::/0,REJECT,no-resolve` 且未监听 7890 |
-| 6 | **DNS 防漏与离线 Geo** | 断公网 GitHub 环境下首次启动 + 抓包/检查隔离 Chrome DoH 关闭状态 + 查 DNS 出口与 DNS 缓存冲刷 | 离线 `geoip.metadb` + `geosite.dat` 正常启动；启动/停止冲刷系统 DNS 缓存；Claude 全量域名解析不走本地运营商直出，无 DNS 污染 |
-| 7 | **IPv6 防漏** | 在开启双栈 IPv6 的网络下测试 `ipv6` 检测站与 `claude.ai` | TUN 接管 `::/1` + `8000::/1` 并在规则置顶由 `SRC-IP-CIDR,::/0,REJECT` 与 `IP-CIDR6,::/0,REJECT,no-resolve` 黑洞拦截（免疫 sniffer 改写 `DstIP`），Claude 仅走 IPv4 固定出口，无物理网卡 IPv6 逃逸泄漏 |
-| 8 | **QUIC (UDP 443) 拦截** | Chrome DevTools Network 面板检查 `claude.ai` 及 Cloudflare 挑战域协议列 | 协议为 `h2`（TCP），不出现 `h3`（QUIC）绕过 |
-| 9 | **断隧 Fail-Closed** | 落地机临时 `systemctl stop wg-quick@wg0` | 客户端在连续 2 轮主备探针失败后切红灯，Chrome/Desktop/CLI 均无法访问 Claude，不回退中转机 IP 或直连 |
-| 10 | **退出/系统代理/旧版遗留防护** | 1) 手动开启系统代理；2) 开着日常 Chrome + 隔离 Chrome + Claude Desktop + `claude` CLI 点托盘「退出」；3) 模拟旧版 `sing-box`/17890 | 1) 5s 内红灯报警并可一键关闭（Win 正确改 `HKCU`，关闭与手动恢复按第 4 项验收）；2) 退出前精准只关隔离 Chrome 和 Claude Desktop（不误杀日常 Chrome）并提醒 CLI；3) Precheck 准确识别旧版遗留 |
-| 11 | **日本无订阅模式** | 使用 `dns_profile: "global"` 且清空个人订阅，访问 Claude + 普通网站 | Claude 走 `<SG_EXIT_IPV4>`（新加坡固定出口），其他网站全部 `DIRECT` 且走国际 DNS |
+| # | 必过项 | 通过标准 |
+| :--- | :--- | :--- |
+| 1 | 两个入口各自的状态灯 | 放行时，该入口的状态灯与启动判定须使用同一份有效出口证明。按入口、generation、轮号（或等价证明 ID）核对两处记录；同代不同轮不能互证。运行期间正常续证后，按当前有效证明更新该入口的灯。 |
+| 2 | **双入口固定出口** | 分别从 Guard 启动 Claude Code CLI 与隔离 Chrome，记录 CLI 正常完成一次请求、Chrome 加载目标页面，并逐入口核对同代证明与实际请求的出口均匹配预期固定出口。 |
+| 3 | FlClash 共存 | 保持 FlClash 使用 `127.0.0.1:7890`、PAC 关闭，分别启动两个入口并验证固定出口。期间 FlClash 继续工作。 |
+| 4 | 启停全程保留系统代理与 PAC | 记录启动前系统代理的开关、地址、端口，以及 PAC 开关与 URL，持续核对启动、运行、拒启、停止直至退出。各阶段设置均与起点一致。共存流程只执行 Guard 的自动启停。§1.3 所指的旧版「关闭系统代理」是用户显式操作，会关闭系统代理，且不会备份当前设置供停止或退出时恢复。需要恢复时，在系统设置或第三方代理工具中手动重新开启，必要时重新填写代理地址、端口或 PAC URL。 |
+| 5 | 拒启且不转交 | 对每个拒启场景分别核对拒因、目标进程的独立 exec 计数和已有实例原生收件增量。后两项均须为零。 |
+
+### 启动拒因与证据边界
+
+| 场景 | 已取得的拒因证据 | 目标进程创建证据 |
+| :--- | :--- | :--- |
+| 本代代理未就绪 | 现场绑定失败（bind 69），Guard 拒启。 | 未取得此次现场独立 exec 计数。 |
+| 出口未匹配 | 现场观测到错出口，Guard 拒启（75）。 | 未取得此次现场独立 exec 计数。 |
+| 监听身份错误 | 夹具级证据（未做黑盒实测）。监听持有者身份不符时返回 69。 | 夹具内目标创建次数为 0。 |
+| 启动前证明过期 | 夹具级证据（未做黑盒实测）。同代证明达到截止时间时返回 76。 | 夹具中截止前对照创建 1 次，到期后创建 0 次。 |
+
+夹具与观测边界见[启动证据](docs/qa/failclosed/launch-evidence.md)。现场拒因只说明 Guard 当次为何拒启。核验进程创建需要独立 exec 观测，核验旧实例收件另需接收端证据。
+
+### 本轮尚缺的证据
+
+- 尚未取得 Guard 启动 CLI 后正常运行并完成请求的现场证据。
+- bind 69 和错出口 75 两次早拒均缺各自的现场独立 exec 计数；两入口也缺旧实例原生收件增量，均不能记为零。
+- 尚未取得界面显示「已观察到旁路」状态的画面和安装完成画面。
+- 机主决定本轮不做 600 秒基线，验收记录标为未执行。

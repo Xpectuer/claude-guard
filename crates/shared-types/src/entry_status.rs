@@ -14,6 +14,11 @@ pub struct EntryStatus {
     pub outcome: String,
     pub last_success_ms: Option<i64>,
     pub expires_ms: Option<i64>,
+    /// Sampled from the actual gate when the observation socket is serviced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_round: Option<u64>,
     pub valid: bool,
     pub baseline: bool,
 }

@@ -15,7 +15,10 @@ pub struct Source {
 impl Source {
     pub fn open(generation: u128) -> io::Result<Self> {
         let uid = unsafe { libc::geteuid() };
-        let dir = observation_dir(uid);
+        Self::open_in(observation_dir(uid), uid, generation)
+    }
+
+    pub(super) fn open_in(dir: PathBuf, uid: u32, generation: u128) -> io::Result<Self> {
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             other => other?,
@@ -68,6 +71,8 @@ impl Evidence {
                 outcome: "pending".into(),
                 last_success_ms: None,
                 expires_ms: None,
+                remaining_ms: None,
+                matched_round: None,
                 valid: false,
                 baseline,
             },
@@ -76,6 +81,16 @@ impl Evidence {
             misses: 0,
         }
     }
+    pub fn observation(&self, gate: Option<Proof>, ready: bool, now: Instant) -> EntryStatus {
+        let mut view = self.status.clone();
+        view.remaining_ms = gate
+            .filter(|p| ready && view.valid && p.generation == self.generation)
+            .map(|p| p.expires.saturating_duration_since(now).as_millis() as u64)
+            .filter(|ms| *ms > 0);
+        view.valid = view.remaining_ms.is_some();
+        view
+    }
+
     pub fn revoke_relay(&mut self) {
         self.proof = None;
         self.status.valid = false;
@@ -94,6 +109,7 @@ impl Evidence {
         .into();
         if result == Outcome::Matched {
             self.misses = 0;
+            self.status.matched_round = Some(self.status.round);
             self.proof = Some(Proof {
                 generation: self.generation,
                 expires: now + Duration::from_millis(PROOF_LIFETIME_MS),
@@ -118,6 +134,34 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observation_uses_gate_deadline_and_only_matching_rounds_renew_it() {
+        let start = Instant::now();
+        let mut evidence = Evidence::new(
+            1,
+            "cli",
+            #[cfg(feature = "qa-baseline")]
+            false,
+        );
+        let first = evidence.finish(Outcome::Matched, start, 10000);
+        let later = start + Duration::from_secs(1);
+        let retained = evidence.finish(Outcome::Missing, later, 0);
+        let view = evidence.observation(retained, true, later);
+        assert_eq!(
+            (view.matched_round, view.remaining_ms),
+            (Some(1), Some(14000))
+        );
+        let expired = evidence.observation(first, true, start + Duration::from_millis(15001));
+        assert!(!expired.valid && expired.remaining_ms.is_none());
+        let fresh = evidence.finish(Outcome::Matched, later, 0);
+        let view = evidence.observation(fresh, true, later);
+        assert_eq!(
+            (view.matched_round, view.remaining_ms),
+            (Some(3), Some(15000))
+        );
+        assert!(!evidence.observation(None, true, later).valid);
+    }
+
     #[test]
     fn revocation_contract() {
         let start = Instant::now();

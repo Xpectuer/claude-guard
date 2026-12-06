@@ -8,17 +8,19 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const STORAGE: &str = "Library/Application Support/ClaudeGuardUserMode";
-const BUNDLE: &str = "com.team.claude-guard";
+pub(super) const STORAGE: &str = "Library/Application Support/ClaudeGuardUserMode";
+pub(super) const BUNDLE: &str = "com.team.claude-guard";
 
 pub struct PrivateDir {
     path: PathBuf,
     pub(super) fd: File,
     uid: u32,
+    #[cfg(test)]
+    pub(super) fail_replacement_sync: std::cell::Cell<bool>,
 }
 
 impl PrivateDir {
-    pub fn product(create: bool) -> io::Result<Self> {
+    fn product_location() -> io::Result<(PathBuf, u32)> {
         let uid = unsafe { libc::geteuid() };
         if uid == 0 || uid != unsafe { libc::getuid() } {
             return Err(io::Error::other(
@@ -27,13 +29,40 @@ impl PrivateDir {
         }
         let home = crate::platform_user::resolve_unix_home_dir_for_uid(uid)
             .ok_or_else(|| io::Error::other("user home could not be established"))?;
-        let root = home.join(STORAGE);
+        Ok((home.join(STORAGE), uid))
+    }
+
+    pub fn product(create: bool) -> io::Result<Self> {
+        let (root, uid) = Self::product_location()?;
         let bundle = root.join(BUNDLE);
         if create {
             create_private_dir_all_0700(&bundle, "user-mode storage").map_err(io::Error::other)?;
         }
         Self::open(&root, uid)?;
         Self::open(&bundle, uid)
+    }
+
+    pub(super) fn recovery_root() -> io::Result<Option<Self>> {
+        let (root, uid) = Self::product_location()?;
+        Self::recovery_root_at(&root, uid)
+    }
+
+    pub(super) fn recovery_root_at(root: &Path, uid: u32) -> io::Result<Option<Self>> {
+        verify_protected_dir_chain(root, "user-mode storage").map_err(io::Error::other)?;
+        if let Err(e) = fs::symlink_metadata(root) {
+            let parent = root
+                .parent()
+                .ok_or_else(|| io::Error::other("missing storage parent"))?;
+            if e.kind() == io::ErrorKind::NotFound
+                && parent.canonicalize()? == parent
+                && fs::metadata(parent)?.is_dir()
+            {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        Self::open(root, uid)?;
+        Self::open(&root.join(BUNDLE), uid).map(Some)
     }
 
     pub(super) fn open(path: &Path, uid: u32) -> io::Result<Self> {
@@ -48,6 +77,8 @@ impl PrivateDir {
         let dir = Self {
             path: path.to_path_buf(),
             fd,
+            #[cfg(test)]
+            fail_replacement_sync: Default::default(),
             uid,
         };
         dir.recheck()?;
@@ -188,6 +219,27 @@ impl PrivateDir {
 
     // Callers hold the profile slot lock. Readers always see an entire record.
     pub fn replace_record(&self, from: &CStr, to: &CStr, new: &File, old: &File) -> io::Result<()> {
+        self.rename_record(from, to, new, old)?;
+        self.sync()
+    }
+
+    pub(super) fn sync_replacement(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_replacement_sync.replace(false) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        self.sync()
+    }
+
+    pub(super) fn rename_record(
+        &self,
+        from: &CStr,
+        to: &CStr,
+        new: &File,
+        old: &File,
+    ) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
         self.recheck()?;
         if !self.same_inode(from, new)? || !self.same_inode(to, old)? {
             return Err(io::Error::other("active record changed before replacement"));
@@ -196,7 +248,7 @@ impl PrivateDir {
         if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        self.sync()
+        Ok(())
     }
 
     pub fn remove_record(&self, name: &CStr, file: &File) -> io::Result<()> {

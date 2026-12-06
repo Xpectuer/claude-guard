@@ -64,6 +64,12 @@ fn checked_work_dir(work: &Path) -> io::Result<PathBuf> {
             "expected a fresh private mihomo run directory",
         ));
     }
+    config_compiler::fs_trust::verify_macos_handle_has_no_acl(
+        &opened,
+        &physical,
+        "mihomo run directory",
+    )
+    .map_err(io::Error::other)?;
     Ok(physical)
 }
 

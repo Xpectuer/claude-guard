@@ -14,6 +14,19 @@ pub const MAX_FRAME_BYTES: usize = 4096;
 pub const HEARTBEAT: Duration = Duration::from_secs(1);
 pub const STALE_AFTER: Duration = Duration::from_secs(3);
 
+/// The store was absent, but the first-use process scan did not establish idle.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct IncompleteFirstUseScan(pub io::Error);
+
+impl IncompleteFirstUseScan {
+    pub const EXIT_CODE: u8 = 75;
+
+    pub fn is_reported_by(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Entry {
@@ -30,11 +43,64 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         self.pid > 0
             && self.pid <= i32::MAX as u32
             && self.started_seconds > 0
             && self.started_microseconds < 1_000_000
+    }
+}
+
+/// The run selected by the supervisor and the process it actually observed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupervisedRun {
+    pub run_id: String,
+    pub runner: ProcessIdentity,
+}
+
+impl std::fmt::Display for SupervisedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}:{}",
+            self.run_id,
+            self.runner.pid,
+            self.runner.started_seconds,
+            self.runner.started_microseconds
+        )
+    }
+}
+
+impl std::str::FromStr for SupervisedRun {
+    type Err = io::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut fields = raw.split(':');
+        let (Some(run), Some(pid), Some(seconds), Some(micros), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(invalid("expected run:pid:seconds:microseconds"));
+        };
+        let runner = ProcessIdentity {
+            pid: pid.parse().map_err(|_| invalid("invalid runner PID"))?,
+            started_seconds: seconds
+                .parse()
+                .map_err(|_| invalid("invalid runner start time"))?,
+            started_microseconds: micros
+                .parse()
+                .map_err(|_| invalid("invalid runner start time"))?,
+        };
+        if !valid_id(run) || !runner.valid() {
+            return Err(invalid("invalid supervised run identity"));
+        }
+        Ok(Self {
+            run_id: run.into(),
+            runner,
+        })
     }
 }
 
@@ -78,6 +144,8 @@ pub enum Event {
     ProofVerified {
         round: u64,
         expires_at_ms: i64,
+        #[serde(default)]
+        expires_at_uptime_ns: u64,
     },
     ProofLost,
     TargetCreated {
@@ -219,6 +287,7 @@ impl Observation {
             Event::ProofVerified {
                 round,
                 expires_at_ms,
+                ..
             } if !self.stopping
                 && self.generation.is_some()
                 && *round > 0
@@ -365,6 +434,7 @@ mod tests {
             Event::ProofVerified {
                 round: 1,
                 expires_at_ms: 44,
+                expires_at_uptime_ns: 100_000_000,
             },
         )
         .unwrap();
@@ -411,6 +481,7 @@ mod tests {
             Event::ProofVerified {
                 round: 1,
                 expires_at_ms: 44,
+                expires_at_uptime_ns: 100_000_000,
             },
         )
         .unwrap();
