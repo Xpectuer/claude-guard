@@ -68,6 +68,7 @@ enum Spawn {
 enum Event {
     Start {
         guard_pid: u32,
+        #[cfg(not(feature = "release-channel"))]
         qa_baseline: bool,
     },
     Generation {
@@ -122,8 +123,21 @@ pub struct Audit {
 }
 
 impl Audit {
+    #[cfg(not(feature = "release-channel"))]
     pub fn begin(entry: Entry, #[cfg(feature = "qa-baseline")] qa_baseline: bool) -> Self {
         let run_id = format!("{:032x}", rand::random::<u128>());
+        Self::begin_for_run(
+            entry,
+            #[cfg(feature = "qa-baseline")]
+            qa_baseline,
+            run_id,
+        )
+    }
+    pub fn begin_for_run(
+        entry: Entry,
+        #[cfg(feature = "qa-baseline")] qa_baseline: bool,
+        run_id: String,
+    ) -> Self {
         let uid = unsafe { libc::geteuid() };
         let dir = observation_dir(uid);
         let name = format!("{run_id}.jsonl");
@@ -170,6 +184,7 @@ impl Audit {
         };
         audit.emit(Event::Start {
             guard_pid: std::process::id(),
+            #[cfg(not(feature = "release-channel"))]
             qa_baseline: {
                 #[cfg(feature = "qa-baseline")]
                 {

@@ -338,3 +338,59 @@ mod tests {
         assert!(!path.join("session").exists());
     }
 }
+
+/// A successful close can only be re-read for the run that wrote the record.
+/// Check the original processes, ports, persistent profile and exclusive slot again.
+#[derive(Serialize, Deserialize)]
+pub struct Closed {
+    pub run_id: String,
+    pub runner: ProcessIdentity,
+    pub target: Option<ProcessIdentity>,
+    pub kernel: ProcessIdentity,
+    pub ports: [u16; 2],
+}
+impl Closed {
+    pub fn check(&self, check_runner: bool) -> io::Result<()> {
+        use shared_types::managed_session::macos::process_identity;
+        let uid = unsafe { libc::geteuid() };
+        for process in [
+            self.target,
+            Some(self.kernel),
+            check_runner.then_some(self.runner),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if process_identity(process.pid, uid)? == Some(process) {
+                return Err(io::Error::other("old process still live"));
+            }
+        }
+        for port in self.ports {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+        }
+        Ok(())
+    }
+    pub fn record(&self) -> io::Result<()> {
+        let root = PrivateDir::product(false)?;
+        write_record(&root, &closed_name(&self.run_id)?, self)?;
+        Ok(())
+    }
+}
+fn closed_name(run: &str) -> io::Result<std::ffi::CString> {
+    if !valid_id(run) {
+        return Err(io::Error::other("invalid closed run"));
+    }
+    Ok(std::ffi::CString::new(format!("closed-{run}")).unwrap())
+}
+pub fn verify_closed(run: &str) -> io::Result<()> {
+    let root = PrivateDir::product(false)?;
+    let _lock = lock(&root)?;
+    no_active_session(&root)?;
+    let (profile, _) = profile_and_ownership(&root, false)?;
+    no_chrome_holders(&profile)?;
+    let closed: Closed = read_record(&root.open_private(&closed_name(run)?, false)?)?;
+    if closed.run_id != run {
+        return Err(io::Error::other("closure record belongs to another run"));
+    }
+    closed.check(true)
+}

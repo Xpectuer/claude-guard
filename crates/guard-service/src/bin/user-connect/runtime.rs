@@ -6,8 +6,8 @@ use super::{
 };
 use clap::Parser;
 use guard_service::{
-    default_builtin_verifying_key, verify_file_integrity, verify_loopback_listener_owned_by_pid,
-    HttpExitProbeRunner, ProbeRoundOutcome,
+    default_builtin_verifying_key, verify_loopback_listener_owned_by_pid, HttpExitProbeRunner,
+    ProbeRoundOutcome,
 };
 use shared_types::entry_status::PROBE_INTERVAL_MS;
 use shared_types::open_teamkey_from_bytes;
@@ -66,6 +66,21 @@ pub struct Options {
 }
 
 impl Options {
+    #[cfg(feature = "release-channel")]
+    pub fn formal(
+        teamkey: PathBuf,
+        mihomo: PathBuf,
+        launch_cli: bool,
+        launch_chrome: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            teamkey,
+            mihomo,
+            port: 0,
+            launch_cli,
+            launch_chrome,
+        }
+    }
     pub fn entry(&self) -> Option<Entry> {
         if self.launch_chrome.is_some() {
             Some(Entry::Chrome)
@@ -155,6 +170,7 @@ async fn bind(port: u16) -> io::Result<TcpListener> {
 
 // Copy before verifying so the bytes exec'd are the bytes checked, even if
 // someone concurrently replaces the caller-supplied source path.
+#[cfg(not(feature = "release-channel"))]
 fn pinned_kernel(src: &Path, dir: &Path) -> Result<PathBuf, Error> {
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../packaging/assets-manifest.json"
@@ -170,7 +186,7 @@ fn pinned_kernel(src: &Path, dir: &Path) -> Result<PathBuf, Error> {
     let dst = dir.join("mihomo");
     fs::copy(src, &dst)?;
     fs::set_permissions(&dst, fs::Permissions::from_mode(0o700))?;
-    verify_file_integrity(&dst, digest, "user-mode kernel", true)?;
+    guard_service::verify_file_integrity(&dst, digest, "user-mode kernel", true)?;
     Ok(dst)
 }
 
@@ -196,10 +212,11 @@ impl LaunchCheck<'_> {
     async fn launch<T>(
         &self,
         proof: Option<gateway::Proof>,
-        #[cfg(all(test, feature = "qa-launch-deadline"))] barrier: Option<qa::DeadlineBarrier>,
+        #[cfg(all(test, any(feature = "qa-launch-deadline", feature = "qa-stimulus")))]
+        barrier: Option<qa::DeadlineBarrier>,
         spawn: impl FnOnce() -> io::Result<T>,
     ) -> Result<T, cli::Denied> {
-        #[cfg(all(test, feature = "qa-launch-deadline"))]
+        #[cfg(all(test, any(feature = "qa-launch-deadline", feature = "qa-stimulus")))]
         if let (Some(barrier), Some(proof)) = (barrier, proof) {
             barrier.wait(proof.expires).await;
         }
@@ -212,7 +229,12 @@ impl LaunchCheck<'_> {
     }
 }
 
-pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Error> {
+pub async fn run(
+    opts: Options,
+    mut audit: Option<&mut Audit>,
+    #[cfg(feature = "release-channel")] bundle: &shared_types::managed_session::bundle::Bundle,
+    #[cfg(feature = "release-channel")] mut session: Option<&mut super::formal::Session>,
+) -> Result<u8, Error> {
     if unsafe { libc::geteuid() } == 0 {
         return Err("run as the ordinary user".into());
     }
@@ -229,12 +251,17 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
         .prefix("claude-guard-connect-")
         .tempdir()?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    #[cfg(feature = "release-channel")]
+    let kernel = guard_service::macos_usermode::assets::stage(bundle, dir.path())?;
+    #[cfg(not(feature = "release-channel"))]
     let kernel = pinned_kernel(&opts.mihomo, dir.path())?;
     let port = bind(0).await?.local_addr()?.port();
     let password = hex::encode(rand::random::<[u8; 32]>());
-    let yaml = Zeroizing::new(config_compiler::compiler::compile_connect_transport(
-        &key, port, &password,
-    )?);
+    #[cfg(not(feature = "release-channel"))]
+    use config_compiler::compiler::compile_connect_transport as compile_transport;
+    #[cfg(feature = "release-channel")]
+    use config_compiler::compiler::compile_formal_connect_transport as compile_transport;
+    let yaml = Zeroizing::new(compile_transport(&key, port, &password)?);
     let mut child = Command::new(kernel)
         .args(["-f", "-", "-d"])
         .arg(dir.path())
@@ -301,6 +328,23 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
         }
         Ok(())
     };
+    #[cfg(feature = "release-channel")]
+    let profile = if let Some(s) = session.as_deref() {
+        verify_loopback_listener_owned_by_pid(public.port(), std::process::id())?;
+        s.bound(public, generation)?;
+        Some(chrome::Profile::Managed(
+            guard_service::macos_usermode::profile::ManagedPersistent::reserve(
+                &s.run_id,
+                &format!("{generation:032x}"),
+                super::formal::identity(std::process::id())?,
+            )?,
+        ))
+    } else {
+        None
+    };
+    #[cfg(feature = "release-channel")]
+    let kernel_identity = super::formal::identity(pid)?;
+    #[cfg(not(feature = "release-channel"))]
     let profile = opts
         .launch_chrome
         .as_deref()
@@ -361,6 +405,8 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                 }
                 _ = monitor.tick() => {
                     current()?;
+                    #[cfg(feature="release-channel")]
+                    if session.as_deref().is_some_and(|s|*s.broken.borrow()) {return Err("session reader disconnected".into());}
                     #[cfg(feature = "qa-baseline")]
                     if opts.qa_baseline { continue; }
                     if verify_loopback_listener_owned_by_pid(port,pid).is_err(){
@@ -372,6 +418,13 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                     let outcome = result?;
                     let next = evidence.finish(outcome, Instant::now(), chrono::Utc::now().timestamp_millis());
                     audit::stderr(format_args!("guard-round {}",serde_json::to_string(&evidence.status)?));
+                    #[cfg(feature="release-channel")]
+                    if let Some(s)=session.as_deref(){
+                        use shared_types::managed_session::Event;
+                        if next.is_some() && evidence.status.valid {
+                            s.send(Event::ProofVerified{round:evidence.status.round,expires_at_ms:evidence.status.expires_ms.ok_or("missing proof deadline")?})?;
+                        }else{s.send(Event::ProofLost)?;}
+                    }
                     if launch_pending {
                         if let Some(audit) = &mut audit {
                             audit.launch_round(&evidence.status);
@@ -383,9 +436,11 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                         if let Some(profile) = &profile {
                             let mut browser = check.launch(
                                 next,
-                                #[cfg(all(test, feature = "qa-launch-deadline"))] None,
+                                #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
                                 || chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
                             ).await?;
+                            #[cfg(feature="release-channel")]
+                            if let Some(s)=session.as_deref_mut(){s.created(browser.child.id().ok_or("missing Chrome child")?)?;}
                             let attest = async {
                                 let (target, session) = browser.verify(profile, &listener).await?;
                                 current()?;
@@ -396,14 +451,16 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                                 browser.navigate(&session, "https://claude.ai/").await?;
                                 Ok((target, session))
                             };
-                            let (target, session) = tokio::select! {
+                            let (target, cdp_session) = tokio::select! {
                                 biased;
                                 _ = term.recv() => return Err("Chrome 启动已取消".into()),
                                 _ = &mut interrupt => return Err("Chrome 启动已取消".into()),
                                 status = child.wait() => return Err(format!("中继提前退出：{}",status?).into()),
                                 result = timeout(Duration::from_secs(10), attest) => result.map_err(|_|"Chrome 实例或代理验证超时")??,
                             };
-                            let (process, observation) = browser.into_parts(target, session);
+                            #[cfg(feature="release-channel")]
+                            if let Some(s)=session.as_deref_mut(){profile.record_release()?;s.released()?;}
+                            let (process, observation) = browser.into_parts(target, cdp_session);
                             // verify() already matched the live child to the private profile.
                             chrome_observation = process.id().map(|pid| (pid, observation));
                             app_child = Some(process);
@@ -411,7 +468,7 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                             let mut command = cli::command(public.port(), std::env::vars_os());
                             let child = check.launch(
                                 next,
-                                #[cfg(all(test, feature = "qa-launch-deadline"))] None,
+                                #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
                                 || audit::spawn(&mut command, audit.as_deref_mut())
                             ).await?;
                             audit::stderr(format_args!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI")));
@@ -448,6 +505,8 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
                     if matches!(ended,Some(Ok(Ok(gateway::ConnectionEnd::RelayUnavailable)))) {
                         tx.send_replace(None);
                         evidence.revoke_relay();
+                        #[cfg(feature="release-channel")]
+                        if let Some(s)=session.as_deref(){s.send(shared_types::managed_session::Event::ProofLost)?;}
                         traffic.abort_all();
                         checks.shutdown().await;
                         audit::stderr(format_args!("guard-revoked {}",serde_json::to_string(&evidence.status)?));
@@ -497,6 +556,21 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
         }
         audit.chrome(*pid, ChromeEvent::ObservationEnded);
     }
+    // A persistent Chrome profile needs an opportunity to release its Singleton files.
+    #[cfg(feature = "release-channel")]
+    if let (Some(s), Some(target)) = (session.as_ref(), app_child.as_mut()) {
+        if target.try_wait()?.is_none()
+            && target
+                .id()
+                .and_then(|pid| super::formal::identity(pid).ok())
+                .is_some_and(|id| Some(id) == s.target)
+        {
+            if let Some(pid) = target.id() {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            let _ = timeout(Duration::from_secs(3), target.wait()).await;
+        }
+    }
     if let Err(error) = cli::stop_owned(app_child.as_mut()).await {
         audit::stderr(format_args!(
             "本次 Guard 启动的应用未确认终止，请检查该终端：{error}"
@@ -504,18 +578,38 @@ pub async fn run(opts: Options, mut audit: Option<&mut Audit>) -> Result<u8, Err
         session_result?;
         return Err(error.into());
     }
-    session_result?;
     drop(chrome_observation);
     traffic.shutdown().await;
     checks.shutdown().await;
-    child.kill().await?;
+    if child.try_wait()?.is_none() {
+        child.kill().await?;
+    }
+    #[cfg(feature = "release-channel")]
+    if let (Some(s), Some(chrome::Profile::Managed(managed))) = (session, profile) {
+        if s.unidentified_target {
+            return Err("created target identity could not be established".into());
+        }
+        drop(listener);
+        let closed = guard_service::macos_usermode::profile::Closed {
+            run_id: s.run_id.clone(),
+            runner: super::formal::identity(std::process::id())?,
+            target: s.target,
+            kernel: kernel_identity,
+            ports: [public.port(), port],
+        };
+        closed.check(false)?;
+        managed.finish()?;
+        closed.record()?;
+        s.closed = true;
+    }
+    session_result?;
     if launch_pending {
         return Err("启动前已取消".into());
     }
     Ok(exit_code)
 }
 
-#[cfg(all(test, feature = "qa-launch-deadline"))]
+#[cfg(all(test, any(feature = "qa-launch-deadline", feature = "qa-stimulus")))]
 mod qa {
     use super::*;
 
@@ -603,6 +697,7 @@ mod qa {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "release-channel"))]
     #[tokio::test]
     async fn early_decline_records_zero_attempts_before_generation_for_both_entries() {
         let dir = tempfile::tempdir().unwrap();
