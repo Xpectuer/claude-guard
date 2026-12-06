@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 mod recovery;
 pub(super) use recovery::boot_time;
-pub use recovery::recover;
+pub use recovery::{recover, recover_before_first_launch};
 
 const PROFILE: &str = "managed-chrome";
 const OWNER: &CStr = c"managed-chrome.owner";
@@ -174,9 +174,9 @@ impl Starting {
     fn change(&mut self, change: impl FnOnce(&mut StartupRecord)) -> io::Result<()> {
         let mut record = self.record.clone();
         change(&mut record);
-        self.active = replace_active(&self.root, &self.active, &record)?;
+        self.active = rename_active(&self.root, &self.active, &record)?;
         self.record = record;
-        Ok(())
+        self.root.sync_replacement()
     }
 
     pub fn begin(&mut self, operation: StartupOperation) -> io::Result<()> {
@@ -384,13 +384,19 @@ fn startup_closed_name(run: &str) -> io::Result<std::ffi::CString> {
 }
 
 fn replace_active<T: Serialize>(root: &PrivateDir, active: &File, record: &T) -> io::Result<File> {
+    let replacement = rename_active(root, active, record)?;
+    root.sync()?;
+    Ok(replacement)
+}
+
+fn rename_active<T: Serialize>(root: &PrivateDir, active: &File, record: &T) -> io::Result<File> {
     let tmp = std::ffi::CString::new(format!(
         ".active-{}",
         hex::encode(rand::random::<[u8; 16]>())
     ))
     .unwrap();
     let replacement = write_record(root, &tmp, record)?;
-    root.replace_record(&tmp, ACTIVE, &replacement, active)?;
+    root.rename_record(&tmp, ACTIVE, &replacement, active)?;
     Ok(replacement)
 }
 
@@ -768,12 +774,22 @@ impl ManagedPersistent {
             .as_mut()
             .expect("new reservation has resources")
             .target = target;
-        self.active = replace_active(&self.root, &self.active, &record)?;
+        self.active = rename_active(&self.root, &self.active, &record)?;
         self.record = record;
-        Ok(())
+        self.root.sync_replacement()
     }
     pub fn spawning(&mut self) -> io::Result<()> {
-        self.update_target(Target::Spawning)
+        if let Err(error) = self.update_target(Target::Spawning) {
+            if matches!(
+                self.record.resources.as_ref().map(|r| &r.target),
+                Some(Target::Spawning)
+            ) {
+                // The caller cannot spawn until this method returns successfully.
+                self.spawn_refused()?;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     /// The final gate never invoked the already-prepared spawn closure.
     pub fn spawn_refused(&mut self) -> io::Result<()> {

@@ -773,8 +773,7 @@ pub async fn run(
                             let browser = pending_browser.as_mut().expect("owned Chrome");
                             #[cfg(feature="release-channel")]
                             if let Some(s)=session.as_deref_mut(){
-                                let target_pid = browser.child.id().ok_or("missing Chrome child")?;
-                                let identity = s.identify_target(target_pid)?;
+                                let identity = s.identify_target(browser.child.id())?;
                                 profile.managed_mut()?.created(identity)?;
                                 s.report_target_created(identity)?;
                             }
@@ -1043,6 +1042,44 @@ async fn reap_run_children(
 mod lifecycle_tests {
     use super::*;
     use shared_types::managed_session::macos::process_identity;
+
+    #[tokio::test]
+    async fn chrome_expiry_during_preparation_prevents_process_creation() {
+        let public = bind(0).await.unwrap();
+        let relay = bind(0).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let credential = dir.path().join("credential");
+        fs::write(&credential, "fixture").unwrap();
+        let (_, version) = read_credential(&credential).unwrap();
+        let check = LaunchCheck {
+            public_port: public.local_addr().unwrap().port(),
+            relay_port: relay.local_addr().unwrap().port(),
+            relay_pid: std::process::id(),
+            generation: 1,
+            credential: &credential,
+            credential_version: &version,
+        };
+        let proof = gateway::Proof {
+            generation: 1,
+            expires: Instant::now() + Duration::from_secs(1),
+        };
+        let mut attempts = 0;
+        check
+            .check_and_launch(Some(proof), || {
+                let file = fs::File::create(dir.path().join("spawning"))?;
+                file.sync_all()?;
+                std::thread::sleep(proof.expires.saturating_duration_since(Instant::now()));
+                Ok(())
+            })
+            .unwrap();
+        let result = check.check_and_launch(Some(proof), || {
+            attempts += 1;
+            Ok(())
+        });
+        assert!(dir.path().join("spawning").exists());
+        assert!(matches!(result, Err(cli::Denied::Expired)));
+        assert_eq!(attempts, 0);
+    }
 
     fn sleeper() -> tokio::process::Child {
         Command::new("/bin/sleep")

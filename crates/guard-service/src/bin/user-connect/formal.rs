@@ -19,6 +19,7 @@ use tokio::sync::watch;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
+#[command(about = shared_types::managed_session::bundle::IDENTITY_MODE)]
 #[command(group(ArgGroup::new("action").required(true).args(["launch_cli","launch_chrome","preflight_chrome","reset_chrome_profile","recover_chrome_profile","import_teamkey_stdin","import_legacy_teamkey","verify_closed_run","verify_system_idle_for_uninstall","print_build_info"])))]
 struct Args {
     #[arg(long)]
@@ -35,6 +36,8 @@ struct Args {
     reset_chrome_profile: bool,
     #[arg(long, value_name = "RUN_AND_RUNNER")]
     recover_chrome_profile: Option<Option<SupervisedRun>>,
+    #[arg(long, requires = "recover_chrome_profile")]
+    allow_uninitialized: bool,
     #[arg(long)]
     import_teamkey_stdin: bool,
     #[arg(long)]
@@ -152,9 +155,9 @@ impl Session {
             owner,
         })
     }
-    pub fn identify_target(&mut self, pid: u32) -> io::Result<ProcessIdentity> {
+    pub fn identify_target(&mut self, pid: Option<u32>) -> io::Result<ProcessIdentity> {
         self.unidentified_target = true;
-        let process = identity(pid)?;
+        let process = identity(pid.ok_or_else(|| io::Error::other("missing Chrome child"))?)?;
         self.unidentified_target = false;
         self.target = Some(process);
         Ok(process)
@@ -242,7 +245,10 @@ impl Drop for Session {
 pub async fn run() -> Result<u8> {
     let args = Args::parse();
     if args.print_build_info {
-        println!(r#"{{"edition":"user-mode","edition_schema":1}}"#);
+        println!(
+            "{}",
+            serde_json::json!({"edition":"user-mode","edition_schema":1,"identity_mode":shared_types::managed_session::bundle::IDENTITY_MODE})
+        );
         return Ok(0);
     }
     let team = option_env!("CLAUDE_GUARD_DEVELOPER_TEAM_ID").unwrap_or("");
@@ -269,7 +275,20 @@ pub async fn run() -> Result<u8> {
         return Ok(0);
     }
     if let Some(run) = args.recover_chrome_profile {
-        println!("{}", profile::recover(run.as_ref())?);
+        let detail = match run {
+            None if args.allow_uninitialized => {
+                use shared_types::managed_session::IncompleteFirstUseScan;
+                match profile::recover_before_first_launch() {
+                    Err(error) if IncompleteFirstUseScan::is_reported_by(&error) => {
+                        eprintln!("{error}");
+                        return Ok(IncompleteFirstUseScan::EXIT_CODE);
+                    }
+                    result => result?,
+                }
+            }
+            expected => profile::recover(expected.as_ref())?,
+        };
+        println!("{detail}");
         return Ok(0);
     }
     if args.preflight_chrome {
@@ -367,6 +386,15 @@ mod tests {
                 }
             }))
         );
+        let known = Args::try_parse_from([
+            "uc",
+            "--recover-chrome-profile",
+            &format!("{run}:5:6:7"),
+            "--allow-uninitialized",
+        ])
+        .unwrap();
+        assert!(known.allow_uninitialized && known.recover_chrome_profile.flatten().is_some());
+        assert!(Args::try_parse_from(["uc", "--allow-uninitialized"]).is_err());
         assert!(Args::try_parse_from(["uc", "--recover-chrome-profile", run]).is_err());
         assert!(Args::try_parse_from(["uc", "--verify-closed-run", run]).is_err());
         assert!(Args::try_parse_from(["uc", "--recover-chrome-profile", "bad"]).is_err());
@@ -512,7 +540,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let target_id = session.identify_target(target.id().unwrap()).unwrap();
+        let target_id = session.identify_target(target.id()).unwrap();
         session.report_target_created(target_id).unwrap();
         session.released().unwrap();
         let (gate, active) = watch::channel(Some(crate::gateway::Proof {
