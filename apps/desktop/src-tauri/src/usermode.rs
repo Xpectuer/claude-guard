@@ -43,6 +43,7 @@ enum Phase {
     Idle,
     Preparing,
     Resetting,
+    Recovering,
     Confirm(PathBuf),
     Connecting,
     Created,
@@ -61,6 +62,7 @@ struct Snapshot {
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
+    can_recover: bool,
     can_start: bool,
     can_stop: bool,
 }
@@ -74,6 +76,7 @@ impl Model {
         let chrome = match self.phase {
             Phase::Idle => "未启动",
             Phase::Preparing | Phase::Confirm(_) => "首用检查",
+            Phase::Recovering => "正在检查占用",
             Phase::Resetting => "正在重置",
             Phase::Connecting => "等待本代证明",
             Phase::Created => "已创建，待放行",
@@ -90,6 +93,8 @@ impl Model {
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
+            can_recover: self.stop.is_none()
+                && (self.can_change_profile() || self.phase == Phase::Unconfirmed),
             can_start: self.can_change_profile(),
             can_stop: self.stop.is_some(),
         }
@@ -149,16 +154,63 @@ async fn preflight() -> io::Result<(PathBuf, Preflight)> {
         Duration::from_secs(5),
         configure_runner(&runner)
             .arg("--preflight-chrome")
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .output(),
     )
     .await??;
     if !output.status.success() || output.stdout.len() > MAX_FRAME_BYTES {
-        return Err(io::Error::other(
-            "请核对 Chrome、已导入的凭据和隔离资料目录",
-        ));
+        return Err(io::Error::other(format!(
+            "{}。可点「重新检查占用」，登录资料将保留。",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
     Ok((runner, serde_json::from_slice(&output.stdout)?))
+}
+
+#[tauri::command]
+async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
+    let store = app.state::<Store>();
+    {
+        let mut model = store.lock().map_err(|e| e.to_string())?;
+        if model.stop.is_some()
+            || !(model.can_change_profile() || model.phase == Phase::Unconfirmed)
+        {
+            return Err("会话正在运行或资料操作尚未结束".into());
+        }
+        model.phase = Phase::Recovering;
+    }
+    let result: io::Result<String> = async {
+        let path = verified_runner().await?;
+        let output = timeout(
+            WAIT_FOR_EXIT,
+            configure_runner(&path)
+                .arg("--recover-chrome-profile")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+    .await;
+    let mut model = store.lock().map_err(|e| e.to_string())?;
+    model.phase = if result.is_ok() {
+        Phase::Idle
+    } else {
+        Phase::Unconfirmed
+    };
+    model.detail = Some(match &result {
+        Ok(msg) => msg.clone(),
+        Err(e) => format!("已保留登录资料。{e}"),
+    });
+    result.map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -510,7 +562,10 @@ async fn supervise(
             ));
         }
     }
-    Ok((Phase::Unconfirmed, format!("{outcome}。关闭未证实。")))
+    Ok((
+        Phase::Unconfirmed,
+        format!("{outcome}。上一次会话未确认关闭，已保留登录资料。请点「重新检查占用」。"),
+    ))
 }
 
 fn quit(app: &AppHandle) {
@@ -607,6 +662,7 @@ pub fn run() {
             usermode_import_credential,
             usermode_stop_chrome,
             usermode_reset_profile,
+            usermode_recover_chrome,
         ])
         .build(context)
         .expect("error while building user-mode UI")

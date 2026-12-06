@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
 #[command(about = shared_types::managed_session::bundle::IDENTITY_MODE)]
-#[command(group(ArgGroup::new("action").required(true).args(["launch_cli","launch_chrome","preflight_chrome","reset_chrome_profile","import_teamkey_stdin","import_legacy_teamkey","verify_closed_run","print_build_info"])))]
+#[command(group(ArgGroup::new("action").required(true).args(["launch_cli","launch_chrome","preflight_chrome","reset_chrome_profile","recover_chrome_profile","import_teamkey_stdin","import_legacy_teamkey","verify_closed_run","print_build_info"])))]
 struct Args {
     #[arg(long)]
     launch_cli: bool,
@@ -34,6 +34,8 @@ struct Args {
     preflight_chrome: bool,
     #[arg(long)]
     reset_chrome_profile: bool,
+    #[arg(long)]
+    recover_chrome_profile: bool,
     #[arg(long)]
     import_teamkey_stdin: bool,
     #[arg(long)]
@@ -184,6 +186,10 @@ pub async fn run() -> Result<u8> {
             io::stdin().lock(),
             &guard_service::default_builtin_verifying_key()?,
         )?;
+        return Ok(0);
+    }
+    if args.recover_chrome_profile {
+        println!("{}", profile::recover()?);
         return Ok(0);
     }
     if args.reset_chrome_profile {

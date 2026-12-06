@@ -43,6 +43,16 @@ impl Profile {
         }
     }
     #[cfg(feature = "release-channel")]
+    pub fn managed_mut(
+        &mut self,
+    ) -> io::Result<&mut guard_service::macos_usermode::profile::ManagedPersistent> {
+        match self {
+            Self::Managed(p) => Ok(p),
+            #[cfg(test)]
+            Self::Temporary { .. } => Err(io::Error::other("expected persistent profile")),
+        }
+    }
+    #[cfg(feature = "release-channel")]
     pub fn record_release(&self) -> io::Result<()> {
         match self {
             Self::Managed(p) => p.record_release(),

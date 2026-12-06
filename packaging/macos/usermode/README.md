@@ -94,3 +94,13 @@ GUI 错误语义须由验收矩阵在目标 macOS 上确认。旧版 pkg 直接�
 安装脚本把本次 App 的精确 CDHash 写入 root 管理的 `/private/var/db/com.claudeguard.usermode-beta.cdhash`。Beta UI 与 runner 在标准安装位置核对该值、bundle 标识和代码资源封印；签名凭据仍由编译时的管理员公钥验证。复制或重签替换件无法通过同一组校验。管理员、首装批准渠道与安装包摘要均属信任前提。普通用户应从 UI 选择其有权读取的已签原件。
 
 正式打包使用 `release.py build`，保留 Developer ID Application 与 Installer 核验；正式 runner 的 `--print-build-info` 标识 `developer-id`，内部件标识 `internal-beta`。切换校验模式需要重新编译。
+
+### 隔离 Chrome 的关闭与恢复（构建 384）
+
+点击「重新检查占用」或以登录用户运行包内 `user-connect --recover-chrome-profile`。操作取得资料槽独占锁，保留资料、首次放行记录和凭据。成功后仍须重新走启动门槛。若显示 socket 仍可连接、进程仍在、端口被占或资料归属不匹配，保留现场；不要手动移除 active 或 Singleton 文件。
+
+记录在用户私有的 `ClaudeGuardUserMode/com.team.claude-guard` 目录。新版 `managed-chrome.active` 在 reserve 时包含 run、generation、profile 归属、runner 和 mihomo 的 PID 与启动戳、两个回环端口；spawn 前原子改为 Spawning，创建后原子补 Chrome PID 与启动戳。进程核对不确定或端口无法重新绑定时停止。
+
+正常结束先回收目标和中继，释放监听，核原进程、两端口、资料与 Singleton，再写 `closed-<run>`，最后清匹配的 active。外部确认还需要原 runner 已退出。进入上述持久化收尾阶段后发生的首个进程/端口、Singleton、回执写入或 active 删除错误尽力写入 `close-failure-<run>`；更早的异常或无法落盘时可能没有该文件。恢复重跑可复用内容相符的回执。成功恢复还写 `recovered-<run>`，记录依据。只移除经过核对、位于 profile 内的三个失效符号链接，不删除外部 socket 文件。
+
+383 的 active 缺端口和中继身份。保留原件，获准后正常重启**同一 guest**，再点击「重新检查占用」。以 guest 内核开机时间晚于旧记录和原 runner 启动时间为额外依据，仍检查当前实例及 Singleton 是否活跃。此例只记 `legacy_after_reboot` 的恢复回执。新版若恰在 Spawning 与写入子进程身份之间崩溃，也需跨开机再核查，记录 `reboot_after_spawn_gap`。中断的资料重置（reset-pending）仍须单独处理。

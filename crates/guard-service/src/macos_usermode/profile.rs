@@ -9,6 +9,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod recovery;
+pub use recovery::recover;
+
 const PROFILE: &str = "managed-chrome";
 const OWNER: &CStr = c"managed-chrome.owner";
 const FIRST_RELEASE: &CStr = c"managed-chrome.first-release";
@@ -36,6 +39,23 @@ struct Active {
     run_id: String,
     generation: String,
     owner: ProcessIdentity,
+    #[serde(default)]
+    resources: Option<Resources>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Resources {
+    ports: [u16; 2],
+    kernel: ProcessIdentity,
+    target: Target,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+enum Target {
+    Reserved,
+    Spawning,
+    Created(ProcessIdentity),
 }
 
 #[derive(Serialize)]
@@ -53,6 +73,7 @@ pub struct ManagedPersistent {
     profile: PrivateDir,
     owner: Ownership,
     active: File,
+    record: Active,
     _lock: File,
 }
 
@@ -188,7 +209,13 @@ pub fn needs_initial_sign_in() -> io::Result<bool> {
 }
 
 impl ManagedPersistent {
-    pub fn reserve(run_id: &str, generation: &str, owner: ProcessIdentity) -> io::Result<Self> {
+    pub fn reserve(
+        run_id: &str,
+        generation: &str,
+        owner: ProcessIdentity,
+        ports: [u16; 2],
+        kernel: ProcessIdentity,
+    ) -> io::Result<Self> {
         if !valid_id(run_id) || !valid_id(generation) {
             return Err(io::Error::other("invalid managed Chrome run identity"));
         }
@@ -203,6 +230,11 @@ impl ManagedPersistent {
             run_id: run_id.into(),
             generation: generation.into(),
             owner,
+            resources: Some(Resources {
+                ports,
+                kernel,
+                target: Target::Reserved,
+            }),
         };
         let active = write_record(&root, ACTIVE, &record)?;
         Ok(Self {
@@ -210,8 +242,33 @@ impl ManagedPersistent {
             profile,
             owner: ownership,
             active,
+            record,
             _lock: exclusive,
         })
+    }
+
+    fn update_target(&mut self, target: Target) -> io::Result<()> {
+        self.record
+            .resources
+            .as_mut()
+            .expect("new reservation has resources")
+            .target = target;
+        let tmp = std::ffi::CString::new(format!(
+            ".active-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ))
+        .unwrap();
+        let replacement = write_record(&self.root, &tmp, &self.record)?;
+        self.root
+            .replace_record(&tmp, ACTIVE, &replacement, &self.active)?;
+        self.active = replacement;
+        Ok(())
+    }
+    pub fn spawning(&mut self) -> io::Result<()> {
+        self.update_target(Target::Spawning)
+    }
+    pub fn created(&mut self, target: ProcessIdentity) -> io::Result<()> {
+        self.update_target(Target::Created(target))
     }
 
     pub fn path(&self) -> &Path {
@@ -231,10 +288,23 @@ impl ManagedPersistent {
     }
 
     /// Invoke only after independent process and listener checks for this run.
-    pub fn finish(self) -> io::Result<()> {
-        no_chrome_holders(&self.profile)?;
+    pub fn finish(self, closed: &Closed) -> io::Result<()> {
+        let stage = |name: &str, e: io::Error| {
+            let file = std::ffi::CString::new(format!("close-failure-{}", closed.run_id)).unwrap();
+            let record =
+                serde_json::json!({"run_id":closed.run_id,"stage":name,"error":e.to_string()});
+            let _ = write_record(&self.root, &file, &record);
+            io::Error::other(format!("{name}: {e}"))
+        };
+        closed
+            .check(false)
+            .map_err(|e| stage("process_or_port", e))?;
+        recovery::clear_idle_holders(&self.profile).map_err(|e| stage("singleton", e))?;
+        closed.record().map_err(|e| stage("closed_receipt", e))?;
         self.root.recheck()?;
-        self.root.remove_record(ACTIVE, &self.active)
+        self.root
+            .remove_record(ACTIVE, &self.active)
+            .map_err(|e| stage("active_removal", e))
     }
 }
 
@@ -341,7 +411,7 @@ mod tests {
 
 /// A successful close can only be re-read for the run that wrote the record.
 /// Check the original processes, ports, persistent profile and exclusive slot again.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Closed {
     pub run_id: String,
     pub runner: ProcessIdentity,
@@ -366,13 +436,17 @@ impl Closed {
             }
         }
         for port in self.ports {
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| io::Error::other(format!("回环端口 {port} 无法确认释放：{e}")))?;
         }
         Ok(())
     }
     pub fn record(&self) -> io::Result<()> {
         let root = PrivateDir::product(false)?;
-        write_record(&root, &closed_name(&self.run_id)?, self)?;
+        self.record_in(&root)
+    }
+    fn record_in(&self, root: &PrivateDir) -> io::Result<()> {
+        recovery::put_once(root, &closed_name(&self.run_id)?, self)?;
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ async function refresh() {
     el("detail").textContent = state.detail || "";
     el("managed").disabled = !state.can_start;
     el("stop").disabled = !state.can_stop;
+    el("recover").disabled = !state.can_recover;
     el("reset").disabled = !state.can_reset;
     if (state.confirm_first && !el("first").open) el("first").showModal();
     if (!state.confirm_first && el("first").open) el("first").close();
@@ -54,6 +55,7 @@ el("credential-file").onchange = async () => {
 el("confirm-first").onclick = () => action("usermode_confirm_chrome");
 el("cancel-first").onclick = () => action("usermode_cancel_chrome");
 el("first").oncancel = () => action("usermode_cancel_chrome");
+el("recover").onclick = () => action("usermode_recover_chrome");
 el("reset").onclick = () => el("reset-confirm").showModal();
 el("confirm-reset").onclick = () => {
   el("reset-confirm").close();

@@ -337,7 +337,7 @@ pub async fn run(
         Ok(())
     };
     #[cfg(feature = "release-channel")]
-    let profile = if let Some(s) = session.as_deref() {
+    let mut profile = if let Some(s) = session.as_deref() {
         verify_loopback_listener_owned_by_pid(public.port(), std::process::id())?;
         s.bound(public, generation)?;
         Some(chrome::Profile::Managed(
@@ -345,6 +345,8 @@ pub async fn run(
                 &s.run_id,
                 &format!("{generation:032x}"),
                 super::formal::identity(std::process::id())?,
+                [public.port(), port],
+                super::formal::identity(pid)?,
             )?,
         ))
     } else {
@@ -353,7 +355,7 @@ pub async fn run(
     #[cfg(feature = "release-channel")]
     let kernel_identity = super::formal::identity(pid)?;
     #[cfg(not(feature = "release-channel"))]
-    let profile = opts
+    let mut profile = opts
         .launch_chrome
         .as_deref()
         .map(chrome::Profile::reserve)
@@ -441,14 +443,20 @@ pub async fn run(
                             public_port: public.port(), relay_port: port, relay_pid: pid, generation,
                             credential: &opts.teamkey, credential_version: &original,
                         };
-                        if let Some(profile) = &profile {
+                        if let Some(profile) = &mut profile {
                             let mut browser = check.launch(
                                 next,
                                 #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
-                                || chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
+                                || {
+                                    #[cfg(feature="release-channel")]
+                                    profile.managed_mut()?.spawning()?;
+                                    chrome::Browser::spawn(profile, public.port(), false, audit.as_deref_mut())
+                                }
                             ).await?;
                             #[cfg(feature="release-channel")]
-                            if let Some(s)=session.as_deref_mut(){s.created(browser.child.id().ok_or("missing Chrome child")?)?;}
+                            if let Some(s)=session.as_deref_mut(){let target_pid=browser.child.id().ok_or("missing Chrome child")?;
+                                profile.managed_mut()?.created(super::formal::identity(target_pid)?)?;
+                                s.created(target_pid)?;}
                             let attest = async {
                                 let (target, session) = browser.verify(profile, &listener).await?;
                                 current()?;
@@ -605,9 +613,7 @@ pub async fn run(
             kernel: kernel_identity,
             ports: [public.port(), port],
         };
-        closed.check(false)?;
-        managed.finish()?;
-        closed.record()?;
+        managed.finish(&closed)?;
         s.closed = true;
     }
     session_result?;

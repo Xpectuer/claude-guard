@@ -186,6 +186,19 @@ impl PrivateDir {
         Ok(())
     }
 
+    // Callers hold the profile slot lock. Readers always see an entire record.
+    pub fn replace_record(&self, from: &CStr, to: &CStr, new: &File, old: &File) -> io::Result<()> {
+        self.recheck()?;
+        if !self.same_inode(from, new)? || !self.same_inode(to, old)? {
+            return Err(io::Error::other("active record changed before replacement"));
+        }
+        let fd = self.fd.as_raw_fd();
+        if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.sync()
+    }
+
     pub fn remove_record(&self, name: &CStr, file: &File) -> io::Result<()> {
         check_name(name)?;
         self.recheck()?;
