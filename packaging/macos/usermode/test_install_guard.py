@@ -3,11 +3,14 @@
 from pathlib import Path
 import hashlib
 import json
+import os
+import plistlib
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import release
@@ -15,6 +18,11 @@ import release
 HERE = Path(__file__).resolve().parent
 GUARD = (HERE / "install-guard.sh").read_text(encoding="utf-8")
 PACKAGING = HERE.parents[1]
+EXAMPLE_TEAM = "ABCDE12345"
+EXAMPLE_REQUIREMENT = (
+    '=anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345" and '
+    'certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+)
 
 
 class PreflightTests(unittest.TestCase):
@@ -26,6 +34,65 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr)
         self.assertIn(marker, result.stderr)
         self.assertNotIn("would start write", result.stdout)
+
+    def test_codesign_argument_is_inline_in_builder_and_installer(self):
+        app = Path("/fixture/Claude Guard.app")
+        for bundle in (False, True):
+            with self.subTest(bundle=bundle):
+                options = ["--deep"] if bundle else []
+                requirement = EXAMPLE_REQUIREMENT
+                if bundle:
+                    requirement += ' and identifier "com.team.claude-guard"'
+                with patch.object(release, "run") as run:
+                    release.verify_signature(app, EXAMPLE_TEAM, bundle=bundle)
+                command = run.call_args.args
+                self.assertEqual(command[:1], ("/usr/bin/codesign",))
+                self.assertEqual(set(command[1:command.index("-R")]), {"--verify", "--strict", *options})
+                self.assertEqual(command[-3:], ("-R", requirement, app))
+
+                guard = GUARD.replace("/usr/bin/codesign", "record_codesign")
+                check = "check_app_signature" if bundle else "check_member_signature"
+                result = subprocess.run(
+                    ["/bin/bash", "-c",
+                     guard + '\nrecord_codesign() { printf "%s\\0" "$@"; }\nTEAM_ID=$1\n' + check + ' "$2"',
+                     "bash", EXAMPLE_TEAM, str(app)],
+                    check=True, capture_output=True, text=True,
+                )
+                arguments = result.stdout.split("\0")[:-1]
+                self.assertEqual(set(arguments[:arguments.index("-R")]), {"--verify", "--strict", *options})
+                self.assertEqual(arguments[-3:], ["-R", requirement, str(app)])
+
+    @unittest.skipUnless(os.environ.get("CG_TEST_SIGNED_APP"), "requires a Developer ID signed app fixture")
+    def test_developer_id_signature_real_fixture(self):
+        app = Path(os.environ["CG_TEST_SIGNED_APP"])
+        team = os.environ["CG_TEST_SIGNED_TEAM"]
+        bundle = os.environ["CG_TEST_SIGNED_BUNDLE_ID"]
+        with (app / "Contents/Info.plist").open("rb") as info:
+            executable = app / "Contents/MacOS" / plistlib.load(info)["CFBundleExecutable"]
+        for member in (False, True):
+            check = "check_member_signature" if member else "check_app_signature"
+            target = executable if member else app
+            cases = [("matching", team, bundle, True), ("wrong team", "0000000000", bundle, False)]
+            if not member:
+                cases.append(("wrong bundle", team, "com.claudeguard.invalid-fixture", False))
+            for label, expected_team, expected_bundle, succeeds in cases:
+                with self.subTest(check=check, identity=label):
+                    installed = subprocess.run(
+                        ["/bin/bash", "-c", GUARD + '\nTEAM_ID=$1\nBUNDLE_ID=$2\n' + check + ' "$3"',
+                         "bash", expected_team, expected_bundle, str(target)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(installed.returncode == 0, succeeds, installed.stderr)
+                    with patch.object(release, "BUNDLE_ID", expected_bundle):
+                        if succeeds:
+                            release.verify_signature(target, expected_team, bundle=not member)
+                        else:
+                            with self.assertRaises(subprocess.CalledProcessError) as err:
+                                release.verify_signature(target, expected_team, bundle=not member)
+                            self.assertEqual(err.exception.returncode, installed.returncode)
+                    if not succeeds:
+                        self.assertIn("failed to satisfy specified code requirement", installed.stderr)
+                    print(f"{check} / release ({label}): rc={installed.returncode}")
 
     def test_non_boot_volume_refused_before_receipt_access(self):
         self.check_guard(

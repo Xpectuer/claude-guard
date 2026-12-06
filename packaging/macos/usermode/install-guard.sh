@@ -60,12 +60,22 @@ plist() {
     /usr/bin/plutil -extract "$2" raw -o - "$1"
 }
 
+check_app_signature() {
+    /usr/bin/codesign --verify --deep --strict \
+        -R "=anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"$BUNDLE_ID\"" \
+        "$1"
+}
+
+check_member_signature() {
+    /usr/bin/codesign --verify --strict \
+        -R "=anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
+        "$1"
+}
+
 verify_payload() {
     local root="$1" actual expected nested file
     [[ "$(presence "$root")" = Directory ]] || return 1
-    /usr/bin/codesign --verify --deep --strict \
-        -R "anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"$BUNDLE_ID\"" \
-        "$root" || return 1
+    check_app_signature "$root" || return 1
     [[ "$(plist "$root/Contents/Info.plist" CFBundleIdentifier)" = "$BUNDLE_ID" &&
        "$(plist "$root/Contents/Info.plist" CFBundleExecutable)" = claude-guard-ui &&
        "$(plist "$root/Contents/Info.plist" ClaudeGuardEdition)" = user-mode &&
@@ -84,9 +94,7 @@ verify_payload() {
     # Applying the team requirement to each nested executable establishes its
     # publisher independently of the outer app's resource seal.
     for nested in user-connect mihomo; do
-        /usr/bin/codesign --verify --strict \
-            -R "anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
-            "$root/Contents/MacOS/$nested" || return 1
+        check_member_signature "$root/Contents/MacOS/$nested" || return 1
     done
 }
 

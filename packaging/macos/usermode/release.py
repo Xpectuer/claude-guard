@@ -73,7 +73,7 @@ def read(path):
 
 def verify_signature(path, team, bundle=False):
     req = (
-        f'anchor apple generic and certificate leaf[subject.OU] = "{team}" and '
+        f'=anchor apple generic and certificate leaf[subject.OU] = "{team}" and '
         "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
     )
     opts = ["--deep"] if bundle else []
