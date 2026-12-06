@@ -18,9 +18,10 @@
     <p id="detail" role="status"></p>
     <p id="notice" role="status"></p>
     <div class="actions">
-      <button id="managed" type="button">打开隔离 Chrome</button>
+      <button id="managed" type="button">打开 Claude 专用窗口</button>
       <button id="daily" type="button">打开日常 Chrome（不受保护）</button>
     </div>
+    <p>此窗口仅可访问团队凭据允许的 Claude 相关站点；访问其他网站请用「打开日常 Chrome（不受保护）」。</p>
     <div class="actions">
       <button id="stop" type="button" disabled>结束隔离会话</button>
       <button id="reset" type="button" disabled>重置隔离资料</button>
@@ -29,7 +30,7 @@
       <input id="credential-file" type="file" hidden>
     </div>
     <dialog id="first">
-      <h2>首次使用隔离 Chrome</h2>
+      <h2>首次使用 Claude 专用窗口</h2>
       <p>首次需要重新登录一次，之后保持登录。</p>
       <div class="actions">
         <button id="confirm-first" type="button">确认并启动</button>

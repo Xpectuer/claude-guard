@@ -968,7 +968,8 @@ pub fn run() {
         .manage(Store::default())
         .setup(|app| {
             let show = MenuItem::with_id(app, SHOW, "显示主窗口", true, None::<&str>)?;
-            let managed = MenuItem::with_id(app, MANAGED, "打开隔离 Chrome", true, None::<&str>)?;
+            let managed =
+                MenuItem::with_id(app, MANAGED, "打开 Claude 专用窗口", true, None::<&str>)?;
             let daily = MenuItem::with_id(
                 app,
                 DAILY,
