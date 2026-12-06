@@ -175,24 +175,27 @@ fn boot_uuid() -> io::Result<String> {
         .and_then(|b| CStr::from_bytes_with_nul(b).ok())
         .and_then(|c| c.to_str().ok())
         .ok_or_else(|| io::Error::other("invalid boot UUID"))?;
-    if raw.len() != 36
-        || !raw.bytes().enumerate().all(|(i, b)| {
+    if !valid_boot_uuid(raw) {
+        return Err(io::Error::other("invalid boot UUID"));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+fn valid_boot_uuid(raw: &str) -> bool {
+    raw.len() == 36
+        && raw.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
                 b == b'-'
             } else {
                 b.is_ascii_hexdigit()
             }
         })
-    {
-        return Err(io::Error::other("invalid boot UUID"));
-    }
-    Ok(raw.to_ascii_lowercase())
 }
 
 fn volume_uuid(dir: &PrivateDir) -> io::Result<String> {
     use std::os::fd::AsRawFd;
     let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
-    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT as u16;
+    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     attrs.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
     let mut buf = [0u8; 20]; // u32 result length, then the volume's 16-byte UUID
     if unsafe {
@@ -216,7 +219,7 @@ fn volume_uuid(dir: &PrivateDir) -> io::Result<String> {
 impl Ownership {
     fn previous_boot(&self, current: &Self, legacy_before_boot: bool) -> bool {
         match (&self.boot_uuid, &current.boot_uuid) {
-            (Some(a), Some(b)) => a != b,
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
             (None, Some(_)) => legacy_before_boot,
             _ => false,
         }
@@ -226,6 +229,7 @@ impl Ownership {
             && self.uid == current.uid
             && self.inode == current.inode
             && self.canonical == current.canonical
+            && self.boot_uuid.as_deref().is_none_or(valid_boot_uuid)
             && self.boot_uuid.is_some() == self.volume_uuid.is_some()
             && self
                 .volume_uuid
