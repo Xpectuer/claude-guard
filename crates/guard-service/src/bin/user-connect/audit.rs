@@ -316,16 +316,32 @@ pub fn stderr(args: std::fmt::Arguments<'_>) {
 }
 
 pub fn spawn(command: &mut Command, audit: Option<&mut Audit>) -> io::Result<Child> {
+    record_spawn(audit, || command.spawn(), Child::id)
+}
+
+#[cfg(feature = "release-channel")]
+pub fn spawn_cli(
+    command: &mut std::process::Command,
+    audit: Option<&mut Audit>,
+) -> io::Result<std::process::Child> {
+    record_spawn(audit, || command.spawn(), |child| Some(child.id()))
+}
+
+fn record_spawn<T>(
+    audit: Option<&mut Audit>,
+    spawn: impl FnOnce() -> io::Result<T>,
+    id: impl FnOnce(&T) -> Option<u32>,
+) -> io::Result<T> {
     if let Some(audit) = audit {
         audit.spawn_attempt();
-        let result = command.spawn();
+        let result = spawn();
         match &result {
-            Ok(child) => audit.spawn_result(Spawn::Started, child.id()),
+            Ok(child) => audit.spawn_result(Spawn::Started, id(child)),
             Err(_) => audit.spawn_result(Spawn::Failed, None),
         }
         return result;
     }
-    command.spawn()
+    spawn()
 }
 
 #[cfg(test)]
