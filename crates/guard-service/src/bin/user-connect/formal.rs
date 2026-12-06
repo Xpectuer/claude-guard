@@ -33,8 +33,8 @@ struct Args {
     preflight_chrome: bool,
     #[arg(long)]
     reset_chrome_profile: bool,
-    #[arg(long)]
-    recover_chrome_profile: bool,
+    #[arg(long, value_name = "RUN_ID", value_parser = id)]
+    recover_chrome_profile: Option<Option<String>>,
     #[arg(long)]
     import_teamkey_stdin: bool,
     #[arg(long)]
@@ -56,12 +56,20 @@ pub fn identity(pid: u32) -> io::Result<ProcessIdentity> {
         .ok_or_else(|| io::Error::other("process no longer live"))
 }
 struct Stream {
-    writer: StatusWriter,
+    writer: Option<StatusWriter>,
     generation: Option<String>,
 }
 impl Stream {
     fn send(&mut self, event: Event) -> io::Result<()> {
-        self.writer.send(self.generation.as_deref(), event)
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("session status stream already closed"))?;
+        let result = writer.send(self.generation.as_deref(), event);
+        if result.is_err() {
+            self.writer = None;
+        }
+        result
     }
 }
 pub struct Session {
@@ -72,11 +80,16 @@ pub struct Session {
     pub target: Option<ProcessIdentity>,
     pub unidentified_target: bool,
     delivery: Delivery,
+    stopping: bool,
     pub closed: bool,
 }
 impl Session {
     fn open(run_id: String) -> io::Result<Self> {
-        let mut writer = StatusWriter::inherit_stdout(run_id.clone())?;
+        let writer = StatusWriter::inherit_stdout(run_id.clone())?;
+        Self::open_with_writer(run_id, writer)
+    }
+
+    fn open_with_writer(run_id: String, mut writer: StatusWriter) -> io::Result<Self> {
         writer.send(
             None,
             Event::Hello {
@@ -85,7 +98,7 @@ impl Session {
             },
         )?;
         let stream = Arc::new(Mutex::new(Stream {
-            writer,
+            writer: Some(writer),
             generation: None,
         }));
         let heartbeat = stream.clone();
@@ -107,6 +120,7 @@ impl Session {
             target: None,
             unidentified_target: false,
             delivery: Delivery::Unknown,
+            stopping: false,
             closed: false,
         })
     }
@@ -137,14 +151,23 @@ impl Session {
         self.delivery = Delivery::Released;
         Ok(())
     }
-    async fn finish(&mut self, ok: bool) -> io::Result<()> {
-        self.beat.abort();
-        let _ = (&mut self.beat).await;
+    pub fn stop(&mut self) -> io::Result<()> {
+        if self.stopping {
+            return Ok(());
+        }
         if self.target.is_some() && self.delivery == Delivery::Unknown {
             self.send(Event::TargetHeld)?;
             self.delivery = Delivery::Withheld;
         }
         self.send(Event::Stopping)?;
+        self.stopping = true;
+        Ok(())
+    }
+
+    async fn finish(&mut self, ok: bool) -> io::Result<()> {
+        self.beat.abort();
+        let _ = (&mut self.beat).await;
+        self.stop()?;
         self.send(Event::Finished {
             creation: if self.target.is_some() {
                 Creation::Created
@@ -195,8 +218,8 @@ pub async fn run() -> Result<u8> {
         profile::reset()?;
         return Ok(0);
     }
-    if args.recover_chrome_profile {
-        println!("{}", profile::recover()?);
+    if let Some(run) = args.recover_chrome_profile {
+        println!("{}", profile::recover(run.as_deref())?);
         return Ok(0);
     }
     if args.preflight_chrome {
@@ -263,5 +286,97 @@ mod tests {
             assert!(Args::try_parse_from(std::iter::once("uc").chain(args)).is_err());
         }
         assert!(Args::try_parse_from(["uc", "--import-teamkey-stdin"]).is_ok());
+        assert_eq!(
+            Args::try_parse_from(["uc", "--recover-chrome-profile"])
+                .unwrap()
+                .recover_chrome_profile,
+            Some(None)
+        );
+        assert_eq!(
+            Args::try_parse_from(["uc", "--recover-chrome-profile", run])
+                .unwrap()
+                .recover_chrome_profile,
+            Some(Some(run.into()))
+        );
+        assert!(Args::try_parse_from(["uc", "--recover-chrome-profile", "bad"]).is_err());
+        assert!(
+            Args::try_parse_from(["uc", "--launch-cli", "--recover-chrome-profile", run]).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn external_stop_reaches_the_real_status_pipe_before_delayed_child_reaping() {
+        use shared_types::managed_session::{Frame, Observation};
+        use std::{
+            fs::File,
+            io::{BufRead, BufReader},
+            os::fd::FromRawFd,
+            time::Duration,
+        };
+        use tokio::{
+            net::TcpListener,
+            process::Command,
+            time::{timeout, Instant},
+        };
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { File::from_raw_fd(fds[0]) };
+        let writer = unsafe { File::from_raw_fd(fds[1]) };
+        assert_eq!(
+            unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) },
+            0
+        );
+        let mut reader = BufReader::new(reader);
+        let run = "4".repeat(32);
+        let writer = StatusWriter::from_owned_pipe(writer, run.clone()).unwrap();
+        let mut session = Session::open_with_writer(run.clone(), writer).unwrap();
+        let mut observation =
+            Observation::new(run, identity(std::process::id()).unwrap(), Entry::Chrome).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap();
+        session.bound(port, 3).unwrap();
+        session
+            .send(Event::ProofVerified {
+                round: 1,
+                expires_at_ms: 100,
+            })
+            .unwrap();
+        let mut target = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        session.created(target.id().unwrap()).unwrap();
+        session.released().unwrap();
+        let (gate, active) = watch::channel(Some(crate::gateway::Proof {
+            generation: 3,
+            expires: Instant::now() + Duration::from_secs(15),
+        }));
+        // The runner-side entry used by SIGHUP, SIGTERM and relay failure.
+        runtime::begin_shutdown(&gate, listener, Some(&mut session)).unwrap();
+        assert!(active.borrow().is_none());
+        TcpListener::bind(port).await.unwrap();
+        let mut next = || loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let event = observation
+                .accept(Frame::decode(line.as_bytes()).unwrap())
+                .unwrap();
+            if !matches!(event, Event::Heartbeat) {
+                break event;
+            }
+        };
+        assert!(matches!(next(), Event::Hello { .. }));
+        assert!(matches!(next(), Event::ListenerBound { .. }));
+        assert!(matches!(next(), Event::ProofVerified { .. }));
+        assert!(matches!(next(), Event::TargetCreated { .. }));
+        assert!(matches!(next(), Event::TargetReleased));
+        assert!(matches!(next(), Event::Stopping));
+        assert!(timeout(Duration::from_millis(35), target.wait())
+            .await
+            .is_err());
+        target.kill().await.unwrap();
+        session.finish(true).await.unwrap();
+        assert!(matches!(next(), Event::Finished { .. }));
     }
 }

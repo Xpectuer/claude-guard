@@ -97,13 +97,14 @@ impl StatusWriter {
     pub fn inherit_stdout(run_id: String) -> io::Result<Self> {
         let fd = checked(unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 5) })?;
         let pipe = unsafe { File::from_raw_fd(fd) };
-        let writer = Self::new(pipe, run_id)?;
+        let writer = Self::from_owned_pipe(pipe, run_id)?;
         let null = OpenOptions::new().write(true).open("/dev/null")?;
         checked(unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) })?;
         Ok(writer)
     }
 
-    fn new(pipe: File, run_id: String) -> io::Result<Self> {
+    /// Take ownership of a write-only pipe for bounded session frames.
+    pub fn from_owned_pipe(pipe: File, run_id: String) -> io::Result<Self> {
         use std::os::unix::fs::FileTypeExt;
         let fd = pipe.as_raw_fd();
         let flags = checked(unsafe { libc::fcntl(fd, libc::F_GETFL) })?;
@@ -162,7 +163,8 @@ mod tests {
         checked(unsafe { libc::pipe(fds.as_mut_ptr()) }).unwrap();
         let mut reader = BufReader::new(unsafe { File::from_raw_fd(fds[0]) });
         let mut writer =
-            StatusWriter::new(unsafe { File::from_raw_fd(fds[1]) }, RUN.into()).unwrap();
+            StatusWriter::from_owned_pipe(unsafe { File::from_raw_fd(fds[1]) }, RUN.into())
+                .unwrap();
         writer.send(None, Event::Heartbeat).unwrap();
         let mut line = Vec::new();
         reader.read_until(b'\n', &mut line).unwrap();

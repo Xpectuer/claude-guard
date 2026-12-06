@@ -132,23 +132,36 @@ struct Receipt {
     identity_rule: String,
 }
 
-pub fn recover() -> io::Result<String> {
-    let root = match PrivateDir::product(false) {
+pub fn recover(expected_run: Option<&str>) -> io::Result<String> {
+    recover_product(PrivateDir::product(false), expected_run)
+}
+
+fn recover_product(root: io::Result<PrivateDir>, expected_run: Option<&str>) -> io::Result<String> {
+    let root = match root {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && expected_run.is_some() => {
+            return Err(io::Error::other("会话资料目录不可见，无法确认本轮关闭"));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok("无活动记录；可以重新执行启动前检查。".into());
         }
         result => result?,
     };
-    recover_in(&root, boot_time()?)
+    recover_in(&root, boot_time()?, expected_run)
 }
 
-fn recover_in(root: &PrivateDir, boot: i64) -> io::Result<String> {
+fn recover_in(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> io::Result<String> {
     let _slot = lock(root)?;
     if !absent(&root.path().join("managed-chrome.reset-pending"))? {
         return Err(io::Error::other("资料重置尚未完成；已保留现场"));
     }
     let file = match root.open_private(ACTIVE, false) {
         Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && expected_run.is_some() => {
+            let run = expected_run.expect("known run");
+            verify_closed_locked(root, run)
+                .map_err(|e| io::Error::other(format!("本轮缺少经复核的关闭证据：{e}")))?;
+            return Ok("本轮会话已确认关闭，登录资料已保留。".into());
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if !absent(&root.path().join(PROFILE))? {
                 let (p, owner) = profile_at_boot(root, false, boot)?;
@@ -160,6 +173,9 @@ fn recover_in(root: &PrivateDir, boot: i64) -> io::Result<String> {
         Err(e) => return Err(e),
     };
     let r: Active = read_record(&file)?;
+    if expected_run.is_some_and(|run| run != r.run_id) {
+        return Err(io::Error::other("活动记录属于另一轮会话，无法确认本轮关闭"));
+    }
     let (profile, owner) = profile_at_boot(root, false, boot)?;
     let legacy_prior = file.metadata()?.mtime() < boot
         && r.owner.started_seconds > 0
@@ -188,6 +204,9 @@ fn recover_in(root: &PrivateDir, boot: i64) -> io::Result<String> {
         None if older_boot=>"legacy_after_reboot",
         None=>return Err(io::Error::other("旧版记录缺少端口及中继身份；请保存现场并重启此 guest 或 Mac，再点重新检查占用。登录资料将保留。")),
     };
+    if expected_run.is_some() && closed.is_none() {
+        return Err(io::Error::other("本轮缺少可复核的关闭证据"));
+    }
     clear_idle_holders(&profile)?;
     if let Some(c) = closed {
         c.check(true)?;
@@ -279,6 +298,21 @@ mod tests {
         };
         (temp, root, profile, active)
     }
+
+    #[test]
+    fn missing_directory_or_record_only_allows_recovery_without_a_known_run() {
+        let (_temp, root, _profile, active) = fixture();
+        let uid = unsafe { libc::geteuid() };
+        let missing = root.path().join("not-mounted");
+        assert!(recover_product(PrivateDir::open(&missing, uid), None).is_ok());
+        assert!(recover_product(PrivateDir::open(&missing, uid), Some(&active.run_id)).is_err());
+        assert!(recover_in(&root, boot_time().unwrap(), None).is_ok());
+        assert!(recover_in(&root, boot_time().unwrap(), Some(&active.run_id)).is_err());
+        assert!(!root
+            .path()
+            .join(format!("closed-{}", active.run_id))
+            .exists());
+    }
     #[test]
     fn legacy_requires_boot_boundary_and_refuses_a_live_socket_then_preserves_data() {
         let (_t, root, p, mut r) = fixture();
@@ -294,20 +328,20 @@ mod tests {
         )
         .unwrap();
         symlink("123", p.path().join("SingletonCookie")).unwrap();
-        assert!(recover_in(&root, boot_time().unwrap())
+        assert!(recover_in(&root, boot_time().unwrap(), None)
             .unwrap_err()
             .to_string()
             .contains("旧版"));
         let later = chrono::Utc::now().timestamp() + 10;
-        assert!(recover_in(&root, later).is_err());
+        assert!(recover_in(&root, later, None).is_err());
         assert!(root.path().join("managed-chrome.active").exists());
         drop(socket);
-        recover_in(&root, later).unwrap();
+        recover_in(&root, later, None).unwrap();
         assert!(outside.exists());
         assert_eq!(fs::read(p.path().join("login-sentinel")).unwrap(), b"keep");
         assert!(root.path().join(format!("recovered-{}", r.run_id)).exists());
         assert!(!root.path().join(format!("closed-{}", r.run_id)).exists());
-        assert!(recover_in(&root, later).is_ok());
+        assert!(recover_in(&root, later, None).is_ok());
     }
     #[test]
     fn legacy_device_change_requires_reboot_and_preserves_first_release() {
@@ -326,10 +360,10 @@ mod tests {
             p.path().join("SingletonSocket"),
         )
         .unwrap();
-        assert!(recover_in(&root, 0).is_err());
+        assert!(recover_in(&root, 0, None).is_err());
         assert!(root.path().join("managed-chrome.active").exists());
         let later = chrono::Utc::now().timestamp() + 10;
-        recover_in(&root, later).unwrap();
+        recover_in(&root, later, None).unwrap();
         let (_, now) = profile_and_ownership(&root, false).unwrap();
         assert!(first_release(&root, &now).unwrap());
         assert_eq!(
@@ -385,16 +419,16 @@ mod tests {
         });
         let file = write_record(&root, ACTIVE, &r).unwrap();
         let slot = lock(&root).unwrap();
-        assert!(recover_in(&root, 0).is_err());
+        assert!(recover_in(&root, 0, None).is_err());
         drop(slot);
-        assert!(recover_in(&root, 0)
+        assert!(recover_in(&root, 0, None)
             .unwrap_err()
             .to_string()
             .contains("live"));
         root.remove_record(ACTIVE, &file).unwrap();
         r.resources.as_mut().unwrap().target = Target::Created(r.owner);
         write_record(&root, ACTIVE, &r).unwrap();
-        assert!(recover_in(&root, 0)
+        assert!(recover_in(&root, 0, None)
             .unwrap_err()
             .to_string()
             .contains("端口"));
@@ -408,7 +442,11 @@ mod tests {
         }
         .record_in(&root)
         .unwrap();
-        recover_in(&root, 0).unwrap();
+        assert!(recover_in(&root, 0, Some(&"1".repeat(32))).is_err());
+        assert!(root.path().join("managed-chrome.active").exists());
+        recover_in(&root, 0, Some(&r.run_id)).unwrap();
+        assert!(recover_in(&root, 0, Some(&r.run_id)).is_ok());
+        assert!(recover_in(&root, 0, Some(&"1".repeat(32))).is_err());
         assert!(root.path().join(format!("closed-{}", r.run_id)).exists());
         assert!(p.path().join("login-sentinel").exists());
     }

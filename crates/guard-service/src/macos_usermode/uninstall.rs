@@ -132,29 +132,11 @@ fn cli_hold_is_inactive(path: &Path, uid: u32) -> io::Result<bool> {
         return Err(io::Error::other("oversized CLI record"));
     }
     let hold: CliRecord = serde_json::from_slice(&bytes)?;
-    if !valid_boot_uuid(&hold.boot) {
-        return Ok(false);
-    }
-    match file.try_lock_shared() {
-        Ok(()) => (),
-        Err(fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(fs::TryLockError::Error(error)) => return Err(error),
-    }
-    if !hold.boot.eq_ignore_ascii_case(&boot_uuid()?) {
-        return Ok(file.metadata()?.mtime() < boot_time()?);
-    }
-    // The outer process inventories exclude the runner. Its former group
-    // must have disappeared, and the inherited lock must be free as well.
-    let Some(group) = hold.group.filter(|group| *group > 1) else {
-        return Ok(false);
-    };
-    if unsafe { libc::kill(-group, 0) } == 0 {
-        return Ok(false);
-    }
-    match io::Error::last_os_error() {
-        error if error.raw_os_error() == Some(libc::ESRCH) => Ok(true),
-        error => Err(error),
-    }
+    // A PATH wrapper can change the process group and close inherited
+    // descriptors. Only a verified boot boundary rules out its descendants.
+    Ok(valid_boot_uuid(&hold.boot)
+        && !hold.boot.eq_ignore_ascii_case(&boot_uuid()?)
+        && file.metadata()?.mtime() < boot_time()?)
 }
 
 fn check_store(root: &Path, uid: u32) -> io::Result<()> {
@@ -176,12 +158,17 @@ fn check_store(root: &Path, uid: u32) -> io::Result<()> {
         if matches!(
             name,
             "managed-chrome.active" | "managed-chrome.reset-pending"
-        ) || (name.starts_with("cli-")
-            && name.ends_with(".active")
-            && !cli_hold_is_inactive(&entry.path(), uid)?)
-        {
+        ) {
             return Err(io::Error::other(
                 "a session or reset has no confirmed closure",
+            ));
+        }
+        if name.starts_with("cli-")
+            && name.ends_with(".active")
+            && !cli_hold_is_inactive(&entry.path(), uid)?
+        {
+            return Err(io::Error::other(
+                "受管 CLI 后代未确认退出，请重启本机后再检查卸载",
             ));
         }
     }
@@ -303,7 +290,8 @@ mod tests {
             .mode(0o600)
             .open(&record)
             .unwrap();
-        let current = serde_json::json!({"boot": boot_uuid().unwrap()}).to_string();
+        let current =
+            serde_json::json!({"boot": boot_uuid().unwrap(), "group": i32::MAX}).to_string();
         fs::write(&record, &current).unwrap();
         assert!(check_store(&root, uid).is_err());
         assert_eq!(fs::read_to_string(&record).unwrap(), current);
@@ -320,76 +308,92 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_exit_keeps_uninstall_blocked_until_its_real_child_exits() {
-        for inherit_lock in [false, true] {
-            let dir = tempfile::Builder::new()
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir()
-                .unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            let bundle = root.join(BUNDLE);
-            fs::DirBuilder::new().mode(0o700).create(&bundle).unwrap();
-            let uid = unsafe { libc::geteuid() };
-            let mut command = Command::new("/bin/sh");
-            command
-                .args([
-                    "-c",
-                    "/bin/sleep 5 </dev/null >/dev/null 2>&1 & echo $!; wait",
-                ])
-                .process_group(0)
-                .stdout(Stdio::piped());
-            let mut active = if inherit_lock {
-                // An absent original group isolates the lock check and models
-                // an inherited descriptor held in a different process group.
-                let active =
-                    CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap(), i32::MAX)
-                        .unwrap();
-                active.configure_inheritance(&mut command).unwrap();
-                Some(active)
-            } else {
-                None
-            };
-            let mut wrapper = command.spawn().unwrap();
-            drop(command);
-            if let Some(active) = &mut active {
-                active.release_parent_inheritance();
-            } else {
-                active = Some(
-                    CliActive::reserve_in(
-                        PrivateDir::open(&bundle, uid).unwrap(),
-                        wrapper.id() as i32,
-                    )
-                    .unwrap(),
-                );
-            }
-            let mut line = String::new();
-            BufReader::new(wrapper.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            let descendant: u32 = line.trim().parse().unwrap();
-            let identity = process_identity(descendant, uid).unwrap().unwrap();
-            wrapper.kill().unwrap();
-            wrapper.wait().unwrap();
-            assert_eq!(process_identity(descendant, uid).unwrap(), Some(identity));
-            assert!(!active.take().unwrap().finish().unwrap());
-            assert!(
-                check_store(&root, uid).is_err(),
-                "lock-only fixture: {inherit_lock}"
-            );
-            let mut files = fs::read_dir(&bundle).unwrap();
-            let marker = files.next().unwrap().unwrap().path();
-            let record = fs::read(&marker).unwrap();
-            assert_eq!(process_identity(descendant, uid).unwrap(), Some(identity));
-            assert_eq!(unsafe { libc::kill(descendant as i32, libc::SIGTERM) }, 0);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while check_store(&root, uid).is_err() {
-                assert!(
-                    Instant::now() < deadline,
-                    "CLI fixture did not clear: {inherit_lock}"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(fs::read(marker).unwrap(), record);
+    fn cli_that_did_not_reach_spawn_clears_its_hold_but_normal_exit_does_not() {
+        let (_dir, root, bundle, uid) = cli_fixture();
+        let denied = CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap()).unwrap();
+        assert!(check_store(&root, uid).is_err());
+        denied.clear_unattempted().unwrap();
+        assert!(check_store(&root, uid).is_ok());
+
+        let active = CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap()).unwrap();
+        assert!(Command::new("/usr/bin/true").status().unwrap().success());
+        drop(active);
+        assert!(check_store(&root, uid).is_err());
+    }
+
+    fn cli_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        u32,
+    ) {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bundle = root.join(BUNDLE);
+        fs::DirBuilder::new().mode(0o700).create(&bundle).unwrap();
+        (dir, root, bundle, unsafe { libc::geteuid() })
+    }
+
+    #[test]
+    fn wrapper_exit_with_detached_child_and_no_inherited_lock_stays_on_hold() {
+        let (_dir, root, bundle, uid) = cli_fixture();
+        let active = CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap()).unwrap();
+        let mut wrapper = Command::new("/usr/bin/perl")
+            .args([
+                "-MPOSIX=setsid",
+                "-e",
+                r#"defined(my $pid = fork) or die "fork: $!";
+                   if ($pid) { waitpid($pid, 0); exit }
+                   setsid() >= 0 or die "setsid: $!";
+                   $| = 1;
+                   print "$$\n";
+                   open STDOUT, ">", "/dev/null" or die $!;
+                   exec "/bin/sleep", "5" or die $!;"#,
+            ])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let old_group = wrapper.id() as i32;
+        let mut line = String::new();
+        BufReader::new(wrapper.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let descendant: u32 = line.trim().parse().unwrap();
+        let identity = process_identity(descendant, uid).unwrap().unwrap();
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        drop(active);
+        assert_eq!(process_identity(descendant, uid).unwrap(), Some(identity));
+        assert_eq!(
+            unsafe { libc::getpgid(descendant as i32) },
+            descendant as i32
+        );
+        assert_eq!(unsafe { libc::kill(-old_group, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        let marker = fs::read_dir(&bundle)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let probe = open_record(&marker, uid).unwrap().unwrap();
+        probe.try_lock().unwrap();
+        drop(probe);
+        let record = fs::read(&marker).unwrap();
+        assert!(check_store(&root, uid).is_err());
+
+        assert_eq!(process_identity(descendant, uid).unwrap(), Some(identity));
+        assert_eq!(unsafe { libc::kill(descendant as i32, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process_identity(descendant, uid).unwrap() == Some(identity) {
+            assert!(Instant::now() < deadline, "detached fixture did not exit");
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(check_store(&root, uid).is_err());
+        assert_eq!(fs::read(marker).unwrap(), record);
     }
 }

@@ -8,9 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod recovery;
 pub(super) use recovery::boot_time;
@@ -89,28 +87,25 @@ pub struct ManagedPersistent {
 #[serde(deny_unknown_fields)]
 pub(super) struct CliRecord {
     pub boot: String,
-    #[serde(default)]
-    pub group: Option<libc::pid_t>,
+    // Accept records produced by earlier user-mode builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<libc::pid_t>,
 }
 
-/// Durable hold with the foreground job's kernel process group and an inherited lock.
+/// Reserve a same-boot uninstall hold before entering the final launch gate.
+/// PATH wrappers can detach descendants, so a wrapper's exit cannot clear it.
 pub struct CliActive {
     root: PrivateDir,
     name: std::ffi::CString,
     active: File,
-    inheritance: Option<File>,
-    group: libc::pid_t,
 }
 
 impl CliActive {
     pub fn reserve() -> io::Result<Self> {
-        Self::reserve_in(PrivateDir::product(true)?, unsafe { libc::getpgrp() })
+        Self::reserve_in(PrivateDir::product(true)?)
     }
 
-    pub(super) fn reserve_in(root: PrivateDir, group: libc::pid_t) -> io::Result<Self> {
-        if group <= 1 {
-            return Err(io::Error::other("CLI job process group is unavailable"));
-        }
+    pub(super) fn reserve_in(root: PrivateDir) -> io::Result<Self> {
         let id = hex::encode(rand::random::<[u8; 16]>());
         let name = std::ffi::CString::new(format!("cli-{id}.active")).unwrap();
         let active = write_record(
@@ -118,83 +113,16 @@ impl CliActive {
             &name,
             &CliRecord {
                 boot: boot_uuid()?,
-                group: Some(group),
+                group: None,
             },
         )?;
-        let inheritance = root.open_private(&name, false)?;
-        let (record, locked) = (active.metadata()?, inheritance.metadata()?);
-        if (record.dev(), record.ino()) != (locked.dev(), locked.ino()) {
-            return Err(io::Error::other("CLI hold was replaced before launch"));
-        }
-        inheritance.try_lock()?;
-        Ok(Self {
-            root,
-            name,
-            active,
-            inheritance: Some(inheritance),
-            group,
-        })
+        Ok(Self { root, name, active })
     }
 
-    pub fn configure_inheritance(&self, command: &mut Command) -> io::Result<()> {
-        let inheritance = self
-            .inheritance
-            .as_ref()
-            .expect("CLI inheritance before spawn")
-            .try_clone()?;
-        // Only the intended child gets the open lock. Keep its job control and
-        // streams unchanged, including when it was started in a terminal.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::fcntl(inheritance.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        Ok(())
+    /// The caller has observed that the final gate never invoked the spawn closure.
+    pub fn clear_unattempted(self) -> io::Result<()> {
+        self.root.remove_record(&self.name, &self.active)
     }
-
-    pub fn release_parent_inheritance(&mut self) {
-        // Close our copy, preserving the flock for children that inherited it.
-        drop(self.inheritance.take());
-    }
-
-    pub fn finish(mut self) -> io::Result<bool> {
-        self.release_parent_inheritance();
-        match self.active.try_lock() {
-            Ok(()) => (),
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-        // Keep the existing job/TTY. Ignore just this runner while it still
-        // keeps the process group alive, and keep the hold on any ambiguity.
-        if !cli_group_contains_only_runner(self.group)? {
-            return Ok(false);
-        }
-        self.root.remove_record(&self.name, &self.active)?;
-        Ok(true)
-    }
-}
-
-fn cli_group_contains_only_runner(group: libc::pid_t) -> io::Result<bool> {
-    const PROC_PGRP_ONLY: u32 = 2; // Darwin sys/proc_info.h
-    let mut pids = [0i32; 8];
-    let bytes = unsafe {
-        libc::proc_listpids(
-            PROC_PGRP_ONLY,
-            group as u32,
-            pids.as_mut_ptr().cast(),
-            std::mem::size_of_val(&pids) as i32,
-        )
-    };
-    if bytes <= 0 {
-        return Err(io::Error::other(
-            "CLI job process group inventory is unavailable",
-        ));
-    }
-    let runner = unsafe { libc::getpid() };
-    Ok(bytes == std::mem::size_of::<libc::pid_t>() as i32 && pids[0] == runner)
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(file: &File) -> io::Result<T> {
@@ -309,7 +237,6 @@ pub(super) fn valid_boot_uuid(raw: &str) -> bool {
 }
 
 fn volume_uuid(dir: &PrivateDir) -> io::Result<String> {
-    use std::os::fd::AsRawFd;
     let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
     attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     attrs.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
@@ -796,8 +723,12 @@ fn closed_name(run: &str) -> io::Result<std::ffi::CString> {
 pub fn verify_closed(run: &str) -> io::Result<()> {
     let root = PrivateDir::product(false)?;
     let _lock = lock(&root)?;
-    no_active_session(&root)?;
-    let (profile, _) = profile_and_ownership(&root, false)?;
+    verify_closed_locked(&root, run)
+}
+
+fn verify_closed_locked(root: &PrivateDir, run: &str) -> io::Result<()> {
+    no_active_session(root)?;
+    let (profile, _) = profile_and_ownership(root, false)?;
     no_chrome_holders(&profile)?;
     let closed: Closed = read_record(&root.open_private(&closed_name(run)?, false)?)?;
     if closed.run_id != run {

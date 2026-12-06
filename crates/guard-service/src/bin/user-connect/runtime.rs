@@ -201,6 +201,43 @@ fn classify(result: ProbeRoundOutcome) -> Outcome {
     }
 }
 
+#[cfg(feature = "release-channel")]
+fn chrome_proof_event(
+    outcome: Outcome,
+    evidence: &Evidence,
+) -> io::Result<Option<shared_types::managed_session::Event>> {
+    use shared_types::managed_session::Event;
+    if !evidence.status.valid {
+        return Ok(Some(Event::ProofLost));
+    }
+    if outcome != Outcome::Matched {
+        // A tolerated miss keeps the existing gateway proof, including its
+        // original deadline. Only a newly matched probe issues a frame.
+        return Ok(None);
+    }
+    Ok(Some(Event::ProofVerified {
+        round: evidence.status.round,
+        expires_at_ms: evidence
+            .status
+            .expires_ms
+            .ok_or_else(|| io::Error::other("missing proof deadline"))?,
+    }))
+}
+
+pub(super) fn begin_shutdown(
+    tx: &watch::Sender<Option<gateway::Proof>>,
+    listener: TcpListener,
+    #[cfg(feature = "release-channel")] session: Option<&mut super::formal::Session>,
+) -> io::Result<()> {
+    tx.send_replace(None);
+    drop(listener);
+    #[cfg(feature = "release-channel")]
+    if let Some(session) = session {
+        session.stop()?;
+    }
+    Ok(())
+}
+
 struct LaunchCheck<'a> {
     public_port: u16,
     relay_port: u16,
@@ -383,8 +420,6 @@ pub async fn run(
     let mut launch_pending = opts.launch_cli || profile.is_some();
     let mut app_child = None::<tokio::process::Child>;
     let mut pending_browser = None::<chrome::Browser>;
-    #[cfg(feature = "release-channel")]
-    let mut cli_active = None;
     let mut exit_code = 0;
     let _ = writeln!(
         io::stdout().lock(),
@@ -442,10 +477,9 @@ pub async fn run(
                     audit::stderr(format_args!("guard-round {}",serde_json::to_string(&evidence.status)?));
                     #[cfg(feature="release-channel")]
                     if let Some(s)=session.as_deref(){
-                        use shared_types::managed_session::Event;
-                        if next.is_some() && evidence.status.valid {
-                            s.send(Event::ProofVerified{round:evidence.status.round,expires_at_ms:evidence.status.expires_ms.ok_or("missing proof deadline")?})?;
-                        }else{s.send(Event::ProofLost)?;}
+                        if let Some(event) = chrome_proof_event(outcome, &evidence)? {
+                            s.send(event)?;
+                        }
                     }
                     if launch_pending {
                         if let Some(audit) = &mut audit {
@@ -509,22 +543,21 @@ pub async fn run(
                         } else {
                             let mut command = cli::command(public.port(), std::env::vars_os());
                             #[cfg(feature="release-channel")]
-                            {
-                                let active = guard_service::macos_usermode::profile::CliActive::reserve()?;
-                                active.configure_inheritance(command.as_std_mut())?;
-                                cli_active = Some(active);
-                            }
+                            let active = guard_service::macos_usermode::profile::CliActive::reserve()?;
+                            #[cfg(feature="release-channel")]
+                            let mut attempted = false;
                             let launched = check.launch(
                                 next,
                                 #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
-                                || audit::spawn(&mut command, audit.as_deref_mut())
+                                || {
+                                    #[cfg(feature="release-channel")]
+                                    { attempted = true; }
+                                    audit::spawn(&mut command, audit.as_deref_mut())
+                                }
                             ).await;
                             #[cfg(feature="release-channel")]
-                            {
-                                drop(command);
-                                if let Some(active) = &mut cli_active {
-                                    active.release_parent_inheritance();
-                                }
+                            if !attempted {
+                                active.clear_unattempted()?;
                             }
                             let child = launched?;
                             audit::stderr(format_args!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI")));
@@ -604,16 +637,20 @@ pub async fn run(
         Ok(())
     }
     .await;
-    // Converge SIGTERM, child exit and every ? in the event loop before
-    // dismantling the relay. Keep the original failure if cleanup also fails.
+    // Converge external signals, child exit and errors before any async
+    // cleanup. Failure to notify the UI must not interrupt resource reaping.
+    let status_stop = begin_shutdown(
+        &tx,
+        listener,
+        #[cfg(feature = "release-channel")]
+        session.as_deref_mut(),
+    );
     if let (Some(audit), Some((pid, observation))) = (&mut audit, &chrome_observation) {
         if !observation.ready && !observation.lost {
             audit.chrome(*pid, ChromeEvent::ObservationLost);
         }
         audit.chrome(*pid, ChromeEvent::ObservationEnded);
     }
-    tx.send_replace(None);
-    drop(listener);
     traffic.shutdown().await;
     checks.shutdown().await;
     let children = reap_run_children(
@@ -631,14 +668,6 @@ pub async fn run(
         return Err(error.into());
     }
     #[cfg(feature = "release-channel")]
-    if let Some(active) = cli_active {
-        if !active.finish()? {
-            audit::stderr(format_args!(
-                "受管 CLI 后代尚未确认退出，卸载将等待其退出。"
-            ));
-        }
-    }
-    #[cfg(feature = "release-channel")]
     if let (Some(s), Some(chrome::Profile::Managed(managed))) = (session, profile) {
         if s.unidentified_target {
             return Err("created target identity could not be established".into());
@@ -654,6 +683,7 @@ pub async fn run(
         s.closed = true;
     }
     session_result?;
+    status_stop?;
     if launch_pending {
         return Err("启动前已取消".into());
     }
@@ -707,6 +737,46 @@ mod lifecycle_tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap()
+    }
+
+    #[cfg(feature = "release-channel")]
+    #[test]
+    fn only_new_matching_rounds_issue_chrome_proofs() {
+        use shared_types::managed_session::Event;
+        let t = Instant::now();
+        let mut evidence = Evidence::new(3, "chrome");
+        evidence.finish(Outcome::Matched, t, 30_000).unwrap();
+        assert_eq!(
+            chrome_proof_event(Outcome::Matched, &evidence).unwrap(),
+            Some(Event::ProofVerified {
+                round: 1,
+                expires_at_ms: 45_000
+            })
+        );
+        evidence
+            .finish(Outcome::Missing, t + Duration::from_secs(5), 21_000)
+            .unwrap();
+        assert_eq!(
+            chrome_proof_event(Outcome::Missing, &evidence).unwrap(),
+            None
+        );
+        assert!(evidence
+            .finish(Outcome::Missing, t + Duration::from_secs(10), 26_000)
+            .is_none());
+        assert_eq!(
+            chrome_proof_event(Outcome::Missing, &evidence).unwrap(),
+            Some(Event::ProofLost)
+        );
+        evidence
+            .finish(Outcome::Matched, t + Duration::from_secs(11), 27_000)
+            .unwrap();
+        assert_eq!(
+            chrome_proof_event(Outcome::Matched, &evidence).unwrap(),
+            Some(Event::ProofVerified {
+                round: 4,
+                expires_at_ms: 42_000
+            })
+        );
     }
 
     #[tokio::test]

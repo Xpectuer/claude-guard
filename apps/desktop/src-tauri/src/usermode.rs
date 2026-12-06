@@ -37,6 +37,8 @@ struct Model {
     wants_quit: bool,
     exit_ready: bool,
     chrome_proof: Option<ProofExpiry>,
+    chrome_proof_round: u64,
+    unconfirmed_run: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +117,22 @@ impl Model {
         }
     }
 
+    fn record_chrome_proof(&mut self, round: u64, expiry: i64, now: i64, mono_now: Instant) {
+        if round <= self.chrome_proof_round || self.phase == Phase::Stopping {
+            return;
+        }
+        self.chrome_proof_round = round;
+        self.chrome_proof = ProofExpiry::new(expiry, now, mono_now);
+        if self.chrome_proof.is_some() && self.phase == Phase::Unverified {
+            self.phase = Phase::Released;
+        }
+    }
+
+    fn begin_stopping(&mut self) {
+        self.revoke_chrome_proof();
+        self.phase = Phase::Stopping;
+    }
+
     fn revoke_chrome_proof(&mut self) {
         self.chrome_proof = None;
         if self.phase == Phase::Released {
@@ -130,10 +148,19 @@ impl Model {
         false
     }
 
+    fn begin_recovery(&mut self) -> io::Result<Option<String>> {
+        if !self.can_recover() {
+            return Err(io::Error::other("会话正在运行或资料操作尚未结束"));
+        }
+        self.phase = Phase::Recovering;
+        Ok(self.unconfirmed_run.clone())
+    }
+
     fn finish_recovery(&mut self, result: &io::Result<String>) -> bool {
         match result {
             Ok(detail) => {
                 self.phase = Phase::Idle;
+                self.unconfirmed_run = None;
                 self.detail = Some(detail.clone());
                 self.consume_quit()
             }
@@ -309,24 +336,20 @@ async fn usermode_prepare_chrome(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
     let store = app.state::<Store>();
-    {
-        let mut model = store.lock().map_err(|e| e.to_string())?;
-        if !model.can_recover() {
-            return Err("会话正在运行或资料操作尚未结束".into());
-        }
-        model.phase = Phase::Recovering;
-    }
+    let run = store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .begin_recovery()
+        .map_err(|e| e.to_string())?;
     let result: io::Result<String> = async {
         let path = verified_runner().await?;
-        let output = timeout(
-            WAIT_FOR_EXIT,
-            configure_runner(&path)
-                .arg("--recover-chrome-profile")
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
+        let mut command = configure_runner(&path);
+        command.arg("--recover-chrome-profile");
+        if let Some(run) = &run {
+            command.arg(run);
+        }
+        command.stderr(Stdio::piped()).kill_on_drop(true);
+        let output = timeout(WAIT_FOR_EXIT, command.output()).await??;
         if !output.status.success() {
             return Err(io::Error::other(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -422,7 +445,7 @@ fn usermode_stop_chrome(state: State<'_, Store>) -> Result<(), String> {
 
 fn request_stop(state: &mut Model) {
     if let Some(stop) = state.stop.take() {
-        state.phase = Phase::Stopping;
+        state.begin_stopping();
         let _ = stop.send(());
     }
 }
@@ -475,13 +498,16 @@ fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     state.supervising = true;
     state.phase = Phase::Connecting;
     state.chrome_proof = None;
+    state.chrome_proof_round = 0;
+    let run_id = hex::encode(rand::random::<[u8; 16]>());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = supervise(&app, path, recv).await;
+        let result = supervise(&app, path, &run_id, recv).await;
         let (phase, detail) =
             result.unwrap_or_else(|error| (Phase::Unconfirmed, error.to_string()));
         let state = app.state::<Store>();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.unconfirmed_run = (phase == Phase::Unconfirmed).then_some(run_id);
         state.phase = phase;
         state.detail = Some(detail);
         state.stop = None;
@@ -514,11 +540,11 @@ async fn check_closed(runner: &Path, run_id: &str) -> bool {
 async fn supervise(
     app: &AppHandle,
     path: PathBuf,
+    run_id: &str,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<(Phase, String)> {
-    let run_id = hex::encode(rand::random::<[u8; 16]>());
     let mut child = match configure_runner(&path)
-        .args(["--launch-chrome", "--session-run-id", &run_id])
+        .args(["--launch-chrome", "--session-run-id", run_id])
         .stdout(Stdio::piped())
         .spawn()
     {
@@ -547,7 +573,7 @@ async fn supervise(
         .take()
         .ok_or_else(|| io::Error::other("会话状态管道缺失"))?;
     let mut reader = BufReader::new(pipe);
-    let mut observation = Observation::new(run_id.clone(), identity, Entry::Chrome)?;
+    let mut observation = Observation::new(run_id.to_owned(), identity, Entry::Chrome)?;
     let mut stop_seen = false;
     let mut stop_deadline = None;
     let mut terminal = None;
@@ -599,22 +625,26 @@ async fn supervise(
         };
         let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            Event::ProofVerified { expires_at_ms, .. } => {
-                state.chrome_proof = ProofExpiry::new(expires_at_ms, utc_ms(), Instant::now());
-                if state.chrome_proof.is_some() && state.phase == Phase::Unverified {
-                    state.phase = Phase::Released;
-                }
+            Event::ProofVerified {
+                round,
+                expires_at_ms,
+            } => {
+                state.record_chrome_proof(round, expires_at_ms, utc_ms(), Instant::now());
             }
             Event::ProofLost => state.revoke_chrome_proof(),
             Event::TargetCreated { process, .. } => {
                 target = Some(process);
-                state.phase = Phase::Created;
+                if state.phase != Phase::Stopping {
+                    state.phase = Phase::Created;
+                }
             }
-            Event::TargetReleased => state.phase = Phase::Released,
-            Event::TargetHeld => state.phase = Phase::Held,
+            Event::TargetReleased if state.phase != Phase::Stopping => {
+                state.phase = Phase::Released
+            }
+            Event::TargetHeld if state.phase != Phase::Stopping => state.phase = Phase::Held,
             Event::Stopping => {
                 stop_deadline.get_or_insert_with(|| Instant::now() + WAIT_FOR_EXIT);
-                state.phase = Phase::Stopping;
+                state.begin_stopping();
             }
             Event::Finished {
                 creation,
@@ -659,7 +689,7 @@ async fn supervise(
             && target_gone
             && observation.is_finished()
             && cleanup == Cleanup::Confirmed
-            && check_closed(&path, &run_id).await
+            && check_closed(&path, run_id).await
         {
             if creation == Creation::Absent {
                 outcome = "启动被拒绝，目标未创建".into();
@@ -842,6 +872,32 @@ mod tests {
     }
 
     #[test]
+    fn repeat_proof_does_not_extend_or_restore_the_original_monotonic_deadline() {
+        let start = Instant::now();
+        let mut model = Model {
+            phase: Phase::Released,
+            ..Model::default()
+        };
+        model.record_chrome_proof(7, 1040, 1000, start);
+        let after_rollback = start + Duration::from_millis(20);
+        model.record_chrome_proof(7, 1040, 880, after_rollback);
+        assert_eq!(
+            model.chrome_deadline().unwrap().monotonic,
+            start + Duration::from_millis(40)
+        );
+        let deadline = start + Duration::from_millis(40);
+        assert_eq!(model.snapshot(None, 900, deadline).chrome, "未验证");
+        model.record_chrome_proof(7, 1040, 900, deadline);
+        assert_eq!(model.snapshot(None, 900, deadline).chrome, "未验证");
+        model.record_chrome_proof(9, 950, 900, deadline);
+        assert_eq!(model.snapshot(None, 900, deadline).chrome, "已验证");
+        model.begin_stopping();
+        model.record_chrome_proof(10, 960, 901, deadline);
+        assert!(model.chrome_proof.is_none());
+        assert_eq!(model.snapshot(None, 901, deadline).chrome, "正在结束");
+    }
+
+    #[test]
     fn successful_recovery_consumes_quit_once_and_blocks_new_work() {
         let mut model = Model {
             phase: Phase::Recovering,
@@ -857,19 +913,29 @@ mod tests {
 
     #[test]
     fn failed_recovery_keeps_window_recoverable_and_quit_waiting() {
+        let run = "a".repeat(32);
         let mut model = Model {
-            phase: Phase::Recovering,
+            phase: Phase::Unconfirmed,
+            unconfirmed_run: Some(run.clone()),
             wants_quit: true,
             ..Model::default()
         };
-        assert!(!model.finish_recovery(&Err(io::Error::other("仍被占用"))));
+        assert_eq!(
+            model.begin_recovery().unwrap().as_deref(),
+            Some(run.as_str())
+        );
+        assert!(!model.finish_recovery(&Err(io::Error::other("会话资料目录不可见"))));
         let view = model.snapshot(None, utc_ms(), Instant::now());
         assert!(view.can_recover && !view.can_start && !model.exit_ready);
         assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
         assert!(model.wants_quit);
-        model.phase = Phase::Recovering;
+        assert_eq!(
+            model.begin_recovery().unwrap().as_deref(),
+            Some(run.as_str())
+        );
         assert!(model.finish_recovery(&Ok("已恢复".into())));
         assert!(!model.wants_quit);
+        assert!(model.unconfirmed_run.is_none());
     }
 
     #[tokio::test]
