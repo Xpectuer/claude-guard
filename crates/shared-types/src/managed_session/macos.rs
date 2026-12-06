@@ -5,6 +5,15 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+/// Machine-wide time base used by Darwin's Rust Instant, shared by the runner and UI.
+pub fn uptime_ns() -> io::Result<u64> {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
 /// The PID has to be obtained from a child handle or from the system observer.
 /// Only ESRCH or a zombie conclusively indicates that it is gone.
 pub fn process_identity(pid: u32, expected_uid: u32) -> io::Result<Option<ProcessIdentity>> {

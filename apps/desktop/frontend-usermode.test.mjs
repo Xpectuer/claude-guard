@@ -6,12 +6,12 @@ import { runInNewContext } from "node:vm";
 
 const script = readFileSync(new URL("./frontend-usermode/main.js", import.meta.url), "utf8");
 
-function page() {
+function page(initialWall = 1000) {
   const elements = new Map();
   const timers = new Map();
   const listeners = new Map();
   const requests = [];
-  let wall = 1000;
+  let wall = initialWall;
   let mono = 0;
   let sequence = 0;
   const element = (id) => {
@@ -134,4 +134,33 @@ test("first sight of an existing CLI proof after rollback deducts IPC return del
   assert.equal(ui.light("cli"), "green");
   ui.advance(501);
   assert.equal(ui.light("cli"), "red");
+});
+
+test("late first Chrome proof goes red by source time 15000 while later IPC hangs", async () => {
+  const ui = page(100000);
+  await ui.reply(null, 100000, {chrome: {light: "yellow", label: "等待放行"}, cli: {light: "gray", label: "未启动"}});
+  ui.advance(1000, -10000);
+  // Source issued at 100000 with UTC expiry 115000. At uptime 1000,
+  // native snapshot caps its wall projection at 90000 + 14000.
+  await ui.reply(104000, 90000, {cli_expires_at_ms: 105000});
+  assert.equal(ui.light("chrome"), "green");
+  ui.advance(13999);
+  assert.equal(ui.light("chrome"), "green");
+  ui.advance(1);
+  assert.equal(ui.light("chrome"), "red");
+  assert.equal(ui.light("cli"), "green");
+  ui.advance(1);
+  assert.equal(ui.light("chrome"), "red");
+  await ui.reply(119001, 104001, {chrome_proof_id: "chrome:2", cli: {light: "red", label: "未验证"}});
+  assert.equal(ui.light("chrome"), "green");
+  assert.equal(ui.light("cli"), "red");
+});
+
+test("first Chrome reply arriving after its source deadline never lights green", async () => {
+  const ui = page(100000);
+  await ui.reply(null, 100000, {chrome: {light: "yellow", label: "等待放行"}, cli: {light: "gray", label: "未启动"}});
+  ui.advance(1000, -10000);
+  ui.advance(14001);
+  await ui.reply(104000, 90000);
+  assert.equal(ui.light("chrome"), "red");
 });

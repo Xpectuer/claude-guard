@@ -52,11 +52,15 @@ struct ProofExpiry {
 }
 
 impl ProofExpiry {
-    fn new(utc: i64, now: i64, monotonic_now: Instant) -> Option<Self> {
+    fn new(utc: i64, now: i64, monotonic_now: Instant, gate_remaining: Duration) -> Option<Self> {
         let remaining = utc.checked_sub(now).filter(|remaining| *remaining > 0)?;
+        let remaining = Duration::from_millis(remaining as u64).min(gate_remaining);
+        if remaining.is_zero() {
+            return None;
+        }
         Some(Self {
             utc,
-            monotonic: monotonic_now.checked_add(Duration::from_millis(remaining as u64))?,
+            monotonic: monotonic_now.checked_add(remaining)?,
         })
     }
 
@@ -195,12 +199,19 @@ impl Model {
         }
     }
 
-    fn record_chrome_proof(&mut self, round: u64, expiry: i64, now: i64, mono_now: Instant) {
+    fn record_chrome_proof(
+        &mut self,
+        round: u64,
+        expiry: i64,
+        now: i64,
+        mono_now: Instant,
+        gate_remaining: Duration,
+    ) {
         if round <= self.chrome_proof_round || self.phase == Phase::Stopping {
             return;
         }
         self.chrome_proof_round = round;
-        self.chrome_proof = ProofExpiry::new(expiry, now, mono_now);
+        self.chrome_proof = ProofExpiry::new(expiry, now, mono_now, gate_remaining);
         self.chrome_proof_lost = self.chrome_proof.is_none();
         if self.chrome_proof.is_some() && self.phase == Phase::Unverified {
             self.phase = Phase::Released;
@@ -832,8 +843,13 @@ async fn supervise(
             Event::ProofVerified {
                 round,
                 expires_at_ms,
+                expires_at_uptime_ns,
             } => {
-                state.record_chrome_proof(round, expires_at_ms, utc_ms(), Instant::now());
+                let mono_now = Instant::now();
+                let remaining = shared_types::managed_session::macos::uptime_ns()
+                    .map(|uptime| Duration::from_nanos(expires_at_uptime_ns.saturating_sub(uptime)))
+                    .unwrap_or_default();
+                state.record_chrome_proof(round, expires_at_ms, utc_ms(), mono_now, remaining);
             }
             Event::ProofLost => state.revoke_chrome_proof(),
             Event::TargetCreated { process, .. } => {
@@ -1071,7 +1087,7 @@ mod tests {
             ..Model::default()
         };
         let now = Instant::now();
-        model.record_chrome_proof(1, 110, 100, now);
+        model.record_chrome_proof(1, 110, 100, now, Duration::from_secs(15));
         assert_eq!(model.snapshot(&[], 100, now).chrome.light, Light::Yellow);
         model.phase = Phase::Released;
         let mut entry = cli_entry(None);
@@ -1096,7 +1112,8 @@ mod tests {
     #[tokio::test]
     async fn chrome_proof_expires_between_frames_without_a_snapshot_request() {
         let now = utc_ms();
-        let proof = ProofExpiry::new(now + 20, now, Instant::now()).unwrap();
+        let proof =
+            ProofExpiry::new(now + 20, now, Instant::now(), Duration::from_secs(15)).unwrap();
         let store = Store::new(Model {
             supervising: true,
             phase: Phase::Released,
@@ -1256,7 +1273,7 @@ echo checked
     #[test]
     fn proof_snapshot_expires_at_the_boundary_and_cannot_recover_from_clock_rollback() {
         let start = Instant::now();
-        let proof = ProofExpiry::new(1040, 1000, start).unwrap();
+        let proof = ProofExpiry::new(1040, 1000, start, Duration::from_secs(15)).unwrap();
         let mut model = Model {
             phase: Phase::Released,
             chrome_proof: Some(proof),
@@ -1292,27 +1309,57 @@ echo checked
     }
 
     #[test]
+    fn late_first_chrome_frame_uses_the_source_deadline_across_wall_clock_rollback() {
+        let start = Instant::now();
+        let mut model = Model {
+            phase: Phase::Released,
+            ..Default::default()
+        };
+        let first = start + Duration::from_secs(1);
+        model.record_chrome_proof(1, 115000, 90000, first, Duration::from_secs(14));
+        assert_eq!(
+            model.snapshot(&[], 90000, first).chrome_expires_at_ms,
+            Some(104000)
+        );
+        let expired = start + Duration::from_secs(15);
+        assert_eq!(
+            model.snapshot(&[], 104000, expired).chrome.light,
+            Light::Red
+        );
+        model.record_chrome_proof(2, 130000, 104000, expired, Duration::ZERO);
+        assert_eq!(
+            model.snapshot(&[], 104000, expired).chrome.light,
+            Light::Red
+        );
+        model.record_chrome_proof(3, 119000, 104000, expired, Duration::from_secs(15));
+        assert_eq!(
+            model.snapshot(&[], 104000, expired).chrome.light,
+            Light::Green
+        );
+    }
+
+    #[test]
     fn repeat_proof_does_not_extend_or_restore_the_original_monotonic_deadline() {
         let start = Instant::now();
         let mut model = Model {
             phase: Phase::Released,
             ..Model::default()
         };
-        model.record_chrome_proof(7, 1040, 1000, start);
+        model.record_chrome_proof(7, 1040, 1000, start, Duration::from_secs(15));
         let after_rollback = start + Duration::from_millis(20);
-        model.record_chrome_proof(7, 1040, 880, after_rollback);
+        model.record_chrome_proof(7, 1040, 880, after_rollback, Duration::from_secs(15));
         assert_eq!(
             model.chrome_deadline().unwrap().monotonic,
             start + Duration::from_millis(40)
         );
         let deadline = start + Duration::from_millis(40);
         assert_eq!(model.snapshot(&[], 900, deadline).chrome.label, "未验证");
-        model.record_chrome_proof(7, 1040, 900, deadline);
+        model.record_chrome_proof(7, 1040, 900, deadline, Duration::from_secs(15));
         assert_eq!(model.snapshot(&[], 900, deadline).chrome.label, "未验证");
-        model.record_chrome_proof(9, 950, 900, deadline);
+        model.record_chrome_proof(9, 950, 900, deadline, Duration::from_secs(15));
         assert_eq!(model.snapshot(&[], 900, deadline).chrome.label, "已验证");
         model.begin_stopping();
-        model.record_chrome_proof(10, 960, 901, deadline);
+        model.record_chrome_proof(10, 960, 901, deadline, Duration::from_secs(15));
         assert!(model.chrome_proof.is_none());
         assert_eq!(model.snapshot(&[], 901, deadline).chrome.label, "正在结束");
     }

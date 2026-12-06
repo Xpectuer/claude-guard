@@ -218,6 +218,9 @@ fn classify(result: ProbeRoundOutcome) -> Outcome {
 fn chrome_proof_event(
     outcome: Outcome,
     evidence: &Evidence,
+    gate: Option<gateway::Proof>,
+    uptime_ns: u64,
+    now: Instant,
 ) -> io::Result<Option<shared_types::managed_session::Event>> {
     use shared_types::managed_session::Event;
     if !evidence.status.valid {
@@ -228,7 +231,10 @@ fn chrome_proof_event(
         // original deadline. Only a newly matched probe issues a frame.
         return Ok(None);
     }
+    let gate = gate.ok_or_else(|| io::Error::other("missing gate proof"))?;
+    let remaining = gate.expires.saturating_duration_since(now);
     Ok(Some(Event::ProofVerified {
+        expires_at_uptime_ns: uptime_ns.saturating_add(remaining.as_nanos() as u64),
         round: evidence.status.round,
         expires_at_ms: evidence
             .status
@@ -729,7 +735,9 @@ pub async fn run(
                     audit::stderr(format_args!("guard-round {}",serde_json::to_string(&evidence.status)?));
                     #[cfg(feature="release-channel")]
                     if let Some(s)=session.as_deref(){
-                        if let Some(event) = chrome_proof_event(outcome, &evidence)? {
+                        // Sample uptime before Instant so time spent between reads can only shorten the presentation.
+                        let uptime = shared_types::managed_session::macos::uptime_ns()?;
+                        if let Some(event) = chrome_proof_event(outcome, &evidence, next, uptime, Instant::now())? {
                             s.send(event)?;
                         }
                     }
@@ -1198,36 +1206,50 @@ mod lifecycle_tests {
         use shared_types::managed_session::Event;
         let t = Instant::now();
         let mut evidence = Evidence::new(3, "chrome");
-        evidence.finish(Outcome::Matched, t, 30_000).unwrap();
+        let first = evidence.finish(Outcome::Matched, t, 30_000);
         assert_eq!(
-            chrome_proof_event(Outcome::Matched, &evidence).unwrap(),
+            chrome_proof_event(
+                Outcome::Matched,
+                &evidence,
+                first,
+                1_000_000_000,
+                t + Duration::from_secs(1)
+            )
+            .unwrap(),
             Some(Event::ProofVerified {
                 round: 1,
-                expires_at_ms: 45_000
+                expires_at_ms: 45_000,
+                expires_at_uptime_ns: 15_000_000_000
             })
         );
         evidence
             .finish(Outcome::Missing, t + Duration::from_secs(5), 21_000)
             .unwrap();
         assert_eq!(
-            chrome_proof_event(Outcome::Missing, &evidence).unwrap(),
+            chrome_proof_event(Outcome::Missing, &evidence, None, 0, t).unwrap(),
             None
         );
         assert!(evidence
             .finish(Outcome::Missing, t + Duration::from_secs(10), 26_000)
             .is_none());
         assert_eq!(
-            chrome_proof_event(Outcome::Missing, &evidence).unwrap(),
+            chrome_proof_event(Outcome::Missing, &evidence, None, 0, t).unwrap(),
             Some(Event::ProofLost)
         );
-        evidence
-            .finish(Outcome::Matched, t + Duration::from_secs(11), 27_000)
-            .unwrap();
+        let fresh = evidence.finish(Outcome::Matched, t + Duration::from_secs(11), 27_000);
         assert_eq!(
-            chrome_proof_event(Outcome::Matched, &evidence).unwrap(),
+            chrome_proof_event(
+                Outcome::Matched,
+                &evidence,
+                fresh,
+                11_000_000_000,
+                t + Duration::from_secs(11)
+            )
+            .unwrap(),
             Some(Event::ProofVerified {
                 round: 4,
-                expires_at_ms: 42_000
+                expires_at_ms: 42_000,
+                expires_at_uptime_ns: 26_000_000_000
             })
         );
     }

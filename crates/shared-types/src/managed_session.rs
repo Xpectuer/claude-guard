@@ -144,6 +144,8 @@ pub enum Event {
     ProofVerified {
         round: u64,
         expires_at_ms: i64,
+        #[serde(default)]
+        expires_at_uptime_ns: u64,
     },
     ProofLost,
     TargetCreated {
@@ -285,6 +287,7 @@ impl Observation {
             Event::ProofVerified {
                 round,
                 expires_at_ms,
+                ..
             } if !self.stopping
                 && self.generation.is_some()
                 && *round > 0
@@ -431,6 +434,7 @@ mod tests {
             Event::ProofVerified {
                 round: 1,
                 expires_at_ms: 44,
+                expires_at_uptime_ns: 100_000_000,
             },
         )
         .unwrap();
@@ -477,6 +481,7 @@ mod tests {
             Event::ProofVerified {
                 round: 1,
                 expires_at_ms: 44,
+                expires_at_uptime_ns: 100_000_000,
             },
         )
         .unwrap();
