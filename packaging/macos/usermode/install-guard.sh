@@ -75,7 +75,7 @@ check_member_signature() {
 verify_payload() {
     local root="$1" actual expected nested file
     [[ "$(presence "$root")" = Directory ]] || return 1
-    check_app_signature "$root" || return 1
+    "${2:-check_app_signature}" "$root" || return 1
     [[ "$(plist "$root/Contents/Info.plist" CFBundleIdentifier)" = "$BUNDLE_ID" &&
        "$(plist "$root/Contents/Info.plist" CFBundleExecutable)" = claude-guard-ui &&
        "$(plist "$root/Contents/Info.plist" ClaudeGuardEdition)" = user-mode &&
@@ -137,17 +137,22 @@ check_legacy() {
     done
 }
 
+receipt_matches_app() {
+    [[ "$1" = "$2" ]]
+}
+
 verify_installed() {
-    local details inventory listed entry installed_version
+    local details inventory listed entry installed_version app_version install_location
     listed=()
-    verify_payload "$APP" || return 1
+    verify_payload "$APP" "${1:-check_app_signature}" || return 1
     details=$(/usr/sbin/pkgutil --volume / --pkg-info-plist "$RECEIPT") || return 1
     inventory=$(/usr/sbin/pkgutil --volume / --only-files --files "$RECEIPT") || return 1
-    [[ "$(printf '%s' "$details" | plist - volume)" = / &&
-       "$(printf '%s' "$details" | plist - install-location)" =~ ^/?$ &&
+    install_location=$(printf '%s' "$details" | plist - install-location) || return 1
+    [[ "$(printf '%s' "$details" | plist - volume)" = / && "$install_location" =~ ^/?$ &&
        "$(printf '%s' "$details" | plist - pkgid)" = "$RECEIPT" ]] || return 1
     installed_version=$(printf '%s' "$details" | plist - pkg-version) || return 1
-    [[ "$installed_version" = "$(plist "$APP/Contents/Info.plist" CFBundleVersion)" ]] || return 1
+    app_version=$(plist "$APP/Contents/Info.plist" CFBundleVersion) || return 1
+    "${2:-receipt_matches_app}" "$installed_version" "$app_version" || return 1
     while IFS= read -r entry; do
         case "$entry" in
             'Applications/Claude Guard.app/Contents/'*)
@@ -158,6 +163,10 @@ verify_installed() {
     done <<< "$inventory"
     [[ -n "$inventory" ]] &&
         [[ "$(printf '%s\n' "${listed[@]}" | /usr/bin/sort)" = "$(printf '%s\n' "${APP_FILES[@]}" | /usr/bin/sort)" ]]
+}
+
+verify_upgrade_source() {
+    verify_installed
 }
 
 check_duplicate_bundle() {
@@ -182,7 +191,7 @@ preflight() {
     check_legacy
     kind=$(presence "$APP") || exit $?
     if has_receipt "$RECEIPT"; then
-        if [[ "$kind" != Directory ]] || ! verify_installed; then
+        if [[ "$kind" != Directory ]] || ! verify_upgrade_source; then
             stop 74 'user-mode receipt and installed payload do not match'
         fi
         installed_version=$(plist "$APP/Contents/Info.plist" CFBundleVersion) || stop 74 'unknown installed build'

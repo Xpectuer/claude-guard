@@ -354,11 +354,12 @@ def build(args):
         hint = re.search(r"^LEGACY_HINT='([^']+)'$", template, re.M)[1]
         guard = template.replace("@DEVELOPER_TEAM_ID@", args.team).replace("@BUILD_NUMBER@", args.build_number)
         if beta:
-            guard += "\n" + (HERE / "beta-install-guard.sh").read_text()
+            incoming_hash = cdhash(app)
+            guard += "\n" + (HERE / "beta-install-guard.sh").read_text().replace("@CDHASH@", incoming_hash)
         scripts = work / "scripts"
         scripts.mkdir()
         if beta:
-            pin_script = (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", cdhash(app))
+            pin_script = (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", incoming_hash)
             (scripts / "postinstall").write_text(pin_script)
             (scripts / "postinstall").chmod(0o755)
         product_resources = work / "resources"
@@ -435,6 +436,9 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False, beta=False):
     app = payload / APP_PATH
     if beta:
         expected = cdhash(app)
+        beta_guard = (HERE / "beta-install-guard.sh").read_text().replace("@CDHASH@", expected)
+        require((component / "Scripts/preinstall").read_text().endswith(beta_guard + '\npreflight "$@"\n'),
+                "wrong installer recovery pin")
         require((component / "Scripts/postinstall").read_text() ==
                 (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", expected), "wrong installer pin")
         run("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", f'=cdhash H"{expected}"', app)
