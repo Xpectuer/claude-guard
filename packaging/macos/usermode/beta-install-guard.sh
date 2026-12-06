@@ -14,7 +14,7 @@ check_app_signature() {
         IFS= read -r expected < "$beta_pin" || return 1
         [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || return 1
     fi
-    /usr/bin/codesign --verify --deep --strict -R "cdhash H'$expected' and identifier \"$BUNDLE_ID\"" "$1"
+    /usr/bin/codesign --verify --deep --strict -R "=cdhash H\"$expected\" and identifier \"$BUNDLE_ID\"" "$1"
 }
 
 check_member_signature() {

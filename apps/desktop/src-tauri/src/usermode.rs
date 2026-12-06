@@ -532,6 +532,18 @@ fn quit(app: &AppHandle) {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!("usermode/tauri.conf.json");
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--print-frontend-digest"))
+    {
+        use sha2::{Digest, Sha256};
+        let js = context
+            .assets()
+            .get(&"main.js".into())
+            .expect("embedded main.js");
+        println!("{}", hex::encode(Sha256::digest(js.as_ref())));
+        return;
+    }
     tauri::Builder::default()
         .manage(Store::default())
         .setup(|app| {
@@ -596,7 +608,7 @@ pub fn run() {
             usermode_stop_chrome,
             usermode_reset_profile,
         ])
-        .build(tauri::generate_context!("tauri.usermode.conf.json"))
+        .build(context)
         .expect("error while building user-mode UI")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = event {

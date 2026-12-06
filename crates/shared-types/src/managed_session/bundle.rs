@@ -111,7 +111,7 @@ fn signing_requirement(team: &str) -> io::Result<String> {
         return Err(io::Error::other("missing release signing team"));
     }
     Ok(format!(
-            "anchor apple generic and certificate leaf[subject.OU] = \"{team}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"{BUNDLE_ID}\""
+            "=anchor apple generic and certificate leaf[subject.OU] = \"{team}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"{BUNDLE_ID}\""
         ))
 }
 
@@ -150,7 +150,9 @@ fn beta_requirement(raw: &str) -> io::Result<String> {
     {
         return Err(io::Error::other("invalid installed beta CDHash"));
     }
-    Ok(format!("cdhash H'{hash}' and identifier \"{BUNDLE_ID}\""))
+    Ok(format!(
+        "=cdhash H\"{hash}\" and identifier \"{BUNDLE_ID}\""
+    ))
 }
 
 #[cfg(all(test, feature = "internal-beta"))]

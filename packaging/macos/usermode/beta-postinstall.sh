@@ -6,7 +6,7 @@ pin=/private/var/db/com.claudeguard.usermode-beta.cdhash
 expected='@CDHASH@'
 app='/Applications/Claude Guard.app'
 # The expected hash is sealed into the approved installer, not discovered at install time.
-codesign --verify --deep --strict -R "cdhash H'$expected' and identifier \"com.team.claude-guard\"" "$app"
+codesign --verify --deep --strict -R "=cdhash H\"$expected\" and identifier \"com.team.claude-guard\"" "$app"
 [[ ! -L "$pin" && ( ! -e "$pin" || -f "$pin" ) ]]
 tmp=$(mktemp "${pin}.XXXXXXXX")
 trap 'rm -f "$tmp"' EXIT

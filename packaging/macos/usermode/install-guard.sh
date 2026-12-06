@@ -62,13 +62,13 @@ plist() {
 
 check_app_signature() {
     /usr/bin/codesign --verify --deep --strict \
-        -R "anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"$BUNDLE_ID\"" \
+        -R "=anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and identifier \"$BUNDLE_ID\"" \
         "$1"
 }
 
 check_member_signature() {
         /usr/bin/codesign --verify --strict \
-            -R "anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
+            -R "=anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists" \
             "$1"
 }
 

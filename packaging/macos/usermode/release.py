@@ -73,7 +73,7 @@ def read(path):
 
 def verify_signature(path, team, bundle=False):
     req = (
-        f'anchor apple generic and certificate leaf[subject.OU] = "{team}" and '
+        f'=anchor apple generic and certificate leaf[subject.OU] = "{team}" and '
         "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
     )
     opts = ["--deep"] if bundle else []
@@ -108,6 +108,8 @@ def reject_qa(path, check_symbols):
 
 
 def check_ui(path):
+    expected = sha(ROOT / "apps/desktop/frontend-usermode/main.js")
+    require(out(path, "--print-frontend-digest") == expected, "wrong embedded user-mode frontend")
     markers = ("perform_launch_isolated_chrome", "launch_isolated_chrome_managed_gated",
                "get_entry_status", "open_claude", "Claude Desktop")
     content = out("/usr/bin/nm", path) + out("/usr/bin/strings", "-a", path)
@@ -364,7 +366,7 @@ def build(args):
         preinstall = scripts / "preinstall"
         preinstall.write_text(guard + '\npreflight "$@"\n', encoding="utf-8")
         preinstall.chmod(0o755)
-        companion = product_resources / "usermode-uninstall.sh"
+        companion = (scripts if beta else product_resources) / "usermode-uninstall.sh"
         companion.write_text(
             guard + "\n" + (HERE / "uninstall-body.sh").read_text(encoding="utf-8"),
             encoding="utf-8",
@@ -425,16 +427,17 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False, beta=False):
     require({ref.get("id") for ref in dist.iter("pkg-ref")} == {RECEIPT}, "extra receipt in Distribution")
     require([(item.get("id"), Path(item.get("path"))) for item in info.findall("bundle")]
             == [(BUNDLE_ID, APP_PATH)], "package does not bind the standard app identity")
-    require({item.name for item in (component / "Scripts").iterdir()} == ({"preinstall", "postinstall"} if beta else {"preinstall"}), "unexpected install scripts")
-    require({item.name for item in (expanded / "Resources").iterdir()} == {"usermode-uninstall.sh"},
-            "unexpected signed product resources")
+    require({item.name for item in (component / "Scripts").iterdir()} == ({"preinstall", "postinstall", "usermode-uninstall.sh"} if beta else {"preinstall"}), "unexpected install scripts")
+    if not beta:
+        require({item.name for item in (expanded / "Resources").iterdir()} == {"usermode-uninstall.sh"},
+                "unexpected signed product resources")
     payload = component / "Payload"
     app = payload / APP_PATH
     if beta:
         expected = cdhash(app)
         require((component / "Scripts/postinstall").read_text() ==
                 (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", expected), "wrong installer pin")
-        run("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", f"cdhash H'{expected}'", app)
+        run("/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", f'=cdhash H"{expected}"', app)
     else:
         verify_signature(app, team, True)
     commands = app / "Contents/MacOS"
