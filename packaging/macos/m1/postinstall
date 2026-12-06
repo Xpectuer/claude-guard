@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+[ "$3" = / ] || exit 77
+root='/Library/Application Support/ClaudeGuardRecovery'
+label=com.claudeguard.recovery
+job="/Library/LaunchDaemons/$label.plist"
+new="$root/@VERSION@/job.plist"
+if [ -e "$job" ]; then
+    # preinstall checked the old version. Check again before withdrawing it.
+    old=$(/usr/bin/plutil -extract ProgramArguments.0 raw "$job")
+    case "$old" in "$root/@OLD@/recovery") ;; *) exit 77;; esac
+    dir=${old%/recovery}
+    /usr/bin/cmp "$job" "$dir/job.plist"
+    "$(dirname "$0")/verify-prior"
+    /bin/launchctl bootout "system/$label"
+    /bin/rm "$job"
+fi
+/bin/ln "$new" "$job"
+/bin/launchctl bootstrap system "$job"
+echo '组件已注册。待 Installer 结束后独立核验收据、磁盘和运行映像。'
