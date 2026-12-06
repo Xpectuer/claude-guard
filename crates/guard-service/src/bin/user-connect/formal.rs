@@ -5,7 +5,7 @@ use guard_service::macos_usermode::{self as product, credential, profile, Privat
 use shared_types::managed_session::{
     bundle::Bundle,
     macos::{process_identity, StatusWriter},
-    valid_id, Cleanup, Creation, Delivery, Entry, Event, ProcessIdentity,
+    valid_id, Cleanup, Creation, Delivery, Entry, Event, ProcessIdentity, SupervisedRun,
 };
 use std::{
     error::Error,
@@ -33,14 +33,14 @@ struct Args {
     preflight_chrome: bool,
     #[arg(long)]
     reset_chrome_profile: bool,
-    #[arg(long, value_name = "RUN_ID", value_parser = id)]
-    recover_chrome_profile: Option<Option<String>>,
+    #[arg(long, value_name = "RUN_AND_RUNNER")]
+    recover_chrome_profile: Option<Option<SupervisedRun>>,
     #[arg(long)]
     import_teamkey_stdin: bool,
     #[arg(long)]
     import_legacy_teamkey: bool,
-    #[arg(long,value_parser=id)]
-    verify_closed_run: Option<String>,
+    #[arg(long, value_name = "RUN_AND_RUNNER")]
+    verify_closed_run: Option<SupervisedRun>,
     #[arg(long, value_name = "APP_AND_RUNNER_IDENTITY")]
     verify_system_idle_for_uninstall: Option<String>,
     #[arg(long)]
@@ -76,6 +76,7 @@ pub struct Session {
     pub run_id: String,
     runner: ProcessIdentity,
     resource_setup_started: bool,
+    early_refusal_recorded: bool,
     stream: Arc<Mutex<Stream>>,
     beat: tokio::task::JoinHandle<()>,
     pub broken: watch::Receiver<bool>,
@@ -119,6 +120,7 @@ impl Session {
             run_id,
             runner,
             resource_setup_started: false,
+            early_refusal_recorded: false,
             stream,
             beat,
             broken,
@@ -131,6 +133,10 @@ impl Session {
     }
     pub fn begin_resource_setup(&mut self) {
         self.resource_setup_started = true;
+    }
+    pub fn initialization_closed(&mut self, no_resources: bool) {
+        self.closed = true;
+        self.early_refusal_recorded = no_resources;
     }
     pub fn send(&self, event: Event) -> io::Result<()> {
         self.stream.lock().unwrap().send(event)
@@ -183,14 +189,15 @@ impl Session {
             && !self.resource_setup_started
             && self.target.is_none()
             && !self.unidentified_target;
-        let early_closed = refused
-            && match record_refusal(&self.run_id, self.runner) {
-                Ok(()) => true,
-                Err(error) => {
-                    audit::stderr(format_args!("无法记录启动前拒绝：{error}"));
-                    false
-                }
-            };
+        let early_closed = self.early_refusal_recorded
+            || refused
+                && match record_refusal(&self.run_id, self.runner) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        audit::stderr(format_args!("无法记录启动前拒绝：{error}"));
+                        false
+                    }
+                };
         self.stop()?;
         self.send(Event::Finished {
             creation: if early_closed {
@@ -252,7 +259,7 @@ pub async fn run() -> Result<u8> {
         return Ok(0);
     }
     if let Some(run) = args.recover_chrome_profile {
-        println!("{}", profile::recover(run.as_deref())?);
+        println!("{}", profile::recover(run.as_ref())?);
         return Ok(0);
     }
     if args.preflight_chrome {
@@ -263,31 +270,39 @@ pub async fn run() -> Result<u8> {
         profile::verify_closed(&run)?;
         return Ok(0);
     }
-    let teamkey = match args.teamkey {
-        Some(path) => path,
-        None => PrivateDir::product(false)?.path().join("teamkey.bin"),
-    };
-    let opts = runtime::Options::formal(
-        teamkey,
-        bundle.mihomo()?,
-        args.launch_cli,
-        if args.launch_chrome {
-            Some(PrivateDir::product(false)?.path().join("managed-chrome"))
-        } else {
-            None
-        },
-    );
+    // Authenticating the bundle is a prerequisite to signing any frame.
+    // All subsequent launch preparation belongs to the supervised run.
     let mut session = args.session_run_id.map(Session::open).transpose()?;
-    let mut audit = opts.entry().map(|entry| {
-        audit::Audit::begin_for_run(
-            entry,
-            session
-                .as_ref()
-                .map(|s| s.run_id.clone())
-                .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>())),
-        )
-    });
-    let result = runtime::run(opts, audit.as_mut(), &bundle, session.as_mut()).await;
+    let entry = if args.launch_chrome {
+        audit::Entry::Chrome
+    } else {
+        audit::Entry::Cli
+    };
+    let mut audit = Some(audit::Audit::begin_for_run(
+        entry,
+        session
+            .as_ref()
+            .map(|s| s.run_id.clone())
+            .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>())),
+    ));
+    let result: Result<u8> = async {
+        let teamkey = match args.teamkey {
+            Some(path) => path,
+            None => PrivateDir::product(false)?.path().join("teamkey.bin"),
+        };
+        let opts = runtime::Options::formal(
+            teamkey,
+            bundle.mihomo()?,
+            args.launch_cli,
+            if args.launch_chrome {
+                Some(PrivateDir::product(false)?.path().join("managed-chrome"))
+            } else {
+                None
+            },
+        );
+        runtime::run(opts, audit.as_mut(), &bundle, session.as_mut()).await
+    }
+    .await;
     let code = match &result {
         Ok(code) => *code,
         Err(e) => e
@@ -330,11 +345,20 @@ mod tests {
             Some(None)
         );
         assert_eq!(
-            Args::try_parse_from(["uc", "--recover-chrome-profile", run])
+            Args::try_parse_from(["uc", "--recover-chrome-profile", &format!("{run}:5:6:7")])
                 .unwrap()
                 .recover_chrome_profile,
-            Some(Some(run.into()))
+            Some(Some(SupervisedRun {
+                run_id: run.into(),
+                runner: ProcessIdentity {
+                    pid: 5,
+                    started_seconds: 6,
+                    started_microseconds: 7
+                }
+            }))
         );
+        assert!(Args::try_parse_from(["uc", "--recover-chrome-profile", run]).is_err());
+        assert!(Args::try_parse_from(["uc", "--verify-closed-run", run]).is_err());
         assert!(Args::try_parse_from(["uc", "--recover-chrome-profile", "bad"]).is_err());
         assert!(
             Args::try_parse_from(["uc", "--launch-cli", "--recover-chrome-profile", run]).is_err()

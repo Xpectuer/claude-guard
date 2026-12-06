@@ -1,10 +1,14 @@
+#[cfg(not(feature = "release-channel"))]
+use super::audit::Entry;
 use super::gateway::{self, Gateway};
 use super::{
-    audit::{self, Audit, ChromeEvent, Entry},
+    audit::{self, Audit, ChromeEvent},
     chrome, cli,
     status::{Evidence, Outcome, Source},
 };
 use clap::Parser;
+#[cfg(feature = "release-channel")]
+use guard_service::macos_usermode::profile::{Starting, StartupOperation};
 use guard_service::{
     default_builtin_verifying_key, verify_loopback_listener_owned_by_pid, HttpExitProbeRunner,
     ProbeRoundOutcome,
@@ -83,6 +87,7 @@ impl Options {
             launch_chrome,
         }
     }
+    #[cfg(not(feature = "release-channel"))]
     pub fn entry(&self) -> Option<Entry> {
         if self.launch_chrome.is_some() {
             Some(Entry::Chrome)
@@ -171,6 +176,7 @@ pub(super) fn read_credential_for_fixture(path: &Path) -> io::Result<()> {
     read_credential(path).map(drop)
 }
 
+#[cfg(test)]
 async fn bind(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
 }
@@ -281,6 +287,85 @@ impl LaunchCheck<'_> {
     }
 }
 
+#[derive(Default)]
+struct InitialResources {
+    listener: Option<TcpListener>,
+    relay: Option<tokio::process::Child>,
+    directory: Option<tempfile::TempDir>,
+}
+
+impl InitialResources {
+    async fn close(mut self) -> io::Result<()> {
+        drop(self.listener.take());
+        if let Err(error) = cli::stop_owned(self.relay.as_mut()).await {
+            if let Some(dir) = self.directory.take() {
+                let _ = dir.keep();
+            }
+            return Err(error);
+        }
+        if let Some(dir) = self.directory.take() {
+            dir.close()?;
+        }
+        Ok(())
+    }
+}
+
+fn open_public_listener(
+    held: &mut InitialResources,
+    port: u16,
+    #[cfg(feature = "release-channel")] mut starting: Option<&mut Starting>,
+) -> io::Result<std::net::SocketAddr> {
+    #[cfg(feature = "release-channel")]
+    if let Some(starting) = starting.as_deref_mut() {
+        starting.begin(StartupOperation::PublicListener)?;
+    }
+    let socket = match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+        Ok(socket) => socket,
+        Err(error) => {
+            #[cfg(feature = "release-channel")]
+            if let Some(starting) = starting {
+                starting.rejected(StartupOperation::PublicListener)?;
+            }
+            return Err(error);
+        }
+    };
+    let addr = socket.local_addr()?;
+    #[cfg(feature = "release-channel")]
+    if let Some(starting) = starting {
+        starting.public(addr.port())?;
+    }
+    socket.set_nonblocking(true)?;
+    held.listener = Some(TcpListener::from_std(socket)?);
+    Ok(addr)
+}
+
+async fn initialize_relay(
+    relay: &mut tokio::process::Child,
+    pid: u32,
+    port: u16,
+    yaml: &[u8],
+) -> Result<(), Error> {
+    relay
+        .stdin
+        .take()
+        .ok_or("missing config pipe")?
+        .write_all(yaml)
+        .await?;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if relay.try_wait()?.is_some() {
+                return Err(io::Error::other("private relay exited during startup"));
+            }
+            if verify_loopback_listener_owned_by_pid(port, pid).is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 pub async fn run(
     opts: Options,
     mut audit: Option<&mut Audit>,
@@ -301,68 +386,191 @@ pub async fn run(
         default_builtin_verifying_key()?.as_bytes(),
     )?;
     let key = open_teamkey_from_bytes(&sealed, &signer)?;
-    #[cfg(feature = "release-channel")]
-    if let Some(session) = session.as_deref_mut() {
-        session.begin_resource_setup();
-    }
-    let listener = bind(opts.port).await?;
-    let public = listener.local_addr()?;
-    #[cfg(feature = "release-channel")]
-    let dir = guard_service::macos_usermode::assets::private_run_dir(&std::env::temp_dir())?;
-    #[cfg(not(feature = "release-channel"))]
-    let dir = {
-        let dir = tempfile::Builder::new()
-            .prefix("claude-guard-connect-")
-            .tempdir()?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        dir
-    };
-    #[cfg(feature = "release-channel")]
-    let kernel = guard_service::macos_usermode::assets::stage(bundle, dir.path())?;
-    #[cfg(not(feature = "release-channel"))]
-    let kernel = pinned_kernel(&opts.mihomo, dir.path())?;
-    let port = bind(0).await?.local_addr()?.port();
-    let password = hex::encode(rand::random::<[u8; 32]>());
-    #[cfg(not(feature = "release-channel"))]
-    use config_compiler::compiler::compile_connect_transport as compile_transport;
-    #[cfg(feature = "release-channel")]
-    use config_compiler::compiler::compile_formal_connect_transport as compile_transport;
-    let yaml = Zeroizing::new(compile_transport(&key, port, &password)?);
-    let mut child = Command::new(kernel)
-        .args(["-f", "-", "-d"])
-        .arg(dir.path())
-        .env_clear()
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let pid = child.id().ok_or("missing child PID")?;
-    child
-        .stdin
-        .take()
-        .ok_or("missing config pipe")?
-        .write_all(yaml.as_bytes())
-        .await?;
-    timeout(Duration::from_secs(8), async {
-        loop {
-            if child.try_wait()?.is_some() {
-                return Err(io::Error::other("private relay exited during startup"));
-            }
-            if verify_loopback_listener_owned_by_pid(port, pid).is_ok() {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(75)).await;
-        }
-    })
-    .await??;
     let generation = rand::random();
+    let expected = key.constraints.expected_exit_ip.parse()?;
+    let mut held = InitialResources::default();
+    #[cfg(feature = "release-channel")]
+    let runner_identity = super::formal::identity(std::process::id())?;
+    #[cfg(feature = "release-channel")]
+    let mut observed_kernel = None;
+    #[cfg(feature = "release-channel")]
+    let mut starting = session
+        .as_ref()
+        .map(|s| {
+            guard_service::macos_usermode::profile::Starting::reserve(
+                &s.run_id,
+                &format!("{generation:032x}"),
+                runner_identity,
+            )
+        })
+        .transpose()?;
+    #[cfg(feature = "release-channel")]
+    if let Some(s) = session.as_deref_mut() {
+        s.begin_resource_setup();
+    }
+
+    let setup = async {
+        #[cfg(feature = "release-channel")]
+        let starting = &mut starting;
+        let public = open_public_listener(
+            &mut held,
+            opts.port,
+            #[cfg(feature = "release-channel")]
+            starting.as_mut(),
+        )?;
+
+        #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.begin(StartupOperation::Workspace)?;
+        }
+        #[cfg(feature = "release-channel")]
+        let dir = match guard_service::macos_usermode::assets::private_run_dir(&std::env::temp_dir())
+        {
+            Ok(dir) => dir,
+            Err(error) => {
+                // The validated allocator returns a TempDir on successful
+                // mkdir and leaves no new directory on its error path.
+                if let Some(start) = starting.as_mut() {
+                    start.rejected(StartupOperation::Workspace)?;
+                }
+                return Err(error.into());
+            }
+        };
+        #[cfg(not(feature = "release-channel"))]
+        let dir = {
+            let dir = tempfile::Builder::new()
+                .prefix("claude-guard-connect-")
+                .tempdir()?;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+            dir
+        };
+        held.directory = Some(dir);
+        let work = held.directory.as_ref().expect("owns the workspace").path();
+        #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.workspace(work.to_owned())?;
+        }
+        #[cfg(feature = "release-channel")]
+        let kernel = guard_service::macos_usermode::assets::stage(bundle, work)?;
+        #[cfg(not(feature = "release-channel"))]
+        let kernel = pinned_kernel(&opts.mihomo, work)?;
+        #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.begin(StartupOperation::RelayPort)?;
+        }
+        let port = match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+            Ok(socket) => socket.local_addr()?.port(),
+            Err(error) => {
+                #[cfg(feature = "release-channel")]
+                if let Some(start) = starting.as_mut() {
+                    start.rejected(StartupOperation::RelayPort)?;
+                }
+                return Err(error.into());
+            }
+        };
+        #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.relay_port(port)?;
+        }
+        let password = hex::encode(rand::random::<[u8; 32]>());
+        #[cfg(not(feature = "release-channel"))]
+        use config_compiler::compiler::compile_connect_transport as compile_transport;
+        #[cfg(feature = "release-channel")]
+        use config_compiler::compiler::compile_formal_connect_transport as compile_transport;
+        let yaml = Zeroizing::new(compile_transport(&key, port, &password)?);
+        let proxy =
+            reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?.basic_auth("guard", &password);
+        let mut command = Command::new(kernel);
+        command
+            .args(["-f", "-", "-d"])
+            .arg(work)
+            .env_clear()
+            .current_dir(work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.begin(StartupOperation::RelayProcess)?;
+        }
+        held.relay = Some(command.spawn()?);
+        let relay = held.relay.as_mut().expect("owns the relay");
+        let pid = relay.id().ok_or("missing child PID")?;
+        #[cfg(feature = "release-channel")]
+        let kernel_identity = {
+            let identity = super::formal::identity(pid)?;
+            observed_kernel = Some(identity);
+            identity
+        };
+        #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.relay(kernel_identity)?;
+        }
+        initialize_relay(relay, pid, port, yaml.as_bytes()).await?;
+        #[cfg(feature = "release-channel")]
+        let profile = if let Some(s) = session.as_deref() {
+            verify_loopback_listener_owned_by_pid(public.port(), std::process::id())?;
+            s.bound(public, generation)?;
+            match starting.take().expect("supervised startup slot").activate() {
+                Ok(profile) => Some(chrome::Profile::Managed(Box::new(profile))),
+                Err((error, journal)) => {
+                    *starting = Some(*journal);
+                    return Err(error.into());
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "release-channel"))]
+        let profile = opts
+            .launch_chrome
+            .as_deref()
+            .map(chrome::Profile::reserve)
+            .transpose()?;
+        Ok::<_, Error>((public, port, pid, password, proxy, profile))
+    };
+    let setup = tokio::select! {
+        biased;
+        _ = term.recv() => Err("中继初始化已取消".into()),
+        _ = interrupt.recv() => Err("中继初始化已取消".into()),
+        _ = async {
+            #[cfg(feature = "release-channel")]
+            { hangup.recv().await; }
+            #[cfg(not(feature = "release-channel"))]
+            std::future::pending::<()>().await;
+        } => Err("中继初始化已取消".into()),
+        result = setup => result,
+    };
+    let (public, port, pid, password, proxy, mut profile) = match setup {
+        Ok(ready) => ready,
+        Err(error) => {
+            #[cfg(feature = "release-channel")]
+            if let Some(session) = session.as_deref_mut() {
+                let _ = session.stop();
+            }
+            let cleanup = held.close().await;
+            #[cfg(feature = "release-channel")]
+            let cleanup = cleanup.and_then(|()| {
+                if let (Some(journal), Some(session)) = (starting, session.as_deref_mut()) {
+                    session.initialization_closed(journal.finish()?);
+                }
+                Ok(())
+            });
+            if let Err(cleanup) = cleanup {
+                audit::stderr(format_args!("初始化资源关闭未确认：{cleanup}"));
+            }
+            return Err(error);
+        }
+    };
+    let listener = held.listener.take().expect("owns the public listener");
+    let dir = held.directory.take().expect("owns the workspace");
+    let mut child = held.relay.take().expect("owns the relay");
+    #[cfg(feature = "release-channel")]
+    let kernel_identity = observed_kernel.expect("observed the owned relay");
     if let Some(audit) = &mut audit {
         audit.generation(generation);
     }
-    let proxy =
-        reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?.basic_auth("guard", &password);
     let gate = Arc::new(Gateway {
         domains: key
             .constraints
@@ -375,7 +583,6 @@ pub async fn run(
         pid,
         password,
     });
-    let expected = key.constraints.expected_exit_ip.parse()?;
     let (tx, rx) = watch::channel(None);
     let mut traffic = JoinSet::new();
     let mut checks: JoinSet<Outcome> = JoinSet::new();
@@ -394,32 +601,6 @@ pub async fn run(
         }
         Ok(())
     };
-    #[cfg(feature = "release-channel")]
-    let kernel_identity = super::formal::identity(pid)?;
-    #[cfg(feature = "release-channel")]
-    let runner_identity = super::formal::identity(std::process::id())?;
-    #[cfg(feature = "release-channel")]
-    let mut profile = if let Some(s) = session.as_deref() {
-        verify_loopback_listener_owned_by_pid(public.port(), std::process::id())?;
-        s.bound(public, generation)?;
-        Some(chrome::Profile::Managed(Box::new(
-            guard_service::macos_usermode::profile::ManagedPersistent::reserve(
-                &s.run_id,
-                &format!("{generation:032x}"),
-                runner_identity,
-                [public.port(), port],
-                kernel_identity,
-            )?,
-        )))
-    } else {
-        None
-    };
-    #[cfg(not(feature = "release-channel"))]
-    let mut profile = opts
-        .launch_chrome
-        .as_deref()
-        .map(chrome::Profile::reserve)
-        .transpose()?;
     let entry = if profile.is_some() {
         "chrome"
     } else if opts.launch_cli {
@@ -722,10 +903,14 @@ pub async fn run(
     });
     drop(chrome_observation);
     if let Err(error) = children {
+        let _ = dir.keep();
         audit::stderr(format_args!("本轮子进程未确认终止：{error}"));
         session_result?;
         return Err(error.into());
     }
+    #[cfg(feature = "release-channel")]
+    let workspace = dir.path().to_owned();
+    dir.close()?;
     #[cfg(feature = "release-channel")]
     if let Err(error) = cli_closed {
         audit::stderr(format_args!("受管 CLI 未确认关闭：{error}"));
@@ -743,6 +928,7 @@ pub async fn run(
             target: s.target,
             kernel: kernel_identity,
             ports: [public.port(), port],
+            workspace: Some(workspace),
         };
         managed.finish(&closed)?;
         s.closed = true;
@@ -802,6 +988,48 @@ mod lifecycle_tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap()
+    }
+
+    #[cfg(feature = "release-channel")]
+    #[tokio::test]
+    async fn occupied_first_bind_has_no_owned_listener_to_cleanup() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let mut held = InitialResources::default();
+        assert_eq!(
+            open_public_listener(&mut held, addr.port(), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(held.listener.is_none());
+        held.close().await.unwrap();
+        assert_eq!(occupied.local_addr().unwrap(), addr);
+    }
+
+    #[cfg(feature = "release-channel")]
+    #[tokio::test]
+    async fn initialization_error_after_relay_spawn_reaps_child_and_explicitly_removes_directory() {
+        let mut held = InitialResources::default();
+        let addr = open_public_listener(&mut held, 0, None).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        held.directory = Some(directory);
+        let relay = sleeper();
+        let pid = relay.id().unwrap();
+        held.relay = Some(relay);
+        let uid = unsafe { libc::geteuid() };
+        let identity = process_identity(pid, uid).unwrap().unwrap();
+        assert!(initialize_relay(held.relay.as_mut().unwrap(), pid, 1, b"")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing config pipe"));
+        assert_eq!(process_identity(pid, uid).unwrap(), Some(identity));
+        held.close().await.unwrap();
+        assert_ne!(process_identity(pid, uid).unwrap(), Some(identity));
+        assert!(!path.exists());
+        TcpListener::bind(addr).await.unwrap();
     }
 
     #[cfg(feature = "release-channel")]

@@ -132,11 +132,14 @@ struct Receipt {
     identity_rule: String,
 }
 
-pub fn recover(expected_run: Option<&str>) -> io::Result<String> {
+pub fn recover(expected_run: Option<&SupervisedRun>) -> io::Result<String> {
     recover_product(PrivateDir::product(false), expected_run)
 }
 
-fn recover_product(root: io::Result<PrivateDir>, expected_run: Option<&str>) -> io::Result<String> {
+fn recover_product(
+    root: io::Result<PrivateDir>,
+    expected_run: Option<&SupervisedRun>,
+) -> io::Result<String> {
     let root = match root {
         Err(error) if error.kind() == io::ErrorKind::NotFound && expected_run.is_some() => {
             return Err(io::Error::other("会话资料目录不可见，无法确认本轮关闭"));
@@ -149,7 +152,11 @@ fn recover_product(root: io::Result<PrivateDir>, expected_run: Option<&str>) -> 
     recover_in(&root, boot_time()?, expected_run)
 }
 
-fn recover_in(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> io::Result<String> {
+fn recover_in(
+    root: &PrivateDir,
+    boot: i64,
+    expected_run: Option<&SupervisedRun>,
+) -> io::Result<String> {
     let slot = lock(root)?;
     let result = recover_locked(root, boot, expected_run);
     // A concurrent fork may still hold a copy of this descriptor until exec.
@@ -158,7 +165,11 @@ fn recover_in(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> io::R
     result.and_then(|detail| unlocked.map(|()| detail))
 }
 
-fn recover_locked(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> io::Result<String> {
+fn recover_locked(
+    root: &PrivateDir,
+    boot: i64,
+    expected_run: Option<&SupervisedRun>,
+) -> io::Result<String> {
     if !absent(&root.path().join("managed-chrome.reset-pending"))? {
         return Err(io::Error::other("资料重置尚未完成；已保留现场"));
     }
@@ -180,8 +191,23 @@ fn recover_locked(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> i
         }
         Err(e) => return Err(e),
     };
-    let r: Active = read_record(&file)?;
-    if expected_run.is_some_and(|run| run != r.run_id) {
+    let r = match read_record::<ActiveRecord>(&file)? {
+        ActiveRecord::Established(record) => record,
+        ActiveRecord::Starting(record) => {
+            if expected_run.is_some_and(|expected| {
+                expected.run_id != record.run_id || expected.runner != record.runner
+            }) {
+                return Err(io::Error::other("初始化记录属于另一轮会话"));
+            }
+            record.check(true)?;
+            record.record_closed(root)?;
+            root.remove_record(ACTIVE, &file)?;
+            return Ok("已确认本轮初始化资源关闭。".into());
+        }
+    };
+    if expected_run
+        .is_some_and(|expected| expected.run_id != r.run_id || expected.runner != r.owner)
+    {
         return Err(io::Error::other("活动记录属于另一轮会话，无法确认本轮关闭"));
     }
     let (profile, owner) = profile_at_boot(root, false, boot)?;
@@ -204,7 +230,7 @@ fn recover_locked(root: &PrivateDir, boot: i64, expected_run: Option<&str>) -> i
         Some(ref res)=>{
             if res.ports.contains(&0) || res.ports[0]==res.ports[1] {return Err(io::Error::other("端口证据无效"));}
             let target=match res.target {Target::Created(id)=>Some(id),Target::Reserved=>None,Target::Spawning if older_boot=>None,Target::Spawning=>return Err(io::Error::other("Chrome 创建期间记录中断；请保存现场并重启本机后重新检查占用"))};
-            let evidence=Closed{run_id:r.run_id.clone(),runner:r.owner,target,kernel:res.kernel,ports:res.ports};
+            let evidence=Closed{run_id:r.run_id.clone(),runner:r.owner,target,kernel:res.kernel,ports:res.ports,workspace:res.workspace.clone()};
             evidence.check(true)?;
             if !matches!(res.target,Target::Spawning) {closed=Some(evidence);}
             if closed.is_some() {"recorded_processes_and_ports"} else {"reboot_after_spawn_gap"}
@@ -310,12 +336,16 @@ mod tests {
     #[test]
     fn missing_directory_or_record_only_allows_recovery_without_a_known_run() {
         let (_temp, root, _profile, active) = fixture();
+        let expected = SupervisedRun {
+            run_id: active.run_id.clone(),
+            runner: active.owner,
+        };
         let uid = unsafe { libc::geteuid() };
         let missing = root.path().join("not-mounted");
         assert!(recover_product(PrivateDir::open(&missing, uid), None).is_ok());
-        assert!(recover_product(PrivateDir::open(&missing, uid), Some(&active.run_id)).is_err());
+        assert!(recover_product(PrivateDir::open(&missing, uid), Some(&expected)).is_err());
         assert!(recover_in(&root, boot_time().unwrap(), None).is_ok());
-        assert!(recover_in(&root, boot_time().unwrap(), Some(&active.run_id)).is_err());
+        assert!(recover_in(&root, boot_time().unwrap(), Some(&expected)).is_err());
         assert!(!root
             .path()
             .join(format!("closed-{}", active.run_id))
@@ -332,7 +362,14 @@ mod tests {
             let runner = process_identity(std::process::id(), uid).unwrap().unwrap();
             record_early_refusal(&root, &run, runner).unwrap();
             assert!(
-                recover_product(Ok(root), Some(&run)).is_err(),
+                recover_product(
+                    Ok(root),
+                    Some(&SupervisedRun {
+                        run_id: run,
+                        runner
+                    })
+                )
+                .is_err(),
                 "runner is still alive"
             );
             return;
@@ -352,13 +389,165 @@ mod tests {
         );
         let root = PrivateDir::open(&path, uid).unwrap();
         let boot = boot_time().unwrap();
-        assert!(recover_in(&root, boot, Some(&"1".repeat(32))).is_err());
-        recover_in(&root, boot, Some(&run)).unwrap();
-        recover_in(&root, boot, Some(&run)).unwrap();
+        let receipt: EarlyRefusal = read_record(
+            &root
+                .open_private(&early_refusal_name(&run).unwrap(), false)
+                .unwrap(),
+        )
+        .unwrap();
+        let expected = SupervisedRun {
+            run_id: run.clone(),
+            runner: receipt.runner,
+        };
+        let wrong_run = SupervisedRun {
+            run_id: "1".repeat(32),
+            runner: receipt.runner,
+        };
+        let (_, _, _, other) = self::fixture();
+        let wrong_runner = SupervisedRun {
+            run_id: run,
+            runner: other.owner,
+        };
+        assert_ne!(wrong_runner.runner, expected.runner);
+        assert!(recover_in(&root, boot, Some(&wrong_run)).is_err());
+        assert!(recover_in(&root, boot, Some(&wrong_runner)).is_err());
+        recover_in(&root, boot, Some(&expected)).unwrap();
+        recover_in(&root, boot, Some(&expected)).unwrap();
         assert!(!root.path().join(PROFILE).exists());
         let active = root.open_private(ACTIVE, true).unwrap();
-        assert!(recover_in(&root, boot, Some(&run)).is_err());
+        assert!(recover_in(&root, boot, Some(&expected)).is_err());
         drop(active);
+    }
+
+    #[test]
+    fn failed_first_bind_records_no_resources_and_does_not_touch_the_existing_listener() {
+        let (_t, root, _p, active) = fixture();
+        let expected = SupervisedRun {
+            run_id: active.run_id,
+            runner: active.owner,
+        };
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let mut startup = Starting::reserve_in(
+            PrivateDir::open(root.path(), uid).unwrap(),
+            &expected.run_id,
+            &active.generation,
+            expected.runner,
+        )
+        .unwrap();
+        startup.begin(StartupOperation::PublicListener).unwrap();
+        assert!(matches!(
+            read_record::<ActiveRecord>(&root.open_private(ACTIVE, false).unwrap()).unwrap(),
+            ActiveRecord::Starting(StartupRecord {
+                pending: Some(StartupOperation::PublicListener),
+                ..
+            })
+        ));
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        startup.rejected(StartupOperation::PublicListener).unwrap();
+        assert!(startup.finish().unwrap());
+        assert!(recover_in(&root, 0, Some(&expected)).is_ok());
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+
+    #[test]
+    fn initialization_recovery_requires_the_actual_relay_listener_and_directory_to_be_gone() {
+        let (_t, root, _p, active) = fixture();
+        let uid = unsafe { libc::geteuid() };
+        let expected = SupervisedRun {
+            run_id: active.run_id,
+            runner: active.owner,
+        };
+        let mut journal = Starting::reserve_in(
+            PrivateDir::open(root.path(), uid).unwrap(),
+            &expected.run_id,
+            &active.generation,
+            expected.runner,
+        )
+        .unwrap();
+        journal.begin(StartupOperation::PublicListener).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        journal
+            .public(listener.local_addr().unwrap().port())
+            .unwrap();
+        journal.begin(StartupOperation::Workspace).unwrap();
+        let directory = tempfile::tempdir_in(root.path()).unwrap();
+        journal.workspace(directory.path().to_owned()).unwrap();
+        journal.begin(StartupOperation::RelayPort).unwrap();
+        let port_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        journal
+            .relay_port(port_probe.local_addr().unwrap().port())
+            .unwrap();
+        drop(port_probe);
+        journal.begin(StartupOperation::RelayProcess).unwrap();
+        let mut relay = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        journal
+            .relay(process_identity(relay.id(), uid).unwrap().unwrap())
+            .unwrap();
+        assert!(recover_in(&root, 0, Some(&expected)).is_err());
+        // Model run interruption after persisting the real handles, then verify
+        // that the journal alone never claims those handles were released.
+        journal.lock.unlock().unwrap();
+        drop(journal);
+        assert!(recover_in(&root, 0, Some(&expected)).is_err());
+        relay.kill().unwrap();
+        relay.wait().unwrap();
+        assert!(recover_in(&root, 0, Some(&expected)).is_err());
+        drop(listener);
+        assert!(recover_in(&root, 0, Some(&expected)).is_err());
+        directory.close().unwrap();
+        recover_in(&root, 0, Some(&expected)).unwrap();
+        recover_in(&root, 0, Some(&expected)).unwrap();
+        assert!(!root.path().join("managed-chrome.active").exists());
+    }
+
+    #[test]
+    fn initialized_record_that_replaced_startup_is_recovered_without_a_conflicting_receipt() {
+        let (_t, root, _p, mut active) = fixture();
+        let uid = unsafe { libc::geteuid() };
+        let expected = SupervisedRun {
+            run_id: active.run_id.clone(),
+            runner: active.owner,
+        };
+        let start = Starting::reserve_in(
+            PrivateDir::open(root.path(), uid).unwrap(),
+            &active.run_id,
+            &active.generation,
+            active.owner,
+        )
+        .unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        active.resources = Some(Resources {
+            ports: [
+                first.local_addr().unwrap().port(),
+                second.local_addr().unwrap().port(),
+            ],
+            kernel: active.owner,
+            target: Target::Reserved,
+            workspace: None,
+        });
+        replace_active(&root, &start.active, &active).unwrap();
+        drop((first, second));
+        assert!(start.finish().is_err());
+        assert!(!root
+            .path()
+            .join(
+                startup_closed_name(&active.run_id)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            )
+            .exists());
+        recover_in(&root, 0, Some(&expected)).unwrap();
+        recover_in(&root, 0, Some(&expected)).unwrap();
     }
     #[test]
     fn legacy_requires_boot_boundary_and_refuses_a_live_socket_then_preserves_data() {
@@ -463,6 +652,7 @@ mod tests {
             kernel: r.owner,
             target: Target::Created(live),
             ports,
+            workspace: None,
         });
         let file = write_record(&root, ACTIVE, &r).unwrap();
         let slot = lock(&root).unwrap();
@@ -487,14 +677,30 @@ mod tests {
             kernel: r.owner,
             ports,
             target: Some(r.owner),
+            workspace: None,
         }
         .record_in(&root)
         .unwrap();
-        assert!(recover_in(&root, 0, Some(&"1".repeat(32))).is_err());
+        let (_, _, _, other) = fixture();
+        let expected = SupervisedRun {
+            run_id: r.run_id.clone(),
+            runner: r.owner,
+        };
+        let wrong_run = SupervisedRun {
+            run_id: "1".repeat(32),
+            runner: r.owner,
+        };
+        let wrong_runner = SupervisedRun {
+            run_id: r.run_id.clone(),
+            runner: other.owner,
+        };
+        assert!(recover_in(&root, 0, Some(&wrong_run)).is_err());
+        assert!(recover_in(&root, 0, Some(&wrong_runner)).is_err());
         assert!(root.path().join("managed-chrome.active").exists());
-        recover_in(&root, 0, Some(&r.run_id)).unwrap();
-        assert!(recover_in(&root, 0, Some(&r.run_id)).is_ok());
-        assert!(recover_in(&root, 0, Some(&"1".repeat(32))).is_err());
+        recover_in(&root, 0, Some(&expected)).unwrap();
+        assert!(recover_in(&root, 0, Some(&expected)).is_ok());
+        assert!(recover_in(&root, 0, Some(&wrong_run)).is_err());
+        assert!(recover_in(&root, 0, Some(&wrong_runner)).is_err());
         assert!(root.path().join(format!("closed-{}", r.run_id)).exists());
         assert!(p.path().join("login-sentinel").exists());
     }

@@ -2,7 +2,7 @@
 //! The caller still owns proof verification and the process creation boundary.
 use super::PrivateDir;
 use serde::{Deserialize, Serialize};
-use shared_types::managed_session::{valid_id, ProcessIdentity};
+use shared_types::managed_session::{valid_id, ProcessIdentity, SupervisedRun};
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -55,6 +55,8 @@ struct Resources {
     ports: [u16; 2],
     kernel: ProcessIdentity,
     target: Target,
+    #[serde(default)]
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -62,6 +64,240 @@ enum Target {
     Reserved,
     Spawning,
     Created(ProcessIdentity),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ActiveRecord {
+    Established(Active),
+    Starting(StartupRecord),
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+pub enum StartupOperation {
+    PublicListener,
+    Workspace,
+    RelayPort,
+    RelayProcess,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StartupRecord {
+    run_id: String,
+    generation: String,
+    runner: ProcessIdentity,
+    pending: Option<StartupOperation>,
+    public: Option<u16>,
+    workspace: Option<PathBuf>,
+    relay_port: Option<u16>,
+    relay: Option<ProcessIdentity>,
+}
+
+pub struct Starting {
+    root: PrivateDir,
+    active: File,
+    record: StartupRecord,
+    lock: File,
+}
+
+impl Starting {
+    pub fn reserve(run: &str, generation: &str, runner: ProcessIdentity) -> io::Result<Self> {
+        Self::reserve_in(PrivateDir::product(false)?, run, generation, runner)
+    }
+
+    fn reserve_in(
+        root: PrivateDir,
+        run: &str,
+        generation: &str,
+        runner: ProcessIdentity,
+    ) -> io::Result<Self> {
+        if !valid_id(run) || !valid_id(generation) || !runner.valid() {
+            return Err(io::Error::other("invalid initializing Chrome identity"));
+        }
+        let lock = lock(&root)?;
+        no_active_session(&root)?;
+        let record = StartupRecord {
+            run_id: run.into(),
+            generation: generation.into(),
+            runner,
+            pending: None,
+            public: None,
+            workspace: None,
+            relay_port: None,
+            relay: None,
+        };
+        let active = write_record(&root, ACTIVE, &record)?;
+        Ok(Self {
+            root,
+            active,
+            record,
+            lock,
+        })
+    }
+
+    fn change(&mut self, change: impl FnOnce(&mut StartupRecord)) -> io::Result<()> {
+        let mut record = self.record.clone();
+        change(&mut record);
+        self.active = replace_active(&self.root, &self.active, &record)?;
+        self.record = record;
+        Ok(())
+    }
+
+    pub fn begin(&mut self, operation: StartupOperation) -> io::Result<()> {
+        if self.record.pending.is_some() {
+            return Err(io::Error::other("uncertain initialization operation"));
+        }
+        self.change(|record| record.pending = Some(operation))
+    }
+
+    fn complete(
+        &mut self,
+        operation: StartupOperation,
+        f: impl FnOnce(&mut StartupRecord),
+    ) -> io::Result<()> {
+        if self.record.pending != Some(operation) {
+            return Err(io::Error::other("unexpected initialization operation"));
+        }
+        self.change(|record| {
+            f(record);
+            record.pending = None;
+        })
+    }
+
+    pub fn public(&mut self, port: u16) -> io::Result<()> {
+        self.complete(StartupOperation::PublicListener, |record| {
+            record.public = Some(port)
+        })
+    }
+
+    pub fn workspace(&mut self, path: PathBuf) -> io::Result<()> {
+        self.complete(StartupOperation::Workspace, |record| {
+            record.workspace = Some(path)
+        })
+    }
+
+    pub fn relay_port(&mut self, port: u16) -> io::Result<()> {
+        self.complete(StartupOperation::RelayPort, |record| {
+            record.relay_port = Some(port)
+        })
+    }
+
+    pub fn relay(&mut self, relay: ProcessIdentity) -> io::Result<()> {
+        self.complete(StartupOperation::RelayProcess, |record| {
+            record.relay = Some(relay)
+        })
+    }
+
+    /// Called only when the operation is known to have acquired no resources.
+    pub fn rejected(&mut self, operation: StartupOperation) -> io::Result<()> {
+        self.complete(operation, |_| ())
+    }
+
+    pub fn activate(self) -> Result<ManagedPersistent, (io::Error, Box<Self>)> {
+        let prepared = (|| {
+            let (Some(public), Some(relay_port), Some(kernel)) = (
+                self.record.public,
+                self.record.relay_port,
+                self.record.relay,
+            ) else {
+                return Err(io::Error::other("Chrome initialization is incomplete"));
+            };
+            if self.record.pending.is_some() || self.record.workspace.is_none() {
+                return Err(io::Error::other("Chrome initialization is incomplete"));
+            }
+            let (profile, owner) = prepare_profile(&self.root)?;
+            let record = Active {
+                profile: owner.clone(),
+                run_id: self.record.run_id.clone(),
+                generation: self.record.generation.clone(),
+                owner: self.record.runner,
+                resources: Some(Resources {
+                    ports: [public, relay_port],
+                    kernel,
+                    target: Target::Reserved,
+                    workspace: self.record.workspace.clone(),
+                }),
+            };
+            let active = replace_active(&self.root, &self.active, &record)?;
+            Ok((profile, owner, record, active))
+        })();
+        match prepared {
+            Ok((profile, owner, record, active)) => Ok(ManagedPersistent {
+                root: self.root,
+                profile,
+                owner,
+                active,
+                record,
+                _lock: self.lock,
+            }),
+            Err(error) => Err((error, Box::new(self))),
+        }
+    }
+
+    pub fn finish(self) -> io::Result<bool> {
+        let active = self.root.open_private(ACTIVE, false)?;
+        let (expected, current) = (self.active.metadata()?, active.metadata()?);
+        if (expected.dev(), expected.ino()) != (current.dev(), current.ino())
+            || read_record::<StartupRecord>(&active)? != self.record
+        {
+            return Err(io::Error::other("初始化记录已变更，不能写入初始化关闭回执"));
+        }
+        self.record.check(false)?;
+        let untouched = self.record.public.is_none()
+            && self.record.workspace.is_none()
+            && self.record.relay_port.is_none()
+            && self.record.relay.is_none();
+        self.record.record_closed(&self.root)?;
+        self.root.remove_record(ACTIVE, &self.active)?;
+        Ok(untouched)
+    }
+}
+
+impl StartupRecord {
+    fn check(&self, check_runner: bool) -> io::Result<()> {
+        use shared_types::managed_session::macos::process_identity;
+        if self.pending.is_some()
+            || !valid_id(&self.run_id)
+            || !valid_id(&self.generation)
+            || !self.runner.valid()
+        {
+            return Err(io::Error::other("初始化中的资源身份未确认"));
+        }
+        let uid = unsafe { libc::geteuid() };
+        for process in [check_runner.then_some(self.runner), self.relay]
+            .into_iter()
+            .flatten()
+        {
+            if process_identity(process.pid, uid)? == Some(process) {
+                return Err(io::Error::other("初始化的运行者或中继尚未退出"));
+            }
+        }
+        check_ports([self.public, self.relay_port].into_iter().flatten())?;
+        check_workspace(self.workspace.as_deref())
+    }
+
+    fn record_closed(&self, root: &PrivateDir) -> io::Result<()> {
+        recovery::put_once(root, &startup_closed_name(&self.run_id)?, self)
+    }
+}
+
+fn startup_closed_name(run: &str) -> io::Result<std::ffi::CString> {
+    if !valid_id(run) {
+        return Err(io::Error::other("invalid initialization closure identity"));
+    }
+    Ok(std::ffi::CString::new(format!("startup-closed-{run}")).unwrap())
+}
+
+fn replace_active<T: Serialize>(root: &PrivateDir, active: &File, record: &T) -> io::Result<File> {
+    let tmp = std::ffi::CString::new(format!(
+        ".active-{}",
+        hex::encode(rand::random::<[u8; 16]>())
+    ))
+    .unwrap();
+    let replacement = write_record(root, &tmp, record)?;
+    root.replace_record(&tmp, ACTIVE, &replacement, active)?;
+    Ok(replacement)
 }
 
 #[derive(Serialize)]
@@ -393,23 +629,7 @@ pub fn needs_initial_sign_in() -> io::Result<bool> {
 }
 
 impl ManagedPersistent {
-    pub fn reserve(
-        run_id: &str,
-        generation: &str,
-        owner: ProcessIdentity,
-        ports: [u16; 2],
-        kernel: ProcessIdentity,
-    ) -> io::Result<Self> {
-        Self::reserve_in(
-            PrivateDir::product(true)?,
-            run_id,
-            generation,
-            owner,
-            ports,
-            kernel,
-        )
-    }
-
+    #[cfg(test)]
     fn reserve_in(
         root: PrivateDir,
         run_id: &str,
@@ -423,10 +643,7 @@ impl ManagedPersistent {
         }
         let exclusive = lock(&root)?;
         no_active_session(&root)?;
-        let (profile, ownership) = profile_and_ownership(&root, true)?;
-        first_release(&root, &ownership)?;
-        no_chrome_holders(&profile)?;
-        refresh_markers(&root, &ownership, recovery::boot_time()?)?;
+        let (profile, ownership) = prepare_profile(&root)?;
         let record = Active {
             profile: ownership.clone(),
             run_id: run_id.into(),
@@ -436,6 +653,7 @@ impl ManagedPersistent {
                 ports,
                 kernel,
                 target: Target::Reserved,
+                workspace: None,
             }),
         };
         let active = write_record(&root, ACTIVE, &record)?;
@@ -455,15 +673,7 @@ impl ManagedPersistent {
             .as_mut()
             .expect("new reservation has resources")
             .target = target;
-        let tmp = std::ffi::CString::new(format!(
-            ".active-{}",
-            hex::encode(rand::random::<[u8; 16]>())
-        ))
-        .unwrap();
-        let replacement = write_record(&self.root, &tmp, &self.record)?;
-        self.root
-            .replace_record(&tmp, ACTIVE, &replacement, &self.active)?;
-        self.active = replacement;
+        self.active = replace_active(&self.root, &self.active, &self.record)?;
         Ok(())
     }
     pub fn spawning(&mut self) -> io::Result<()> {
@@ -510,6 +720,14 @@ impl ManagedPersistent {
             .remove_record(ACTIVE, &self.active)
             .map_err(|e| stage("active_removal", e))
     }
+}
+
+fn prepare_profile(root: &PrivateDir) -> io::Result<(PrivateDir, Ownership)> {
+    let (profile, ownership) = profile_and_ownership(root, true)?;
+    first_release(root, &ownership)?;
+    no_chrome_holders(&profile)?;
+    refresh_markers(root, &ownership, recovery::boot_time()?)?;
+    Ok((profile, ownership))
 }
 
 /// Only the explicitly confirmed reset entry point calls this. The durable
@@ -651,6 +869,7 @@ mod tests {
             target: None,
             kernel: kernel_identity,
             ports,
+            workspace: None,
         };
         assert!(closed.check(false).is_err());
         assert!(path.join("managed-chrome.active").exists());
@@ -673,6 +892,8 @@ pub struct Closed {
     pub target: Option<ProcessIdentity>,
     pub kernel: ProcessIdentity,
     pub ports: [u16; 2],
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
 }
 impl Closed {
     pub fn check(&self, check_runner: bool) -> io::Result<()> {
@@ -704,16 +925,32 @@ impl Closed {
                 ));
             }
         }
-        for port in self.ports {
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-                .map_err(|e| io::Error::other(format!("回环端口 {port} 无法确认释放：{e}")))?;
-        }
-        Ok(())
+        check_ports(self.ports)?;
+        check_workspace(self.workspace.as_deref())
     }
     fn record_in(&self, root: &PrivateDir) -> io::Result<()> {
         recovery::put_once(root, &closed_name(&self.run_id)?, self)?;
         Ok(())
     }
+}
+fn check_ports(ports: impl IntoIterator<Item = u16>) -> io::Result<()> {
+    for port in ports {
+        if port == 0 {
+            return Err(io::Error::other("invalid recorded loopback port"));
+        }
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|e| io::Error::other(format!("回环端口 {port} 无法确认释放：{e}")))?;
+    }
+    Ok(())
+}
+
+fn check_workspace(workspace: Option<&Path>) -> io::Result<()> {
+    if let Some(path) = workspace {
+        if !path.is_absolute() || !absent(path)? {
+            return Err(io::Error::other("中继临时目录未确认清理"));
+        }
+    }
+    Ok(())
 }
 fn closed_name(run: &str) -> io::Result<std::ffi::CString> {
     if !valid_id(run) {
@@ -747,6 +984,19 @@ pub fn record_early_refusal(
     if runner.pid != std::process::id() || process_identity(runner.pid, uid)? != Some(runner) {
         return Err(io::Error::other("unexpected refusal runner identity"));
     }
+    match root.open_private(ACTIVE, false) {
+        Ok(file) => {
+            let active_run = match read_record::<ActiveRecord>(&file)? {
+                ActiveRecord::Established(record) => record.run_id,
+                ActiveRecord::Starting(record) => record.run_id,
+            };
+            if active_run == run {
+                return Err(io::Error::other("本轮已有初始化或活动记录"));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
     recovery::put_once(
         root,
         &early_refusal_name(run)?,
@@ -757,23 +1007,26 @@ pub fn record_early_refusal(
     )
 }
 
-pub fn verify_closed(run: &str) -> io::Result<()> {
+pub fn verify_closed(expected: &SupervisedRun) -> io::Result<()> {
     let root = PrivateDir::product(false)?;
     let _lock = lock(&root)?;
-    verify_closed_locked(&root, run)
+    verify_closed_locked(&root, expected)
 }
 
-fn verify_closed_locked(root: &PrivateDir, run: &str) -> io::Result<()> {
+fn verify_closed_locked(root: &PrivateDir, expected: &SupervisedRun) -> io::Result<()> {
     use shared_types::managed_session::macos::process_identity;
     no_active_session(root)?;
+    let run = expected.run_id.as_str();
     let closed_name = closed_name(run)?;
+    let startup_name = startup_closed_name(run)?;
     match root.open_private(&early_refusal_name(run)?, false) {
         Ok(file) => {
             let refused: EarlyRefusal = read_record(&file)?;
             let uid = unsafe { libc::geteuid() };
             if refused.run_id != run
-                || !refused.runner.valid()
+                || refused.runner != expected.runner
                 || !absent(&root.path().join(closed_name.to_str().unwrap()))?
+                || !absent(&root.path().join(startup_name.to_str().unwrap()))?
                 || process_identity(refused.runner.pid, uid)? == Some(refused.runner)
             {
                 return Err(io::Error::other("本轮早拒回执与运行者或关闭证据不符"));
@@ -783,10 +1036,24 @@ fn verify_closed_locked(root: &PrivateDir, run: &str) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
+    match root.open_private(&startup_name, false) {
+        Ok(file) => {
+            let closed: StartupRecord = read_record(&file)?;
+            if closed.run_id != run
+                || closed.runner != expected.runner
+                || !absent(&root.path().join(closed_name.to_str().unwrap()))?
+            {
+                return Err(io::Error::other("初始化关闭回执与本轮不符"));
+            }
+            return closed.check(true);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
     let (profile, _) = profile_and_ownership(root, false)?;
     no_chrome_holders(&profile)?;
     let closed: Closed = read_record(&root.open_private(&closed_name, false)?)?;
-    if closed.run_id != run {
+    if closed.run_id != run || closed.runner != expected.runner {
         return Err(io::Error::other("closure record belongs to another run"));
     }
     closed.check(true)

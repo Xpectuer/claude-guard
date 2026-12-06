@@ -38,6 +38,59 @@ impl ProcessIdentity {
     }
 }
 
+/// The run selected by the supervisor and the process it actually observed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupervisedRun {
+    pub run_id: String,
+    pub runner: ProcessIdentity,
+}
+
+impl std::fmt::Display for SupervisedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}:{}",
+            self.run_id,
+            self.runner.pid,
+            self.runner.started_seconds,
+            self.runner.started_microseconds
+        )
+    }
+}
+
+impl std::str::FromStr for SupervisedRun {
+    type Err = io::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut fields = raw.split(':');
+        let (Some(run), Some(pid), Some(seconds), Some(micros), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(invalid("expected run:pid:seconds:microseconds"));
+        };
+        let runner = ProcessIdentity {
+            pid: pid.parse().map_err(|_| invalid("invalid runner PID"))?,
+            started_seconds: seconds
+                .parse()
+                .map_err(|_| invalid("invalid runner start time"))?,
+            started_microseconds: micros
+                .parse()
+                .map_err(|_| invalid("invalid runner start time"))?,
+        };
+        if !valid_id(run) || !runner.valid() {
+            return Err(invalid("invalid supervised run identity"));
+        }
+        Ok(Self {
+            run_id: run.into(),
+            runner,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Creation {

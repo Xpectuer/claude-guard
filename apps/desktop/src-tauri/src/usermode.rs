@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use shared_types::managed_session::{
     bundle::Bundle, macos::process_identity, Cleanup, Creation, Delivery, Entry, Event, Frame,
-    Observation, ProcessIdentity, MAX_FRAME_BYTES, STALE_AFTER,
+    Observation, ProcessIdentity, SupervisedRun, MAX_FRAME_BYTES, STALE_AFTER,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,8 @@ struct Model {
     exit_ready: bool,
     chrome_proof: Option<ProofExpiry>,
     chrome_proof_round: u64,
-    unconfirmed_run: Option<String>,
+    unconfirmed_run: Option<SupervisedRun>,
+    unidentified_runner: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -148,7 +149,10 @@ impl Model {
         false
     }
 
-    fn begin_recovery(&mut self) -> io::Result<Option<String>> {
+    fn begin_recovery(&mut self) -> io::Result<Option<SupervisedRun>> {
+        if self.unidentified_runner {
+            return Err(io::Error::other("未取得本轮运行者身份，无法确认关闭"));
+        }
         if !self.can_recover() {
             return Err(io::Error::other("会话正在运行或资料操作尚未结束"));
         }
@@ -346,7 +350,7 @@ async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
         let mut command = configure_runner(&path);
         command.arg("--recover-chrome-profile");
         if let Some(run) = &run {
-            command.arg(run);
+            command.arg(run.to_string());
         }
         command.stderr(Stdio::piped()).kill_on_drop(true);
         let output = timeout(WAIT_FOR_EXIT, command.output()).await??;
@@ -502,12 +506,18 @@ fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     let run_id = hex::encode(rand::random::<[u8; 16]>());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = supervise(&app, path, &run_id, recv).await;
+        let mut expected = None;
+        let result = supervise(&app, path, &run_id, recv, &mut expected).await;
         let (phase, detail) =
             result.unwrap_or_else(|error| (Phase::Unconfirmed, error.to_string()));
         let state = app.state::<Store>();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        state.unconfirmed_run = (phase == Phase::Unconfirmed).then_some(run_id);
+        state.unidentified_runner = phase == Phase::Unconfirmed && expected.is_none();
+        state.unconfirmed_run = if phase == Phase::Unconfirmed {
+            expected
+        } else {
+            None
+        };
         state.phase = phase;
         state.detail = Some(detail);
         state.stop = None;
@@ -529,10 +539,10 @@ fn terminate(child: &Child, identity: ProcessIdentity, uid: u32) -> io::Result<(
     Ok(())
 }
 
-async fn check_closed(runner: &Path, run_id: &str) -> bool {
+async fn check_closed(runner: &Path, run: &SupervisedRun) -> bool {
     matches!(
         timeout(WAIT_FOR_EXIT,
-            configure_runner(runner).args(["--verify-closed-run", run_id]).kill_on_drop(true).status()
+            configure_runner(runner).arg("--verify-closed-run").arg(run.to_string()).kill_on_drop(true).status()
         ).await, Ok(Ok(status)) if status.success()
     )
 }
@@ -542,6 +552,7 @@ async fn supervise(
     path: PathBuf,
     run_id: &str,
     mut stop: oneshot::Receiver<()>,
+    expected: &mut Option<SupervisedRun>,
 ) -> io::Result<(Phase, String)> {
     let mut child = match configure_runner(&path)
         .args(["--launch-chrome", "--session-run-id", run_id])
@@ -551,8 +562,8 @@ async fn supervise(
         Ok(child) => child,
         Err(error) => {
             return Ok((
-                Phase::Finished,
-                format!("无法启动会话运行器，未创建目标：{error}"),
+                Phase::Unconfirmed,
+                format!("无法确认会话运行器是否已启动：{error}"),
             ))
         }
     };
@@ -568,6 +579,11 @@ async fn supervise(
             return Ok((Phase::Unconfirmed, "会话进程身份未证实".into()));
         }
     };
+    let run = SupervisedRun {
+        run_id: run_id.into(),
+        runner: identity,
+    };
+    *expected = Some(run.clone());
     let pipe = child
         .stdout
         .take()
@@ -689,7 +705,7 @@ async fn supervise(
             && target_gone
             && observation.is_finished()
             && cleanup == Cleanup::Confirmed
-            && check_closed(&path, run_id).await
+            && check_closed(&path, &run).await
         {
             if creation == Creation::Absent {
                 outcome = "启动被拒绝，目标未创建".into();
@@ -913,7 +929,14 @@ mod tests {
 
     #[test]
     fn early_refusal_recovery_allows_a_retry_or_one_pending_exit() {
-        let run = "e".repeat(32);
+        let run = SupervisedRun {
+            run_id: "e".repeat(32),
+            runner: ProcessIdentity {
+                pid: 20,
+                started_seconds: 100,
+                started_microseconds: 3,
+            },
+        };
         let recovered = Ok("本轮会话已确认关闭".into());
         for wants_quit in [false, true] {
             let mut model = Model {
@@ -933,29 +956,42 @@ mod tests {
 
     #[test]
     fn failed_recovery_keeps_window_recoverable_and_quit_waiting() {
-        let run = "a".repeat(32);
+        let run = SupervisedRun {
+            run_id: "a".repeat(32),
+            runner: ProcessIdentity {
+                pid: 20,
+                started_seconds: 100,
+                started_microseconds: 3,
+            },
+        };
         let mut model = Model {
             phase: Phase::Unconfirmed,
             unconfirmed_run: Some(run.clone()),
             wants_quit: true,
             ..Model::default()
         };
-        assert_eq!(
-            model.begin_recovery().unwrap().as_deref(),
-            Some(run.as_str())
-        );
+        assert_eq!(model.begin_recovery().unwrap().as_ref(), Some(&run));
         assert!(!model.finish_recovery(&Err(io::Error::other("会话资料目录不可见"))));
         let view = model.snapshot(None, utc_ms(), Instant::now());
         assert!(view.can_recover && !view.can_start && !model.exit_ready);
         assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
         assert!(model.wants_quit);
-        assert_eq!(
-            model.begin_recovery().unwrap().as_deref(),
-            Some(run.as_str())
-        );
+        assert_eq!(model.begin_recovery().unwrap().as_ref(), Some(&run));
         assert!(model.finish_recovery(&Ok("已恢复".into())));
         assert!(!model.wants_quit);
         assert!(model.unconfirmed_run.is_none());
+    }
+
+    #[test]
+    fn missing_supervisor_process_identity_cannot_be_recovered_as_a_generic_scan() {
+        let mut model = Model {
+            phase: Phase::Unconfirmed,
+            wants_quit: true,
+            unidentified_runner: true,
+            ..Model::default()
+        };
+        assert!(model.begin_recovery().is_err());
+        assert!(model.wants_quit && !model.exit_ready);
     }
 
     #[tokio::test]
