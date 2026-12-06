@@ -409,6 +409,61 @@ async fn usermode_prepare_chrome(app: AppHandle) -> Result<(), String> {
     }
 }
 
+async fn run_recovery(
+    path: &Path,
+    run: Option<&SupervisedRun>,
+    allow_uninitialized: bool,
+    limit: Duration,
+) -> io::Result<String> {
+    let first_use = run.is_none() && allow_uninitialized;
+    let mut command = configure_runner(path);
+    command.arg("--recover-chrome-profile");
+    if let Some(run) = run {
+        command.arg(run.to_string());
+    } else if first_use {
+        command.arg("--allow-uninitialized");
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("configured stdout pipe");
+    let mut stderr = child.stderr.take().expect("configured stderr pipe");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let completed = timeout(limit, async {
+        tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        )
+    })
+    .await;
+    let status = match completed {
+        Ok(result) => result?.0,
+        Err(_) => {
+            // Only a reaped checker can grant eligibility to start a fresh scan.
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
+            let error = io::Error::new(io::ErrorKind::TimedOut, "占用检查超时，检查进程已退出");
+            return Err(if first_use {
+                io::Error::other(IncompleteFirstUseScan(error))
+            } else {
+                error
+            });
+        }
+    };
+    if !status.success() {
+        let error = io::Error::other(String::from_utf8_lossy(&err).trim().to_owned());
+        if first_use && status.code() == Some(i32::from(IncompleteFirstUseScan::EXIT_CODE)) {
+            return Err(io::Error::other(IncompleteFirstUseScan(error)));
+        }
+        return Err(error);
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
 #[tauri::command]
 async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
     let store = app.state::<Store>();
@@ -419,25 +474,7 @@ async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
     };
     let result: io::Result<String> = async {
         let path = verified_runner().await?;
-        let mut command = configure_runner(&path);
-        command.arg("--recover-chrome-profile");
-        if let Some(run) = &run {
-            command.arg(run.to_string());
-        } else if allow_uninitialized {
-            command.arg("--allow-uninitialized");
-        }
-        command.stderr(Stdio::piped()).kill_on_drop(true);
-        let output = timeout(WAIT_FOR_EXIT, command.output()).await??;
-        if !output.status.success() {
-            let error = io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-            if allow_uninitialized
-                && output.status.code() == Some(i32::from(IncompleteFirstUseScan::EXIT_CODE))
-            {
-                return Err(io::Error::other(IncompleteFirstUseScan(error)));
-            }
-            return Err(error);
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        run_recovery(&path, run.as_ref(), allow_uninitialized, WAIT_FOR_EXIT).await
     }
     .await;
     let exit = store
@@ -959,6 +996,76 @@ mod tests {
         assert!(model.phase == Phase::Connecting);
         request_stop(&mut model);
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn outer_timeout_reaps_checker_before_first_use_retry_and_keeps_known_run_strict() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("checker");
+        let pid_file = script.with_extension("pid");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo "$$" > "$0.pid"
+if [ ! -f "$0.ready" ]; then exec /bin/sleep 30; fi
+[ "$1" = "--recover-chrome-profile" ] && [ "$2" = "--allow-uninitialized" ] || exit 1
+echo checked
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut model = Model::default();
+        model.begin_recovery().unwrap();
+        assert!(!model.request_quit());
+        let result = run_recovery(
+            &script,
+            None,
+            model.phase == Phase::CheckingFirstUse,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(IncompleteFirstUseScan::is_reported_by(
+            result.as_ref().unwrap_err()
+        ));
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert!(!model.finish_recovery(&result));
+        let run = SupervisedRun {
+            run_id: "a".repeat(32),
+            runner: ProcessIdentity {
+                pid: 5,
+                started_seconds: 6,
+                started_microseconds: 7,
+            },
+        };
+        let error = run_recovery(&script, Some(&run), true, Duration::from_millis(250))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        model.begin_recovery().unwrap();
+        std::fs::write(script.with_extension("ready"), "").unwrap();
+        let retry = run_recovery(
+            &script,
+            None,
+            model.phase == Phase::CheckingFirstUse,
+            WAIT_FOR_EXIT,
+        )
+        .await;
+        assert_eq!(retry.as_deref().unwrap(), "checked");
+        assert!(model.finish_recovery(&retry));
+        assert!(!model.consume_quit());
     }
 
     #[test]

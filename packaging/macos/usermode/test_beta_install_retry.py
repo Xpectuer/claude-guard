@@ -98,15 +98,44 @@ check_duplicate_bundle() {{ :; }}
         result = subprocess.run(["/bin/bash", "-c", self.guard + "\n" + command], capture_output=True)
         self.assertEqual(result.returncode, expected, result.stderr.decode())
 
-    def postinstall(self):
+    def postinstall(self, fail_sync=None):
         post = (HERE / "beta-postinstall.sh").read_text().replace("@CDHASH@", self.incoming)
         post = post.replace("/private/var/db/com.claudeguard.usermode-beta.cdhash", str(self.pin))
         post = post.replace("/Applications/Claude Guard.app", str(self.app))
         post = post.replace('"$(id -u)" = 0', f'"$(id -u)" = {os.getuid()}').replace(
             'chown root:wheel "$tmp"', ':')
-        subprocess.run(["/bin/bash", "-c", post, "postinstall", "pkg", "dst", "/"], check=True,
-                       capture_output=True)
-        self.assertEqual(self.pin.read_text(), self.incoming + "\n")
+        trace = self.root / "publication-order"
+        trace.write_text("")
+        observe = r"""
+fixture_sync() {
+    local phase=file
+    [[ -d "${!#}" ]] && phase=directory
+    printf '%s:%s\n' "$phase" "$(cat "$pin")" >> "$trace"
+    [[ "$phase" != "$fault" ]] || return 17
+    /usr/bin/perl "$@"
+}
+"""
+        post = post.replace("/usr/bin/perl ", "fixture_sync ")
+        post = post.replace("tmp=$(mktemp", observe + "\ntmp=$(mktemp")
+        initial = self.pin.read_text().strip()
+        result = subprocess.run(["/bin/bash", "-c", post, "postinstall", "pkg", "dst", "/"],
+                                env={**os.environ, "trace": str(trace), "fault": fail_sync or ""},
+                                capture_output=True)
+        expected = [f"file:{initial}"]
+        if fail_sync != "file":
+            expected.append(f"directory:{self.incoming}")
+        self.assertEqual(trace.read_text().splitlines(), expected)
+        self.assertEqual(result.returncode, 17 if fail_sync else 0, result.stderr.decode())
+        self.assertEqual(self.pin.read_text().strip(), initial if fail_sync == "file" else self.incoming)
+
+    def test_postinstall_sync_errors_require_same_package_reentry(self):
+        self.postinstall(fail_sync="file")
+        self.run_guard(0)
+        self.postinstall(fail_sync="directory")
+        self.run_guard(0)
+        self.postinstall()
+        self.receipt("2")
+        self.run_guard(0, "verify_installed")
 
     def test_staged_uninstall_payload_requires_matching_beta_pin(self):
         stage = self.root / ".claude-guard-removal.abcd1234"
