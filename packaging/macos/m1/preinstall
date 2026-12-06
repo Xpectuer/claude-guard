@@ -12,15 +12,5 @@ if absent "$root" && absent "$job"; then
     msg=$(/bin/launchctl print "system/$label" 2>&1) && exit 77
     case "$msg" in *'Could not find service'*) exit 0;; *) exit 77;; esac
 fi
-# Only an installed release whose verifier identifies the currently running
-# image may hand off. Leave the old job live throughout payload extraction.
-version=$(/usr/sbin/pkgutil --pkg-info-plist com.claudeguard.pkg.recovery | /usr/bin/plutil -extract pkg-version raw -)
-case "$version" in ''|*[!0-9.]*) exit 77;; esac
-[ "$version" = '@OLD@' ] || exit 77
-[ "$version" != '@VERSION@' ] && absent "$root/@VERSION@" || exit 77
-[ ! -L "$root" ] && [ ! -L "$root/$version" ] && [ ! -L "$job" ] || exit 77
-[ "$(/usr/bin/stat -f '%u:%Lp' "$root")" = 0:755 ] || exit 77
-[ "$(/usr/bin/stat -f '%u:%Lp' "$root/$version")" = 0:755 ] || exit 77
-[ "$(/usr/bin/stat -f '%u:%Lp' "$root/$version/verify")" = 0:755 ] && [ ! -L "$root/$version/verify" ] || exit 77
-/usr/bin/cmp "$root/$version/job.plist" "$job"
-"$(dirname "$0")/verify-prior"
+echo '现有组件或注册名称已占用。请使用为该前版构建的独立事务升级包。' >&2
+exit 77

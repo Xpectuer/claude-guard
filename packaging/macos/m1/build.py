@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -43,14 +44,8 @@ def build(out, tmp, version, previous):
     constants.write_text("\n".join(f"let {k} = {json.dumps(v)}" for k, v in identity.items()))
     run(*swift, SOURCE / "verifier/main.swift", SOURCE / "verifier/receipt.swift", constants, obj, "-o", payload / "verify")
     shutil.copy(payload / "verify", out / "verify-release")
-    previous_version = "unsupported"
-    if previous:
-        previous_version = json.loads((previous / "pins.json").read_text())["version"]
-        if not re.fullmatch(r"\d+\.\d+\.\d+", previous_version) or tuple(map(int, previous_version.split("."))) >= tuple(map(int, version.split("."))):
-            raise ValueError("Upgrade must pin an older trusted release")
-        shutil.copy(previous / "verify-release", scripts / "verify-prior")
     for name in ["preinstall", "postinstall"]:
-        text = (SOURCE / name).read_text().replace("@VERSION@", version).replace("@OLD@", previous_version)
+        text = (SOURCE / name).read_text().replace("@VERSION@", version)
         script = scripts / name
         script.write_text(text)
         script.chmod(0o755)
@@ -82,4 +77,38 @@ if __name__ == "__main__":
     dest = a.output.resolve()
     dest.mkdir(exist_ok=False)
     with tempfile.TemporaryDirectory() as d:
-        build(dest, Path(d), a.version, a.previous)
+        temp = Path(d)
+        if a.previous is None:
+            build(dest,temp,a.version,None)
+        else:
+            previous = a.previous.resolve()
+            old = json.loads((previous / "pins.json").read_bytes())["version"]
+            if not re.fullmatch(r"\d+\.\d+\.\d+",old) or tuple(map(int,old.split("."))) >= tuple(map(int,a.version.split("."))):
+                raise ValueError("upgrade must follow an earlier explicit release")
+            fresh = temp / "fresh"
+            fresh.mkdir()
+            inputs = temp / "inputs"
+            inputs.mkdir()
+            build(fresh,inputs,a.version,None)
+            stage = temp / "transaction"
+            stage.mkdir()
+            outputs = temp / "upgrade-output"
+            outputs.mkdir()
+            sources = []
+            for version, directory in [(old,previous),(a.version,fresh)]:
+                pkg = directory / "ClaudeGuard-Recovery.pkg"
+                sources.append((version,directory,pkg,hashlib.sha256(pkg.read_bytes()).hexdigest()))
+            generator = runpy.run_path(str(SOURCE / "upgrade/build.py"))
+            generator["build"](None,outputs,stage,sources=sources)
+            normal = outputs / "normal"
+            original_name = next(normal.glob("*.pkg")).name
+            for path in normal.iterdir():
+                if path.name != "SHA256SUMS":
+                    shutil.copy(path,dest / ("ClaudeGuard-Recovery.pkg" if path.name == original_name else path.name))
+            wrapper = dest / "install-verified"
+            wrapper.write_text(wrapper.read_text().replace(original_name,"ClaudeGuard-Recovery.pkg"))
+            for item in outputs.iterdir():
+                if item.is_dir() and item != normal: shutil.copytree(item,dest / item.name)
+                if item.is_file() and item.name != "SHA256SUMS": shutil.copy(item,dest)
+            for name in ["M0勘误.md","复验.md"]: shutil.copy(SOURCE / name,dest)
+            generator["seal"](dest)

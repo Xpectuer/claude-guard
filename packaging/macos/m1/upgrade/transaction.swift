@@ -1,0 +1,298 @@
+import Foundation
+import Darwin
+
+let ledger = active + "/journal.json"
+let marker = ".claudeguard-upgrade-owner"
+struct Ledger: Codable {
+    var id: String
+    var build: String
+    var phase: String
+    var root: FileID
+    var oldDir: FileID
+    var oldJob: Job
+    var network: String
+    var objects: [String:FileInfo]
+}
+func file(_ version: Release,_ name:String) -> String { version.path + "/" + name }
+func validateParents() throws {
+    for parent in ["/Library","/Library/Application Support","/Library/LaunchDaemons","/private","/private/var","/private/var/db",product] {
+        _ = try checkedDir(parent)
+    }
+}
+func lock<T>(create:Bool,_ work:() throws -> T) throws -> T {
+    try need(geteuid() == 0,"写入需要系统管理员授权")
+    try validateParents()
+    if buildID != "M1-R3" {
+        let (rc,model) = try runTool("/usr/sbin/sysctl",["-n","hw.model"])
+        try need(rc == 0 && String(decoding:model,as:UTF8.self).hasPrefix("VirtualMac"),"专用注入构建仅限虚机")
+    }
+    if create && mkdir(storage,0o755) != 0 { try need(errno == EEXIST,"创建安装事务目录失败") }
+    let fd = try checkedFD(storage,directory:true); defer { close(fd) }
+    try need(flock(fd,LOCK_EX|LOCK_NB) == 0,"另一个安装或修复正在执行")
+    return try work()
+}
+func readLedger() throws -> Ledger {
+    _ = try checkedDir(storage); _ = try checkedDir(active)
+    let fd = try checkedFD(ledger)
+    let h = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+    let value = try JSONDecoder().decode(Ledger.self,from:h.readToEnd() ?? Data())
+    try need(value.build == buildID && UUID(uuidString:value.id) != nil,"安装事务代次或构建不匹配")
+    return value
+}
+func phase(_ tx:inout Ledger,_ next:String) throws {
+    tx.phase = next; try durable(ledger,json(tx),replace:true)
+    log("txn=\(tx.id) phase=\(next)")
+}
+func checkAnchor(_ path:String,_ witness:FileInfo) throws {
+    let seen = try info(path)
+    try need(seen.identity == witness.identity && seen.sha == witness.sha,"对象与受保护见证不符 \(path)")
+}
+func recorded(_ tx:Ledger,_ name:String) throws -> FileInfo {
+    guard let w = tx.objects[name] else { throw Refusal("创建见证缺失：" + name) }
+    return w
+}
+func verifyAnchors(_ tx:Ledger) throws {
+    try need(try checkedDir(product) == tx.root,"产品私有目录已换主")
+    for (name,value) in tx.objects { try checkAnchor(active + "/" + name,value) }
+    for name in members {
+        try need(try recorded(tx,"old-" + name).sha == oldRelease.files[name],"旧载荷来源不符 " + name)
+    }
+    for name in members { try need(try recorded(tx,"deployed-" + name).sha == newRelease.files[name],"新运行对象创建来源不符") }
+    try need(try recorded(tx,"new-registration").identity == recorded(tx,"deployed-job.plist").identity,"新注册源不符")
+}
+func makeLink(_ from:String,_ to:String) throws {
+    try need(link(from,to) == 0,"独占创建硬链接失败 \(to) errno=\(errno)")
+    try syncDir(URL(fileURLWithPath:to).deletingLastPathComponent().path)
+    try need(try info(from).identity == info(to).identity,"硬链接读回失败")
+}
+func newDirectory(_ tx:Ledger) throws {
+    let dest = newRelease.path
+    let w = try recorded(tx,"new-marker")
+    if try exists(dest) { _ = try checkedDir(dest); try checkAnchor(dest + "/" + marker,w); return }
+    // Build the directory entirely inside the transaction, then publish it once.
+    let staging = active + "/new-directory"
+    if !(try exists(staging)) { try need(mkdir(staging,0o755) == 0,"创建暂存目录失败") }
+    _ = try checkedDir(staging)
+    if !(try exists(staging + "/" + marker)) { try makeLink(active + "/new-marker",staging + "/" + marker) }
+    try checkAnchor(staging + "/" + marker,w)
+    for name in members {
+        let destination = staging + "/" + name
+        if !(try exists(destination)) { try makeLink(active + "/deployed-" + name,destination) }
+        try checkAnchor(destination,recorded(tx,"deployed-" + name))
+    }
+    try need(renamex_np(staging,dest,UInt32(RENAME_EXCL)) == 0,"新版本目录已有占用")
+    try syncDir(product)
+}
+func initialSource() throws {
+    try validateParents()
+    try need(try receipt() == oldRelease.version,"旧收据/BOM 不符")
+    guard let running = try job(), running.version == oldRelease.version else { throw Refusal("旧作业身份未知") }
+    _ = try checkedDir(oldRelease.path)
+    try need(!(try exists(newRelease.path)),"候选目录已存在，疑似半升级，禁止覆盖")
+    try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)) == Set(members),"旧载荷成员异常")
+    for name in members {
+        try need(try info(file(oldRelease,name)).sha == oldRelease.files[name],"旧载荷身份不符 " + name)
+    }
+    let priorRegistration = try info(file(oldRelease,"job.plist"))
+    try checkAnchor(shared,priorRegistration)
+    var st = stat()
+    try need(lstat(file(oldRelease,"recovery"),&st) == 0 && running.inode == st.st_ino && running.device == UInt64(UInt32(bitPattern:st.st_dev)),"旧运行 vnode 或卷不匹配")
+    _ = try network()
+}
+func prepare() throws {
+    if !(try exists(active)) { try initialSource() }
+    try lock(create:true) {
+        if try exists(active) {
+            let tx = try readLedger()
+            try need(tx.phase == "prepared","已有事务，请先打开独立修复工具")
+            try verifyAnchors(tx)
+            try preserveOldDirectory(tx)
+            try need(try job() == tx.oldJob && receipt() == oldRelease.version,"旧作业或收据已变")
+            try newDirectory(tx)
+            try need(Set(try FileManager.default.contentsOfDirectory(atPath:newRelease.path)) == Set(members + [marker]),"已投放载荷，请走独立修复")
+            return
+        }
+        try need(try receipt() == oldRelease.version,"本包仅接受指定旧版本")
+        guard let original = try job(), original.version == oldRelease.version else { throw Refusal("旧作业身份缺失") }
+        let oldDir = try checkedDir(oldRelease.path)
+        try need(!(try exists(newRelease.path)),"候选目录已占用，疑似半升级：请运行独立诊断")
+        try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)) == Set(members),"旧目录成员异常")
+        try initialSource()
+        let uuid = UUID().uuidString
+        let stage = storage + "/prepare-" + uuid
+        try need(mkdir(stage,0o755) == 0,"创建事务代次失败")
+        var tx = try Ledger(id:uuid,build:buildID,phase:"prepared",root:checkedDir(product),oldDir:oldDir,oldJob:original,network:network(),objects:[:])
+        for name in members {
+            let src = file(oldRelease,name), dest = stage + "/old-" + name
+            let prior = try info(src)
+            try need(prior.sha == oldRelease.files[name],"旧文件摘要不匹配 " + name)
+            try makeLink(src,dest); try checkAnchor(dest,prior)
+            tx.objects["old-" + name] = prior
+        }
+        try checkAnchor(shared,recorded(tx,"old-job.plist"))
+        try need(original.inode == recorded(tx,"old-recovery").identity.inode,"原进程实际映像不属于旧载荷")
+        try durable(stage + "/new-marker",Data(uuid.utf8))
+        try durable(stage + "/old-marker",Data((uuid + "-old").utf8))
+        for name in members {
+            guard let bytes = embeddedNewFiles[name], digest(bytes) == newRelease.files[name] else { throw Refusal("构建内新载荷 pin 不符") }
+            let created = stage + "/deployed-" + name
+            try durable(created,bytes,mode:name == "job.plist" ? 0o644 : 0o755)
+            tx.objects["deployed-" + name] = try info(created)
+        }
+        try makeLink(stage + "/deployed-job.plist",stage + "/new-registration")
+        for name in ["new-marker","old-marker","new-registration"] { tx.objects[name] = try info(stage + "/" + name) }
+        try need(try job() == original && network() == tx.network && receipt() == oldRelease.version,"预检过程中现场变化")
+        try durable(stage + "/journal.json",json(tx))
+        try need(renamex_np(stage,active,UInt32(RENAME_EXCL)) == 0,"安装事务已占用")
+        try syncDir(storage)
+        let published = try readLedger(); try verifyAnchors(published); try preserveOldDirectory(published); try newDirectory(published)
+        log("txn=\(uuid) phase=prepared old-and-new-anchors-durable")
+    }
+}
+func preserveOldDirectory(_ tx:Ledger) throws {
+    try need(try checkedDir(oldRelease.path) == tx.oldDir,"旧目录身份变化")
+    let mark = oldRelease.path + "/" + marker
+    if !(try exists(mark)) { try makeLink(active + "/old-marker",mark) }
+    try checkAnchor(mark,recorded(tx,"old-marker"))
+}
+func restoreOldFiles(_ tx:Ledger) throws {
+    try need(try checkedDir(oldRelease.path) == tx.oldDir,"旧版本目录缺失或身份变化，请使用冷备份")
+    for name in members {
+        let path = file(oldRelease,name)
+        if try exists(path) { try checkAnchor(path,recorded(tx,"old-" + name)) }
+    }
+    for name in members where !(try exists(file(oldRelease,name))) {
+        try makeLink(active + "/old-" + name,file(oldRelease,name))
+        #if QA_REPAIR_CUT
+        if name == "job.plist" { log("QA-only repair interrupt after first restored link"); exit(86) }
+        #endif
+    }
+}
+func captureNew(_ tx:inout Ledger) throws {
+    _ = try checkedDir(newRelease.path)
+    try checkAnchor(newRelease.path + "/" + marker,recorded(tx,"new-marker"))
+    try need(Set(try FileManager.default.contentsOfDirectory(atPath:newRelease.path)) == Set(members + [marker,"image"]),"新版本目录成员异常")
+    let image = newRelease.path + "/image"
+    _ = try checkedDir(image)
+    try need(Set(try FileManager.default.contentsOfDirectory(atPath:image)) == Set(members),"PackageKit 私有载荷成员不完整")
+    for name in members {
+        try checkAnchor(file(newRelease,name),recorded(tx,"deployed-" + name))
+        try need(try info(image + "/" + name).sha == newRelease.files[name],"PackageKit 载荷与签发副本不匹配 " + name)
+    }
+}
+func registration(_ tx:Ledger) throws -> String? {
+    if !(try exists(shared)) { return nil }
+    let observed = try info(shared)
+    for name in ["old-job.plist","new-registration"] {
+        let w = try recorded(tx,name)
+        if observed.identity == w.identity && observed.sha == w.sha { return name }
+    }
+    throw Refusal("共享注册对象没有本事务的持续见证，禁止停止作业或撤回文件")
+}
+func changeJob(_ command:String,_ args:[String],_ phase:String) throws {
+    log("phase=\(phase) begin /bin/launchctl \(command) \(args.joined(separator:" "))")
+    let (rc,data) = try runTool("/bin/launchctl",[command] + args)
+    log("phase=\(phase) actual_launchctl_rc=\(rc) \(String(decoding:data,as:UTF8.self))")
+    try need(rc == 0,"\(phase) 真实 launchctl 返回 \(rc)")
+}
+func waitJob(_ version:String?) throws {
+    for _ in 0..<100 {
+        do { if try job()?.version == version { return } } catch { /* launchd may still be transitioning */ }
+        usleep(100000)
+    }
+    throw Refusal("作业转换后未读回目标版本 \(version ?? "缺席")")
+}
+func switchJob(_ tx:inout Ledger,to target:Release) throws {
+    let forward = target.version == newRelease.version
+    let next = forward ? "new-registration" : "old-job.plist"
+    var registered = try registration(tx)
+    let running = try job()
+    if let process = running {
+        let present = process.version == oldRelease.version ? "old-job.plist" : "new-registration"
+        try need(registered == present,"运行作业与共享注册归属不一致")
+        if present == next { return }
+        try phase(&tx,"bootout-\(process.version)-intent")
+        try need(try job() == process && registration(tx) == present,"停止前作业或注册换主")
+        try changeJob("bootout",[domain],"bootout-\(process.version)")
+        try waitJob(nil)
+    }
+    if registered != next {
+        if let old = registered {
+            try phase(&tx,"unlink-\(old)-intent")
+            try need(try registration(tx) == old,"撤回前注册换主")
+            try need(unlink(shared) == 0,"撤回本事务的注册失败")
+            try syncDir("/Library/LaunchDaemons"); registered = nil
+        }
+        try phase(&tx,"link-\(next)-intent")
+        try makeLink(active + "/" + next,shared)
+    }
+    try phase(&tx,"bootstrap-\(target.version)-intent")
+    try need(try registration(tx) == next,"启动前注册无归属")
+    try changeJob("bootstrap",["system",shared],"bootstrap-\(target.version)")
+    try waitJob(target.version)
+}
+func currentOwnership(_ tx:Ledger) throws {
+    try verifyAnchors(tx)
+    let registered = try registration(tx)
+    if let running = try job() {
+        let old = running.version == oldRelease.version
+        try need(registered == (old ? "old-job.plist" : "new-registration"),"运行与注册归属矛盾")
+        let witness = try recorded(tx,old ? "old-recovery" : "deployed-recovery")
+        var st = stat()
+        let path = active + (old ? "/old-recovery" : "/deployed-recovery")
+        try need(lstat(path,&st) == 0 && running.inode == witness.identity.inode && running.device == UInt64(UInt32(bitPattern:st.st_dev)),"运行映像 vnode 与事务见证不符")
+    }
+    try need(try checkedDir(oldRelease.path) == tx.oldDir,"旧目录归属无法证明")
+    try checkAnchor(oldRelease.path + "/" + marker,recorded(tx,"old-marker"))
+    try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)).isSubset(of:Set(members + [marker])),"旧私有目录有未知成员")
+    for name in members where try exists(file(oldRelease,name)) {
+        try checkAnchor(file(oldRelease,name),recorded(tx,"old-" + name))
+    }
+    if try exists(newRelease.path) {
+        _ = try checkedDir(newRelease.path)
+        try checkAnchor(newRelease.path + "/" + marker,recorded(tx,"new-marker"))
+        let found = Set(try FileManager.default.contentsOfDirectory(atPath:newRelease.path))
+        try need(found.isSubset(of:Set(members + [marker,"image"])),"新私有目录有未知成员")
+        for name in members where found.contains(name) {
+            try checkAnchor(file(newRelease,name),recorded(tx,"deployed-" + name))
+        }
+    }
+}
+func recover(_ tx:inout Ledger,to target:Release) throws {
+    try currentOwnership(tx)
+    try need(try network() == tx.network,"事务以来网络设置已变；保全现场，先核最新网络与恢复目标")
+    if target.version == oldRelease.version {
+        try restoreOldFiles(tx)
+    }
+    else {
+        for name in members { try checkAnchor(file(newRelease,name),recorded(tx,"deployed-" + name)) }
+    }
+    try switchJob(&tx,to:target)
+    for name in members { try need(try info(file(target,name)).sha == target.files[name],"恢复后磁盘不符 " + name) }
+    try need(try job()?.version == target.version && network() == tx.network,"恢复后运行或网络状态未核回")
+}
+func activate() throws {
+    try lock(create:false) {
+        var tx = try readLedger()
+        try verifyAnchors(tx)
+        try need(try receipt() == oldRelease.version,"PackageKit 投放后原收据不匹配")
+        try currentOwnership(tx)
+        try captureNew(&tx)
+        try phase(&tx,"new-payload-witnessed")
+        do {
+            try recover(&tx,to:newRelease)
+            try phase(&tx,"await-new-receipt")
+        } catch {
+            log("forward_error=\(error)；检查回退前置条件")
+            #if QA_HOLD
+            try phase(&tx,"qa-hold-before-rollback")
+            log("QA-only / preserve half-upgrade for separate repair")
+            exit(86)
+            #else
+            try recover(&tx,to:oldRelease)
+            try phase(&tx,"rolled-back-await-verification")
+            throw Refusal("升级失败，已核旧运行与磁盘，需独立核收据、网络与实际请求：\(error)")
+            #endif
+        }
+    }
+}

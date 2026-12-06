@@ -44,8 +44,15 @@ do {
     stage += 1
     let bom = try command("/usr/sbin/pkgutil", ["--volume", "/", "--files", package])
     let files = String(decoding: bom, as: UTF8.self).split(separator: "\n").map(String.init)
+    #if OWNED_RUNTIME
+    let expectedBOM = ["image", "image/job.plist", "image/recovery", "image/verify"]
+    try match("BOM", expectedBOM.sorted().joined(separator:","), files.sorted().joined(separator:","))
+    let supplied = try Data(contentsOf: URL(fileURLWithPath: location + "/image/recovery"))
+    try match("BOM-recovery", sha, hex(SHA256.hash(data:supplied)))
+    #else
     print("BOM.required=job.plist,recovery actual=\(files.sorted().joined(separator: ","))")
     guard files.contains("job.plist") && files.contains("recovery") else { throw IdentityFailure.mismatch("正式 BOM 缺少组件") }
+    #endif
     for file in [location + "/job.plist", "/Library/LaunchDaemons/com.claudeguard.recovery.plist"] {
         stage += 1
         try match(stages[stage], plistSha, hex(SHA256.hash(data: Data(contentsOf: URL(fileURLWithPath: file)))))

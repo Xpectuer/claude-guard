@@ -152,6 +152,16 @@ func run(_ args: [String]) throws {
     let lock = open(state + "/lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
     try require(lock >= 0 && flock(lock, LOCK_EX) == 0, "获取事务锁失败")
     defer { close(lock) }
+    if let op = args.first, ["prepare", "handoff", "install-test-pac", "commit-only"].contains(op) {
+        let path = "/private/var/db/com.claudeguard.recovery.install/active/journal.json"
+        var st = stat()
+        if lstat(path,&st) == 0 {
+            let data = try Data(contentsOf:URL(fileURLWithPath:path))
+            let journal = try JSONSerialization.jsonObject(with:data) as? Group
+            let phase = journal?["phase"] as? String ?? ""
+            try require(phase.hasPrefix("verified-"), "安装事务尚未核准，暂停新会话；打开 Claude Guard 修复")
+        } else { try require(errno == ENOENT, "安装事务状态未知，暂停新会话") }
+    }
     var record = try readJournal() ?? [:]
     guard let command = args.first else { throw Failure("需要命令") }
     if command == "observe" && record.isEmpty { return }
