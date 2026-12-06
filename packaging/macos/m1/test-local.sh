@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+xcrun swiftc verifier/receipt.swift verifier/tests/main.swift -o "$tmp/receipt-tests"
+"$tmp/receipt-tests" verifier/tests/pkgutil-1.1.0.plist
 xcrun swiftc -D SELFTEST main.swift approval-tests.swift -o "$tmp/approval-tests"
 "$tmp/approval-tests"
 python3 build.py "$tmp/base"

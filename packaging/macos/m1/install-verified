@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 /usr/sbin/installer -pkg ./ClaudeGuard-Recovery.pkg -target /
 attempt=0
 while [ "$attempt" -lt 10 ]; do
-    if ./verify-release; then exit 0; fi
+    if ./verify-release; then exit 0; else rc=$?; fi
+    [ "$rc" = 75 ] || exit "$rc"
     attempt=$((attempt + 1))
     /bin/sleep 1
 done

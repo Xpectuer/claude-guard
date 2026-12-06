@@ -41,7 +41,7 @@ def build(out, tmp, version, previous):
                     cdhash=re.search(rb"^CDHash=([0-9a-f]{40})$", details, re.M)[1].decode())
     constants = tmp / "pins.swift"
     constants.write_text("\n".join(f"let {k} = {json.dumps(v)}" for k, v in identity.items()))
-    run(*swift, SOURCE / "verifier/main.swift", constants, obj, "-o", payload / "verify")
+    run(*swift, SOURCE / "verifier/main.swift", SOURCE / "verifier/receipt.swift", constants, obj, "-o", payload / "verify")
     shutil.copy(payload / "verify", out / "verify-release")
     previous_version = "unsupported"
     if previous:

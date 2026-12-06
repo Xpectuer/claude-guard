@@ -4,7 +4,6 @@ import argparse
 import difflib
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -41,8 +40,8 @@ def manifest(tree):
 def contents(tree, names):
     return {name: (tree / name).read_text() for name in names}
 
-def build(source, out, tmp):
-    if sha(source) != PIN:
+def build(source, out, tmp, expected=PIN, filename="QA-ONLY-Reject-New-Bootstrap.pkg"):
+    if sha(source) != expected:
         raise ValueError("Input differs from the frozen 1.1.1 release")
     tree, check = tmp / "original", tmp / "rebuilt"
     subprocess.run(["/usr/sbin/pkgutil", "--expand-full", source, tree], check=True)
@@ -62,7 +61,7 @@ def build(source, out, tmp):
     after = contents(tree, names)
     diff = "".join(line for name in names for line in difflib.unified_diff(
         before[name].splitlines(True), after[name].splitlines(True), "frozen/" + name, "qa/" + name))
-    pkg = out / "QA-ONLY-Reject-New-Bootstrap.pkg"
+    pkg = out / filename
     subprocess.run(["/usr/bin/pkgbuild", "--root", tree / "Payload", "--scripts", tree / "Scripts",
                     "--install-location", "/Library/Application Support/ClaudeGuardRecovery/1.1.1",
                     "--identifier", "com.claudeguard.pkg.recovery", "--version", "1.1.1",
@@ -83,10 +82,10 @@ def build(source, out, tmp):
     for k in ["identifier", "version", "install-location"]:
         assert meta.get(k) == original.get(k)
     shutil.copy(check / "Scripts/verify-prior", out / "verify-1.1.0")
-    shutil.copy(ROOT / "回退复验.md", out)
+    (out / "回退复验.md").write_text((ROOT / "回退复验.md").read_text().replace("QA-ONLY-Reject-New-Bootstrap.pkg", filename))
     (out / "qa.diff").write_text(diff)
     (out / "manifest.json").write_text(json.dumps({
-        "source_package": PIN, "qa_package": sha(pkg), "before": old_manifest,
+        "source_package": expected, "qa_package": sha(pkg), "before": old_manifest,
         "after": manifest(check), "private_bom": bom}, indent=2) + "\n")
     (out / "SHA256SUMS").write_text("".join(f"{sha(p)}  {p.name}\n" for p in sorted(out.iterdir())))
 
