@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod error;
 pub mod ipc;
+pub mod managed_session;
 pub mod teamkey;
 
 pub use crypto::{

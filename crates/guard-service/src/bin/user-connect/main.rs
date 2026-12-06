@@ -8,6 +8,8 @@ mod cdp;
 mod chrome;
 #[cfg(target_os = "macos")]
 mod cli;
+#[cfg(all(target_os = "macos", feature = "release-channel"))]
+mod cli_lifecycle;
 #[cfg(target_os = "macos")]
 mod gateway;
 #[cfg(target_os = "macos")]
@@ -15,7 +17,21 @@ mod runtime;
 #[cfg(target_os = "macos")]
 mod status;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "release-channel"))]
+mod formal;
+#[cfg(all(target_os = "macos", feature = "release-channel"))]
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match formal::run().await {
+        Ok(code) => code.into(),
+        Err(e) => {
+            let code = e.downcast_ref::<cli::Denied>().map_or(69, |e| e.code());
+            eprintln!("user-connect [{code}] {e}");
+            code.into()
+        }
+    }
+}
+#[cfg(all(target_os = "macos", not(feature = "release-channel")))]
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     use clap::Parser;

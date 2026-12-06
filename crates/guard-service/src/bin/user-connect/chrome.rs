@@ -3,17 +3,19 @@
 use super::{audit, cdp};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File},
-    io,
+    fs, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-        net::UnixStream as Socket,
-    },
+    os::unix::net::UnixStream as Socket,
     path::Path,
     process::Stdio,
     time::Duration,
 };
+#[cfg(any(test, not(feature = "release-channel")))]
+use std::{
+    fs::File,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
+#[cfg(any(test, not(feature = "release-channel")))]
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -25,12 +27,43 @@ use tokio::{
 
 const BROWSER: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-pub struct Profile {
-    dir: TempDir,
-    _lock: File,
+pub enum Profile {
+    #[cfg(any(test, not(feature = "release-channel")))]
+    Temporary { dir: TempDir, _lock: File },
+    #[cfg(feature = "release-channel")]
+    Managed(Box<guard_service::macos_usermode::profile::ManagedPersistent>),
+}
+impl Profile {
+    fn path(&self) -> &Path {
+        match self {
+            #[cfg(any(test, not(feature = "release-channel")))]
+            Self::Temporary { dir, .. } => dir.path(),
+            #[cfg(feature = "release-channel")]
+            Self::Managed(p) => p.path(),
+        }
+    }
+    #[cfg(feature = "release-channel")]
+    pub fn record_release(&self) -> io::Result<()> {
+        match self {
+            Self::Managed(p) => p.record_release(),
+            #[cfg(test)]
+            Self::Temporary { .. } => Err(io::Error::other("expected persistent profile")),
+        }
+    }
+    #[cfg(feature = "release-channel")]
+    pub fn managed_mut(
+        &mut self,
+    ) -> io::Result<&mut guard_service::macos_usermode::profile::ManagedPersistent> {
+        match self {
+            Self::Managed(profile) => Ok(profile),
+            #[cfg(test)]
+            Self::Temporary { .. } => Err(io::Error::other("expected persistent profile")),
+        }
+    }
 }
 
 impl Profile {
+    #[cfg(any(test, not(feature = "release-channel")))]
     pub fn reserve(slot: &Path) -> io::Result<Self> {
         if !slot.is_absolute() {
             return Err(io::Error::other("Chrome 专用目录须为绝对路径"));
@@ -58,7 +91,7 @@ impl Profile {
         let dir = tempfile::Builder::new()
             .prefix("session-")
             .tempdir_in(slot.canonicalize()?)?;
-        Ok(Self { dir, _lock: lock })
+        Ok(Self::Temporary { dir, _lock: lock })
     }
 }
 
@@ -68,7 +101,18 @@ pub struct Browser {
     seq: u64,
 }
 
+#[cfg(feature = "release-channel")]
+pub(super) struct PreparedBrowser(Command, cdp::Pipe);
+
+#[cfg(feature = "release-channel")]
+impl PreparedBrowser {
+    pub(super) fn launch(self, audit: Option<&mut audit::Audit>) -> io::Result<Browser> {
+        Browser::spawn_prepared(Ok((self.0, self.1)), audit)
+    }
+}
+
 impl Browser {
+    #[cfg(any(test, not(feature = "release-channel")))]
     pub fn spawn(
         profile: &Profile,
         port: u16,
@@ -79,6 +123,23 @@ impl Browser {
             Self::prepare(Path::new(BROWSER), profile, port, headless),
             audit,
         )
+    }
+
+    #[cfg(feature = "release-channel")]
+    pub(super) fn prepare_managed(
+        profile: &Profile,
+        port: u16,
+        audit: Option<&mut audit::Audit>,
+    ) -> io::Result<PreparedBrowser> {
+        match Self::prepare(Path::new(BROWSER), profile, port, false) {
+            Ok((command, pipe)) => Ok(PreparedBrowser(command, pipe)),
+            Err(error) => {
+                if let Some(audit) = audit {
+                    audit.setup_failed();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn spawn_prepared(
@@ -102,6 +163,12 @@ impl Browser {
         port: u16,
         headless: bool,
     ) -> io::Result<(Command, cdp::Pipe)> {
+        #[cfg(feature = "release-channel")]
+        match profile {
+            Profile::Managed(p) => p.recheck_for_spawn()?,
+            #[cfg(test)]
+            Profile::Temporary { .. } => (),
+        }
         let (parent, child_socket) = Socket::pair()?;
         // Reserve a descriptor above Chromium's fd 3/4 before the pre-exec dup2.
         let fd = unsafe { libc::fcntl(child_socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
@@ -113,12 +180,16 @@ impl Browser {
         let pipe = cdp::Pipe::new(UnixStream::from_std(parent)?);
         let mut cmd = Command::new(browser);
         cmd.kill_on_drop(true).env_clear();
+        #[cfg(feature = "release-channel")]
+        if matches!(profile, Profile::Managed(_)) {
+            cmd.process_group(0);
+        }
         for key in ["HOME", "TMPDIR", "LANG", "PATH"] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
             }
         }
-        cmd.arg(format!("--user-data-dir={}", profile.dir.path().display()))
+        cmd.arg(format!("--user-data-dir={}", profile.path().display()))
             .arg(format!("--proxy-server=http://127.0.0.1:{port}"))
             .args([
                 "--remote-debugging-pipe",
@@ -186,7 +257,7 @@ impl Browser {
             .as_array()
             .ok_or_else(|| io::Error::other("无法核对实例参数"))?;
         for expected in [
-            format!("--user-data-dir={}", profile.dir.path().display()),
+            format!("--user-data-dir={}", profile.path().display()),
             format!("--proxy-server=http://127.0.0.1:{port}"),
         ] {
             let prefix = expected.split_once('=').unwrap().0;
@@ -199,7 +270,7 @@ impl Browser {
                 return Err(io::Error::other("Chrome 实例目录或固定代理不符"));
             }
         }
-        let owner = fs::read_link(profile.dir.path().join("SingletonLock"))?;
+        let owner = fs::read_link(profile.path().join("SingletonLock"))?;
         let owner_pid = owner
             .to_str()
             .and_then(|s| s.rsplit_once('-'))
@@ -261,6 +332,28 @@ impl Browser {
     pub fn into_parts(self, target: String, session: String) -> (Child, cdp::Observation) {
         let observation = cdp::Observation::new(self.pipe, self.seq, target, session);
         (self.child, observation)
+    }
+
+    pub fn into_child(self) -> Child {
+        self.child
+    }
+
+    #[cfg(test)]
+    pub(super) fn handshake_fixture() -> (Self, UnixStream) {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (pipe, peer) = UnixStream::pair().unwrap();
+        (
+            Self {
+                child,
+                pipe: cdp::Pipe::new(pipe),
+                seq: 0,
+            },
+            peer,
+        )
     }
 
     pub async fn navigate(&mut self, session: &str, url: &str) -> io::Result<()> {
@@ -366,7 +459,7 @@ mod tests {
         let slot = root.path().join("chrome");
         let profile = Profile::reserve(&slot).unwrap();
         assert!(Profile::reserve(&slot).is_err());
-        assert!(profile.dir.path().is_dir());
+        assert!(profile.path().is_dir());
         drop(profile);
         fs::write(slot.join("SingletonLock"), b"control").unwrap();
         assert!(Profile::reserve(&slot).is_err());

@@ -5,6 +5,8 @@ pub mod error;
 pub mod fetcher;
 pub mod integrity;
 pub mod ipc;
+#[cfg(target_os = "macos")]
+pub mod macos_usermode;
 pub mod mihomo;
 pub mod peer_auth;
 pub mod platform_user;

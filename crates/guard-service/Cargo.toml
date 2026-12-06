@@ -13,6 +13,8 @@ path = "src/main.rs"
 [features]
 default = []
 release-trust-root = []
+release-channel = ["release-trust-root"]
+qa-stimulus = []
 # Historical 600-second QA reference policy, excluded from the default binary.
 qa-baseline = []
 # Enables the in-process test fixture only (see user-connect/runtime.rs).
@@ -54,6 +56,9 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.6"
 
 [dev-dependencies]
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

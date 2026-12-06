@@ -6,6 +6,17 @@ use std::path::PathBuf;
 mod trust_root_validation;
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_RELEASE_CHANNEL").is_some()
+        && [
+            "CARGO_FEATURE_QA_STIMULUS",
+            "CARGO_FEATURE_QA_BASELINE",
+            "CARGO_FEATURE_QA_LAUNCH_DEADLINE",
+        ]
+        .iter()
+        .any(|feature| env::var_os(feature).is_some())
+    {
+        panic!("release-channel cannot be combined with QA features");
+    }
     println!("cargo:rerun-if-env-changed=CLAUDE_GUARD_ADMIN_PUBKEY_B64");
     println!("cargo:rerun-if-changed=src/trust_root_validation.rs");
     println!("cargo:rerun-if-changed=build.rs");
