@@ -4,6 +4,7 @@
 import argparse
 import base64
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,8 @@ ARCHES = {"arm64": ("aarch64-apple-darwin", "darwin-arm64"), "x86_64": ("x86_64-
 BAD_TOKEN = re.compile(
     r"qa[-_](?:baseline|stimulus|launch[-_]deadline)|DeadlineBarrier|Reproduce dc372786 revocation"
 )
+UI_FRONTEND = ROOT / "apps/desktop/frontend-usermode"
+UI_INSPECTION_SCHEMA = "CLAUDE_GUARD_EMBEDDED_FRONTEND_V1"
 
 
 def run(*command, env=None, capture=False, check=True):
@@ -107,14 +110,56 @@ def reject_qa(path, check_symbols):
     return {"strings": "checked", "nm_lines": len(symbols.splitlines())}
 
 
+class FrontendHTML(HTMLParser):
+    """Compare HTML after Tauri serializes its DOM during code generation."""
+
+    def __init__(self, data):
+        super().__init__(convert_charrefs=True)
+        self.tokens = []
+        self.feed(data.decode("utf-8"))
+        self.close()
+
+    def handle_decl(self, decl):
+        self.tokens.append(("declaration", decl.lower()))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = tuple(sorted((key, value if value is not None else "") for key, value in attrs))
+        self.tokens.append(("open", tag, attrs))
+
+    def handle_endtag(self, tag):
+        self.tokens.append(("close", tag))
+
+    def handle_data(self, data):
+        if data.strip():
+            self.tokens.append(("text", data))
+
+
+def check_embedded_frontend(files):
+    expected = {"/" + item.relative_to(UI_FRONTEND).as_posix(): item.read_bytes()
+                for item in UI_FRONTEND.rglob("*") if item.is_file()}
+    require(set(files) == set(expected), "wrong set of embedded user-mode frontend assets")
+    digests = {}
+    for name, source in expected.items():
+        embedded = base64.b64decode(files[name], validate=True)
+        same = (FrontendHTML(embedded).tokens == FrontendHTML(source).tokens
+                if name.endswith(".html") else embedded == source)
+        require(same, f"wrong embedded user-mode frontend asset: {name}")
+        digests[name] = hashlib.sha256(embedded).hexdigest()
+    return digests
+
+
 def check_ui(path):
-    expected = sha(ROOT / "apps/desktop/frontend-usermode/main.js")
-    require(out(path, "--print-frontend-digest") == expected, "wrong embedded user-mode frontend")
     markers = ("perform_launch_isolated_chrome", "launch_isolated_chrome_managed_gated",
                "get_entry_status", "open_claude", "Claude Desktop")
     content = out("/usr/bin/nm", path) + out("/usr/bin/strings", "-a", path)
     for marker in markers:
         require(marker not in content, f"{path}: legacy UI path present: {marker}")
+    require(UI_INSPECTION_SCHEMA in content, f"{path}: missing frontend inspection command")
+    inspected = subprocess.run([path, "--print-embedded-frontend"], cwd=ROOT,
+                               check=True, timeout=10, capture_output=True, text=True)
+    schema, _, files = inspected.stdout.partition("\n")
+    require(schema == UI_INSPECTION_SCHEMA, f"{path}: unexpected frontend inspection format")
+    return check_embedded_frontend(json.loads(files))
 
 
 def assert_feature_graph(env, target, features):
@@ -297,7 +342,7 @@ def build(args):
         shutil.copyfile(compiled / "user-connect", symbols)
         symbols.chmod(0o755)
         unstripped_check = reject_qa(symbols, True)
-        check_ui(compiled / "claude-guard-ui")
+        embedded_frontend = check_ui(compiled / "claude-guard-ui")
         for name in ("claude-guard-ui", "user-connect"):
             shutil.copyfile(compiled / name, commands / name)
             (commands / name).chmod(0o755)
@@ -325,6 +370,7 @@ def build(args):
             ).hexdigest(),
             "strip_command": ["/usr/bin/strip", "-S", "-x"],
             "user_connect_unstripped_sha256": sha(symbols),
+            "embedded_frontend_sha256": embedded_frontend,
             "unstripped_check": unstripped_check,
             "programs": {
                 name: {
@@ -506,7 +552,8 @@ def verify_pkg(pkg, unstripped, team, expanded, ticket=False, beta=False):
     mode = json.loads(out(commands / "user-connect", "--print-build-info"))["identity_mode"]
     require(mode == ("internal-beta" if beta else "developer-id"), "runner identity mode mismatch")
     final_scan = reject_qa(commands / "user-connect", False)
-    check_ui(commands / "claude-guard-ui")
+    require(check_ui(commands / "claude-guard-ui") == manifest["embedded_frontend_sha256"],
+            "embedded assets changed between compilation and the signed payload")
     report = {
         "package_sha256": sha(pkg), "installer_signature": signature, "build": manifest,
         "user_connect_signed_stripped_check": final_scan,

@@ -15,7 +15,10 @@ pub struct Source {
 impl Source {
     pub fn open(generation: u128) -> io::Result<Self> {
         let uid = unsafe { libc::geteuid() };
-        let dir = observation_dir(uid);
+        Self::open_in(observation_dir(uid), uid, generation)
+    }
+
+    pub(super) fn open_in(dir: PathBuf, uid: u32, generation: u128) -> io::Result<Self> {
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             other => other?,

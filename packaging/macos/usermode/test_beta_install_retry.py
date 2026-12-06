@@ -108,6 +108,16 @@ check_duplicate_bundle() {{ :; }}
                        capture_output=True)
         self.assertEqual(self.pin.read_text(), self.incoming + "\n")
 
+    def test_staged_uninstall_payload_requires_matching_beta_pin(self):
+        stage = self.root / ".claude-guard-removal.abcd1234"
+        stage.mkdir(mode=0o700)
+        moved = stage / self.app.name
+        self.app.rename(moved)
+        command = "verify_payload " + shlex.quote(str(moved))
+        self.run_guard(1, command)
+        self.pin.write_text(self.incoming + "\n")
+        self.run_guard(0, command)
+
     def test_retry_and_pin_publication(self):
         self.run_guard(1, "verify_installed")  # Uninstaller remains strict.
         self.run_guard(0)

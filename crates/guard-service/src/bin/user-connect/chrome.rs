@@ -31,7 +31,7 @@ pub enum Profile {
     #[cfg(any(test, not(feature = "release-channel")))]
     Temporary { dir: TempDir, _lock: File },
     #[cfg(feature = "release-channel")]
-    Managed(guard_service::macos_usermode::profile::ManagedPersistent),
+    Managed(Box<guard_service::macos_usermode::profile::ManagedPersistent>),
 }
 impl Profile {
     fn path(&self) -> &Path {
@@ -43,19 +43,19 @@ impl Profile {
         }
     }
     #[cfg(feature = "release-channel")]
-    pub fn managed_mut(
-        &mut self,
-    ) -> io::Result<&mut guard_service::macos_usermode::profile::ManagedPersistent> {
+    pub fn record_release(&self) -> io::Result<()> {
         match self {
-            Self::Managed(p) => Ok(p),
+            Self::Managed(p) => p.record_release(),
             #[cfg(test)]
             Self::Temporary { .. } => Err(io::Error::other("expected persistent profile")),
         }
     }
     #[cfg(feature = "release-channel")]
-    pub fn record_release(&self) -> io::Result<()> {
+    pub fn managed_mut(
+        &mut self,
+    ) -> io::Result<&mut guard_service::macos_usermode::profile::ManagedPersistent> {
         match self {
-            Self::Managed(p) => p.record_release(),
+            Self::Managed(profile) => Ok(profile),
             #[cfg(test)]
             Self::Temporary { .. } => Err(io::Error::other("expected persistent profile")),
         }
@@ -101,16 +101,48 @@ pub struct Browser {
     seq: u64,
 }
 
+#[cfg(feature = "release-channel")]
+pub(super) struct PreparedBrowser(Command, cdp::Pipe);
+
+#[cfg(feature = "release-channel")]
+impl PreparedBrowser {
+    pub(super) fn launch(self, audit: Option<&mut audit::Audit>) -> io::Result<Browser> {
+        Browser::spawn_prepared(Ok((self.0, self.1)), audit)
+    }
+}
+
 impl Browser {
-    pub(super) fn prepare_installed(
+    #[cfg(any(test, not(feature = "release-channel")))]
+    pub fn spawn(
         profile: &Profile,
         port: u16,
         headless: bool,
-    ) -> io::Result<(Command, cdp::Pipe)> {
-        Self::prepare(Path::new(BROWSER), profile, port, headless)
+        audit: Option<&mut audit::Audit>,
+    ) -> io::Result<Self> {
+        Self::spawn_prepared(
+            Self::prepare(Path::new(BROWSER), profile, port, headless),
+            audit,
+        )
     }
 
-    pub(super) fn spawn_prepared(
+    #[cfg(feature = "release-channel")]
+    pub(super) fn prepare_managed(
+        profile: &Profile,
+        port: u16,
+        audit: Option<&mut audit::Audit>,
+    ) -> io::Result<PreparedBrowser> {
+        match Self::prepare(Path::new(BROWSER), profile, port, false) {
+            Ok((command, pipe)) => Ok(PreparedBrowser(command, pipe)),
+            Err(error) => {
+                if let Some(audit) = audit {
+                    audit.setup_failed();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn spawn_prepared(
         prepared: io::Result<(Command, cdp::Pipe)>,
         mut audit: Option<&mut audit::Audit>,
     ) -> io::Result<Self> {
@@ -148,6 +180,10 @@ impl Browser {
         let pipe = cdp::Pipe::new(UnixStream::from_std(parent)?);
         let mut cmd = Command::new(browser);
         cmd.kill_on_drop(true).env_clear();
+        #[cfg(feature = "release-channel")]
+        if matches!(profile, Profile::Managed(_)) {
+            cmd.process_group(0);
+        }
         for key in ["HOME", "TMPDIR", "LANG", "PATH"] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
@@ -298,6 +334,28 @@ impl Browser {
         (self.child, observation)
     }
 
+    pub fn into_child(self) -> Child {
+        self.child
+    }
+
+    #[cfg(test)]
+    pub(super) fn handshake_fixture() -> (Self, UnixStream) {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (pipe, peer) = UnixStream::pair().unwrap();
+        (
+            Self {
+                child,
+                pipe: cdp::Pipe::new(pipe),
+                seq: 0,
+            },
+            peer,
+        )
+    }
+
     pub async fn navigate(&mut self, session: &str, url: &str) -> io::Result<()> {
         // Queue in the verified blank page; actual target loading needs the gateway event loop.
         let expression = format!(
@@ -435,11 +493,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::reserve(&root.path().join("slot")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut browser = Browser::spawn_prepared(
-            Browser::prepare_installed(&profile, listener.local_addr().unwrap().port(), true),
-            None,
-        )
-        .unwrap();
+        let mut browser =
+            Browser::spawn(&profile, listener.local_addr().unwrap().port(), true, None).unwrap();
         let wrong = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(
             timeout(Duration::from_secs(5), browser.verify(&profile, &wrong))

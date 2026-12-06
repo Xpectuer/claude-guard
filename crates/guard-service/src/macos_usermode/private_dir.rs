@@ -8,15 +8,15 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const STORAGE: &str = "Library/Application Support/ClaudeGuardUserMode";
-const BUNDLE: &str = "com.team.claude-guard";
+pub(super) const STORAGE: &str = "Library/Application Support/ClaudeGuardUserMode";
+pub(super) const BUNDLE: &str = "com.team.claude-guard";
 
 pub struct PrivateDir {
     path: PathBuf,
     pub(super) fd: File,
     uid: u32,
     #[cfg(test)]
-    pub(super) fail_replacement_sync: bool,
+    pub(super) fail_replacement_sync: std::cell::Cell<bool>,
 }
 
 impl PrivateDir {
@@ -77,9 +77,9 @@ impl PrivateDir {
         let dir = Self {
             path: path.to_path_buf(),
             fd,
-            uid,
             #[cfg(test)]
-            fail_replacement_sync: false,
+            fail_replacement_sync: Default::default(),
+            uid,
         };
         dir.recheck()?;
         Ok(dir)
@@ -218,28 +218,37 @@ impl PrivateDir {
     }
 
     // Callers hold the profile slot lock. Readers always see an entire record.
-    pub fn replace_record(
+    pub fn replace_record(&self, from: &CStr, to: &CStr, new: &File, old: &File) -> io::Result<()> {
+        self.rename_record(from, to, new, old)?;
+        self.sync()
+    }
+
+    pub(super) fn sync_replacement(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_replacement_sync.replace(false) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        self.sync()
+    }
+
+    pub(super) fn rename_record(
         &self,
         from: &CStr,
         to: &CStr,
-        new: File,
-        old: &mut File,
+        new: &File,
+        old: &File,
     ) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
         self.recheck()?;
-        if !self.same_inode(from, &new)? || !self.same_inode(to, old)? {
+        if !self.same_inode(from, new)? || !self.same_inode(to, old)? {
             return Err(io::Error::other("active record changed before replacement"));
         }
         let fd = self.fd.as_raw_fd();
         if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // rename has committed the new inode even if the directory sync now fails.
-        *old = new;
-        #[cfg(test)]
-        if self.fail_replacement_sync {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
-        }
-        self.sync()
+        Ok(())
     }
 
     pub fn remove_record(&self, name: &CStr, file: &File) -> io::Result<()> {

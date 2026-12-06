@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use shared_types::managed_session::{
     bundle::Bundle, macos::process_identity, Cleanup, Creation, Delivery, Entry, Event, Frame,
-    IncompleteFirstUseScan, Observation, ProcessIdentity, MAX_FRAME_BYTES, STALE_AFTER,
+    IncompleteFirstUseScan, Observation, ProcessIdentity, SupervisedRun, MAX_FRAME_BYTES,
+    STALE_AFTER,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -32,11 +33,35 @@ struct Model {
     phase: Phase,
     detail: Option<String>,
     stop: Option<oneshot::Sender<()>>,
-    tray: Option<TrayIcon>,
+    supervising: bool,
     supervisor_generation: u64,
-    supervisor_running: bool,
+    tray: Option<TrayIcon>,
     wants_quit: bool,
     exit_ready: bool,
+    chrome_proof: Option<ProofExpiry>,
+    chrome_proof_round: u64,
+    unconfirmed_run: Option<SupervisedRun>,
+    unidentified_runner: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ProofExpiry {
+    utc: i64,
+    monotonic: Instant,
+}
+
+impl ProofExpiry {
+    fn new(utc: i64, now: i64, monotonic_now: Instant) -> Option<Self> {
+        let remaining = utc.checked_sub(now).filter(|remaining| *remaining > 0)?;
+        Some(Self {
+            utc,
+            monotonic: monotonic_now.checked_add(Duration::from_millis(remaining as u64))?,
+        })
+    }
+
+    fn current(self, now: i64, monotonic_now: Instant) -> bool {
+        now < self.utc && monotonic_now < self.monotonic
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -44,10 +69,10 @@ enum Phase {
     #[default]
     Idle,
     Preparing,
-    Resetting,
     Recovering,
     CheckingFirstUse,
     FirstUseUnconfirmed,
+    Resetting,
     Confirm(PathBuf),
     Connecting,
     Created,
@@ -63,6 +88,9 @@ enum Phase {
 struct Snapshot {
     chrome: &'static str,
     cli: &'static str,
+    observed_at_ms: i64,
+    chrome_expires_at_ms: Option<i64>,
+    cli_expires_at_ms: Option<i64>,
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
@@ -73,57 +101,93 @@ struct Snapshot {
 
 impl Model {
     fn can_change_profile(&self) -> bool {
-        !self.exit_ready
-            && !self.supervisor_running
-            && matches!(self.phase, Phase::Idle | Phase::Finished)
+        !self.exit_ready && !self.supervising && matches!(self.phase, Phase::Idle | Phase::Finished)
     }
 
     fn can_recover(&self) -> bool {
         !self.exit_ready
-            && !self.supervisor_running
-            && (self.can_change_profile()
-                || matches!(self.phase, Phase::Unconfirmed | Phase::FirstUseUnconfirmed))
+            && !self.supervising
+            && matches!(
+                self.phase,
+                Phase::Idle | Phase::Finished | Phase::Unconfirmed | Phase::FirstUseUnconfirmed
+            )
     }
 
-    fn begin_recovery(&mut self) -> Result<bool, String> {
-        if !self.can_recover() {
-            return Err("会话正在运行或资料操作尚未结束".into());
+    fn expire_chrome_proof(&mut self, now: i64, monotonic_now: Instant) {
+        if !self
+            .chrome_proof
+            .is_some_and(|proof| proof.current(now, monotonic_now))
+        {
+            self.revoke_chrome_proof();
         }
-        let allow_uninitialized = self.supervisor_generation == 0
-            && matches!(self.phase, Phase::Idle | Phase::FirstUseUnconfirmed);
-        self.phase = if allow_uninitialized {
-            Phase::CheckingFirstUse
-        } else {
-            Phase::Recovering
-        };
-        Ok(allow_uninitialized)
     }
 
-    fn begin_supervisor(&mut self, stop: oneshot::Sender<()>) -> u64 {
-        self.supervisor_generation += 1;
-        self.supervisor_running = true;
-        self.phase = Phase::Connecting;
-        self.stop = Some(stop);
-        self.supervisor_generation
-    }
-
-    fn owns_supervisor(&self, generation: u64) -> bool {
-        self.supervisor_running && self.supervisor_generation == generation
-    }
-
-    fn finish_supervisor(&mut self, generation: u64, phase: Phase, detail: String) -> bool {
-        if !self.owns_supervisor(generation) {
-            return false;
+    fn record_chrome_proof(&mut self, round: u64, expiry: i64, now: i64, mono_now: Instant) {
+        if round <= self.chrome_proof_round || self.phase == Phase::Stopping {
+            return;
         }
-        self.phase = phase;
-        self.detail = Some(detail);
-        self.stop = None;
-        self.supervisor_running = false;
-        if self.phase == Phase::Finished && std::mem::take(&mut self.wants_quit) {
+        self.chrome_proof_round = round;
+        self.chrome_proof = ProofExpiry::new(expiry, now, mono_now);
+        if self.chrome_proof.is_some() && self.phase == Phase::Unverified {
+            self.phase = Phase::Released;
+        }
+    }
+
+    fn begin_stopping(&mut self) {
+        self.revoke_chrome_proof();
+        self.phase = Phase::Stopping;
+    }
+
+    fn revoke_chrome_proof(&mut self) {
+        self.chrome_proof = None;
+        if self.phase == Phase::Released {
+            self.phase = Phase::Unverified;
+        }
+    }
+
+    fn consume_quit(&mut self) -> bool {
+        if std::mem::take(&mut self.wants_quit) {
             self.exit_ready = true;
             return true;
         }
         false
+    }
+
+    fn begin_supervisor(&mut self, send: oneshot::Sender<()>) -> u64 {
+        self.supervisor_generation += 1;
+        self.stop = Some(send);
+        self.supervising = true;
+        self.phase = Phase::Connecting;
+        self.chrome_proof = None;
+        self.chrome_proof_round = 0;
+        self.supervisor_generation
+    }
+
+    fn owns_supervisor(&self, generation: u64) -> bool {
+        self.supervising && self.supervisor_generation == generation
+    }
+
+    fn finish_supervisor(
+        &mut self,
+        generation: u64,
+        phase: Phase,
+        detail: String,
+        expected: Option<SupervisedRun>,
+    ) -> bool {
+        if !self.owns_supervisor(generation) {
+            return false;
+        }
+        self.unidentified_runner = phase == Phase::Unconfirmed && expected.is_none();
+        self.unconfirmed_run = if phase == Phase::Unconfirmed {
+            expected
+        } else {
+            None
+        };
+        self.phase = phase;
+        self.detail = Some(detail);
+        self.stop = None;
+        self.supervising = false;
+        self.phase == Phase::Finished && self.consume_quit()
     }
 
     fn request_quit(&mut self) -> bool {
@@ -132,6 +196,10 @@ impl Model {
             Phase::Idle | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
         ) {
             self.exit_ready = true;
+            self.wants_quit = false;
+            if matches!(self.phase, Phase::Preparing | Phase::Confirm(_)) {
+                self.phase = Phase::Idle;
+            }
             return true;
         }
         self.wants_quit = true;
@@ -139,15 +207,31 @@ impl Model {
         false
     }
 
+    fn begin_recovery(&mut self) -> io::Result<Option<SupervisedRun>> {
+        if self.unidentified_runner {
+            return Err(io::Error::other("未取得本轮运行者身份，无法确认关闭"));
+        }
+        if !self.can_recover() {
+            return Err(io::Error::other("会话正在运行或资料操作尚未结束"));
+        }
+        self.phase = if self.supervisor_generation == 0
+            && self.unconfirmed_run.is_none()
+            && matches!(self.phase, Phase::Idle | Phase::FirstUseUnconfirmed)
+        {
+            Phase::CheckingFirstUse
+        } else {
+            Phase::Recovering
+        };
+        Ok(self.unconfirmed_run.clone())
+    }
+
     fn finish_recovery(&mut self, result: &io::Result<String>) -> bool {
         match result {
-            Ok(message) => {
+            Ok(detail) => {
                 self.phase = Phase::Idle;
-                self.detail = Some(message.clone());
-                if std::mem::take(&mut self.wants_quit) {
-                    self.exit_ready = true;
-                    return true;
-                }
+                self.unconfirmed_run = None;
+                self.detail = Some(detail.clone());
+                self.consume_quit()
             }
             Err(error) => {
                 self.phase = if self.phase == Phase::CheckingFirstUse
@@ -162,16 +246,18 @@ impl Model {
                 } else {
                     format!("已保留登录资料。{error}")
                 });
+                false
             }
         }
-        false
     }
 
-    fn snapshot(&self, cli: &'static str) -> Snapshot {
+    fn snapshot(&mut self, cli_expiry: Option<i64>, now: i64, mono_now: Instant) -> Snapshot {
+        self.expire_chrome_proof(now, mono_now);
+        let cli_expires_at_ms = cli_expiry.filter(|expiry| *expiry > now);
         let chrome = match self.phase {
             Phase::Idle => "未启动",
             Phase::Preparing | Phase::Confirm(_) => "首用检查",
-            Phase::Recovering | Phase::CheckingFirstUse => "正在检查占用",
+            Phase::Recovering | Phase::CheckingFirstUse => "正在核对占用",
             Phase::FirstUseUnconfirmed => "首次占用检查未完成",
             Phase::Resetting => "正在重置",
             Phase::Connecting => "等待本代证明",
@@ -185,7 +271,20 @@ impl Model {
         };
         Snapshot {
             chrome,
-            cli,
+            cli: if cli_expires_at_ms.is_some() {
+                "已验证"
+            } else {
+                "未验证"
+            },
+            observed_at_ms: now,
+            chrome_expires_at_ms: self.chrome_deadline().map(|proof| {
+                // Cap the published deadline by the remaining monotonic lifetime.
+                let remaining = proof.monotonic.saturating_duration_since(mono_now);
+                proof
+                    .utc
+                    .min(now.saturating_add(remaining.as_millis() as i64))
+            }),
+            cli_expires_at_ms,
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
@@ -194,27 +293,41 @@ impl Model {
             can_stop: self.stop.is_some(),
         }
     }
+
+    fn chrome_deadline(&self) -> Option<ProofExpiry> {
+        self.chrome_proof.filter(|_| self.phase == Phase::Released)
+    }
+}
+
+fn revoke_stream_proof(store: &Store, generation: u64) {
+    let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
+    if state.owns_supervisor(generation) {
+        state.revoke_chrome_proof();
+    }
 }
 
 type Store = Mutex<Model>;
 
+async fn expire_stream_proof(store: &Store, generation: u64, deadline: ProofExpiry) {
+    tokio::time::sleep_until(deadline.monotonic).await;
+    let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
+    if state.owns_supervisor(generation) {
+        state.expire_chrome_proof(utc_ms(), Instant::now());
+    }
+}
+
 #[tauri::command]
 async fn usermode_snapshot(state: State<'_, Store>) -> Result<Snapshot, String> {
-    let now = utc_ms();
-    let cli = if crate::entry_observation::sessions()
+    let cli_expiry = crate::entry_observation::sessions()
         .await
-        .iter()
-        .any(|entry| {
-            entry.entry == "cli"
-                && entry.valid
-                && !entry.baseline
-                && entry.expires_ms.is_some_and(|expiry| expiry > now)
-        }) {
-        "已验证"
-    } else {
-        "未验证"
-    };
-    Ok(state.lock().map_err(|e| e.to_string())?.snapshot(cli))
+        .into_iter()
+        .filter(|entry| entry.entry == "cli" && entry.valid && !entry.baseline)
+        .filter_map(|entry| entry.expires_ms)
+        .max();
+    Ok(state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .snapshot(cli_expiry, utc_ms(), Instant::now()))
 }
 
 fn display(app: &AppHandle) {
@@ -249,60 +362,16 @@ async fn preflight() -> io::Result<(PathBuf, Preflight)> {
         Duration::from_secs(5),
         configure_runner(&runner)
             .arg("--preflight-chrome")
-            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .output(),
     )
     .await??;
     if !output.status.success() || output.stdout.len() > MAX_FRAME_BYTES {
-        return Err(io::Error::other(format!(
-            "{}。可点「重新检查占用」，登录资料将保留。",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(io::Error::other(
+            "请核对 Chrome、已导入的凭据和隔离资料目录",
+        ));
     }
     Ok((runner, serde_json::from_slice(&output.stdout)?))
-}
-
-#[tauri::command]
-async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
-    let store = app.state::<Store>();
-    let allow_uninitialized = store.lock().map_err(|e| e.to_string())?.begin_recovery()?;
-    let result: io::Result<String> = async {
-        let path = verified_runner().await?;
-        let mut command = configure_runner(&path);
-        command.arg("--recover-chrome-profile");
-        if allow_uninitialized {
-            command.arg("--allow-uninitialized");
-        }
-        let output = timeout(
-            WAIT_FOR_EXIT,
-            command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        if !output.status.success() {
-            let error = io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-            if allow_uninitialized
-                && output.status.code() == Some(i32::from(IncompleteFirstUseScan::EXIT_CODE))
-            {
-                return Err(io::Error::other(IncompleteFirstUseScan(error)));
-            }
-            return Err(error);
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
-    .await;
-    let exit = store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .finish_recovery(&result);
-    if exit {
-        app.exit(0);
-    }
-    result.map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -338,6 +407,49 @@ async fn usermode_prepare_chrome(app: AppHandle) -> Result<(), String> {
             Err(error)
         }
     }
+}
+
+#[tauri::command]
+async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
+    let store = app.state::<Store>();
+    let (run, allow_uninitialized) = {
+        let mut state = store.lock().map_err(|e| e.to_string())?;
+        let run = state.begin_recovery().map_err(|e| e.to_string())?;
+        (run, state.phase == Phase::CheckingFirstUse)
+    };
+    let result: io::Result<String> = async {
+        let path = verified_runner().await?;
+        let mut command = configure_runner(&path);
+        command.arg("--recover-chrome-profile");
+        if let Some(run) = &run {
+            command.arg(run.to_string());
+        } else if allow_uninitialized {
+            command.arg("--allow-uninitialized");
+        }
+        command.stderr(Stdio::piped()).kill_on_drop(true);
+        let output = timeout(WAIT_FOR_EXIT, command.output()).await??;
+        if !output.status.success() {
+            let error = io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            if allow_uninitialized
+                && output.status.code() == Some(i32::from(IncompleteFirstUseScan::EXIT_CODE))
+            {
+                return Err(io::Error::other(IncompleteFirstUseScan(error)));
+            }
+            return Err(error);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+    .await;
+    let exit = store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .finish_recovery(&result);
+    if exit {
+        app.exit(0);
+    } else if result.is_err() {
+        display(&app);
+    }
+    result.map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -415,7 +527,7 @@ fn usermode_stop_chrome(state: State<'_, Store>) -> Result<(), String> {
 
 fn request_stop(state: &mut Model) {
     if let Some(stop) = state.stop.take() {
-        state.phase = Phase::Stopping;
+        state.begin_stopping();
         let _ = stop.send(());
     }
 }
@@ -448,8 +560,7 @@ async fn usermode_reset_profile(app: AppHandle) -> Result<(), String> {
         Ok(()) => "已重置隔离资料。首次需要重新登录一次，之后保持登录。".into(),
         Err(error) => error.to_string(),
     });
-    if state.wants_quit && result.is_ok() {
-        state.exit_ready = true;
+    if result.is_ok() && state.consume_quit() {
         drop(state);
         app.exit(0);
     }
@@ -466,14 +577,16 @@ fn utc_ms() -> i64 {
 fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     let (send, recv) = oneshot::channel();
     let generation = state.begin_supervisor(send);
+    let run_id = hex::encode(rand::random::<[u8; 16]>());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = supervise(&app, path, recv, generation).await;
+        let mut expected = None;
+        let result = supervise(&app, path, &run_id, generation, recv, &mut expected).await;
         let (phase, detail) =
             result.unwrap_or_else(|error| (Phase::Unconfirmed, error.to_string()));
         let state = app.state::<Store>();
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.finish_supervisor(generation, phase, detail) {
+        if state.finish_supervisor(generation, phase, detail, expected) {
             drop(state);
             app.exit(0);
         }
@@ -490,10 +603,10 @@ fn terminate(child: &Child, identity: ProcessIdentity, uid: u32) -> io::Result<(
     Ok(())
 }
 
-async fn check_closed(runner: &Path, run_id: &str) -> bool {
+async fn check_closed(runner: &Path, run: &SupervisedRun) -> bool {
     matches!(
         timeout(WAIT_FOR_EXIT,
-            configure_runner(runner).args(["--verify-closed-run", run_id]).kill_on_drop(true).status()
+            configure_runner(runner).arg("--verify-closed-run").arg(run.to_string()).kill_on_drop(true).status()
         ).await, Ok(Ok(status)) if status.success()
     )
 }
@@ -501,20 +614,21 @@ async fn check_closed(runner: &Path, run_id: &str) -> bool {
 async fn supervise(
     app: &AppHandle,
     path: PathBuf,
-    mut stop: oneshot::Receiver<()>,
+    run_id: &str,
     generation: u64,
+    mut stop: oneshot::Receiver<()>,
+    expected: &mut Option<SupervisedRun>,
 ) -> io::Result<(Phase, String)> {
-    let run_id = hex::encode(rand::random::<[u8; 16]>());
     let mut child = match configure_runner(&path)
-        .args(["--launch-chrome", "--session-run-id", &run_id])
+        .args(["--launch-chrome", "--session-run-id", run_id])
         .stdout(Stdio::piped())
         .spawn()
     {
         Ok(child) => child,
         Err(error) => {
             return Ok((
-                Phase::Finished,
-                format!("无法启动会话运行器，未创建目标：{error}"),
+                Phase::Unconfirmed,
+                format!("无法确认会话运行器是否已启动：{error}"),
             ))
         }
     };
@@ -530,21 +644,30 @@ async fn supervise(
             return Ok((Phase::Unconfirmed, "会话进程身份未证实".into()));
         }
     };
+    let run = SupervisedRun {
+        run_id: run_id.into(),
+        runner: identity,
+    };
+    *expected = Some(run.clone());
     let pipe = child
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("会话状态管道缺失"))?;
     let mut reader = BufReader::new(pipe);
-    let mut observation = Observation::new(run_id.clone(), identity, Entry::Chrome)?;
+    let mut observation = Observation::new(run_id.to_owned(), identity, Entry::Chrome)?;
     let mut stop_seen = false;
     let mut stop_deadline = None;
     let mut terminal = None;
     let mut line = Vec::with_capacity(512);
     let mut freshness = Instant::now() + STALE_AFTER;
-    let mut proof_expiry = None;
     let mut target = None;
+    let store = app.state::<Store>();
     loop {
         let limit = stop_deadline.map_or(freshness, |stop: Instant| stop.min(freshness));
+        let proof_deadline = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chrome_deadline();
         let max = (MAX_FRAME_BYTES - line.len()) as u64;
         let mut bounded = (&mut reader).take(max);
         tokio::select! {
@@ -557,6 +680,11 @@ async fn supervise(
             _ = tokio::time::sleep_until(limit) => {
                 observation.interrupt();
                 break;
+            }
+            _ = async { expire_stream_proof(&store, generation, proof_deadline.unwrap()).await },
+                if proof_deadline.is_some() =>
+            {
+                continue;
             }
             result = bounded.read_until(b'\n', &mut line) => {
                 match result {
@@ -576,23 +704,32 @@ async fn supervise(
             observation.interrupt();
             break;
         };
-        let state = app.state::<Store>();
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
         if !state.owns_supervisor(generation) {
+            observation.interrupt();
             break;
         }
         match event {
-            Event::ProofVerified { expires_at_ms, .. } => proof_expiry = Some(expires_at_ms),
-            Event::ProofLost => proof_expiry = None,
+            Event::ProofVerified {
+                round,
+                expires_at_ms,
+            } => {
+                state.record_chrome_proof(round, expires_at_ms, utc_ms(), Instant::now());
+            }
+            Event::ProofLost => state.revoke_chrome_proof(),
             Event::TargetCreated { process, .. } => {
                 target = Some(process);
-                state.phase = Phase::Created;
+                if state.phase != Phase::Stopping {
+                    state.phase = Phase::Created;
+                }
             }
-            Event::TargetReleased => state.phase = Phase::Released,
-            Event::TargetHeld => state.phase = Phase::Held,
+            Event::TargetReleased if state.phase != Phase::Stopping => {
+                state.phase = Phase::Released
+            }
+            Event::TargetHeld if state.phase != Phase::Stopping => state.phase = Phase::Held,
             Event::Stopping => {
                 stop_deadline.get_or_insert_with(|| Instant::now() + WAIT_FOR_EXIT);
-                state.phase = Phase::Stopping;
+                state.begin_stopping();
             }
             Event::Finished {
                 creation,
@@ -604,15 +741,10 @@ async fn supervise(
             }
             _ => (),
         }
-        if matches!(state.phase, Phase::Released | Phase::Unverified) {
-            state.phase = if proof_expiry.is_some_and(|expiry| expiry > utc_ms()) {
-                Phase::Released
-            } else {
-                Phase::Unverified
-            };
-        }
+        state.expire_chrome_proof(utc_ms(), Instant::now());
     }
     drop(reader);
+    revoke_stream_proof(&app.state::<Store>(), generation);
     if !observation.is_finished() && !stop_seen {
         let _ = terminate(&child, identity, uid);
     }
@@ -644,7 +776,7 @@ async fn supervise(
             && target_gone
             && observation.is_finished()
             && cleanup == Cleanup::Confirmed
-            && check_closed(&path, &run_id).await
+            && check_closed(&path, &run).await
         {
             if creation == Creation::Absent {
                 outcome = "启动被拒绝，目标未创建".into();
@@ -655,10 +787,7 @@ async fn supervise(
             ));
         }
     }
-    Ok((
-        Phase::Unconfirmed,
-        format!("{outcome}。上一次会话未确认关闭，已保留登录资料。请点「重新检查占用」。"),
-    ))
+    Ok((Phase::Unconfirmed, format!("{outcome}。关闭未证实。")))
 }
 
 fn quit(app: &AppHandle) {
@@ -676,150 +805,24 @@ fn quit(app: &AppHandle) {
     }
 }
 
-#[cfg(test)]
-mod recovery_quit_tests {
-    use super::*;
-
-    #[test]
-    fn timeout_holds_generation_until_return_and_late_completion_is_ignored() {
-        let mut model = Model::default();
-        let (stop, _rx) = oneshot::channel();
-        let old = model.begin_supervisor(stop);
-        request_stop(&mut model);
-        model.phase = Phase::Unconfirmed;
-        assert!(model.stop.is_none());
-        assert!(!model.snapshot("空闲").can_recover);
-        assert!(model.begin_recovery().is_err());
-        assert!(!model.finish_supervisor(old, Phase::Unconfirmed, "旧会话已返回".into()));
-        assert_eq!(model.begin_recovery(), Ok(false));
-        assert!(!model.finish_supervisor(old, Phase::Finished, "迟到".into()));
-        assert!(model.phase == Phase::Recovering);
-        assert!(!model.finish_recovery(&Ok("已恢复".into())));
-        let (stop, mut rx) = oneshot::channel();
-        let new = model.begin_supervisor(stop);
-        assert!(model.owns_supervisor(new) && !model.owns_supervisor(old));
-        assert!(!model.finish_supervisor(old, Phase::Unconfirmed, "迟到".into()));
-        assert!(model.phase == Phase::Connecting);
-        request_stop(&mut model);
-        assert!(rx.try_recv().is_ok());
-    }
-
-    #[test]
-    fn first_use_retry_after_scan_error_completes_pending_quit_once() {
-        let mut model = Model::default();
-        assert_eq!(model.begin_recovery(), Ok(true));
-        assert!(
-            !model.finish_recovery(&Err(io::Error::other(IncompleteFirstUseScan(
-                io::Error::other("Chrome 参数读取失败")
-            ))))
-        );
-        assert!(!model.request_quit());
-        assert_eq!(model.begin_recovery(), Ok(true));
-        assert!(!model.exit_ready);
-        assert!(model.finish_recovery(&Ok("重新核验无目录、无遗留会话".into())));
-        assert!(!model.wants_quit && model.exit_ready);
-        assert!(model.begin_recovery().is_err());
-    }
-
-    #[test]
-    fn occupied_or_unreadable_first_use_retry_keeps_quit_pending() {
-        let mut model = Model::default();
-        for reason in ["读取失败", "仍有隔离 Chrome", "进程清单不完整"] {
-            assert_eq!(model.begin_recovery(), Ok(true));
-            assert!(
-                !model.finish_recovery(&Err(io::Error::other(IncompleteFirstUseScan(
-                    io::Error::other(reason)
-                ))))
-            );
-            assert!(!model.request_quit());
-            let view = model.snapshot("空闲");
-            assert!(view.can_recover && !view.can_start && !model.exit_ready);
-            assert!(view.detail.unwrap().contains(reason));
-        }
-    }
-
-    #[test]
-    fn unconfirmed_real_session_retries_always_require_initialized_storage() {
-        let mut model = Model::default();
-        let (stop, _rx) = oneshot::channel();
-        let generation = model.begin_supervisor(stop);
-        assert!(!model.finish_supervisor(generation, Phase::Unconfirmed, "关闭未证实".into()));
-        assert!(!model.request_quit());
-        for _ in 0..2 {
-            assert_eq!(model.begin_recovery(), Ok(false));
-            assert!(!model.finish_recovery(&Err(io::Error::other("目录缺失"))));
-            assert!(model.wants_quit && !model.exit_ready);
-        }
-    }
-
-    #[test]
-    fn initialized_store_error_does_not_grant_first_use_retry() {
-        let mut model = Model::default();
-        assert_eq!(model.begin_recovery(), Ok(true));
-        assert!(!model.finish_recovery(&Err(io::Error::other("活动记录关闭未证实"))));
-        assert!(!model.request_quit());
-        assert_eq!(model.begin_recovery(), Ok(false));
-    }
-
-    #[test]
-    fn first_use_recovery_without_storage_allows_quit() {
-        let mut model = Model::default();
-        assert_eq!(model.begin_recovery(), Ok(true));
-        assert!(!model.finish_recovery(&Ok("尚未初始化隔离资料，未发现遗留会话。".into())));
-        assert!(model.phase == Phase::Idle && model.request_quit());
-        let mut ambiguous = Model {
-            phase: Phase::Unconfirmed,
-            ..Default::default()
-        };
-        assert_eq!(ambiguous.begin_recovery(), Ok(false));
-        assert!(!ambiguous.finish_recovery(&Err(io::Error::other("读取失败"))));
-        assert!(!ambiguous.request_quit());
-    }
-
-    #[test]
-    fn pending_quit_consumed_once_after_success() {
-        let mut state = Model {
-            phase: Phase::Recovering,
-            ..Default::default()
-        };
-        assert!(!state.request_quit());
-        assert!(!state.request_quit());
-        let recovered = Ok("已恢复".to_string());
-        assert!(state.finish_recovery(&recovered));
-        assert!(state.exit_ready && !state.wants_quit);
-        assert!(!state.snapshot("空闲").can_start);
-        assert!(!state.finish_recovery(&recovered));
-    }
-
-    #[test]
-    fn failed_recovery_keeps_window_and_pending_quit_until_retry() {
-        let mut state = Model {
-            phase: Phase::Recovering,
-            ..Default::default()
-        };
-        assert!(!state.request_quit());
-        assert!(!state.finish_recovery(&Err(io::Error::other("仍被占用"))));
-        let view = state.snapshot("空闲");
-        assert!(view.can_recover && !view.can_start && !state.exit_ready);
-        assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
-        assert!(state.wants_quit);
-        state.phase = Phase::Recovering;
-        assert!(state.finish_recovery(&Ok("已恢复".to_string())));
-        assert!(!state.wants_quit);
-    }
-}
-
 pub fn run() {
     let context = tauri::generate_context!("usermode/tauri.conf.json");
     if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new("--print-frontend-digest"))
+        == Some(std::ffi::OsStr::new("--print-embedded-frontend"))
     {
-        use sha2::{Digest, Sha256};
-        let js = context
-            .assets()
-            .get(&"main.js".into())
-            .expect("embedded main.js");
-        println!("{}", hex::encode(Sha256::digest(js.as_ref())));
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let assets = context.assets();
+        let files: std::collections::BTreeMap<_, _> = assets
+            .iter()
+            .map(|(name, _)| {
+                let contents = assets.get(&name.as_ref().into()).expect("embedded asset");
+                (name.into_owned(), STANDARD.encode(contents))
+            })
+            .collect();
+        println!(
+            "CLAUDE_GUARD_EMBEDDED_FRONTEND_V1\n{}",
+            serde_json::to_string(&files).expect("serialize embedded assets")
+        );
         return;
     }
     tauri::Builder::default()
@@ -899,4 +902,258 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn chrome_proof_expires_between_frames_without_a_snapshot_request() {
+        let now = utc_ms();
+        let proof = ProofExpiry::new(now + 20, now, Instant::now()).unwrap();
+        let store = Store::new(Model {
+            supervising: true,
+            phase: Phase::Released,
+            chrome_proof: Some(proof),
+            ..Model::default()
+        });
+        expire_stream_proof(&store, 0, proof).await;
+        let model = store.lock().unwrap();
+        assert!(model.phase == Phase::Unverified);
+        assert!(model.chrome_proof.is_none());
+    }
+
+    #[test]
+    fn timeout_holds_generation_until_return_and_late_completion_is_ignored() {
+        let mut model = Model::default();
+        let (stop, _rx) = oneshot::channel();
+        let old = model.begin_supervisor(stop);
+        request_stop(&mut model);
+        model.phase = Phase::Unconfirmed;
+        assert!(model.stop.is_none());
+        assert!(!model.snapshot(None, utc_ms(), Instant::now()).can_recover);
+        assert!(model.begin_recovery().is_err());
+        assert!(!model.finish_supervisor(
+            old,
+            Phase::Unconfirmed,
+            "旧会话已返回".into(),
+            Some(SupervisedRun {
+                run_id: "a".repeat(32),
+                runner: ProcessIdentity {
+                    pid: 2,
+                    started_seconds: 1,
+                    started_microseconds: 1
+                }
+            })
+        ));
+        model.begin_recovery().unwrap();
+        assert!(model.phase == Phase::Recovering);
+        assert!(!model.finish_supervisor(old, Phase::Finished, "迟到".into(), None));
+        assert!(model.phase == Phase::Recovering);
+        assert!(!model.finish_recovery(&Ok("已恢复".into())));
+        let (stop, mut rx) = oneshot::channel();
+        let new = model.begin_supervisor(stop);
+        assert!(model.owns_supervisor(new) && !model.owns_supervisor(old));
+        assert!(!model.finish_supervisor(old, Phase::Unconfirmed, "迟到".into(), None));
+        assert!(model.phase == Phase::Connecting);
+        request_stop(&mut model);
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn first_use_retry_after_scan_error_completes_pending_quit_once() {
+        let mut model = Model::default();
+        model.begin_recovery().unwrap();
+        assert!(model.phase == Phase::CheckingFirstUse);
+        assert!(
+            !model.finish_recovery(&Err(io::Error::other(IncompleteFirstUseScan(
+                io::Error::other("Chrome 参数读取失败")
+            ))))
+        );
+        assert!(!model.request_quit());
+        model.begin_recovery().unwrap();
+        assert!(model.phase == Phase::CheckingFirstUse);
+        assert!(!model.exit_ready);
+        assert!(model.finish_recovery(&Ok("重新核验无目录、无遗留会话".into())));
+        assert!(!model.wants_quit && model.exit_ready);
+        assert!(model.begin_recovery().is_err());
+    }
+
+    #[test]
+    fn occupied_or_unreadable_first_use_retry_keeps_quit_pending() {
+        let mut model = Model::default();
+        for reason in ["读取失败", "仍有隔离 Chrome", "进程清单不完整"] {
+            model.begin_recovery().unwrap();
+            assert!(model.phase == Phase::CheckingFirstUse);
+            assert!(
+                !model.finish_recovery(&Err(io::Error::other(IncompleteFirstUseScan(
+                    io::Error::other(reason)
+                ))))
+            );
+            assert!(!model.request_quit());
+            let view = model.snapshot(None, utc_ms(), Instant::now());
+            assert!(view.can_recover && !view.can_start && !model.exit_ready);
+            assert!(view.detail.unwrap().contains(reason));
+        }
+    }
+
+    #[test]
+    fn proof_snapshot_expires_at_the_boundary_and_cannot_recover_from_clock_rollback() {
+        let start = Instant::now();
+        let proof = ProofExpiry::new(1040, 1000, start).unwrap();
+        let mut model = Model {
+            phase: Phase::Released,
+            chrome_proof: Some(proof),
+            ..Model::default()
+        };
+        let last_valid = model.snapshot(Some(1040), 1039, start + Duration::from_millis(39));
+        assert_eq!(last_valid.chrome, "已验证");
+        assert_eq!(last_valid.chrome_expires_at_ms, Some(1040));
+        assert_eq!(last_valid.cli_expires_at_ms, Some(1040));
+        let expired = model.snapshot(Some(1040), 1040, proof.monotonic);
+        assert_eq!((expired.chrome, expired.cli), ("未验证", "未验证"));
+        assert_eq!(
+            (expired.chrome_expires_at_ms, expired.cli_expires_at_ms),
+            (None, None)
+        );
+        assert_eq!(model.snapshot(None, 1039, proof.monotonic).chrome, "未验证");
+        model.phase = Phase::Released;
+        model.chrome_proof = Some(proof);
+        assert_eq!(model.snapshot(None, 900, proof.monotonic).chrome, "未验证");
+    }
+
+    #[test]
+    fn repeat_proof_does_not_extend_or_restore_the_original_monotonic_deadline() {
+        let start = Instant::now();
+        let mut model = Model {
+            phase: Phase::Released,
+            ..Model::default()
+        };
+        model.record_chrome_proof(7, 1040, 1000, start);
+        let after_rollback = start + Duration::from_millis(20);
+        model.record_chrome_proof(7, 1040, 880, after_rollback);
+        assert_eq!(
+            model.chrome_deadline().unwrap().monotonic,
+            start + Duration::from_millis(40)
+        );
+        let deadline = start + Duration::from_millis(40);
+        assert_eq!(model.snapshot(None, 900, deadline).chrome, "未验证");
+        model.record_chrome_proof(7, 1040, 900, deadline);
+        assert_eq!(model.snapshot(None, 900, deadline).chrome, "未验证");
+        model.record_chrome_proof(9, 950, 900, deadline);
+        assert_eq!(model.snapshot(None, 900, deadline).chrome, "已验证");
+        model.begin_stopping();
+        model.record_chrome_proof(10, 960, 901, deadline);
+        assert!(model.chrome_proof.is_none());
+        assert_eq!(model.snapshot(None, 901, deadline).chrome, "正在结束");
+    }
+
+    #[test]
+    fn successful_recovery_consumes_quit_once_and_blocks_new_work() {
+        let mut model = Model {
+            phase: Phase::Recovering,
+            wants_quit: true,
+            ..Model::default()
+        };
+        let recovered = Ok("已恢复".into());
+        assert!(model.finish_recovery(&recovered));
+        assert!(model.exit_ready && !model.wants_quit);
+        assert!(!model.can_change_profile() && !model.can_recover());
+        assert!(!model.finish_recovery(&recovered));
+    }
+
+    #[test]
+    fn early_refusal_recovery_allows_a_retry_or_one_pending_exit() {
+        let run = SupervisedRun {
+            run_id: "e".repeat(32),
+            runner: ProcessIdentity {
+                pid: 20,
+                started_seconds: 100,
+                started_microseconds: 3,
+            },
+        };
+        let recovered = Ok("本轮会话已确认关闭".into());
+        for wants_quit in [false, true] {
+            let mut model = Model {
+                phase: Phase::Unconfirmed,
+                unconfirmed_run: Some(run.clone()),
+                wants_quit,
+                ..Model::default()
+            };
+            assert_eq!(model.begin_recovery().unwrap(), Some(run.clone()));
+            assert_eq!(model.finish_recovery(&recovered), wants_quit);
+            assert!(!model.wants_quit);
+            assert!(model.unconfirmed_run.is_none());
+            assert_eq!(model.can_change_profile(), !wants_quit);
+            assert!(!model.finish_recovery(&recovered));
+        }
+    }
+
+    #[test]
+    fn failed_recovery_keeps_window_recoverable_and_quit_waiting() {
+        let run = SupervisedRun {
+            run_id: "a".repeat(32),
+            runner: ProcessIdentity {
+                pid: 20,
+                started_seconds: 100,
+                started_microseconds: 3,
+            },
+        };
+        let mut model = Model {
+            phase: Phase::Unconfirmed,
+            unconfirmed_run: Some(run.clone()),
+            wants_quit: true,
+            ..Model::default()
+        };
+        assert_eq!(model.begin_recovery().unwrap().as_ref(), Some(&run));
+        assert!(!model.finish_recovery(&Err(io::Error::other("会话资料目录不可见"))));
+        let view = model.snapshot(None, utc_ms(), Instant::now());
+        assert!(view.can_recover && !view.can_start && !model.exit_ready);
+        assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
+        assert!(model.wants_quit);
+        assert_eq!(model.begin_recovery().unwrap().as_ref(), Some(&run));
+        assert!(model.finish_recovery(&Ok("已恢复".into())));
+        assert!(!model.wants_quit);
+        assert!(model.unconfirmed_run.is_none());
+    }
+
+    #[test]
+    fn missing_supervisor_process_identity_cannot_be_recovered_as_a_generic_scan() {
+        let mut model = Model {
+            phase: Phase::Unconfirmed,
+            wants_quit: true,
+            unidentified_runner: true,
+            ..Model::default()
+        };
+        assert!(model.begin_recovery().is_err());
+        assert!(model.wants_quit && !model.exit_ready);
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_loses_proof_before_waiting_for_live_child() {
+        let store = Store::new(Model {
+            supervising: true,
+            phase: Phase::Released,
+            ..Model::default()
+        });
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        revoke_stream_proof(&store, 0);
+        assert!(timeout(Duration::from_millis(20), child.wait())
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .snapshot(None, utc_ms(), Instant::now())
+                .chrome,
+            "未验证"
+        );
+        child.kill().await.unwrap();
+    }
 }

@@ -8,6 +8,8 @@ mod cdp;
 mod chrome;
 #[cfg(target_os = "macos")]
 mod cli;
+#[cfg(all(target_os = "macos", feature = "release-channel"))]
+mod cli_lifecycle;
 #[cfg(target_os = "macos")]
 mod gateway;
 #[cfg(target_os = "macos")]

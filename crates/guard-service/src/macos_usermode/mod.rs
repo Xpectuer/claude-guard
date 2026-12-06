@@ -2,6 +2,7 @@ pub mod assets;
 pub mod credential;
 mod private_dir;
 pub mod profile;
+pub mod uninstall;
 
 pub use private_dir::PrivateDir;
 
