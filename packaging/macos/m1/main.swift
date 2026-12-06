@@ -43,6 +43,10 @@ func save(_ record: Group) throws {
     try require(dir >= 0 && fsync(dir) == 0, "目录刷盘失败")
     try require(equal(try readJournal() ?? [:], record), "日志刷盘读回失败")
 }
+func primaryService(ipv4: Group?, ipv6: Group?) -> String {
+    let services = Set([ipv4, ipv6].compactMap { $0?["PrimaryService"] as? String })
+    return services.count == 1 ? services.first! : ""
+}
 struct Service {
     let prefs: SCPreferences
     let proto: SCNetworkProtocol
@@ -69,9 +73,10 @@ struct Service {
               let liveProtocol = SCNetworkServiceCopyProtocol(current, kSCNetworkProtocolTypeProxies) else { throw Failure("独立重读持久组失败") }
         let persisted = SCNetworkProtocolGetConfiguration(liveProtocol)
         if persisted == nil { try require(SCError() == kSCStatusNoKey || SCError() == kSCStatusOK, "读取持久组失败") }
-        let global = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? Group
+        let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? Group
+        let ipv6 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv6" as CFString) as? Group
         guard let effective = SCDynamicStoreCopyProxies(store) as? Group else { throw Failure("读取系统生效代理失败") }
-        return ["persistent": wrap(persisted), "effective": wrap(active), "systemEffective": effective, "primary": global?["PrimaryService"] as? String ?? ""]
+        return ["persistent": wrap(persisted), "effective": wrap(active), "systemEffective": effective, "primary": primaryService(ipv4: ipv4, ipv6: ipv6)]
     }
     func wrap(_ value: Any?) -> Group { value.map { ["value": $0] } ?? [:] }
 }

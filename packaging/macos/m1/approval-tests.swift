@@ -2,6 +2,12 @@ import Foundation
 
 // These cases exercise the same view/authorization checks as the repair entry.
 func testApprovals() throws {
+    let service: Group = ["PrimaryService": "active"]
+    try require(primaryService(ipv4: nil, ipv6: service) == "active", "IPv6-only 主服务识别失败")
+    try require(primaryService(ipv4: service, ipv6: nil) == "active", "IPv4-only 主服务识别失败")
+    try require(primaryService(ipv4: service, ipv6: service) == "active", "双栈同一主服务识别失败")
+    try require(primaryService(ipv4: service, ipv6: ["PrimaryService": "other"]).isEmpty, "双栈不同主服务不能接管")
+    try require(primaryService(ipv4: nil, ipv6: nil).isEmpty, "缺少主服务不能接管")
     let now: Group = ["persistent": ["value": ["HTTPEnable": 0]], "effective": Group()]
     try validateBaseline(now)
     let grant: Group = ["nonce": "review", "boot": try bootID(), "phase": "restore-intent",
