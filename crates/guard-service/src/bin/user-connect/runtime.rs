@@ -218,6 +218,9 @@ fn classify(result: ProbeRoundOutcome) -> Outcome {
 fn chrome_proof_event(
     outcome: Outcome,
     evidence: &Evidence,
+    gate: Option<gateway::Proof>,
+    uptime_ns: u64,
+    now: Instant,
 ) -> io::Result<Option<shared_types::managed_session::Event>> {
     use shared_types::managed_session::Event;
     if !evidence.status.valid {
@@ -228,7 +231,10 @@ fn chrome_proof_event(
         // original deadline. Only a newly matched probe issues a frame.
         return Ok(None);
     }
+    let gate = gate.ok_or_else(|| io::Error::other("missing gate proof"))?;
+    let remaining = gate.expires.saturating_duration_since(now);
     Ok(Some(Event::ProofVerified {
+        expires_at_uptime_ns: uptime_ns.saturating_add(remaining.as_nanos() as u64),
         round: evidence.status.round,
         expires_at_ms: evidence
             .status
@@ -652,7 +658,7 @@ pub async fn run(
     );
     let mut chrome_observation: Option<(u32, super::cdp::Observation)> = None;
     let mut launch_pending = opts.launch_cli || profile.is_some();
-    let mut app_child = None::<tokio::process::Child>;
+    let mut app_child = None::<chrome::Child>;
     #[cfg(feature = "release-channel")]
     let mut formal_cli = None::<(
         super::cli_lifecycle::ManagedCli,
@@ -729,7 +735,9 @@ pub async fn run(
                     audit::stderr(format_args!("guard-round {}",serde_json::to_string(&evidence.status)?));
                     #[cfg(feature="release-channel")]
                     if let Some(s)=session.as_deref(){
-                        if let Some(event) = chrome_proof_event(outcome, &evidence)? {
+                        // Sample uptime before Instant so time spent between reads can only shorten the presentation.
+                        let uptime = shared_types::managed_session::macos::uptime_ns()?;
+                        if let Some(event) = chrome_proof_event(outcome, &evidence, next, uptime, Instant::now())? {
                             s.send(event)?;
                         }
                     }
@@ -843,7 +851,7 @@ pub async fn run(
                                     || audit::spawn(&mut command, audit.as_deref_mut())
                                 ).await?;
                                 let pid = child.id().expect("freshly spawned CLI");
-                                app_child = Some(child);
+                                app_child = Some(chrome::Child::Tokio(child));
                                 pid
                             };
                             audit::stderr(format_args!("Guard 已启动 Claude Code（PID {cli_pid}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。"));
@@ -888,9 +896,8 @@ pub async fn run(
                 }
                 Ok((socket,_)) = source.listener.accept() => {
                     current()?;
-                    let mut view=evidence.status.clone();
-                    view.valid &= !launch_pending && gateway::authorized(*rx.borrow(),generation)
-                        && verify_loopback_listener_owned_by_pid(port,pid).is_ok();
+                    let ready = !launch_pending && verify_loopback_listener_owned_by_pid(port,pid).is_ok();
+                    let view = evidence.observation(*rx.borrow(), ready, Instant::now());
                     if let Ok(mut socket)=socket.into_std() { let _=std::io::Write::write_all(&mut socket,&serde_json::to_vec(&view)?); }
                 }
                 accepted = listener.accept() => {
@@ -998,7 +1005,7 @@ pub async fn run(
 
 async fn reap_run_children(
     pending_browser: Option<chrome::Browser>,
-    app_child: Option<tokio::process::Child>,
+    app_child: Option<chrome::Child>,
     kernel: &mut tokio::process::Child,
     #[cfg(feature = "release-channel")] expected_chrome: Option<
         shared_types::managed_session::ProcessIdentity,
@@ -1029,7 +1036,17 @@ async fn reap_run_children(
             let _ = timeout(Duration::from_secs(3), target.wait()).await;
         }
     }
-    let target_stopped = cli::stop_owned(target.as_mut()).await;
+    let target_stopped = match target.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => timeout(Duration::from_secs(3), child.kill())
+                .await
+                .map_err(io::Error::from)
+                .and_then(|result| result),
+            Err(error) => Err(error),
+        },
+        None => Ok(()),
+    };
     let kernel_stopped = cli::stop_owned(Some(kernel)).await;
     #[cfg(feature = "release-channel")]
     if missing_target_handle {
@@ -1189,36 +1206,50 @@ mod lifecycle_tests {
         use shared_types::managed_session::Event;
         let t = Instant::now();
         let mut evidence = Evidence::new(3, "chrome");
-        evidence.finish(Outcome::Matched, t, 30_000).unwrap();
+        let first = evidence.finish(Outcome::Matched, t, 30_000);
         assert_eq!(
-            chrome_proof_event(Outcome::Matched, &evidence).unwrap(),
+            chrome_proof_event(
+                Outcome::Matched,
+                &evidence,
+                first,
+                1_000_000_000,
+                t + Duration::from_secs(1)
+            )
+            .unwrap(),
             Some(Event::ProofVerified {
                 round: 1,
-                expires_at_ms: 45_000
+                expires_at_ms: 45_000,
+                expires_at_uptime_ns: 15_000_000_000
             })
         );
         evidence
             .finish(Outcome::Missing, t + Duration::from_secs(5), 21_000)
             .unwrap();
         assert_eq!(
-            chrome_proof_event(Outcome::Missing, &evidence).unwrap(),
+            chrome_proof_event(Outcome::Missing, &evidence, None, 0, t).unwrap(),
             None
         );
         assert!(evidence
             .finish(Outcome::Missing, t + Duration::from_secs(10), 26_000)
             .is_none());
         assert_eq!(
-            chrome_proof_event(Outcome::Missing, &evidence).unwrap(),
+            chrome_proof_event(Outcome::Missing, &evidence, None, 0, t).unwrap(),
             Some(Event::ProofLost)
         );
-        evidence
-            .finish(Outcome::Matched, t + Duration::from_secs(11), 27_000)
-            .unwrap();
+        let fresh = evidence.finish(Outcome::Matched, t + Duration::from_secs(11), 27_000);
         assert_eq!(
-            chrome_proof_event(Outcome::Matched, &evidence).unwrap(),
+            chrome_proof_event(
+                Outcome::Matched,
+                &evidence,
+                fresh,
+                11_000_000_000,
+                t + Duration::from_secs(11)
+            )
+            .unwrap(),
             Some(Event::ProofVerified {
                 round: 4,
-                expires_at_ms: 42_000
+                expires_at_ms: 42_000,
+                expires_at_uptime_ns: 26_000_000_000
             })
         );
     }

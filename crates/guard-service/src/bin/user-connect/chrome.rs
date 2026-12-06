@@ -1,14 +1,12 @@
 //! The only browser control channel is inherited by the new browser process.
 //! No remote debugging listener, OS open-url call or invocation of an existing browser.
+mod launch;
 use super::{audit, cdp};
+pub use launch::Child;
+use launch::Launch;
 use serde_json::{json, Value};
 use std::{
-    fs, io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    os::unix::net::UnixStream as Socket,
-    path::Path,
-    process::Stdio,
-    time::Duration,
+    fs, io, os::unix::net::UnixStream as Socket, path::Path, process::Command, time::Duration,
 };
 #[cfg(any(test, not(feature = "release-channel")))]
 use std::{
@@ -20,7 +18,6 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixStream},
-    process::{Child, Command},
     task::JoinSet,
     time::timeout,
 };
@@ -102,7 +99,7 @@ pub struct Browser {
 }
 
 #[cfg(feature = "release-channel")]
-pub(super) struct PreparedBrowser(Command, cdp::Pipe);
+pub(super) struct PreparedBrowser(Launch, cdp::Pipe);
 
 #[cfg(feature = "release-channel")]
 impl PreparedBrowser {
@@ -143,15 +140,15 @@ impl Browser {
     }
 
     fn spawn_prepared(
-        prepared: io::Result<(Command, cdp::Pipe)>,
+        prepared: io::Result<(Launch, cdp::Pipe)>,
         mut audit: Option<&mut audit::Audit>,
     ) -> io::Result<Self> {
         if let (Err(_), Some(audit)) = (&prepared, &mut audit) {
             audit.setup_failed();
         }
-        let (mut cmd, pipe) = prepared?;
+        let (cmd, pipe) = prepared?;
         Ok(Self {
-            child: audit::spawn(&mut cmd, audit)?,
+            child: audit::record_spawn(audit, || cmd.spawn(), Child::id)?,
             pipe,
             seq: 0,
         })
@@ -162,7 +159,7 @@ impl Browser {
         profile: &Profile,
         port: u16,
         headless: bool,
-    ) -> io::Result<(Command, cdp::Pipe)> {
+    ) -> io::Result<(Launch, cdp::Pipe)> {
         #[cfg(feature = "release-channel")]
         match profile {
             Profile::Managed(p) => p.recheck_for_spawn()?,
@@ -170,20 +167,14 @@ impl Browser {
             Profile::Temporary { .. } => (),
         }
         let (parent, child_socket) = Socket::pair()?;
-        // Reserve a descriptor above Chromium's fd 3/4 before the pre-exec dup2.
-        let fd = unsafe { libc::fcntl(child_socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         parent.set_nonblocking(true)?;
         let pipe = cdp::Pipe::new(UnixStream::from_std(parent)?);
         let mut cmd = Command::new(browser);
-        cmd.kill_on_drop(true).env_clear();
+        cmd.env_clear();
         #[cfg(feature = "release-channel")]
-        if matches!(profile, Profile::Managed(_)) {
-            cmd.process_group(0);
-        }
+        let own_group = matches!(profile, Profile::Managed(_));
+        #[cfg(not(feature = "release-channel"))]
+        let own_group = false;
         for key in ["HOME", "TMPDIR", "LANG", "PATH"] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
@@ -204,21 +195,8 @@ impl Browser {
         if headless {
             cmd.arg("--headless=new");
         }
-        cmd.arg("about:blank")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        unsafe {
-            cmd.pre_exec(move || {
-                for target in [3, 4] {
-                    if libc::dup2(fd.as_raw_fd(), target) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        Ok((cmd, pipe))
+        cmd.arg("about:blank");
+        Ok((Launch::prepare(&cmd, child_socket.into(), own_group)?, pipe))
     }
 
     // CDP pipe messages are NUL-delimited. Bound both the read and the whole handshake.
@@ -340,7 +318,7 @@ impl Browser {
 
     #[cfg(test)]
     pub(super) fn handshake_fixture() -> (Self, UnixStream) {
-        let child = Command::new("/bin/sleep")
+        let child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
             .kill_on_drop(true)
             .spawn()
@@ -348,7 +326,7 @@ impl Browser {
         let (pipe, peer) = UnixStream::pair().unwrap();
         (
             Self {
-                child,
+                child: Child::Tokio(child),
                 pipe: cdp::Pipe::new(pipe),
                 seq: 0,
             },
@@ -407,7 +385,20 @@ mod tests {
 
     #[tokio::test]
     async fn chrome_audit_covers_setup_spawn_failure_success_and_closed_sink() {
-        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let missing = dir.path().join("missing");
+        let executable = dir.path().join("fixture");
+        let marker = executable.with_extension("ran");
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nIFS= read -r request <&3 || exit 21\nprintf 'reply:%s\\n' \"$request\" >&4 || exit 22\nprintf ran > \"$0.ran\"\nexit 23\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let first_profile = Profile::reserve(&dir.path().join("first")).unwrap();
         let second_profile = Profile::reserve(&dir.path().join("second")).unwrap();
         let (first, mut retry) = audit::tests::file(Entry::Chrome);
@@ -416,15 +407,45 @@ mod tests {
             async {
                 let fail = Err(io::Error::other("fixture setup failed"));
                 assert!(Browser::spawn_prepared(fail, Some(&mut retry)).is_err());
-                let prepared =
-                    Browser::prepare(&dir.path().join("missing"), &first_profile, 1, true);
-                assert!(Browser::spawn_prepared(prepared, Some(&mut retry)).is_err());
-                let prepared =
-                    Browser::prepare(Path::new("/usr/bin/true"), &first_profile, 1, true);
-                let mut child = Browser::spawn_prepared(prepared, Some(&mut retry))
-                    .unwrap()
-                    .child;
-                assert!(child.wait().await.unwrap().success());
+                let absent = fs::symlink_metadata(&missing).unwrap_err();
+                assert_eq!(absent.raw_os_error(), Some(libc::ENOENT));
+                let prepared = Browser::prepare(&missing, &first_profile, 1, true).unwrap();
+                match Browser::spawn_prepared(Ok(prepared), Some(&mut retry)) {
+                    Err(error) => {
+                        eprintln!("absent target: {missing:?}, lstat={absent}, spawn={error}");
+                        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+                    }
+                    Ok(mut browser) => {
+                        let pid = browser.child.id();
+                        let status = browser.child.wait().await.unwrap();
+                        let after = fs::symlink_metadata(&missing);
+                        let mut bytes = [0u8; 16];
+                        let count = browser.pipe.stream.get_ref().try_read(&mut bytes);
+                        panic!("absent target {missing:?}: lstat={absent}, spawn returned pid={pid:?}, wait={status}, post-wait lstat={after:?}, control pipe read={count:?} bytes={bytes:?}");
+                    }
+                }
+                let prepared = Browser::prepare(&executable, &first_profile, 1, true).unwrap();
+                let mut browser = Browser::spawn_prepared(Ok(prepared), Some(&mut retry)).unwrap();
+                let pid = browser.child.id();
+                browser.pipe.stream.write_all(b"fixture\n").await.unwrap();
+                let mut reply = String::new();
+                timeout(
+                    Duration::from_secs(3),
+                    browser.pipe.stream.read_line(&mut reply),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(reply, "reply:fixture\n");
+                let status = browser.child.wait().await.unwrap();
+                assert_eq!(browser.child.id(), None);
+                assert_eq!(browser.child.wait().await.unwrap(), status);
+                let observed = fs::read_to_string(&marker).unwrap();
+                eprintln!(
+                    "valid target: {executable:?}, pid={pid:?}, wait={status}, marker={observed}"
+                );
+                assert_eq!(status.code(), Some(23));
+                assert_eq!(observed, "ran");
                 retry.finish(0).await;
             },
             async {

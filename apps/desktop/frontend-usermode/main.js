@@ -2,29 +2,49 @@ const { invoke } = window.__TAURI__.core;
 const el = (id) => document.getElementById(id);
 
 function proofRow(id) {
+  const row = el(id);
+  const text = row.querySelector(".label");
+  function show(light, label) {
+    row.dataset.light = light;
+    if (text.textContent !== label) text.textContent = label;
+  }
+  const proofs = new Map();
   let revoke = () => {};
   let timer;
   const check = () => revoke();
   document.addEventListener("visibilitychange", check);
   window.addEventListener("pageshow", check);
-  return (label, utcDeadline, observedAt, requestedAt) => {
+  return ({light, label}, utcDeadline, observedAt, requestedAt, proofId, maxLifetime) => {
+    // Past one full lifetime, no new request can observe that same live proof.
+    for (const [key, proof] of proofs) {
+      if (requestedAt > proof.forgetAfter) proofs.delete(key);
+    }
     window.clearTimeout(timer);
-    if (label !== "已验证") {
+    if (light !== "green") {
       revoke = () => {};
-      el(id).textContent = label;
+      show(light, label);
       return;
     }
     // Start the local countdown at dispatch. Waiting for an IPC reply cannot
     // give its proof additional time, even if the wall clock moved backwards.
-    const deadline = requestedAt + (utcDeadline - observedAt);
+    if (!proofId || !Number.isFinite(maxLifetime) || maxLifetime <= 0) {
+      show("red", "未验证");
+      revoke = () => {};
+      return;
+    }
+    const prior = proofs.get(proofId);
+    const remainingAtSample = Math.min(utcDeadline - observedAt, maxLifetime);
+    const deadline = Math.min(prior?.deadline ?? Infinity, requestedAt + remainingAtSample);
+    proofs.set(proofId, { deadline, forgetAfter: performance.now() + maxLifetime });
     revoke = () => {
       window.clearTimeout(timer);
       const remaining = Math.min(utcDeadline - Date.now(), deadline - performance.now());
       if (Number.isFinite(utcDeadline) && Number.isFinite(observedAt) && remaining > 0) {
-        el(id).textContent = "已验证";
+        show("green", label);
         timer = window.setTimeout(check, remaining);
       } else {
-        el(id).textContent = "未验证";
+        proofs.get(proofId).deadline = -Infinity;
+        show("red", "未验证");
         revoke = () => {};
       }
     };
@@ -47,8 +67,8 @@ async function refresh() {
   try {
     const requestedAt = performance.now();
     const state = await invoke("usermode_snapshot");
-    showChrome(state.chrome, state.chrome_expires_at_ms, state.observed_at_ms, requestedAt);
-    showCli(state.cli, state.cli_expires_at_ms, state.observed_at_ms, requestedAt);
+    showChrome(state.chrome, state.chrome_expires_at_ms, state.observed_at_ms, requestedAt, state.chrome_proof_id, state.max_proof_lifetime_ms);
+    showCli(state.cli, state.cli_expires_at_ms, state.observed_at_ms, requestedAt, state.cli_proof_id, state.max_proof_lifetime_ms);
     el("detail").textContent = state.detail || "";
     el("managed").disabled = !state.can_start;
     el("stop").disabled = !state.can_stop;
@@ -57,8 +77,9 @@ async function refresh() {
     if (state.confirm_first && !el("first").open) el("first").showModal();
     if (!state.confirm_first && el("first").open) el("first").close();
   } catch {
-    showChrome("未验证");
-    showCli("未验证");
+    const failed = {light: "red", label: "状态读取失败，未验证"};
+    showChrome(failed);
+    showCli(failed);
   } finally {
     window.setTimeout(refresh, 1000);
   }

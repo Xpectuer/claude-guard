@@ -10,3 +10,13 @@ dd { margin: 0; text-align: right; }
 button { font: inherit; padding: .35rem .7rem; }
 dialog { border: 1px solid GrayText; border-radius: .6rem; max-width: 24rem; }
 #detail, #notice { overflow-wrap: anywhere; }
+dd[data-light] { display: inline-flex; align-items: center; gap: .45rem; }
+.lamp { width: .8rem; height: .8rem; box-sizing: border-box; border: 2px solid GrayText; border-radius: 50%; }
+[data-light="green"] .lamp { background: #18743a; border: 0; }
+[data-light="yellow"] .lamp { background: #916700; border: 0; border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+[data-light="red"] .lamp { background: #be3434; border: 0; border-radius: 0; }
+@media (prefers-color-scheme: dark) {
+  [data-light="green"] .lamp { background: #62ce87; }
+  [data-light="yellow"] .lamp { background: #e8bc50; }
+  [data-light="red"] .lamp { background: #ff8484; }
+}

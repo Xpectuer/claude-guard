@@ -40,6 +40,7 @@ struct Model {
     exit_ready: bool,
     chrome_proof: Option<ProofExpiry>,
     chrome_proof_round: u64,
+    chrome_proof_lost: bool,
     unconfirmed_run: Option<SupervisedRun>,
     unidentified_runner: bool,
 }
@@ -51,11 +52,15 @@ struct ProofExpiry {
 }
 
 impl ProofExpiry {
-    fn new(utc: i64, now: i64, monotonic_now: Instant) -> Option<Self> {
+    fn new(utc: i64, now: i64, monotonic_now: Instant, gate_remaining: Duration) -> Option<Self> {
         let remaining = utc.checked_sub(now).filter(|remaining| *remaining > 0)?;
+        let remaining = Duration::from_millis(remaining as u64).min(gate_remaining);
+        if remaining.is_zero() {
+            return None;
+        }
         Some(Self {
             utc,
-            monotonic: monotonic_now.checked_add(Duration::from_millis(remaining as u64))?,
+            monotonic: monotonic_now.checked_add(remaining)?,
         })
     }
 
@@ -81,16 +86,81 @@ enum Phase {
     Held,
     Stopping,
     Finished,
+    Refused,
     Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Light {
+    Green,
+    Yellow,
+    Red,
+    Gray,
+}
+
+#[derive(Serialize)]
+struct Indicator {
+    light: Light,
+    label: &'static str,
+}
+
+fn cli_indicator(
+    entries: &[shared_types::entry_status::EntryStatus],
+    now: i64,
+) -> (Indicator, Option<i64>, Option<String>) {
+    use Light::*;
+    let mut pending = false;
+    let mut failed = false;
+    let mut deadline = None;
+    let mut proof_id = None;
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.entry == "cli" && !entry.baseline)
+    {
+        let valid = entry
+            .remaining_ms
+            .zip(entry.expires_ms)
+            .zip(entry.matched_round)
+            .filter(|((ms, utc), _)| {
+                entry.valid
+                    && (1..=shared_types::entry_status::PROOF_LIFETIME_MS).contains(ms)
+                    && *utc > now
+            });
+        if let Some(((remaining, utc), round)) = valid {
+            let expiry = utc.min(now.saturating_add(remaining as i64));
+            if deadline.is_none_or(|current| expiry > current) {
+                deadline = Some(expiry);
+                proof_id = Some(format!("{}:{round}", entry.generation));
+            }
+        } else if entry.outcome == "pending" {
+            pending = true;
+        } else {
+            failed = true;
+        }
+    }
+    let (light, label) = if deadline.is_some() {
+        (Green, "已验证")
+    } else if failed {
+        (Red, "未验证")
+    } else if pending {
+        (Yellow, "等待本代证明")
+    } else {
+        (Gray, "未观测到受管会话")
+    };
+    (Indicator { light, label }, deadline, proof_id)
 }
 
 #[derive(Serialize)]
 struct Snapshot {
-    chrome: &'static str,
-    cli: &'static str,
+    chrome: Indicator,
+    cli: Indicator,
     observed_at_ms: i64,
     chrome_expires_at_ms: Option<i64>,
     cli_expires_at_ms: Option<i64>,
+    chrome_proof_id: Option<String>,
+    cli_proof_id: Option<String>,
+    max_proof_lifetime_ms: u64,
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
@@ -101,7 +171,9 @@ struct Snapshot {
 
 impl Model {
     fn can_change_profile(&self) -> bool {
-        !self.exit_ready && !self.supervising && matches!(self.phase, Phase::Idle | Phase::Finished)
+        !self.exit_ready
+            && !self.supervising
+            && matches!(self.phase, Phase::Idle | Phase::Refused | Phase::Finished)
     }
 
     fn can_recover(&self) -> bool {
@@ -109,25 +181,38 @@ impl Model {
             && !self.supervising
             && matches!(
                 self.phase,
-                Phase::Idle | Phase::Finished | Phase::Unconfirmed | Phase::FirstUseUnconfirmed
+                Phase::Idle
+                    | Phase::Refused
+                    | Phase::Finished
+                    | Phase::Unconfirmed
+                    | Phase::FirstUseUnconfirmed
             )
     }
 
     fn expire_chrome_proof(&mut self, now: i64, monotonic_now: Instant) {
-        if !self
-            .chrome_proof
-            .is_some_and(|proof| proof.current(now, monotonic_now))
+        if self.phase == Phase::Released && self.chrome_proof.is_none()
+            || self
+                .chrome_proof
+                .is_some_and(|proof| !proof.current(now, monotonic_now))
         {
             self.revoke_chrome_proof();
         }
     }
 
-    fn record_chrome_proof(&mut self, round: u64, expiry: i64, now: i64, mono_now: Instant) {
+    fn record_chrome_proof(
+        &mut self,
+        round: u64,
+        expiry: i64,
+        now: i64,
+        mono_now: Instant,
+        gate_remaining: Duration,
+    ) {
         if round <= self.chrome_proof_round || self.phase == Phase::Stopping {
             return;
         }
         self.chrome_proof_round = round;
-        self.chrome_proof = ProofExpiry::new(expiry, now, mono_now);
+        self.chrome_proof = ProofExpiry::new(expiry, now, mono_now, gate_remaining);
+        self.chrome_proof_lost = self.chrome_proof.is_none();
         if self.chrome_proof.is_some() && self.phase == Phase::Unverified {
             self.phase = Phase::Released;
         }
@@ -139,6 +224,7 @@ impl Model {
     }
 
     fn revoke_chrome_proof(&mut self) {
+        self.chrome_proof_lost = true;
         self.chrome_proof = None;
         if self.phase == Phase::Released {
             self.phase = Phase::Unverified;
@@ -160,6 +246,7 @@ impl Model {
         self.phase = Phase::Connecting;
         self.chrome_proof = None;
         self.chrome_proof_round = 0;
+        self.chrome_proof_lost = false;
         self.supervisor_generation
     }
 
@@ -187,13 +274,13 @@ impl Model {
         self.detail = Some(detail);
         self.stop = None;
         self.supervising = false;
-        self.phase == Phase::Finished && self.consume_quit()
+        matches!(self.phase, Phase::Finished | Phase::Refused) && self.consume_quit()
     }
 
     fn request_quit(&mut self) -> bool {
         if matches!(
             self.phase,
-            Phase::Idle | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
+            Phase::Idle | Phase::Refused | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
         ) {
             self.exit_ready = true;
             self.wants_quit = false;
@@ -216,8 +303,10 @@ impl Model {
         }
         self.phase = if self.supervisor_generation == 0
             && self.unconfirmed_run.is_none()
-            && matches!(self.phase, Phase::Idle | Phase::FirstUseUnconfirmed)
-        {
+            && matches!(
+                self.phase,
+                Phase::Idle | Phase::Refused | Phase::FirstUseUnconfirmed
+            ) {
             Phase::CheckingFirstUse
         } else {
             Phase::Recovering
@@ -251,31 +340,35 @@ impl Model {
         }
     }
 
-    fn snapshot(&mut self, cli_expiry: Option<i64>, now: i64, mono_now: Instant) -> Snapshot {
+    fn snapshot(
+        &mut self,
+        entries: &[shared_types::entry_status::EntryStatus],
+        now: i64,
+        mono_now: Instant,
+    ) -> Snapshot {
         self.expire_chrome_proof(now, mono_now);
-        let cli_expires_at_ms = cli_expiry.filter(|expiry| *expiry > now);
-        let chrome = match self.phase {
-            Phase::Idle => "未启动",
-            Phase::Preparing | Phase::Confirm(_) => "首用检查",
-            Phase::Recovering | Phase::CheckingFirstUse => "正在核对占用",
-            Phase::FirstUseUnconfirmed => "首次占用检查未完成",
-            Phase::Resetting => "正在重置",
-            Phase::Connecting => "等待本代证明",
-            Phase::Created => "已创建，待放行",
-            Phase::Released => "已验证",
-            Phase::Unverified => "未验证",
-            Phase::Held => "已创建，未放行",
-            Phase::Stopping => "正在结束",
-            Phase::Finished => "已关闭",
-            Phase::Unconfirmed => "关闭未证实",
+        use Light::*;
+        let (cli, cli_expires_at_ms, cli_proof_id) = cli_indicator(entries, now);
+        let (light, label) = match self.phase {
+            Phase::Idle => (Gray, "未启动"),
+            Phase::Finished => (Gray, "已关闭"),
+            Phase::Preparing | Phase::Confirm(_) => (Yellow, "首用检查"),
+            Phase::Recovering | Phase::CheckingFirstUse => (Yellow, "正在核对占用"),
+            Phase::FirstUseUnconfirmed => (Red, "首次占用检查未完成"),
+            Phase::Resetting => (Yellow, "正在重置"),
+            Phase::Connecting | Phase::Created if self.chrome_proof_lost => (Red, "未验证"),
+            Phase::Connecting => (Yellow, "等待本代证明"),
+            Phase::Created => (Yellow, "已创建，待放行"),
+            Phase::Released => (Green, "已验证"),
+            Phase::Unverified => (Red, "未验证"),
+            Phase::Held => (Red, "已创建，未放行"),
+            Phase::Refused => (Red, "启动被拒绝"),
+            Phase::Stopping => (Yellow, "正在结束"),
+            Phase::Unconfirmed => (Red, "关闭未证实"),
         };
         Snapshot {
-            chrome,
-            cli: if cli_expires_at_ms.is_some() {
-                "已验证"
-            } else {
-                "未验证"
-            },
+            chrome: Indicator { light, label },
+            cli,
             observed_at_ms: now,
             chrome_expires_at_ms: self.chrome_deadline().map(|proof| {
                 // Cap the published deadline by the remaining monotonic lifetime.
@@ -285,6 +378,11 @@ impl Model {
                     .min(now.saturating_add(remaining.as_millis() as i64))
             }),
             cli_expires_at_ms,
+            cli_proof_id,
+            chrome_proof_id: self
+                .chrome_deadline()
+                .map(|_| format!("{}:{}", self.supervisor_generation, self.chrome_proof_round)),
+            max_proof_lifetime_ms: shared_types::entry_status::PROOF_LIFETIME_MS,
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
@@ -318,16 +416,11 @@ async fn expire_stream_proof(store: &Store, generation: u64, deadline: ProofExpi
 
 #[tauri::command]
 async fn usermode_snapshot(state: State<'_, Store>) -> Result<Snapshot, String> {
-    let cli_expiry = crate::entry_observation::sessions()
-        .await
-        .into_iter()
-        .filter(|entry| entry.entry == "cli" && entry.valid && !entry.baseline)
-        .filter_map(|entry| entry.expires_ms)
-        .max();
+    let entries = crate::entry_observation::sessions().await;
     Ok(state
         .lock()
         .map_err(|e| e.to_string())?
-        .snapshot(cli_expiry, utc_ms(), Instant::now()))
+        .snapshot(&entries, utc_ms(), Instant::now()))
 }
 
 fn display(app: &AppHandle) {
@@ -401,7 +494,7 @@ async fn usermode_prepare_chrome(app: AppHandle) -> Result<(), String> {
             Ok(())
         }
         Err(error) => {
-            state.phase = Phase::Idle;
+            state.phase = Phase::Refused;
             let error = format!("启动前检查失败：{error}");
             state.detail = Some(error.clone());
             Err(error)
@@ -750,8 +843,13 @@ async fn supervise(
             Event::ProofVerified {
                 round,
                 expires_at_ms,
+                expires_at_uptime_ns,
             } => {
-                state.record_chrome_proof(round, expires_at_ms, utc_ms(), Instant::now());
+                let mono_now = Instant::now();
+                let remaining = shared_types::managed_session::macos::uptime_ns()
+                    .map(|uptime| Duration::from_nanos(expires_at_uptime_ns.saturating_sub(uptime)))
+                    .unwrap_or_default();
+                state.record_chrome_proof(round, expires_at_ms, utc_ms(), mono_now, remaining);
             }
             Event::ProofLost => state.revoke_chrome_proof(),
             Event::TargetCreated { process, .. } => {
@@ -819,7 +917,11 @@ async fn supervise(
                 outcome = "启动被拒绝，目标未创建".into();
             }
             return Ok((
-                Phase::Finished,
+                if creation == Creation::Absent {
+                    Phase::Refused
+                } else {
+                    Phase::Finished
+                },
                 format!("{outcome}。会话已关闭（{reason}）。"),
             ));
         }
@@ -945,10 +1047,73 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    fn cli_entry(deadline: Option<i64>) -> shared_types::entry_status::EntryStatus {
+        shared_types::entry_status::EntryStatus {
+            entry: "cli".into(),
+            generation: "a".repeat(32),
+            round: 0,
+            observed_at_ms: None,
+            outcome: if deadline.is_some() {
+                "matched"
+            } else {
+                "pending"
+            }
+            .into(),
+            last_success_ms: None,
+            expires_ms: deadline,
+            remaining_ms: deadline.map(|_| 15000),
+            matched_round: deadline.map(|_| 1),
+            valid: deadline.is_some(),
+            baseline: false,
+        }
+    }
+
+    #[test]
+    fn cli_after_wall_clock_rollback_uses_remaining_gate_lifetime() {
+        let mut entry = cli_entry(Some(16000));
+        entry.remaining_ms = Some(14000);
+        let (indicator, deadline, proof) = cli_indicator(std::slice::from_ref(&entry), -9000);
+        assert_eq!(indicator.light, Light::Green);
+        assert_eq!(deadline, Some(5000));
+        assert_eq!(proof, Some(format!("{}:1", entry.generation)));
+        entry.remaining_ms = None;
+        assert_eq!(cli_indicator(&[entry], -9000).0.light, Light::Red);
+    }
+
+    #[test]
+    fn indicators_require_live_evidence_for_their_own_entry() {
+        let mut model = Model {
+            phase: Phase::Created,
+            ..Model::default()
+        };
+        let now = Instant::now();
+        model.record_chrome_proof(1, 110, 100, now, Duration::from_secs(15));
+        assert_eq!(model.snapshot(&[], 100, now).chrome.light, Light::Yellow);
+        model.phase = Phase::Released;
+        let mut entry = cli_entry(None);
+        let snapshot = model.snapshot(&[entry.clone()], 100, now);
+        assert_eq!(
+            (snapshot.chrome.light, snapshot.cli.light),
+            (Light::Green, Light::Yellow)
+        );
+        entry.outcome = "wrong_exit".into();
+        assert_eq!(cli_indicator(&[entry.clone()], 100).0.light, Light::Red);
+        entry.baseline = true;
+        assert_eq!(cli_indicator(&[entry], 100).0.light, Light::Gray);
+        let snapshot = model.snapshot(&[cli_entry(Some(120))], 110, now);
+        assert_eq!(
+            (snapshot.chrome.light, snapshot.cli.light),
+            (Light::Red, Light::Green)
+        );
+        model.phase = Phase::Refused;
+        assert_eq!(model.snapshot(&[], 110, now).chrome.light, Light::Red);
+    }
+
     #[tokio::test]
     async fn chrome_proof_expires_between_frames_without_a_snapshot_request() {
         let now = utc_ms();
-        let proof = ProofExpiry::new(now + 20, now, Instant::now()).unwrap();
+        let proof =
+            ProofExpiry::new(now + 20, now, Instant::now(), Duration::from_secs(15)).unwrap();
         let store = Store::new(Model {
             supervising: true,
             phase: Phase::Released,
@@ -969,7 +1134,7 @@ mod tests {
         request_stop(&mut model);
         model.phase = Phase::Unconfirmed;
         assert!(model.stop.is_none());
-        assert!(!model.snapshot(None, utc_ms(), Instant::now()).can_recover);
+        assert!(!model.snapshot(&[], utc_ms(), Instant::now()).can_recover);
         assert!(model.begin_recovery().is_err());
         assert!(!model.finish_supervisor(
             old,
@@ -1099,7 +1264,7 @@ echo checked
                 ))))
             );
             assert!(!model.request_quit());
-            let view = model.snapshot(None, utc_ms(), Instant::now());
+            let view = model.snapshot(&[], utc_ms(), Instant::now());
             assert!(view.can_recover && !view.can_start && !model.exit_ready);
             assert!(view.detail.unwrap().contains(reason));
         }
@@ -1108,26 +1273,69 @@ echo checked
     #[test]
     fn proof_snapshot_expires_at_the_boundary_and_cannot_recover_from_clock_rollback() {
         let start = Instant::now();
-        let proof = ProofExpiry::new(1040, 1000, start).unwrap();
+        let proof = ProofExpiry::new(1040, 1000, start, Duration::from_secs(15)).unwrap();
         let mut model = Model {
             phase: Phase::Released,
             chrome_proof: Some(proof),
             ..Model::default()
         };
-        let last_valid = model.snapshot(Some(1040), 1039, start + Duration::from_millis(39));
-        assert_eq!(last_valid.chrome, "已验证");
+        let last_valid = model.snapshot(
+            &[cli_entry(Some(1040))],
+            1039,
+            start + Duration::from_millis(39),
+        );
+        assert_eq!(last_valid.chrome.label, "已验证");
         assert_eq!(last_valid.chrome_expires_at_ms, Some(1040));
         assert_eq!(last_valid.cli_expires_at_ms, Some(1040));
-        let expired = model.snapshot(Some(1040), 1040, proof.monotonic);
-        assert_eq!((expired.chrome, expired.cli), ("未验证", "未验证"));
+        let expired = model.snapshot(&[cli_entry(Some(1040))], 1040, proof.monotonic);
+        assert_eq!(
+            (expired.chrome.label, expired.cli.label),
+            ("未验证", "未验证")
+        );
         assert_eq!(
             (expired.chrome_expires_at_ms, expired.cli_expires_at_ms),
             (None, None)
         );
-        assert_eq!(model.snapshot(None, 1039, proof.monotonic).chrome, "未验证");
+        assert_eq!(
+            model.snapshot(&[], 1039, proof.monotonic).chrome.label,
+            "未验证"
+        );
         model.phase = Phase::Released;
         model.chrome_proof = Some(proof);
-        assert_eq!(model.snapshot(None, 900, proof.monotonic).chrome, "未验证");
+        assert_eq!(
+            model.snapshot(&[], 900, proof.monotonic).chrome.label,
+            "未验证"
+        );
+    }
+
+    #[test]
+    fn late_first_chrome_frame_uses_the_source_deadline_across_wall_clock_rollback() {
+        let start = Instant::now();
+        let mut model = Model {
+            phase: Phase::Released,
+            ..Default::default()
+        };
+        let first = start + Duration::from_secs(1);
+        model.record_chrome_proof(1, 115000, 90000, first, Duration::from_secs(14));
+        assert_eq!(
+            model.snapshot(&[], 90000, first).chrome_expires_at_ms,
+            Some(104000)
+        );
+        let expired = start + Duration::from_secs(15);
+        assert_eq!(
+            model.snapshot(&[], 104000, expired).chrome.light,
+            Light::Red
+        );
+        model.record_chrome_proof(2, 130000, 104000, expired, Duration::ZERO);
+        assert_eq!(
+            model.snapshot(&[], 104000, expired).chrome.light,
+            Light::Red
+        );
+        model.record_chrome_proof(3, 119000, 104000, expired, Duration::from_secs(15));
+        assert_eq!(
+            model.snapshot(&[], 104000, expired).chrome.light,
+            Light::Green
+        );
     }
 
     #[test]
@@ -1137,23 +1345,23 @@ echo checked
             phase: Phase::Released,
             ..Model::default()
         };
-        model.record_chrome_proof(7, 1040, 1000, start);
+        model.record_chrome_proof(7, 1040, 1000, start, Duration::from_secs(15));
         let after_rollback = start + Duration::from_millis(20);
-        model.record_chrome_proof(7, 1040, 880, after_rollback);
+        model.record_chrome_proof(7, 1040, 880, after_rollback, Duration::from_secs(15));
         assert_eq!(
             model.chrome_deadline().unwrap().monotonic,
             start + Duration::from_millis(40)
         );
         let deadline = start + Duration::from_millis(40);
-        assert_eq!(model.snapshot(None, 900, deadline).chrome, "未验证");
-        model.record_chrome_proof(7, 1040, 900, deadline);
-        assert_eq!(model.snapshot(None, 900, deadline).chrome, "未验证");
-        model.record_chrome_proof(9, 950, 900, deadline);
-        assert_eq!(model.snapshot(None, 900, deadline).chrome, "已验证");
+        assert_eq!(model.snapshot(&[], 900, deadline).chrome.label, "未验证");
+        model.record_chrome_proof(7, 1040, 900, deadline, Duration::from_secs(15));
+        assert_eq!(model.snapshot(&[], 900, deadline).chrome.label, "未验证");
+        model.record_chrome_proof(9, 950, 900, deadline, Duration::from_secs(15));
+        assert_eq!(model.snapshot(&[], 900, deadline).chrome.label, "已验证");
         model.begin_stopping();
-        model.record_chrome_proof(10, 960, 901, deadline);
+        model.record_chrome_proof(10, 960, 901, deadline, Duration::from_secs(15));
         assert!(model.chrome_proof.is_none());
-        assert_eq!(model.snapshot(None, 901, deadline).chrome, "正在结束");
+        assert_eq!(model.snapshot(&[], 901, deadline).chrome.label, "正在结束");
     }
 
     #[test]
@@ -1215,7 +1423,7 @@ echo checked
         };
         assert_eq!(model.begin_recovery().unwrap().as_ref(), Some(&run));
         assert!(!model.finish_recovery(&Err(io::Error::other("会话资料目录不可见"))));
-        let view = model.snapshot(None, utc_ms(), Instant::now());
+        let view = model.snapshot(&[], utc_ms(), Instant::now());
         assert!(view.can_recover && !view.can_start && !model.exit_ready);
         assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
         assert!(model.wants_quit);
@@ -1257,8 +1465,9 @@ echo checked
             store
                 .lock()
                 .unwrap()
-                .snapshot(None, utc_ms(), Instant::now())
-                .chrome,
+                .snapshot(&[], utc_ms(), Instant::now())
+                .chrome
+                .label,
             "未验证"
         );
         child.kill().await.unwrap();

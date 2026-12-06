@@ -533,6 +533,7 @@ mod tests {
             .send(Event::ProofVerified {
                 round: 1,
                 expires_at_ms: 100,
+                expires_at_uptime_ns: 15_000_000_000,
             })
             .unwrap();
         let mut target = Command::new("/bin/sleep")
