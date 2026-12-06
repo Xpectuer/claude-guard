@@ -193,7 +193,14 @@ pub async fn run() -> Result<u8> {
     }
     if args.recover_chrome_profile {
         let result = if args.allow_uninitialized {
-            profile::recover_before_first_launch()
+            use shared_types::managed_session::IncompleteFirstUseScan;
+            match profile::recover_before_first_launch() {
+                Err(error) if IncompleteFirstUseScan::is_reported_by(&error) => {
+                    eprintln!("{error}");
+                    return Ok(IncompleteFirstUseScan::EXIT_CODE);
+                }
+                result => result,
+            }
         } else {
             profile::recover()
         }?;

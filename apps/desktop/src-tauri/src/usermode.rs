@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use shared_types::managed_session::{
     bundle::Bundle, macos::process_identity, Cleanup, Creation, Delivery, Entry, Event, Frame,
-    Observation, ProcessIdentity, MAX_FRAME_BYTES, STALE_AFTER,
+    IncompleteFirstUseScan, Observation, ProcessIdentity, MAX_FRAME_BYTES, STALE_AFTER,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,8 @@ enum Phase {
     Preparing,
     Resetting,
     Recovering,
+    CheckingFirstUse,
+    FirstUseUnconfirmed,
     Confirm(PathBuf),
     Connecting,
     Created,
@@ -79,15 +81,21 @@ impl Model {
     fn can_recover(&self) -> bool {
         !self.exit_ready
             && !self.supervisor_running
-            && (self.can_change_profile() || self.phase == Phase::Unconfirmed)
+            && (self.can_change_profile()
+                || matches!(self.phase, Phase::Unconfirmed | Phase::FirstUseUnconfirmed))
     }
 
     fn begin_recovery(&mut self) -> Result<bool, String> {
         if !self.can_recover() {
             return Err("会话正在运行或资料操作尚未结束".into());
         }
-        let allow_uninitialized = self.supervisor_generation == 0 && self.phase == Phase::Idle;
-        self.phase = Phase::Recovering;
+        let allow_uninitialized = self.supervisor_generation == 0
+            && matches!(self.phase, Phase::Idle | Phase::FirstUseUnconfirmed);
+        self.phase = if allow_uninitialized {
+            Phase::CheckingFirstUse
+        } else {
+            Phase::Recovering
+        };
         Ok(allow_uninitialized)
     }
 
@@ -142,7 +150,13 @@ impl Model {
                 }
             }
             Err(error) => {
-                self.phase = Phase::Unconfirmed;
+                self.phase = if self.phase == Phase::CheckingFirstUse
+                    && IncompleteFirstUseScan::is_reported_by(error)
+                {
+                    Phase::FirstUseUnconfirmed
+                } else {
+                    Phase::Unconfirmed
+                };
                 self.detail = Some(if self.wants_quit {
                     format!("退出仍在等待关闭确认。已保留登录资料，请重新检查占用。{error}")
                 } else {
@@ -157,7 +171,8 @@ impl Model {
         let chrome = match self.phase {
             Phase::Idle => "未启动",
             Phase::Preparing | Phase::Confirm(_) => "首用检查",
-            Phase::Recovering => "正在检查占用",
+            Phase::Recovering | Phase::CheckingFirstUse => "正在检查占用",
+            Phase::FirstUseUnconfirmed => "首次占用检查未完成",
             Phase::Resetting => "正在重置",
             Phase::Connecting => "等待本代证明",
             Phase::Created => "已创建，待放行",
@@ -269,9 +284,13 @@ async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
         )
         .await??;
         if !output.status.success() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ));
+            let error = io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            if allow_uninitialized
+                && output.status.code() == Some(i32::from(IncompleteFirstUseScan::EXIT_CODE))
+            {
+                return Err(io::Error::other(IncompleteFirstUseScan(error)));
+            }
+            return Err(error);
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
@@ -683,6 +702,63 @@ mod recovery_quit_tests {
         assert!(model.phase == Phase::Connecting);
         request_stop(&mut model);
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn first_use_retry_after_scan_error_completes_pending_quit_once() {
+        let mut model = Model::default();
+        assert_eq!(model.begin_recovery(), Ok(true));
+        assert!(
+            !model.finish_recovery(&Err(io::Error::other(IncompleteFirstUseScan(
+                io::Error::other("Chrome 参数读取失败")
+            ))))
+        );
+        assert!(!model.request_quit());
+        assert_eq!(model.begin_recovery(), Ok(true));
+        assert!(!model.exit_ready);
+        assert!(model.finish_recovery(&Ok("重新核验无目录、无遗留会话".into())));
+        assert!(!model.wants_quit && model.exit_ready);
+        assert!(model.begin_recovery().is_err());
+    }
+
+    #[test]
+    fn occupied_or_unreadable_first_use_retry_keeps_quit_pending() {
+        let mut model = Model::default();
+        for reason in ["读取失败", "仍有隔离 Chrome", "进程清单不完整"] {
+            assert_eq!(model.begin_recovery(), Ok(true));
+            assert!(
+                !model.finish_recovery(&Err(io::Error::other(IncompleteFirstUseScan(
+                    io::Error::other(reason)
+                ))))
+            );
+            assert!(!model.request_quit());
+            let view = model.snapshot("空闲");
+            assert!(view.can_recover && !view.can_start && !model.exit_ready);
+            assert!(view.detail.unwrap().contains(reason));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_real_session_retries_always_require_initialized_storage() {
+        let mut model = Model::default();
+        let (stop, _rx) = oneshot::channel();
+        let generation = model.begin_supervisor(stop);
+        assert!(!model.finish_supervisor(generation, Phase::Unconfirmed, "关闭未证实".into()));
+        assert!(!model.request_quit());
+        for _ in 0..2 {
+            assert_eq!(model.begin_recovery(), Ok(false));
+            assert!(!model.finish_recovery(&Err(io::Error::other("目录缺失"))));
+            assert!(model.wants_quit && !model.exit_ready);
+        }
+    }
+
+    #[test]
+    fn initialized_store_error_does_not_grant_first_use_retry() {
+        let mut model = Model::default();
+        assert_eq!(model.begin_recovery(), Ok(true));
+        assert!(!model.finish_recovery(&Err(io::Error::other("活动记录关闭未证实"))));
+        assert!(!model.request_quit());
+        assert_eq!(model.begin_recovery(), Ok(false));
     }
 
     #[test]

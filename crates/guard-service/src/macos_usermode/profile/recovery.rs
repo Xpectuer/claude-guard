@@ -138,18 +138,31 @@ pub fn recover() -> io::Result<String> {
 }
 
 pub fn recover_before_first_launch() -> io::Result<String> {
-    let Some(root) = PrivateDir::recovery_root()? else {
-        let uid = unsafe { libc::geteuid() }.to_string();
-        let processes = ps(&["-ww", "-U", &uid, "-o", "pid=,comm="])?;
-        check_first_use_processes(&processes, std::process::id(), |pid| {
-            ps(&["-ww", "-p", &pid.to_string(), "-o", "args="])
+    recover_before_first_launch_with(PrivateDir::recovery_root, scan_first_use_processes)
+}
+
+fn recover_before_first_launch_with(
+    read_root: impl Fn() -> io::Result<Option<PrivateDir>>,
+    scan: impl FnOnce() -> io::Result<()>,
+) -> io::Result<String> {
+    let Some(root) = read_root()? else {
+        scan().map_err(|error| {
+            io::Error::other(shared_types::managed_session::IncompleteFirstUseScan(error))
         })?;
-        if PrivateDir::recovery_root()?.is_some() {
+        if read_root()?.is_some() {
             return Err(io::Error::other("检查期间隔离资料发生变化，请重试"));
         }
         return Ok("尚未初始化隔离资料，未发现遗留会话。".into());
     };
     recover_in(&root, boot_time()?)
+}
+
+fn scan_first_use_processes() -> io::Result<()> {
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let processes = ps(&["-ww", "-U", &uid, "-o", "pid=,comm="])?;
+    check_first_use_processes(&processes, std::process::id(), |pid| {
+        ps(&["-ww", "-p", &pid.to_string(), "-o", "args="])
+    })
 }
 
 fn ps(args: &[&str]) -> io::Result<String> {
@@ -428,6 +441,42 @@ mod tests {
         other.uid = r.profile.uid;
         other.canonical.push("changed");
         assert!(!r.profile.matches(&other, true));
+    }
+
+    #[test]
+    fn first_use_retry_reads_storage_and_processes_again() {
+        use shared_types::managed_session::IncompleteFirstUseScan;
+        use std::cell::Cell;
+        let (temp, _, _, _) = fixture();
+        let storage = temp.path().canonicalize().unwrap().join("unused-storage");
+        let roots = Cell::new(0);
+        let scans = Cell::new(0);
+        let root = || {
+            roots.set(roots.get() + 1);
+            PrivateDir::recovery_root_at(&storage, unsafe { libc::geteuid() })
+        };
+        let retry = |snapshot| {
+            recover_before_first_launch_with(root, || {
+                scans.set(scans.get() + 1);
+                check_first_use_processes(snapshot, 1, |_| {
+                    Err(io::Error::other("Chrome 参数不可读"))
+                })
+            })
+        };
+        for snapshot in [
+            "1 /app/user-connect\n2 /app/Google Chrome",
+            "1 /app/user-connect\n3 /app/user-connect",
+        ] {
+            assert!(IncompleteFirstUseScan::is_reported_by(
+                &retry(snapshot).unwrap_err()
+            ));
+        }
+        assert!(retry("1 /app/user-connect").is_ok());
+        assert_eq!((roots.get(), scans.get()), (4, 3));
+        fs::create_dir(&storage).unwrap();
+        let error = retry("1 /app/user-connect").unwrap_err();
+        assert!(!IncompleteFirstUseScan::is_reported_by(&error));
+        assert_eq!((roots.get(), scans.get()), (5, 3));
     }
 
     #[test]

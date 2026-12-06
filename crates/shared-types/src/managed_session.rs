@@ -14,6 +14,19 @@ pub const MAX_FRAME_BYTES: usize = 4096;
 pub const HEARTBEAT: Duration = Duration::from_secs(1);
 pub const STALE_AFTER: Duration = Duration::from_secs(3);
 
+/// The store was absent, but the first-use process scan did not establish idle.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct IncompleteFirstUseScan(pub io::Error);
+
+impl IncompleteFirstUseScan {
+    pub const EXIT_CODE: u8 = 75;
+
+    pub fn is_reported_by(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Entry {
