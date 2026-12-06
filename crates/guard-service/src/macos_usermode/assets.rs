@@ -4,7 +4,7 @@ use serde::Deserialize;
 use shared_types::managed_session::bundle::Bundle;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -25,18 +25,50 @@ struct Program {
     sha256: String,
 }
 
-pub fn stage(bundle: &Bundle, work: &Path) -> io::Result<PathBuf> {
-    let meta = fs::symlink_metadata(work)?;
-    if !meta.is_dir()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o7777 != 0o700
-        || work.canonicalize()? != work
-        || fs::read_dir(work)?.next().is_some()
+/// Resolve the system temp alias before allocating so staging, execution and
+/// TempDir cleanup all use the same physical parent.
+pub fn private_run_dir(parent: &Path) -> io::Result<tempfile::TempDir> {
+    let parent = parent.canonicalize()?;
+    let uid = unsafe { libc::geteuid() };
+    for ancestor in parent.ancestors() {
+        let m = fs::symlink_metadata(ancestor)?;
+        let sticky_root = m.uid() == 0 && m.mode() & 0o1000 != 0;
+        if !m.is_dir()
+            || (m.uid() != 0 && m.uid() != uid)
+            || (m.mode() & 0o022 != 0 && !sticky_root)
+        {
+            return Err(io::Error::other("untrusted mihomo temporary parent"));
+        }
+    }
+    tempfile::Builder::new()
+        .prefix("claude-guard-connect-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+fn checked_work_dir(work: &Path) -> io::Result<PathBuf> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(work)?;
+    let meta = opened.metadata()?;
+    let physical = work.canonicalize()?;
+    let resolved = fs::symlink_metadata(&physical)?;
+    if (meta.dev(), meta.ino()) != (resolved.dev(), resolved.ino())
+        || !resolved.is_dir()
+        || resolved.uid() != unsafe { libc::geteuid() }
+        || resolved.mode() & 0o7777 != 0o700
+        || fs::read_dir(&physical)?.next().is_some()
     {
         return Err(io::Error::other(
             "expected a fresh private mihomo run directory",
         ));
     }
+    Ok(physical)
+}
+
+pub fn stage(bundle: &Bundle, work: &Path) -> io::Result<PathBuf> {
+    let work = checked_work_dir(work)?;
     let manifest = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -93,6 +125,28 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn stage_accepts_parent_alias_but_rejects_unsafe_directories() {
+        let root = private_run_dir(&std::env::temp_dir()).unwrap();
+        let alias = root.path().join("alias");
+        let parent = root.path().join("real");
+        fs::create_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        let run = private_run_dir(&alias).unwrap();
+        let via_alias = alias.join(run.path().file_name().unwrap());
+        assert_eq!(checked_work_dir(&via_alias).unwrap(), run.path());
+        let leaf = root.path().join("leaf-link");
+        std::os::unix::fs::symlink(run.path(), &leaf).unwrap();
+        assert!(checked_work_dir(&leaf).is_err());
+        fs::set_permissions(run.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(checked_work_dir(run.path()).is_err());
+        fs::set_permissions(run.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(run.path().join("existing"), b"x").unwrap();
+        assert!(checked_work_dir(run.path()).is_err());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_run_dir(&alias).is_err());
+    }
 
     #[test]
     fn only_a_regular_asset_with_the_signed_digest_can_be_staged() {

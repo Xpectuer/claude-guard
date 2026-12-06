@@ -247,10 +247,13 @@ pub async fn run(
     let key = open_teamkey_from_bytes(&sealed, &signer)?;
     let listener = bind(opts.port).await?;
     let public = listener.local_addr()?;
+    #[cfg(feature = "release-channel")]
+    let dir = guard_service::macos_usermode::assets::private_run_dir(&std::env::temp_dir())?;
+    #[cfg(not(feature = "release-channel"))]
     let dir = tempfile::Builder::new()
         .prefix("claude-guard-connect-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     #[cfg(feature = "release-channel")]
     let kernel = guard_service::macos_usermode::assets::stage(bundle, dir.path())?;
     #[cfg(not(feature = "release-channel"))]
