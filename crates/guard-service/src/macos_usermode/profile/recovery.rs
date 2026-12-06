@@ -473,7 +473,7 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
         startup.rejected(StartupOperation::PublicListener).unwrap();
-        assert!(startup.finish(None).unwrap());
+        assert!(startup.finish().unwrap());
         assert!(recover_in(&root, 0, Some(&expected)).is_ok());
         assert_eq!(
             TcpListener::bind(addr).unwrap_err().kind(),
@@ -512,6 +512,7 @@ mod tests {
         drop(port_probe);
         journal.begin(StartupOperation::RelayProcess).unwrap();
         let mut relay = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        journal.relay_spawned(relay.id()).unwrap();
         journal
             .relay(process_identity(relay.id(), uid).unwrap().unwrap())
             .unwrap();
@@ -560,7 +561,7 @@ mod tests {
         });
         replace_active(&root, &start.active, &active).unwrap();
         drop((first, second));
-        assert!(start.finish(None).is_err());
+        assert!(start.finish().is_err());
         assert!(!root
             .path()
             .join(
@@ -574,69 +575,119 @@ mod tests {
         recover_in(&root, 0, Some(&expected)).unwrap();
     }
 
-    #[test]
-    fn pending_relay_is_only_resolved_by_confirmed_wait_and_other_resource_checks() {
-        for (held_child, release_listener) in [(false, true), (true, false), (true, true)] {
-            let (_t, root, _p, active) = fixture();
-            let uid = unsafe { libc::geteuid() };
-            let expected = SupervisedRun {
-                run_id: active.run_id.clone(),
-                runner: active.owner,
-            };
-            let mut journal = Starting::reserve_in(
-                PrivateDir::open(root.path(), uid).unwrap(),
-                &active.run_id,
-                &active.generation,
-                active.owner,
-            )
+    fn before_relay_registration(
+        root: &PrivateDir,
+        active: &Active,
+    ) -> (Starting, TcpListener, tempfile::TempDir) {
+        let uid = unsafe { libc::geteuid() };
+        let mut journal = Starting::reserve_in(
+            PrivateDir::open(root.path(), uid).unwrap(),
+            &active.run_id,
+            &active.generation,
+            active.owner,
+        )
+        .unwrap();
+        journal.begin(StartupOperation::PublicListener).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        journal
+            .public(listener.local_addr().unwrap().port())
             .unwrap();
-            journal.begin(StartupOperation::PublicListener).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            journal
-                .public(listener.local_addr().unwrap().port())
-                .unwrap();
-            journal.begin(StartupOperation::Workspace).unwrap();
-            let workspace = tempfile::tempdir_in(root.path()).unwrap();
-            journal.workspace(workspace.path().to_owned()).unwrap();
-            journal.begin(StartupOperation::RelayPort).unwrap();
-            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-            journal
-                .relay_port(reservation.local_addr().unwrap().port())
-                .unwrap();
-            drop(reservation);
-            journal.begin(StartupOperation::RelayProcess).unwrap();
-            let reaped = held_child.then(|| {
-                let mut relay = Command::new("/usr/bin/true").spawn().unwrap();
-                let pid = relay.id();
-                assert!(relay.wait().unwrap().success());
-                pid
-            });
-            let held_listener = if release_listener {
-                drop(listener);
-                None
-            } else {
-                Some(listener)
-            };
-            workspace.close().unwrap();
-            let outcome = journal.finish(reaped);
-            if let Some(pid) = reaped.filter(|_| release_listener) {
-                assert!(!outcome.unwrap());
-                let receipt: StartupRecord = read_record(
-                    &root
-                        .open_private(&startup_closed_name(&expected.run_id).unwrap(), false)
-                        .unwrap(),
-                )
-                .unwrap();
-                assert_eq!(receipt.relay_reaped, Some(pid));
-                assert!(receipt.relay.is_none());
-                recover_in(&root, 0, Some(&expected)).unwrap();
-            } else {
-                assert!(outcome.is_err());
-                assert!(recover_in(&root, 0, Some(&expected)).is_err());
-                assert!(root.path().join("managed-chrome.active").exists());
-            }
-            drop(held_listener);
+        journal.begin(StartupOperation::Workspace).unwrap();
+        let workspace = tempfile::tempdir_in(root.path()).unwrap();
+        journal.workspace(workspace.path().to_owned()).unwrap();
+        journal.begin(StartupOperation::RelayPort).unwrap();
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        journal
+            .relay_port(reservation.local_addr().unwrap().port())
+            .unwrap();
+        journal.begin(StartupOperation::RelayProcess).unwrap();
+        (journal, listener, workspace)
+    }
+
+    #[test]
+    fn persisted_relay_wait_survives_a_busy_port_and_allows_idempotent_recovery() {
+        let (_t, root, _p, active) = fixture();
+        let expected = SupervisedRun {
+            run_id: active.run_id.clone(),
+            runner: active.owner,
+        };
+        let (mut journal, listener, workspace) = before_relay_registration(&root, &active);
+        let address = listener.local_addr().unwrap();
+        let receipt_name = startup_closed_name(&expected.run_id).unwrap();
+        let mut relay = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = relay.id();
+        journal.relay_spawned(pid).unwrap();
+        assert!(relay.wait().unwrap().success());
+        journal.record_relay_wait(&expected, pid).unwrap();
+        workspace.close().unwrap();
+
+        assert!(journal
+            .finish()
+            .unwrap_err()
+            .to_string()
+            .contains("回环端口"));
+        assert!(root.open_private(&receipt_name, false).is_err());
+        let partial: StartupRecord =
+            read_record(&root.open_private(ACTIVE, false).unwrap()).unwrap();
+        assert!(partial.pending.is_none());
+        assert_eq!(partial.relay_pid, Some(pid));
+        assert_eq!(partial.relay_reaped, Some(pid));
+        assert!(partial.relay.is_none());
+        assert!(recover_in(&root, 0, Some(&expected)).is_err());
+        assert!(root.open_private(&receipt_name, false).is_err());
+
+        drop(listener);
+        await_fixture_release(|| TcpListener::bind(address).map(drop));
+        let mut wrong_runner = expected.clone();
+        wrong_runner.runner.started_seconds += 1;
+        assert!(recover_in(&root, 0, Some(&wrong_runner)).is_err());
+        assert!(root.open_private(&receipt_name, false).is_err());
+        recover_in(&root, 0, Some(&expected)).unwrap();
+        recover_in(&root, 0, Some(&expected)).unwrap();
+        assert!(root.open_private(ACTIVE, false).is_err());
+        let receipt: StartupRecord =
+            read_record(&root.open_private(&receipt_name, false).unwrap()).unwrap();
+        assert!(receipt == partial);
+    }
+
+    #[test]
+    fn a_pending_relay_stays_unconfirmed_without_a_matching_owned_wait() {
+        let (_t, root, _p, active) = fixture();
+        let expected = SupervisedRun {
+            run_id: active.run_id.clone(),
+            runner: active.owner,
+        };
+        let (mut journal, listener, workspace) = before_relay_registration(&root, &active);
+        let mut relay = Command::new("/usr/bin/true").spawn().unwrap();
+        let mut other = Command::new("/usr/bin/true").spawn().unwrap();
+        let (pid, other_pid) = (relay.id(), other.id());
+        journal.relay_spawned(pid).unwrap();
+        assert!(other.wait().unwrap().success());
+        assert!(journal.record_relay_wait(&expected, other_pid).is_err());
+        let mut wrong_run = expected.clone();
+        wrong_run.run_id = active.generation;
+        assert!(relay.wait().unwrap().success());
+        assert!(journal.record_relay_wait(&wrong_run, pid).is_err());
+        let mut wrong_start = expected.clone();
+        wrong_start.runner.started_microseconds =
+            (expected.runner.started_microseconds + 1) % 1_000_000;
+        assert!(journal.record_relay_wait(&wrong_start, pid).is_err());
+        drop(listener);
+        workspace.close().unwrap();
+        assert!(journal.finish().is_err());
+
+        let partial: StartupRecord =
+            read_record(&root.open_private(ACTIVE, false).unwrap()).unwrap();
+        assert!(partial.pending == Some(StartupOperation::RelayProcess));
+        assert_eq!(partial.relay_pid, Some(pid));
+        assert_eq!(partial.relay_reaped, None);
+        for _ in 0..2 {
+            assert!(recover_in(&root, 0, Some(&expected)).is_err());
         }
+        assert!(root
+            .open_private(&startup_closed_name(&expected.run_id).unwrap(), false)
+            .is_err());
+        assert!(root.open_private(ACTIVE, false).is_ok());
     }
 
     #[test]

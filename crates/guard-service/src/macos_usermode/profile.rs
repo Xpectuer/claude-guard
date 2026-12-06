@@ -122,6 +122,8 @@ struct StartupRecord {
     relay_port: Option<u16>,
     relay: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     relay_reaped: Option<u32>,
 }
 
@@ -157,6 +159,7 @@ impl Starting {
             workspace: None,
             relay_port: None,
             relay: None,
+            relay_pid: None,
             relay_reaped: None,
         };
         let active = write_record(&root, ACTIVE, &record)?;
@@ -215,7 +218,22 @@ impl Starting {
         })
     }
 
+    /// Associate the PID from the owned child before querying its start time.
+    pub fn relay_spawned(&mut self, pid: u32) -> io::Result<()> {
+        self.verify_active()?;
+        if self.record.pending != Some(StartupOperation::RelayProcess)
+            || self.record.relay_pid.is_some()
+            || !self.record.valid_relay_pid(pid)
+        {
+            return Err(io::Error::other("初始化中继与原始子进程句柄的身份不符"));
+        }
+        self.change(|record| record.relay_pid = Some(pid))
+    }
+
     pub fn relay(&mut self, relay: ProcessIdentity) -> io::Result<()> {
+        if !relay.valid() || self.record.relay_pid != Some(relay.pid) {
+            return Err(io::Error::other("初始化中继与原始子进程句柄的身份不符"));
+        }
         self.complete(StartupOperation::RelayProcess, |record| {
             record.relay = Some(relay)
         })
@@ -267,28 +285,42 @@ impl Starting {
         }
     }
 
-    /// A relay PID here comes from a retained child handle whose wait succeeded.
-    pub fn finish(mut self, reaped_relay: Option<u32>) -> io::Result<bool> {
+    fn verify_active(&self) -> io::Result<()> {
         let active = self.root.open_private(ACTIVE, false)?;
         let (expected, current) = (self.active.metadata()?, active.metadata()?);
         if (expected.dev(), expected.ino()) != (current.dev(), current.ino())
             || read_record::<StartupRecord>(&active)? != self.record
         {
-            return Err(io::Error::other("初始化记录已变更，不能写入初始化关闭回执"));
+            return Err(io::Error::other("初始化记录已变更"));
         }
-        if self.record.pending == Some(StartupOperation::RelayProcess) {
-            if let Some(pid) = reaped_relay.filter(|pid| *pid > 0 && *pid <= i32::MAX as u32) {
-                let mut completed = self.record.clone();
-                completed.pending = None;
-                completed.relay_reaped = Some(pid);
-                // Persist successful wait only after all other resources have
-                // been independently verified released.
-                completed.check(false)?;
-                self.complete(StartupOperation::RelayProcess, |record| {
-                    record.relay_reaped = Some(pid);
-                })?;
-            }
+        Ok(())
+    }
+
+    /// Called after the original child's wait succeeded while this journal owns the lock.
+    pub fn record_relay_wait(&mut self, run: &SupervisedRun, pid: u32) -> io::Result<()> {
+        self.verify_active()?;
+        if self.record.run_id != run.run_id
+            || self.record.runner != run.runner
+            || self.record.relay_pid != Some(pid)
+            || !self.record.valid_relay_pid(pid)
+        {
+            return Err(io::Error::other("中继回收证据与会话、运行者或子进程不符"));
         }
+        if self.record.pending.is_none()
+            && (self.record.relay.is_some_and(|relay| relay.pid == pid)
+                || self.record.relay_reaped == Some(pid))
+        {
+            // Recovery can already verify a registered process identity or a saved wait.
+            return Ok(());
+        }
+        // Store the partial fact before any fallible checks of the other resources.
+        self.complete(StartupOperation::RelayProcess, |record| {
+            record.relay_reaped = Some(pid);
+        })
+    }
+
+    pub fn finish(self) -> io::Result<bool> {
+        self.verify_active()?;
         self.record.check(false)?;
         let untouched = self.record.public.is_none()
             && self.record.workspace.is_none()
@@ -302,15 +334,22 @@ impl Starting {
 }
 
 impl StartupRecord {
+    fn valid_relay_pid(&self, pid: u32) -> bool {
+        pid > 0 && pid <= i32::MAX as u32 && pid != self.runner.pid
+    }
+
     fn check(&self, check_runner: bool) -> io::Result<()> {
         use shared_types::managed_session::macos::process_identity;
         if self.pending.is_some()
             || !valid_id(&self.run_id)
             || !valid_id(&self.generation)
             || !self.runner.valid()
+            || self.relay_pid.is_some_and(|pid| {
+                !self.valid_relay_pid(pid)
+                    || self.relay.map(|relay| relay.pid).or(self.relay_reaped) != Some(pid)
+            })
             || self.relay_reaped.is_some_and(|pid| {
-                pid == 0
-                    || pid > i32::MAX as u32
+                self.relay_pid != Some(pid)
                     || self.relay.is_some()
                     || self.public.is_none()
                     || self.relay_port.is_none()

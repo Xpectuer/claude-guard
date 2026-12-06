@@ -14,6 +14,8 @@ use guard_service::{
     ProbeRoundOutcome,
 };
 use shared_types::entry_status::PROBE_INTERVAL_MS;
+#[cfg(feature = "release-channel")]
+use shared_types::managed_session::SupervisedRun;
 use shared_types::open_teamkey_from_bytes;
 #[cfg(not(feature = "release-channel"))]
 use std::os::unix::fs::PermissionsExt;
@@ -296,7 +298,7 @@ struct InitialResources {
 }
 
 impl InitialResources {
-    async fn close(mut self) -> io::Result<Option<u32>> {
+    async fn close(mut self, persist_wait: impl FnOnce(u32) -> io::Result<()>) -> io::Result<()> {
         drop(self.listener.take());
         let closed = async {
             let Some(relay) = self.relay.as_mut() else {
@@ -312,16 +314,18 @@ impl InitialResources {
             Ok(pid)
         }
         .await;
-        if closed.is_err() {
-            if let Some(dir) = self.directory.take() {
-                let _ = dir.keep();
+        let reaped = match closed {
+            Ok(pid) => pid,
+            Err(error) => {
+                if let Some(dir) = self.directory.take() {
+                    let _ = dir.keep();
+                }
+                return Err(error);
             }
-            return closed;
-        }
-        if let Some(dir) = self.directory.take() {
-            dir.close()?;
-        }
-        closed
+        };
+        let recorded = reaped.map_or(Ok(()), persist_wait);
+        let workspace = self.directory.take().map_or(Ok(()), |dir| dir.close());
+        recorded.and(workspace)
     }
 }
 
@@ -514,6 +518,10 @@ pub async fn run(
         let pid = relay.id().ok_or("missing child PID")?;
         held.relay_pid = Some(pid);
         #[cfg(feature = "release-channel")]
+        if let Some(start) = starting.as_mut() {
+            start.relay_spawned(pid)?;
+        }
+        #[cfg(feature = "release-channel")]
         let kernel_identity = {
             let identity = super::formal::identity(pid)?;
             observed_kernel = Some(identity);
@@ -565,11 +573,23 @@ pub async fn run(
             if let Some(session) = session.as_deref_mut() {
                 let _ = session.stop();
             }
-            let cleanup = held.close().await;
+            let cleanup = held
+                .close(|_pid| {
+                    #[cfg(feature = "release-channel")]
+                    if let (Some(journal), Some(session)) = (starting.as_mut(), session.as_ref()) {
+                        let expected = SupervisedRun {
+                            run_id: session.run_id.clone(),
+                            runner: runner_identity,
+                        };
+                        journal.record_relay_wait(&expected, _pid)?;
+                    }
+                    Ok(())
+                })
+                .await;
             #[cfg(feature = "release-channel")]
-            let cleanup = cleanup.and_then(|reaped_relay| {
+            let cleanup = cleanup.and_then(|()| {
                 if let (Some(journal), Some(session)) = (starting, session.as_deref_mut()) {
-                    session.initialization_closed(journal.finish(reaped_relay)?);
+                    session.initialization_closed(journal.finish()?);
                 }
                 Ok(())
             });
@@ -1056,7 +1076,9 @@ mod lifecycle_tests {
             io::ErrorKind::AddrInUse
         );
         assert!(held.listener.is_none());
-        assert_eq!(held.close().await.unwrap(), None);
+        held.close(|_| panic!("no relay was spawned"))
+            .await
+            .unwrap();
         assert_eq!(occupied.local_addr().unwrap(), addr);
     }
 
@@ -1079,7 +1101,14 @@ mod lifecycle_tests {
             .to_string()
             .contains("missing config pipe"));
         assert_eq!(process_identity(pid, uid).unwrap(), Some(identity));
-        assert_eq!(held.close().await.unwrap(), Some(pid));
+        held.close(|reaped| {
+            assert_eq!(reaped, pid);
+            assert_ne!(process_identity(pid, uid).unwrap(), Some(identity));
+            assert!(path.exists());
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert_ne!(process_identity(pid, uid).unwrap(), Some(identity));
         assert!(!path.exists());
         TcpListener::bind(addr).await.unwrap();
@@ -1100,17 +1129,21 @@ mod lifecycle_tests {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(held.close().await.unwrap(), Some(pid));
-        assert_eq!(
-            InitialResources {
-                relay_pid: Some(pid),
-                ..InitialResources::default()
-            }
-            .close()
-            .await
-            .unwrap(),
-            None
-        );
+        let mut recorded = None;
+        held.close(|reaped| {
+            recorded = Some(reaped);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(recorded, Some(pid));
+        InitialResources {
+            relay_pid: Some(pid),
+            ..InitialResources::default()
+        }
+        .close(|_| panic!("a saved PID without the original handle does not prove wait"))
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "release-channel")]
