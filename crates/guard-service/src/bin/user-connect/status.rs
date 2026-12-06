@@ -52,7 +52,13 @@ pub struct Evidence {
     misses: u8,
 }
 impl Evidence {
-    pub fn new(generation: u128, entry: &str, baseline: bool) -> Self {
+    pub fn new(
+        generation: u128,
+        entry: &str,
+        #[cfg(feature = "qa-baseline")] baseline: bool,
+    ) -> Self {
+        #[cfg(not(feature = "qa-baseline"))]
+        let baseline = false;
         Self {
             status: EntryStatus {
                 entry: entry.into(),
@@ -96,7 +102,11 @@ impl Evidence {
             self.status.expires_ms = Some(wall_ms + PROOF_LIFETIME_MS as i64);
         } else {
             self.misses = self.misses.saturating_add(1);
-            if result != Outcome::Missing || self.status.baseline || self.misses >= 2 {
+            if result != Outcome::Missing || self.misses >= 2 {
+                self.proof = None;
+            }
+            #[cfg(feature = "qa-baseline")]
+            if self.status.baseline {
                 self.proof = None;
             }
         }
@@ -111,8 +121,17 @@ mod tests {
     #[test]
     fn revocation_contract() {
         let start = Instant::now();
-        for (baseline, first_survives) in [(false, true), (true, false)] {
-            let mut e = Evidence::new(7, "chrome", baseline);
+        for first_survives in [
+            true,
+            #[cfg(feature = "qa-baseline")]
+            false,
+        ] {
+            let mut e = Evidence::new(
+                7,
+                "chrome",
+                #[cfg(feature = "qa-baseline")]
+                !first_survives,
+            );
             assert!(e.finish(Outcome::Missing, start, 0).is_none());
             e.finish(Outcome::Matched, start, 0);
             assert_eq!(

@@ -1,6 +1,10 @@
 //! Isolated user-mode entry. The legacy service binary and its TUN configuration
 //! are separate entry points; this process never asks the service to stop a tunnel.
 #[cfg(target_os = "macos")]
+mod audit;
+#[cfg(target_os = "macos")]
+mod cdp;
+#[cfg(target_os = "macos")]
 mod chrome;
 #[cfg(target_os = "macos")]
 mod cli;
@@ -16,17 +20,27 @@ mod status;
 async fn main() -> std::process::ExitCode {
     use clap::Parser;
     let options = runtime::Options::parse();
-    let launching = options.launch_cli || options.launch_chrome.is_some();
-    match runtime::run(options).await {
-        Ok(code) => code.into(),
+    let mut evidence = options.entry().map(|entry| {
+        audit::Audit::begin(
+            entry,
+            #[cfg(feature = "qa-baseline")]
+            options.qa_baseline,
+        )
+    });
+    let code = match runtime::run(options, evidence.as_mut()).await {
+        Ok(code) => code,
         Err(error) => {
             let code = error
                 .downcast_ref::<cli::Denied>()
-                .map_or(if launching { 69 } else { 1 }, |e| e.code());
-            eprintln!("user-connect [{code}] {error}");
-            code.into()
+                .map_or(if evidence.is_some() { 69 } else { 1 }, |e| e.code());
+            audit::stderr(format_args!("user-connect [{code}] {error}"));
+            code
         }
+    };
+    if let Some(evidence) = evidence {
+        evidence.finish(code).await;
     }
+    code.into()
 }
 
 #[cfg(not(target_os = "macos"))]

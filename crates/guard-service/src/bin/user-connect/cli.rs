@@ -106,7 +106,54 @@ pub async fn stop_owned(child: Option<&mut Child>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{self, Entry};
     use std::{cell::Cell, time::Duration};
+
+    #[tokio::test]
+    async fn cli_audit_counts_failed_spawn_and_retry_and_isolates_concurrent_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let executable = bin.join("claude");
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = |path: &std::path::Path| {
+            command(
+                43210,
+                [("PATH".into(), path.as_os_str().into())].into_iter(),
+            )
+        };
+        let (first, mut retry) = audit::tests::file(Entry::Cli);
+        let (second, mut concurrent) = audit::tests::file(Entry::Cli);
+        let ((), ()) = tokio::join!(
+            async {
+                assert!(audit::spawn(&mut cli(dir.path()), Some(&mut retry)).is_err());
+                let mut child = audit::spawn(&mut cli(&bin), Some(&mut retry)).unwrap();
+                assert!(child.wait().await.unwrap().success());
+                retry.finish(0).await;
+            },
+            async {
+                let mut child = audit::spawn(&mut cli(&bin), Some(&mut concurrent)).unwrap();
+                assert!(child.wait().await.unwrap().success());
+                concurrent.finish(0).await;
+            }
+        );
+        let (first, second) = tokio::join!(audit::tests::read(&first), audit::tests::read(&second));
+        assert_ne!(first[0]["run_id"], second[0]["run_id"]);
+        assert_eq!(first[2]["spawn"], "failed");
+        assert_eq!(first.last().unwrap()["spawn_attempts"], 2);
+        assert_eq!(second.last().unwrap()["spawn_attempts"], 1);
+
+        let mut closed = audit::tests::closed(Entry::Cli);
+        let status = audit::spawn(&mut cli(&bin), Some(&mut closed))
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(status.success());
+        closed.finish(0).await;
+    }
 
     #[tokio::test]
     async fn launch_contract_zero_calls_and_positive_control() {
