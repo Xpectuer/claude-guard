@@ -10,7 +10,7 @@ let pending = "系统代理归属待确认，Guard 已暂停"
 typealias Group = [String: Any]
 struct Failure: Error, CustomStringConvertible { let description: String; init(_ s: String) { description = s } }
 func require(_ yes: Bool, _ message: String) throws { if !yes { throw Failure(message) } }
-func equal(_ a: Group, _ b: Group) -> Bool { NSDictionary(dictionary: a).isEqual(to: b) }
+func equal(_ a: Group, _ b: Group) -> Bool { typedEqual(a,b) }
 func bytes(_ g: Group) throws -> Data { try PropertyListSerialization.data(fromPropertyList: g, format: .binary, options: 0) }
 func decode(_ d: Data) throws -> Group {
     guard let g = try PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? Group else { throw Failure("日志格式错误") }
@@ -52,6 +52,7 @@ struct Service {
     let proto: SCNetworkProtocol
     let store: SCDynamicStore
     let uuid: String
+    let name: String
     init(_ uuid: String) throws {
         guard UUID(uuidString: uuid)?.uuidString == uuid.uppercased(),
               let p = SCPreferencesCreate(nil, label as CFString, nil),
@@ -62,6 +63,7 @@ struct Service {
               let proto = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies),
               SCNetworkProtocolGetEnabled(proto),
               let store = SCDynamicStoreCreate(nil, label as CFString, nil, nil) else { throw Failure("服务或已启用的代理协议不可用") }
+        self.name = SCNetworkServiceGetName(service) as String? ?? "名称未取得"
         self.proto = proto; self.store = store; self.uuid = uuid
     }
     func snapshot() throws -> Group {
@@ -161,7 +163,11 @@ func run(_ args: [String]) throws {
             let journal = try JSONSerialization.jsonObject(with:data) as? Group
             let phase = journal?["phase"] as? String ?? ""
             try require(phase.hasPrefix("verified-"), "安装事务尚未核准，暂停新会话；打开 Claude Guard 修复")
-        } else { try require(errno == ENOENT, "安装事务状态未知，暂停新会话") }
+        } else {
+            try require(errno == ENOENT, "安装事务状态未知，暂停新会话")
+            var parent = stat()
+            try require(lstat("/private/var/db/com.claudeguard.recovery.install",&parent) != 0 && errno == ENOENT, "安装事务切换中，暂停新会话")
+        }
     }
     #endif
     var record = try readJournal() ?? [:]
@@ -183,6 +189,17 @@ func run(_ args: [String]) throws {
     if command == "inspect" { try output(now); return }
     let phase = record["phase"] as? String ?? ""
     if command == "observe" {
+        if phase == "handoff-intent", let baseline = record["before"] as? Group {
+            let prior = record["observed"] as? Group ?? [:]
+            let next = try observeHandoff(before:baseline,prior:prior,now:now,serviceName:service.name,
+                                          console:consoleIdentity(),boot:bootID(),at:Date())
+            if !equal(prior,next) {
+                record["observed"] = next
+                try save(record)
+                if let note = incident(record)?["正文"] as? String { NSLog("%@",note) }
+            }
+            return
+        }
         if phase != "manually-closed" {
             print(pending)
             if let review = record["review"] as? Group, let reviewed = review["current"] as? Group, !equal(reviewed, now) {
@@ -193,9 +210,21 @@ func run(_ args: [String]) throws {
         }
         return
     }
+    if command == "status-text" {
+        print("服务：\(service.name)（\(id)）")
+        print("事务阶段：\(phase)")
+        guard let event = incident(record) else { print(phase == "manually-closed" ? "人工复核已登记" : pending); return }
+        for key in ["正文","观察时间UTC","观察者时区","系统日志写入时间","写入工具","发起者"] {
+            if let text = event[key] as? String { print("\(key)：\(text)") }
+        }
+        for row in event["逐键差异"] as? [Group] ?? [] {
+            print("\(row["读数"] as? String ?? "") \(row["键"] as? String ?? "")  \(row["原值"] as? String ?? "") → \(row["现值"] as? String ?? "")")
+        }
+        return
+    }
     if command == "status" {
-        try output(["phase": phase, "uuid": id, "current": now, "record": record,
-                    "notice": phase == "manually-closed" ? "人工复核已登记" : pending]); return
+        try output(["phase": phase, "uuid": id, "serviceName":service.name, "current": now, "record": record, "诊断":incident(record) ?? [:],
+                    "notice": (incident(record)?["正文"] as? String) ?? (phase == "manually-closed" ? "人工复核已登记" : pending)]); return
     }
     try require(phase != "manually-closed" || command == "prepare", "已归档事务不能再次恢复")
     try verifyResident()
@@ -242,10 +271,13 @@ func run(_ args: [String]) throws {
         let url = "http://127.0.0.1:19876/" + token + ".pac"
         let group: Group = ["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": url]
         record = ["uuid": id, "generation": token, "url": url, "before": now, "expected": ["value": group], "phase": "handoff-intent", "originalManager": "guest-admin-direct", "commitAttempts": 0, "applyAttempts": 0]
+        record["observed"] = try observeHandoff(before:now,prior:[:],now:now,serviceName:service.name,
+                                                console:consoleIdentity(),boot:bootID(),at:Date())
         try save(record); try output(record); return
     }
     if command == "handoff" {
         try require(phase == "handoff-intent", "阶段错误")
+        try require(incident(record) == nil,"此代发现外部改写，已暂停接管")
         guard let baseline = record["before"] as? Group, equal(baseline, now) else { throw Failure("直连现场已变化，停止演练") }
         record["listener"] = try witness(record["generation"] as? String ?? ""); record["handoff"] = now; record["phase"] = "handed-off"; try save(record); return
     }

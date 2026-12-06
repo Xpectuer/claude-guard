@@ -128,12 +128,14 @@ func job() throws -> Job? {
     let anchor = active + (release.version == oldRelease.version ? "/old-recovery" : "/deployed-recovery")
     var witness = stat()
     let hasAnchor = lstat(anchor,&witness) == 0
+    var disk = stat()
+    let hasDisk = lstat(release.path + "/recovery",&disk) == 0
     for line in String(decoding:txt,as:UTF8.self).split(separator:"\n") {
         if line.hasPrefix("f") { inode = nil; device = nil }
         if line.hasPrefix("D0x") { device = UInt64(line.dropFirst(3),radix:16) }
         if line.hasPrefix("i") { inode = UInt64(line.dropFirst()) }
         if line.hasPrefix("n"), let ino = inode, let dev = device,
-           line == "n" + release.path + "/recovery" || (hasAnchor && ino == witness.st_ino && dev == UInt64(UInt32(bitPattern:witness.st_dev))) {
+           line == "n" + release.path + "/recovery" || (hasAnchor && ino == witness.st_ino && dev == UInt64(UInt32(bitPattern:witness.st_dev))) || (hasDisk && ino == disk.st_ino && dev == UInt64(UInt32(bitPattern:disk.st_dev))) {
             candidates.append((ino,dev))
         }
     }
@@ -147,7 +149,7 @@ func receipt() throws -> String {
           let release = [oldRelease,newRelease].first(where:{ $0.version == dict["pkg-version"] as? String }) else { throw Refusal("收据缺席或并非两个已知版本") }
     try checkReceipt(raw,package:pkg,version:release.version,location:release.path,report:{_ in })
     let (bomCode,entries) = try runTool("/usr/sbin/pkgutil",["--volume","/","--files",pkg])
-    try need(bomCode == 0 && Set(String(decoding:entries,as:UTF8.self).split(separator:"\n").map(String.init)) == (release.version == newRelease.version ? Set(["image"] + members.map { "image/" + $0 }) : Set(members)),"BOM 不符合预期")
+    try need(bomCode == 0 && Set(String(decoding:entries,as:UTF8.self).split(separator:"\n").map(String.init)) == ((release.version == newRelease.version || oldUsesImage) ? Set(["image"] + members.map { "image/" + $0 }) : Set(members)),"BOM 不符合预期")
     return release.version
 }
 func network() throws -> String {

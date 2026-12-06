@@ -15,7 +15,6 @@ HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
 SWIFT = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13"]
 APP = "Claude Guard 修复.app"
-RESOURCES = f"/Applications/{APP}/Contents/Resources"
 RELEASES = {
     "1.1.0": "6f4faa3b00a7a51e42e4882850dc7d93cc30832920f5961a592cd50537c90a1f",
     "1.1.1": "91a758ba237b18b82a8d42982e1752da02fc20f521d31be222cba6d428343bce",
@@ -43,18 +42,6 @@ def release(version, tree, pins):
         json.dumps(version), ",".join(f'"{name}":"{value}"' for name, value in files.items()), json.dumps(pins["cdhash"]))
 
 def build(bundle, out, tmp, *, sources=None):
-    app = tmp / APP
-    resources = app / "Contents/Resources"
-    macos = app / "Contents/MacOS"
-    resources.mkdir(parents=True)
-    macos.mkdir()
-    gui = tmp / "main.swift"
-    shutil.copy(HERE / "gui.swift.template", gui)
-    run(*SWIFT, gui, "-o", macos / "Recovery")
-    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleIdentifier": "com.claudeguard.recovery.repair", "CFBundleName": "Claude Guard 修复",
-        "CFBundleExecutable": "Recovery", "CFBundlePackageType": "APPL", "CFBundleVersion": "3",
-        "CFBundleShortVersionString": "1.0.3", "LSMinimumSystemVersion": "13.0"}))
     trees, pins, origins = {}, {}, {}
     if sources is None:
         sources = [(version, bundle / (version + "-R2"),
@@ -69,11 +56,34 @@ def build(bundle, out, tmp, *, sources=None):
             raise ValueError("input package checksum differs: " + version)
         tree = tmp / version
         run("pkgutil", "--expand-full", pkg, tree)
-        trees[version] = tree / "Payload"
+        flat = tree / "Payload"
+        if (flat / "image").is_dir():
+            if set(p.name for p in flat.iterdir()) != {"image"}:
+                raise ValueError("mixed payload layouts: " + version)
+            trees[version] = flat / "image"
+        else:
+            trees[version] = flat
         pins[version] = json.loads((original / "pins.json").read_bytes())
         origins[version] = original
         if pins[version]["version"] != version or sha(trees[version] / "recovery") != pins[version]["sha"] or sha(trees[version] / "job.plist") != pins[version]["plistSha"]:
             raise ValueError("input payload differs from pins: " + version)
+    nested = trees[old].name == "image"
+    app_name = f"Claude Guard 修复 {new}.app" if nested else APP
+    resource_path = f"/Applications/{app_name}/Contents/Resources"
+    tool_id = "com.claudeguard.pkg.repairtools" + ("." + new if nested else "")
+    prefix = "M1-R3" + ("-" + old + "-" + new if nested else "")
+    app = tmp / app_name
+    resources = app / "Contents/Resources"
+    macos = app / "Contents/MacOS"
+    resources.mkdir(parents=True)
+    macos.mkdir()
+    gui = tmp / "main.swift"
+    gui.write_text((HERE / "gui.swift.template").read_text().replace("Claude Guard 修复.app",app_name).replace("M1-R3-QA",prefix + "-QA").replace("M1-R3-HOLD",prefix + "-HOLD"))
+    run(*SWIFT, gui, "-o", macos / "Recovery")
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.claudeguard.recovery.repair" + ("." + new if nested else ""), "CFBundleName": "Claude Guard 修复",
+        "CFBundleExecutable": "Recovery", "CFBundlePackageType": "APPL", "CFBundleVersion": "3",
+        "CFBundleShortVersionString": "1.0.3", "LSMinimumSystemVersion": "13.0"}))
     PINNED["compile_metadata"](pins[new], trees[new] / "verify", owned_runtime=True)
     obj = tmp / "identity.o"
     run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13", "-c", HERE / "identity.c", "-o", obj)
@@ -84,10 +94,11 @@ def build(bundle, out, tmp, *, sources=None):
         shutil.copytree(trees[new], image)
         if flavor != "normal":
             (image / "job.plist").write_bytes(b'<?xml version="1.0"?><plist><dict><key>Label</key>\n')
-        build_id = {"normal":"M1-R3", "qa":"M1-R3-QA", "hold":"M1-R3-HOLD"}[flavor]
+        build_id = prefix + {"normal":"", "qa":"-QA", "hold":"-HOLD"}[flavor]
         constants = stage / "constants.swift"
         data = ",\n".join(f'"{p.name}":Data(base64Encoded:"{base64.b64encode(p.read_bytes()).decode()}")!' for p in sorted(image.iterdir()))
         constants.write_text("import Foundation\nlet buildID = " + json.dumps(build_id) +
+                             "\nlet oldUsesImage = " + ("true" if nested else "false") +
                              "\nlet oldRelease = " + release(old, trees[old], pins[old]) +
                              "\nlet newRelease = " + release(new, image, pins[new]) +
                              "\nlet embeddedNewFiles: [String:Data] = [" + data + "]\n")
@@ -99,7 +110,7 @@ def build(bundle, out, tmp, *, sources=None):
         tool = "repair-" + flavor
         run(*SWIFT, "-D", "REPAIR_ONLY", *(["-D","QA_REPAIR_CUT"] if flavor == "hold" else []), *common, "-o", resources / tool)
         gate = ('[ "$3" = / ] || exit 77\n'
-                f'check=$(/usr/bin/shasum -a 256 "{RESOURCES}/{tool}")\n'
+                f'check=$(/usr/bin/shasum -a 256 "{resource_path}/{tool}")\n'
                 f'[ "${{check%% *}}" = "{sha(resources / tool)}" ] || {{ echo "请先安装本次独立修复工具" >&2; exit 77; }}\n')
         if flavor != "normal":
             gate += 'case "$(/usr/sbin/sysctl -n hw.model)" in VirtualMac*) ;; *) exit 77;; esac\n'
@@ -123,7 +134,7 @@ def build(bundle, out, tmp, *, sources=None):
                 shutil.copy(origins[new] / file, dest)
             guest_obj = tmp / "guest-identity.o"
             run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13", "-c", BASE / "identity.c", "-o", guest_obj)
-            run(*SWIFT, "-D", "GUEST", BASE / "main.swift", BASE / "guest.swift", guest_obj, "-o", dest / "guest-driver")
+            run(*SWIFT, "-D", "GUEST", BASE / "main.swift", BASE / "guest.swift", BASE / "observation.swift", guest_obj, "-o", dest / "guest-driver")
             text = (BASE / "install-verified").read_text().replace("ClaudeGuard-Recovery.pkg", name).replace(
                 "/usr/sbin/installer -pkg", "trap 'echo \"异常时从访达的应用程序打开 Claude Guard 修复.app\" >&2' EXIT\n/usr/sbin/installer -pkg").replace(
                 "then exit 0; else", 'then ./installer-transaction finalize; trap - EXIT; exit 0; else')
@@ -136,9 +147,9 @@ def build(bundle, out, tmp, *, sources=None):
     tools_scripts = tmp / "tools-scripts"
     tools_scripts.mkdir()
     script(tools_scripts / "preinstall", f'''[ "$3" = / ] || exit 77
-[ ! -e "/Applications/{APP}" ] && [ ! -L "/Applications/{APP}" ] || {{ echo "修复工具同名入口已存在，先核身份" >&2; exit 77; }}''')
-    run("pkgbuild", "--root", app, "--install-location", "/Applications/" + APP, "--scripts", tools_scripts,
-        "--identifier", "com.claudeguard.pkg.repairtools", "--version", "1.0.3", "--ownership", "recommended", out / "ClaudeGuard-RepairTools-R3.pkg")
+[ ! -e "/Applications/{app_name}" ] && [ ! -L "/Applications/{app_name}" ] || {{ echo "修复工具同名入口已存在，先核身份" >&2; exit 77; }}''')
+    run("pkgbuild", "--root", app, "--install-location", "/Applications/" + app_name, "--scripts", tools_scripts,
+        "--identifier", tool_id, "--version", "1.0.3", "--ownership", "recommended", out / "ClaudeGuard-RepairTools-R3.pkg")
     shutil.copy(HERE / "R3复验.md", out)
     seal(out)
 

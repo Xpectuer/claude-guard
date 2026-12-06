@@ -28,10 +28,10 @@ def build(out, tmp, version, previous):
     scripts.mkdir()
     binary = payload / "recovery"
     swift = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13"]
-    run(*swift, SOURCE / "main.swift", "-o", binary)
+    run(*swift, SOURCE / "main.swift", SOURCE / "observation.swift", "-o", binary)
     obj = tmp / "identity.o"
     run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13", "-c", SOURCE / "identity.c", "-o", obj)
-    run(*swift, "-D", "GUEST", SOURCE / "main.swift", SOURCE / "guest.swift", obj, "-o", out / "guest-driver")
+    run(*swift, "-D", "GUEST", SOURCE / "main.swift", SOURCE / "guest.swift", SOURCE / "observation.swift", obj, "-o", out / "guest-driver")
     job = {"Label": LABEL, "ProgramArguments": [location + "/recovery", "resident"],
            "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background"}
     (payload / "job.plist").write_bytes(plistlib.dumps(job))
@@ -63,8 +63,9 @@ def build(out, tmp, version, previous):
     shutil.copy(SOURCE / "control.py", out)
     shutil.copy(SOURCE / "install-verified", out)
     shutil.copy(SOURCE / "capture", out)
+    shutil.copytree(SOURCE / "login-writer",out / "login-writer")
     (out / "SHA256SUMS").write_text("".join(
-        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(out.iterdir())))
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n" for p in sorted(out.rglob("*")) if p.is_file()))
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -111,4 +112,5 @@ if __name__ == "__main__":
                 if item.is_dir() and item != normal: shutil.copytree(item,dest / item.name)
                 if item.is_file() and item.name != "SHA256SUMS": shutil.copy(item,dest)
             for name in ["M0勘误.md","复验.md"]: shutil.copy(SOURCE / name,dest)
+            shutil.copytree(SOURCE / "login-writer",dest / "login-writer")
             generator["seal"](dest)

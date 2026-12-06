@@ -9,6 +9,7 @@ struct Ledger: Codable {
     var phase: String
     var root: FileID
     var oldDir: FileID
+    var oldImageDir: FileID?
     var oldJob: Job
     var network: String
     var objects: [String:FileInfo]
@@ -22,7 +23,7 @@ func validateParents() throws {
 func lock<T>(create:Bool,_ work:() throws -> T) throws -> T {
     try need(geteuid() == 0,"写入需要系统管理员授权")
     try validateParents()
-    if buildID != "M1-R3" {
+    if buildID.hasSuffix("-QA") || buildID.hasSuffix("-HOLD") {
         let (rc,model) = try runTool("/usr/sbin/sysctl",["-n","hw.model"])
         try need(rc == 0 && String(decoding:model,as:UTF8.self).hasPrefix("VirtualMac"),"专用注入构建仅限虚机")
     }
@@ -31,13 +32,36 @@ func lock<T>(create:Bool,_ work:() throws -> T) throws -> T {
     try need(flock(fd,LOCK_EX|LOCK_NB) == 0,"另一个安装或修复正在执行")
     return try work()
 }
-func readLedger() throws -> Ledger {
-    _ = try checkedDir(storage); _ = try checkedDir(active)
-    let fd = try checkedFD(ledger)
+func readRecord(_ dir:String) throws -> Ledger {
+    _ = try checkedDir(storage); _ = try checkedDir(dir)
+    let fd = try checkedFD(dir + "/journal.json")
     let h = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
     let value = try JSONDecoder().decode(Ledger.self,from:h.readToEnd() ?? Data())
-    try need(value.build == buildID && UUID(uuidString:value.id) != nil,"安装事务代次或构建不匹配")
+    try need(UUID(uuidString:value.id)?.uuidString == value.id,"事务代次不合法")
     return value
+}
+func readLedger() throws -> Ledger {
+    let tx = try readRecord(active)
+    try need(tx.build == buildID,"请打开对应版本的独立修复工具，当前事务构建：" + tx.build)
+    return tx
+}
+func priorDirectory() throws -> String {
+    let mark = file(oldRelease,marker)
+    _ = try info(mark)
+    let id = try String(contentsOfFile:mark,encoding:.utf8)
+    try need(UUID(uuidString:id)?.uuidString == id,"前次事务见证代次不符")
+    return storage + "/closed-" + id
+}
+func checkPredecessor(_ directory:String) throws {
+    let prior = try readRecord(directory)
+    try need(prior.phase == "verified-" + oldRelease.version && prior.root == (try checkedDir(product)),"前次升级尚未核回或目录已换主")
+    for name in members {
+        let w = try recorded(prior,"deployed-" + name)
+        try checkAnchor(directory + "/deployed-" + name,w)
+        try checkAnchor(file(oldRelease,name),w)
+    }
+    try checkAnchor(shared,recorded(prior,"new-registration"))
+    try checkAnchor(file(oldRelease,marker),recorded(prior,"new-marker"))
 }
 func phase(_ tx:inout Ledger,_ next:String) throws {
     tx.phase = next; try durable(ledger,json(tx),replace:true)
@@ -89,7 +113,14 @@ func initialSource() throws {
     guard let running = try job(), running.version == oldRelease.version else { throw Refusal("旧作业身份未知") }
     _ = try checkedDir(oldRelease.path)
     try need(!(try exists(newRelease.path)),"候选目录已存在，疑似半升级，禁止覆盖")
-    try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)) == Set(members),"旧载荷成员异常")
+    let expected = Set(members + (oldUsesImage ? ["image",marker] : []))
+    try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)) == expected,"旧载荷成员异常")
+    if oldUsesImage {
+        let store = oldRelease.path + "/image"
+        _ = try checkedDir(store)
+        try need(Set(try FileManager.default.contentsOfDirectory(atPath:store)) == Set(members),"旧 BOM 目录异常")
+        for name in members { try need(try info(store + "/" + name).sha == oldRelease.files[name],"旧 BOM 实读不符") }
+    }
     for name in members {
         try need(try info(file(oldRelease,name)).sha == oldRelease.files[name],"旧载荷身份不符 " + name)
     }
@@ -102,6 +133,13 @@ func initialSource() throws {
 func prepare() throws {
     if !(try exists(active)) { try initialSource() }
     try lock(create:true) {
+        if oldUsesImage, try exists(active), try readRecord(active).build != buildID {
+            try initialSource()
+            try checkPredecessor(active)
+            let archive = try priorDirectory()
+            try need(renamex_np(active,archive,UInt32(RENAME_EXCL)) == 0,"不能归档已核的前代事务")
+            try syncDir(storage)
+        }
         if try exists(active) {
             let tx = try readLedger()
             try need(tx.phase == "prepared","已有事务，请先打开独立修复工具")
@@ -116,7 +154,7 @@ func prepare() throws {
         guard let original = try job(), original.version == oldRelease.version else { throw Refusal("旧作业身份缺失") }
         let oldDir = try checkedDir(oldRelease.path)
         try need(!(try exists(newRelease.path)),"候选目录已占用，疑似半升级：请运行独立诊断")
-        try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)) == Set(members),"旧目录成员异常")
+        if oldUsesImage { try checkPredecessor(priorDirectory()) }
         try initialSource()
         let uuid = UUID().uuidString
         let stage = storage + "/prepare-" + uuid
@@ -132,7 +170,18 @@ func prepare() throws {
         try checkAnchor(shared,recorded(tx,"old-job.plist"))
         try need(original.inode == recorded(tx,"old-recovery").identity.inode,"原进程实际映像不属于旧载荷")
         try durable(stage + "/new-marker",Data(uuid.utf8))
-        try durable(stage + "/old-marker",Data((uuid + "-old").utf8))
+        if oldUsesImage {
+            try makeLink(file(oldRelease,marker),stage + "/old-marker")
+            let image = oldRelease.path + "/image"
+            tx.oldImageDir = try checkedDir(image)
+            for name in members {
+                let path = stage + "/old-image-" + name
+                try makeLink(image + "/" + name,path)
+                tx.objects["old-image-" + name] = try info(path)
+            }
+            try durable(stage + "/image-marker",Data((uuid + "-image").utf8))
+            tx.objects["image-marker"] = try info(stage + "/image-marker")
+        } else { try durable(stage + "/old-marker",Data((uuid + "-old").utf8)) }
         for name in members {
             guard let bytes = embeddedNewFiles[name], digest(bytes) == newRelease.files[name] else { throw Refusal("构建内新载荷 pin 不符") }
             let created = stage + "/deployed-" + name
@@ -154,12 +203,26 @@ func preserveOldDirectory(_ tx:Ledger) throws {
     let mark = oldRelease.path + "/" + marker
     if !(try exists(mark)) { try makeLink(active + "/old-marker",mark) }
     try checkAnchor(mark,recorded(tx,"old-marker"))
+    if oldUsesImage {
+        let image = oldRelease.path + "/image"
+        try need(try checkedDir(image) == tx.oldImageDir,"旧 BOM 目录换主")
+        let at = image + "/" + marker
+        if !(try exists(at)) { try makeLink(active + "/image-marker",at) }
+        try checkAnchor(at,recorded(tx,"image-marker"))
+    }
 }
 func restoreOldFiles(_ tx:Ledger) throws {
     try need(try checkedDir(oldRelease.path) == tx.oldDir,"旧版本目录缺失或身份变化，请使用冷备份")
     for name in members {
         let path = file(oldRelease,name)
         if try exists(path) { try checkAnchor(path,recorded(tx,"old-" + name)) }
+    }
+    if oldUsesImage {
+        for name in members {
+            let dest = oldRelease.path + "/image/" + name
+            if try exists(dest) { try checkAnchor(dest,recorded(tx,"old-image-" + name)) }
+            else { try makeLink(active + "/old-image-" + name,dest) }
+        }
     }
     for name in members where !(try exists(file(oldRelease,name))) {
         try makeLink(active + "/old-" + name,file(oldRelease,name))
@@ -244,7 +307,16 @@ func currentOwnership(_ tx:Ledger) throws {
     }
     try need(try checkedDir(oldRelease.path) == tx.oldDir,"旧目录归属无法证明")
     try checkAnchor(oldRelease.path + "/" + marker,recorded(tx,"old-marker"))
-    try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)).isSubset(of:Set(members + [marker])),"旧私有目录有未知成员")
+    try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)).isSubset(of:Set(members + [marker] + (oldUsesImage ? ["image"] : []))),"旧私有目录有未知成员")
+    if oldUsesImage {
+        let image = oldRelease.path + "/image"
+        try need(try checkedDir(image) == tx.oldImageDir,"旧 BOM 目录归属缺失")
+        try checkAnchor(image + "/" + marker,recorded(tx,"image-marker"))
+        try need(Set(try FileManager.default.contentsOfDirectory(atPath:image)).isSubset(of:Set(members + [marker])),"旧 BOM 目录含未知对象")
+        for name in members where try exists(image + "/" + name) {
+            try checkAnchor(image + "/" + name,recorded(tx,"old-image-" + name))
+        }
+    }
     for name in members where try exists(file(oldRelease,name)) {
         try checkAnchor(file(oldRelease,name),recorded(tx,"old-" + name))
     }

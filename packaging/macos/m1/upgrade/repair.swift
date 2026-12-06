@@ -67,6 +67,13 @@ func matches(_ tx:Ledger,_ r:Release) throws -> Bool {
         if !(try exists(path)) { return false }
         try checkAnchor(path,recorded(tx,(r.version == oldRelease.version ? "old-":"deployed-") + name))
     }
+    if oldUsesImage && r.version == oldRelease.version {
+        for name in members {
+            let path = oldRelease.path + "/image/" + name
+            if !(try exists(path)) { return false }
+            try checkAnchor(path,recorded(tx,"old-image-" + name))
+        }
+    }
     return true
 }
 func repair(_ approved:String) throws {

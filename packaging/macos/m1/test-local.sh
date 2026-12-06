@@ -7,11 +7,12 @@ trap 'rm -rf "$tmp"' EXIT
 upgrade/tests/run.sh
 xcrun swiftc verifier/receipt.swift verifier/tests/main.swift -o "$tmp/receipt-tests"
 "$tmp/receipt-tests" verifier/tests/pkgutil-1.1.0.plist
-xcrun swiftc -D SELFTEST main.swift approval-tests.swift -o "$tmp/approval-tests"
+xcrun swiftc -D SELFTEST main.swift observation.swift approval-tests.swift -o "$tmp/approval-tests"
 "$tmp/approval-tests"
 python3 build.py "$tmp/base"
 python3 build.py "$tmp/upgrade" --version 1.0.1 --previous "$tmp/base"
-for dir in "$tmp/base" "$tmp/upgrade"; do
+python3 build.py "$tmp/next" --version 1.0.2 --previous "$tmp/upgrade"
+for dir in "$tmp/base" "$tmp/upgrade" "$tmp/next"; do
     (cd "$dir" && /usr/bin/shasum -a 256 -c SHA256SUMS)
     /usr/sbin/pkgutil --expand-full "$dir/ClaudeGuard-Recovery.pkg" "$dir/expanded"
     payload="$dir/expanded/Payload"
