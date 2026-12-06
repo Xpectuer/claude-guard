@@ -507,14 +507,26 @@ pub async fn run(
                             chrome_observation = process.id().map(|pid| (pid, observation));
                             app_child = Some(process);
                         } else {
-                            #[cfg(feature="release-channel")]
-                            { cli_active = Some(guard_service::macos_usermode::profile::CliActive::reserve()?); }
                             let mut command = cli::command(public.port(), std::env::vars_os());
-                            let child = check.launch(
+                            #[cfg(feature="release-channel")]
+                            {
+                                let active = guard_service::macos_usermode::profile::CliActive::reserve()?;
+                                active.configure_inheritance(command.as_std_mut())?;
+                                cli_active = Some(active);
+                            }
+                            let launched = check.launch(
                                 next,
                                 #[cfg(all(test, any(feature = "qa-launch-deadline",feature="qa-stimulus")))] None,
                                 || audit::spawn(&mut command, audit.as_deref_mut())
-                            ).await?;
+                            ).await;
+                            #[cfg(feature="release-channel")]
+                            {
+                                drop(command);
+                                if let Some(active) = &mut cli_active {
+                                    active.release_parent_inheritance();
+                                }
+                            }
+                            let child = launched?;
                             audit::stderr(format_args!("Guard 已启动 Claude Code（PID {}，代理 {public}）。若 Guard 被强制杀死，旧 CLI 可能继续使用此地址且无法验证出口。请在原终端用 /exit 退出旧会话，再从 Guard 重新启动。", child.id().expect("freshly spawned CLI")));
                             app_child = Some(child);
                         }
@@ -620,7 +632,11 @@ pub async fn run(
     }
     #[cfg(feature = "release-channel")]
     if let Some(active) = cli_active {
-        active.finish()?;
+        if !active.finish()? {
+            audit::stderr(format_args!(
+                "受管 CLI 后代尚未确认退出，卸载将等待其退出。"
+            ));
+        }
     }
     #[cfg(feature = "release-channel")]
     if let (Some(s), Some(chrome::Profile::Managed(managed))) = (session, profile) {

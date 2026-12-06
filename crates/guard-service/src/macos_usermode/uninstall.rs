@@ -1,8 +1,7 @@
 //! Read-only verifier used by the signed runner before and after an app move.
 use super::private_dir::{BUNDLE, STORAGE};
-use super::profile::{boot_time, boot_uuid, valid_boot_uuid};
+use super::profile::{boot_time, boot_uuid, valid_boot_uuid, CliRecord};
 use config_compiler::fs_trust::verify_macos_handle_has_no_acl;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -124,24 +123,38 @@ fn open_record(path: &Path, uid: u32) -> io::Result<Option<File>> {
     }
 }
 
-fn cli_hold_predates_boot(path: &Path, uid: u32) -> io::Result<bool> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Hold {
-        boot: String,
-    }
+fn cli_hold_is_inactive(path: &Path, uid: u32) -> io::Result<bool> {
     let file = open_record(path, uid)?
         .ok_or_else(|| io::Error::other("CLI record changed during verification"))?;
-    if file.metadata()?.mtime() >= boot_time()? {
-        return Ok(false);
-    }
     let mut bytes = Vec::new();
-    file.take(1025).read_to_end(&mut bytes)?;
+    (&file).take(1025).read_to_end(&mut bytes)?;
     if bytes.len() > 1024 {
         return Err(io::Error::other("oversized CLI record"));
     }
-    let hold: Hold = serde_json::from_slice(&bytes)?;
-    Ok(valid_boot_uuid(&hold.boot) && !hold.boot.eq_ignore_ascii_case(&boot_uuid()?))
+    let hold: CliRecord = serde_json::from_slice(&bytes)?;
+    if !valid_boot_uuid(&hold.boot) {
+        return Ok(false);
+    }
+    match file.try_lock_shared() {
+        Ok(()) => (),
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    if !hold.boot.eq_ignore_ascii_case(&boot_uuid()?) {
+        return Ok(file.metadata()?.mtime() < boot_time()?);
+    }
+    // The outer process inventories exclude the runner. Its former group
+    // must have disappeared, and the inherited lock must be free as well.
+    let Some(group) = hold.group.filter(|group| *group > 1) else {
+        return Ok(false);
+    };
+    if unsafe { libc::kill(-group, 0) } == 0 {
+        return Ok(false);
+    }
+    match io::Error::last_os_error() {
+        error if error.raw_os_error() == Some(libc::ESRCH) => Ok(true),
+        error => Err(error),
+    }
 }
 
 fn check_store(root: &Path, uid: u32) -> io::Result<()> {
@@ -165,7 +178,7 @@ fn check_store(root: &Path, uid: u32) -> io::Result<()> {
             "managed-chrome.active" | "managed-chrome.reset-pending"
         ) || (name.starts_with("cli-")
             && name.ends_with(".active")
-            && !cli_hold_predates_boot(&entry.path(), uid)?)
+            && !cli_hold_is_inactive(&entry.path(), uid)?)
         {
             return Err(io::Error::other(
                 "a session or reset has no confirmed closure",
@@ -237,7 +250,13 @@ pub fn verify_system_idle() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos_usermode::{profile::CliActive, PrivateDir};
+    use shared_types::managed_session::macos::process_identity;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn process_scan_allows_only_the_verifier_and_unrelated_apps() {
@@ -298,5 +317,79 @@ mod tests {
         assert_eq!(fs::read_to_string(&record).unwrap(), previous);
         fs::remove_file(record).unwrap();
         assert!(check_store(&root, uid).is_ok());
+    }
+
+    #[test]
+    fn wrapper_exit_keeps_uninstall_blocked_until_its_real_child_exits() {
+        for inherit_lock in [false, true] {
+            let dir = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let bundle = root.join(BUNDLE);
+            fs::DirBuilder::new().mode(0o700).create(&bundle).unwrap();
+            let uid = unsafe { libc::geteuid() };
+            let mut command = Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    "/bin/sleep 5 </dev/null >/dev/null 2>&1 & echo $!; wait",
+                ])
+                .process_group(0)
+                .stdout(Stdio::piped());
+            let mut active = if inherit_lock {
+                // An absent original group isolates the lock check and models
+                // an inherited descriptor held in a different process group.
+                let active =
+                    CliActive::reserve_in(PrivateDir::open(&bundle, uid).unwrap(), i32::MAX)
+                        .unwrap();
+                active.configure_inheritance(&mut command).unwrap();
+                Some(active)
+            } else {
+                None
+            };
+            let mut wrapper = command.spawn().unwrap();
+            drop(command);
+            if let Some(active) = &mut active {
+                active.release_parent_inheritance();
+            } else {
+                active = Some(
+                    CliActive::reserve_in(
+                        PrivateDir::open(&bundle, uid).unwrap(),
+                        wrapper.id() as i32,
+                    )
+                    .unwrap(),
+                );
+            }
+            let mut line = String::new();
+            BufReader::new(wrapper.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let descendant: u32 = line.trim().parse().unwrap();
+            let identity = process_identity(descendant, uid).unwrap().unwrap();
+            wrapper.kill().unwrap();
+            wrapper.wait().unwrap();
+            assert_eq!(process_identity(descendant, uid).unwrap(), Some(identity));
+            assert!(!active.take().unwrap().finish().unwrap());
+            assert!(
+                check_store(&root, uid).is_err(),
+                "lock-only fixture: {inherit_lock}"
+            );
+            let mut files = fs::read_dir(&bundle).unwrap();
+            let marker = files.next().unwrap().unwrap().path();
+            let record = fs::read(&marker).unwrap();
+            assert_eq!(process_identity(descendant, uid).unwrap(), Some(identity));
+            assert_eq!(unsafe { libc::kill(descendant as i32, libc::SIGTERM) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while check_store(&root, uid).is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "CLI fixture did not clear: {inherit_lock}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(fs::read(marker).unwrap(), record);
+        }
     }
 }

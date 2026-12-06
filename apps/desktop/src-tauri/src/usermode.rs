@@ -36,6 +36,27 @@ struct Model {
     tray: Option<TrayIcon>,
     wants_quit: bool,
     exit_ready: bool,
+    chrome_proof: Option<ProofExpiry>,
+}
+
+#[derive(Clone, Copy)]
+struct ProofExpiry {
+    utc: i64,
+    monotonic: Instant,
+}
+
+impl ProofExpiry {
+    fn new(utc: i64, now: i64, monotonic_now: Instant) -> Option<Self> {
+        let remaining = utc.checked_sub(now).filter(|remaining| *remaining > 0)?;
+        Some(Self {
+            utc,
+            monotonic: monotonic_now.checked_add(Duration::from_millis(remaining as u64))?,
+        })
+    }
+
+    fn current(self, now: i64, monotonic_now: Instant) -> bool {
+        now < self.utc && monotonic_now < self.monotonic
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -60,6 +81,9 @@ enum Phase {
 struct Snapshot {
     chrome: &'static str,
     cli: &'static str,
+    observed_at_ms: i64,
+    chrome_expires_at_ms: Option<i64>,
+    cli_expires_at_ms: Option<i64>,
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
@@ -70,10 +94,64 @@ struct Snapshot {
 
 impl Model {
     fn can_change_profile(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Finished)
+        !self.exit_ready && matches!(self.phase, Phase::Idle | Phase::Finished)
     }
 
-    fn snapshot(&self, cli: &'static str) -> Snapshot {
+    fn can_recover(&self) -> bool {
+        !self.exit_ready
+            && !self.supervising
+            && matches!(
+                self.phase,
+                Phase::Idle | Phase::Finished | Phase::Unconfirmed
+            )
+    }
+
+    fn expire_chrome_proof(&mut self, now: i64, monotonic_now: Instant) {
+        if !self
+            .chrome_proof
+            .is_some_and(|proof| proof.current(now, monotonic_now))
+        {
+            self.revoke_chrome_proof();
+        }
+    }
+
+    fn revoke_chrome_proof(&mut self) {
+        self.chrome_proof = None;
+        if self.phase == Phase::Released {
+            self.phase = Phase::Unverified;
+        }
+    }
+
+    fn consume_quit(&mut self) -> bool {
+        if std::mem::take(&mut self.wants_quit) {
+            self.exit_ready = true;
+            return true;
+        }
+        false
+    }
+
+    fn finish_recovery(&mut self, result: &io::Result<String>) -> bool {
+        match result {
+            Ok(detail) => {
+                self.phase = Phase::Idle;
+                self.detail = Some(detail.clone());
+                self.consume_quit()
+            }
+            Err(error) => {
+                self.phase = Phase::Unconfirmed;
+                self.detail = Some(if self.wants_quit {
+                    format!("退出仍在等待关闭确认。已保留登录资料，请重新检查占用。{error}")
+                } else {
+                    format!("已保留登录资料。{error}")
+                });
+                false
+            }
+        }
+    }
+
+    fn snapshot(&mut self, cli_expiry: Option<i64>, now: i64, mono_now: Instant) -> Snapshot {
+        self.expire_chrome_proof(now, mono_now);
+        let cli_expires_at_ms = cli_expiry.filter(|expiry| *expiry > now);
         let chrome = match self.phase {
             Phase::Idle => "未启动",
             Phase::Preparing | Phase::Confirm(_) => "首用检查",
@@ -90,47 +168,63 @@ impl Model {
         };
         Snapshot {
             chrome,
-            cli,
+            cli: if cli_expires_at_ms.is_some() {
+                "已验证"
+            } else {
+                "未验证"
+            },
+            observed_at_ms: now,
+            chrome_expires_at_ms: self.chrome_deadline().map(|proof| {
+                // Cap the published deadline by the remaining monotonic lifetime.
+                let remaining = proof.monotonic.saturating_duration_since(mono_now);
+                proof
+                    .utc
+                    .min(now.saturating_add(remaining.as_millis() as i64))
+            }),
+            cli_expires_at_ms,
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
-            can_recover: !self.supervising
-                && matches!(
-                    self.phase,
-                    Phase::Idle | Phase::Finished | Phase::Unconfirmed
-                ),
+            can_recover: self.can_recover(),
             can_start: self.can_change_profile(),
             can_stop: self.stop.is_some(),
         }
     }
+
+    fn chrome_deadline(&self) -> Option<ProofExpiry> {
+        self.chrome_proof.filter(|_| self.phase == Phase::Released)
+    }
 }
 
 fn revoke_stream_proof(store: &Store) {
-    let mut model = store.lock().unwrap_or_else(|e| e.into_inner());
-    if model.phase == Phase::Released {
-        model.phase = Phase::Unverified;
-    }
+    store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .revoke_chrome_proof();
 }
 
 type Store = Mutex<Model>;
 
+async fn expire_stream_proof(store: &Store, deadline: ProofExpiry) {
+    tokio::time::sleep_until(deadline.monotonic).await;
+    store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .expire_chrome_proof(utc_ms(), Instant::now());
+}
+
 #[tauri::command]
 async fn usermode_snapshot(state: State<'_, Store>) -> Result<Snapshot, String> {
-    let now = utc_ms();
-    let cli = if crate::entry_observation::sessions()
+    let cli_expiry = crate::entry_observation::sessions()
         .await
-        .iter()
-        .any(|entry| {
-            entry.entry == "cli"
-                && entry.valid
-                && !entry.baseline
-                && entry.expires_ms.is_some_and(|expiry| expiry > now)
-        }) {
-        "已验证"
-    } else {
-        "未验证"
-    };
-    Ok(state.lock().map_err(|e| e.to_string())?.snapshot(cli))
+        .into_iter()
+        .filter(|entry| entry.entry == "cli" && entry.valid && !entry.baseline)
+        .filter_map(|entry| entry.expires_ms)
+        .max();
+    Ok(state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .snapshot(cli_expiry, utc_ms(), Instant::now()))
 }
 
 fn display(app: &AppHandle) {
@@ -217,7 +311,7 @@ async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
     let store = app.state::<Store>();
     {
         let mut model = store.lock().map_err(|e| e.to_string())?;
-        if !model.snapshot("未验证").can_recover {
+        if !model.can_recover() {
             return Err("会话正在运行或资料操作尚未结束".into());
         }
         model.phase = Phase::Recovering;
@@ -241,16 +335,15 @@ async fn usermode_recover_chrome(app: AppHandle) -> Result<(), String> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
     .await;
-    let mut model = store.lock().map_err(|e| e.to_string())?;
-    model.phase = if result.is_ok() {
-        Phase::Idle
-    } else {
-        Phase::Unconfirmed
-    };
-    model.detail = Some(match &result {
-        Ok(detail) => detail.clone(),
-        Err(error) => error.to_string(),
-    });
+    let exit = store
+        .lock()
+        .map_err(|e| e.to_string())?
+        .finish_recovery(&result);
+    if exit {
+        app.exit(0);
+    } else if result.is_err() {
+        display(&app);
+    }
     result.map(|_| ()).map_err(|error| error.to_string())
 }
 
@@ -362,8 +455,7 @@ async fn usermode_reset_profile(app: AppHandle) -> Result<(), String> {
         Ok(()) => "已重置隔离资料。首次需要重新登录一次，之后保持登录。".into(),
         Err(error) => error.to_string(),
     });
-    if state.wants_quit && result.is_ok() {
-        state.exit_ready = true;
+    if result.is_ok() && state.consume_quit() {
         drop(state);
         app.exit(0);
     }
@@ -382,6 +474,7 @@ fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
     state.stop = Some(send);
     state.supervising = true;
     state.phase = Phase::Connecting;
+    state.chrome_proof = None;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = supervise(&app, path, recv).await;
@@ -393,8 +486,7 @@ fn spawn_supervisor(app: &AppHandle, state: &mut Model, path: PathBuf) {
         state.detail = Some(detail);
         state.stop = None;
         state.supervising = false;
-        if state.wants_quit && state.phase == Phase::Finished {
-            state.exit_ready = true;
+        if state.phase == Phase::Finished && state.consume_quit() {
             drop(state);
             app.exit(0);
         }
@@ -461,10 +553,14 @@ async fn supervise(
     let mut terminal = None;
     let mut line = Vec::with_capacity(512);
     let mut freshness = Instant::now() + STALE_AFTER;
-    let mut proof_expiry = None;
     let mut target = None;
+    let store = app.state::<Store>();
     loop {
         let limit = stop_deadline.map_or(freshness, |stop: Instant| stop.min(freshness));
+        let proof_deadline = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chrome_deadline();
         let max = (MAX_FRAME_BYTES - line.len()) as u64;
         let mut bounded = (&mut reader).take(max);
         tokio::select! {
@@ -477,6 +573,11 @@ async fn supervise(
             _ = tokio::time::sleep_until(limit) => {
                 observation.interrupt();
                 break;
+            }
+            _ = async { expire_stream_proof(&store, proof_deadline.unwrap()).await },
+                if proof_deadline.is_some() =>
+            {
+                continue;
             }
             result = bounded.read_until(b'\n', &mut line) => {
                 match result {
@@ -496,11 +597,15 @@ async fn supervise(
             observation.interrupt();
             break;
         };
-        let state = app.state::<Store>();
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            Event::ProofVerified { expires_at_ms, .. } => proof_expiry = Some(expires_at_ms),
-            Event::ProofLost => proof_expiry = None,
+            Event::ProofVerified { expires_at_ms, .. } => {
+                state.chrome_proof = ProofExpiry::new(expires_at_ms, utc_ms(), Instant::now());
+                if state.chrome_proof.is_some() && state.phase == Phase::Unverified {
+                    state.phase = Phase::Released;
+                }
+            }
+            Event::ProofLost => state.revoke_chrome_proof(),
             Event::TargetCreated { process, .. } => {
                 target = Some(process);
                 state.phase = Phase::Created;
@@ -521,13 +626,7 @@ async fn supervise(
             }
             _ => (),
         }
-        if matches!(state.phase, Phase::Released | Phase::Unverified) {
-            state.phase = if proof_expiry.is_some_and(|expiry| expiry > utc_ms()) {
-                Phase::Released
-            } else {
-                Phase::Unverified
-            };
-        }
+        state.expire_chrome_proof(utc_ms(), Instant::now());
     }
     drop(reader);
     revoke_stream_proof(&app.state::<Store>());
@@ -577,11 +676,18 @@ async fn supervise(
 fn quit(app: &AppHandle) {
     let store = app.state::<Store>();
     let mut state = store.lock().unwrap_or_else(|e| e.into_inner());
+    if state.exit_ready {
+        return;
+    }
     if matches!(
         state.phase,
         Phase::Idle | Phase::Finished | Phase::Preparing | Phase::Confirm(_)
     ) {
         state.exit_ready = true;
+        state.wants_quit = false;
+        if matches!(state.phase, Phase::Preparing | Phase::Confirm(_)) {
+            state.phase = Phase::Idle;
+        }
         drop(state);
         app.exit(0);
     } else {
@@ -593,6 +699,25 @@ fn quit(app: &AppHandle) {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!("usermode/tauri.conf.json");
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--print-embedded-frontend"))
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let assets = context.assets();
+        let files: std::collections::BTreeMap<_, _> = assets
+            .iter()
+            .map(|(name, _)| {
+                let contents = assets.get(&name.as_ref().into()).expect("embedded asset");
+                (name.into_owned(), STANDARD.encode(contents))
+            })
+            .collect();
+        println!(
+            "CLAUDE_GUARD_EMBEDDED_FRONTEND_V1\n{}",
+            serde_json::to_string(&files).expect("serialize embedded assets")
+        );
+        return;
+    }
     tauri::Builder::default()
         .manage(Store::default())
         .setup(|app| {
@@ -658,7 +783,7 @@ pub fn run() {
             usermode_reset_profile,
             usermode_recover_chrome,
         ])
-        .build(tauri::generate_context!("tauri.usermode.conf.json"))
+        .build(context)
         .expect("error while building user-mode UI")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
@@ -677,6 +802,77 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn chrome_proof_expires_between_frames_without_a_snapshot_request() {
+        let now = utc_ms();
+        let proof = ProofExpiry::new(now + 20, now, Instant::now()).unwrap();
+        let store = Store::new(Model {
+            phase: Phase::Released,
+            chrome_proof: Some(proof),
+            ..Model::default()
+        });
+        expire_stream_proof(&store, proof).await;
+        let model = store.lock().unwrap();
+        assert!(model.phase == Phase::Unverified);
+        assert!(model.chrome_proof.is_none());
+    }
+
+    #[test]
+    fn proof_snapshot_expires_at_the_boundary_and_cannot_recover_from_clock_rollback() {
+        let start = Instant::now();
+        let proof = ProofExpiry::new(1040, 1000, start).unwrap();
+        let mut model = Model {
+            phase: Phase::Released,
+            chrome_proof: Some(proof),
+            ..Model::default()
+        };
+        let last_valid = model.snapshot(Some(1040), 1039, start + Duration::from_millis(39));
+        assert_eq!(last_valid.chrome, "已验证");
+        assert_eq!(last_valid.chrome_expires_at_ms, Some(1040));
+        assert_eq!(last_valid.cli_expires_at_ms, Some(1040));
+        let expired = model.snapshot(Some(1040), 1040, proof.monotonic);
+        assert_eq!((expired.chrome, expired.cli), ("未验证", "未验证"));
+        assert_eq!(
+            (expired.chrome_expires_at_ms, expired.cli_expires_at_ms),
+            (None, None)
+        );
+        assert_eq!(model.snapshot(None, 1039, proof.monotonic).chrome, "未验证");
+        model.phase = Phase::Released;
+        model.chrome_proof = Some(proof);
+        assert_eq!(model.snapshot(None, 900, proof.monotonic).chrome, "未验证");
+    }
+
+    #[test]
+    fn successful_recovery_consumes_quit_once_and_blocks_new_work() {
+        let mut model = Model {
+            phase: Phase::Recovering,
+            wants_quit: true,
+            ..Model::default()
+        };
+        let recovered = Ok("已恢复".into());
+        assert!(model.finish_recovery(&recovered));
+        assert!(model.exit_ready && !model.wants_quit);
+        assert!(!model.can_change_profile() && !model.can_recover());
+        assert!(!model.finish_recovery(&recovered));
+    }
+
+    #[test]
+    fn failed_recovery_keeps_window_recoverable_and_quit_waiting() {
+        let mut model = Model {
+            phase: Phase::Recovering,
+            wants_quit: true,
+            ..Model::default()
+        };
+        assert!(!model.finish_recovery(&Err(io::Error::other("仍被占用"))));
+        let view = model.snapshot(None, utc_ms(), Instant::now());
+        assert!(view.can_recover && !view.can_start && !model.exit_ready);
+        assert!(view.detail.unwrap().contains("退出仍在等待关闭确认"));
+        assert!(model.wants_quit);
+        model.phase = Phase::Recovering;
+        assert!(model.finish_recovery(&Ok("已恢复".into())));
+        assert!(!model.wants_quit);
+    }
+
+    #[tokio::test]
     async fn interrupted_stream_loses_proof_before_waiting_for_live_child() {
         let store = Store::new(Model {
             phase: Phase::Released,
@@ -691,7 +887,14 @@ mod tests {
         assert!(timeout(Duration::from_millis(20), child.wait())
             .await
             .is_err());
-        assert_eq!(store.lock().unwrap().snapshot("未验证").chrome, "未验证");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .snapshot(None, utc_ms(), Instant::now())
+                .chrome,
+            "未验证"
+        );
         child.kill().await.unwrap();
     }
 }

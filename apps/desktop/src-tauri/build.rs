@@ -57,5 +57,13 @@ fn write_pinned_service_sha256() {
 
 fn main() {
     write_pinned_service_sha256();
-    tauri_build::build();
+    if std::env::var_os("CARGO_FEATURE_USERMODE_EDITION").is_some() {
+        println!("cargo:rerun-if-changed=../frontend-usermode");
+        tauri_build::try_build(
+            tauri_build::Attributes::new().config_path("usermode/tauri.conf.json"),
+        )
+        .expect("build user-mode Tauri metadata");
+    } else {
+        tauri_build::build();
+    }
 }
