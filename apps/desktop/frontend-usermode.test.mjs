@@ -42,11 +42,12 @@ function page() {
   return {
     label: (id) => element(id).querySelector(".label").textContent,
     light: (id) => element(id).dataset.light,
-    async reply(deadline, observedAt = 1000) {
+    async reply(deadline, observedAt = 1000, changes = {}) {
       requests.shift()({
         chrome: {light: "green", label: "已验证"}, chrome_expires_at_ms: deadline,
         cli: {light: "green", label: "已验证"}, cli_expires_at_ms: deadline + 10,
-        observed_at_ms: observedAt,
+        observed_at_ms: observedAt, chrome_proof_id: "chrome:1", cli_proof_id: "cli:1",
+        max_proof_lifetime_ms: 15000, ...changes,
       });
       await setImmediate();
     },
@@ -98,4 +99,39 @@ test("a resumed page revokes proof after a buffered timer and a wall-clock rollb
   ui.advance(10, -20, false);
   ui.visible();
   assert.equal(ui.label("chrome"), "未验证");
+});
+
+test("rollback and a second snapshot cannot postpone the same CLI proof", async () => {
+  const ui = page();
+  await ui.reply(16000, 1000, {cli_expires_at_ms: 16000});
+  ui.advance(1000, -10000);
+  // The gate has 14 seconds left. The next IPC request never answers.
+  await ui.reply(5000, -9000, {cli_expires_at_ms: 5000});
+  ui.advance(14001);
+  assert.equal(ui.light("cli"), "red");
+  assert.equal(ui.light("chrome"), "red");
+});
+
+test("an earlier conservative deadline survives a faster repeated reply", async () => {
+  const ui = page();
+  ui.advance(500);
+  await ui.reply(16000, 1500, {cli_expires_at_ms: 16000});
+  ui.advance(1000, -10000);
+  await ui.reply(5000, -8500, {cli_expires_at_ms: 5000});
+  ui.advance(13001);
+  assert.equal(ui.light("cli"), "red");
+  // A fresh matched CLI round can renew without reviving Chrome's old proof.
+  await ui.reply(8000, 4501, {cli_expires_at_ms: 19000, cli_proof_id: "cli:2"});
+  assert.equal(ui.light("cli"), "green");
+  assert.equal(ui.light("chrome"), "red");
+});
+
+test("first sight of an existing CLI proof after rollback deducts IPC return delay", async () => {
+  const ui = page();
+  ui.advance(400, -10000);
+  // At sampling, only 900 ms of the actual monotonic gate lifetime remains.
+  await ui.reply(-8100, -9000, {cli_expires_at_ms: -8100});
+  assert.equal(ui.light("cli"), "green");
+  ui.advance(501);
+  assert.equal(ui.light("cli"), "red");
 });

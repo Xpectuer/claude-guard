@@ -104,20 +104,31 @@ struct Indicator {
 fn cli_indicator(
     entries: &[shared_types::entry_status::EntryStatus],
     now: i64,
-) -> (Indicator, Option<i64>) {
+) -> (Indicator, Option<i64>, Option<String>) {
     use Light::*;
     let mut pending = false;
     let mut failed = false;
-    let mut deadline: Option<i64> = None;
+    let mut deadline = None;
+    let mut proof_id = None;
     for entry in entries
         .iter()
         .filter(|entry| entry.entry == "cli" && !entry.baseline)
     {
-        if let Some(expiry) = entry
-            .expires_ms
-            .filter(|expiry| entry.valid && *expiry > now)
-        {
-            deadline = Some(deadline.map_or(expiry, |current| current.max(expiry)));
+        let valid = entry
+            .remaining_ms
+            .zip(entry.expires_ms)
+            .zip(entry.matched_round)
+            .filter(|((ms, utc), _)| {
+                entry.valid
+                    && (1..=shared_types::entry_status::PROOF_LIFETIME_MS).contains(ms)
+                    && *utc > now
+            });
+        if let Some(((remaining, utc), round)) = valid {
+            let expiry = utc.min(now.saturating_add(remaining as i64));
+            if deadline.is_none_or(|current| expiry > current) {
+                deadline = Some(expiry);
+                proof_id = Some(format!("{}:{round}", entry.generation));
+            }
         } else if entry.outcome == "pending" {
             pending = true;
         } else {
@@ -133,7 +144,7 @@ fn cli_indicator(
     } else {
         (Gray, "未观测到受管会话")
     };
-    (Indicator { light, label }, deadline)
+    (Indicator { light, label }, deadline, proof_id)
 }
 
 #[derive(Serialize)]
@@ -143,6 +154,9 @@ struct Snapshot {
     observed_at_ms: i64,
     chrome_expires_at_ms: Option<i64>,
     cli_expires_at_ms: Option<i64>,
+    chrome_proof_id: Option<String>,
+    cli_proof_id: Option<String>,
+    max_proof_lifetime_ms: u64,
     detail: Option<String>,
     confirm_first: bool,
     can_reset: bool,
@@ -323,7 +337,7 @@ impl Model {
     ) -> Snapshot {
         self.expire_chrome_proof(now, mono_now);
         use Light::*;
-        let (cli, cli_expires_at_ms) = cli_indicator(entries, now);
+        let (cli, cli_expires_at_ms, cli_proof_id) = cli_indicator(entries, now);
         let (light, label) = match self.phase {
             Phase::Idle => (Gray, "未启动"),
             Phase::Finished => (Gray, "已关闭"),
@@ -353,6 +367,11 @@ impl Model {
                     .min(now.saturating_add(remaining.as_millis() as i64))
             }),
             cli_expires_at_ms,
+            cli_proof_id,
+            chrome_proof_id: self
+                .chrome_deadline()
+                .map(|_| format!("{}:{}", self.supervisor_generation, self.chrome_proof_round)),
+            max_proof_lifetime_ms: shared_types::entry_status::PROOF_LIFETIME_MS,
             detail: self.detail.clone(),
             confirm_first: matches!(self.phase, Phase::Confirm(_)),
             can_reset: self.can_change_profile(),
@@ -1026,9 +1045,23 @@ mod tests {
             .into(),
             last_success_ms: None,
             expires_ms: deadline,
+            remaining_ms: deadline.map(|_| 15000),
+            matched_round: deadline.map(|_| 1),
             valid: deadline.is_some(),
             baseline: false,
         }
+    }
+
+    #[test]
+    fn cli_after_wall_clock_rollback_uses_remaining_gate_lifetime() {
+        let mut entry = cli_entry(Some(16000));
+        entry.remaining_ms = Some(14000);
+        let (indicator, deadline, proof) = cli_indicator(std::slice::from_ref(&entry), -9000);
+        assert_eq!(indicator.light, Light::Green);
+        assert_eq!(deadline, Some(5000));
+        assert_eq!(proof, Some(format!("{}:1", entry.generation)));
+        entry.remaining_ms = None;
+        assert_eq!(cli_indicator(&[entry], -9000).0.light, Light::Red);
     }
 
     #[test]

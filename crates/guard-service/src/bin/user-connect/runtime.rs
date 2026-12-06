@@ -888,9 +888,8 @@ pub async fn run(
                 }
                 Ok((socket,_)) = source.listener.accept() => {
                     current()?;
-                    let mut view=evidence.status.clone();
-                    view.valid &= !launch_pending && gateway::authorized(*rx.borrow(),generation)
-                        && verify_loopback_listener_owned_by_pid(port,pid).is_ok();
+                    let ready = !launch_pending && verify_loopback_listener_owned_by_pid(port,pid).is_ok();
+                    let view = evidence.observation(*rx.borrow(), ready, Instant::now());
                     if let Ok(mut socket)=socket.into_std() { let _=std::io::Write::write_all(&mut socket,&serde_json::to_vec(&view)?); }
                 }
                 accepted = listener.accept() => {
