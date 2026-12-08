@@ -14,14 +14,12 @@ func describeFile(_ path:String) -> String {
 func facts() -> [String:String] {
     var facts = ["build":buildID,"收据":show { try receipt() },"注册对象":describeFile(shared),
                  "系统网络摘要":show { try network() },"事务记录":describeFile(ledger)]
-    facts["登记作业原值"] = show {
-        let (rc,data) = try runTool("/bin/launchctl",["print",domain])
-        let rows = String(decoding:data,as:UTF8.self).components(separatedBy:"\n")
-        return "rc=\(rc) " + rows.filter { line in ["\tpid = ","\tprogram = ","\tstate = "].contains(where:line.hasPrefix) }.joined(separator:" ")
-    }
-    facts["收据原值"] = show {
-        let (rc,data) = try runTool("/usr/sbin/pkgutil",["--volume","/","--pkg-info",pkg])
-        return "rc=\(rc) " + String(decoding:data,as:UTF8.self)
+    facts["登记状态"] = show {
+        switch try registrationState() {
+        case .absent: return "未登记"
+        case .idle(let version): return "来源 " + shared + " 版本 " + version + " 已登记无 PID"
+        case .running(let job): return "来源 " + shared + " " + String(decoding:try json(job),as:UTF8.self)
+        }
     }
     for r in [oldRelease,newRelease] {
         for name in members { facts[r.version + "/" + name] = describeFile(file(r,name)) }
@@ -41,7 +39,7 @@ func diagnose() throws {
             print("见证 \(name)  " + show { try checkAnchor(active + "/" + name,ref); return "同对象 \(ref.identity.volume):\(ref.identity.inode)" })
         }
         try verifyAnchors(tx)
-        _ = try registration(tx)
+        _ = try ownedJob(tx,read:registrationState)
         let owner = try receipt()
         let target = owner == oldRelease.version ? oldRelease : newRelease
         print("拟恢复目标：收据版本 \(owner)，受保护的注册与程序。保留候选残留和事务。")
@@ -76,7 +74,13 @@ func matches(_ tx:Ledger,_ r:Release) throws -> Bool {
     }
     return true
 }
+@_silgen_name("cg_mapped") private func mappedRepair(_ pid:Int32,_ fd:Int32) -> Int32
 func repair(_ approved:String) throws {
+    let base = "/Library/PrivilegedHelperTools/com.claudeguard.repair-" + newRelease.version
+    let role = buildID.hasSuffix("-QA") ? "repair-qa" : (buildID.hasSuffix("-HOLD") ? "repair-hold" : "repair-normal")
+    let entry = try checkedFD(base + "/repair-entry"); defer { close(entry) }
+    let helper = try checkedFD(base + "/" + role); defer { close(helper) }
+    try need(mappedRepair(getppid(),entry) == 1 && mappedRepair(getpid(),helper) == 1,"管理员调用来源或执行映像不可证")
     try lock(create:false) {
         try need(approved == (try consentDigest(facts())),"授权后现场变化，请重新检查")
         var tx = try readLedger()

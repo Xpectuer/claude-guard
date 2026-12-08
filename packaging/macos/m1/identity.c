@@ -7,8 +7,15 @@ extern int csops(pid_t, unsigned int, void *, size_t);
 /* Kernel-reported cdhash of the executing image, independent of the pathname. */
 int running_image(pid_t pid, const char *expected, unsigned char digest[20]) {
     char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
-    if (proc_pidpath(pid, path, sizeof path) <= 0 || strcmp(path, expected)) return -1;
-    return csops(pid, 5 /* CS_OPS_CDHASH */, digest, 20);
+    struct proc_bsdinfo before, after;
+    if (proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&before,sizeof before) != sizeof before ||
+        before.pbi_uid != 0 || before.pbi_ppid != 1 ||
+        proc_pidpath(pid,path,sizeof path) <= 0 || strcmp(path,expected) ||
+        csops(pid,5,digest,20) ||
+        proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&after,sizeof after) != sizeof after ||
+        after.pbi_uid != 0 || after.pbi_ppid != 1 ||
+        before.pbi_start_tvsec != after.pbi_start_tvsec || before.pbi_start_tvusec != after.pbi_start_tvusec) return -1;
+    return 0;
 }
 
 /* Keep the API result and errno separate. csops does not return a byte count. */

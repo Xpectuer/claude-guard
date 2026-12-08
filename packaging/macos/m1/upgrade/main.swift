@@ -7,8 +7,9 @@ do {
     case ["prepare"]: try prepare()
     case ["activate"]: try activate()
     case ["finalize"]: try finalizeInstall()
-    #endif
+    #else
     case let args where args.count == 2 && args[0] == "repair": try repair(args[1])
+    #endif
     default: throw Refusal("未知的安装事务命令")
     }
 } catch {

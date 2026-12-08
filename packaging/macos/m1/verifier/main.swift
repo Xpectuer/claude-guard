@@ -21,10 +21,12 @@ func command(_ path: String, _ args: [String]) throws -> Data {
 func jobPID() throws -> pid_t {
     let data = try command("/bin/launchctl", ["print", "system/com.claudeguard.recovery"])
     let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+    guard lines.first == "system/com.claudeguard.recovery = {",
+          lines.filter({ $0.hasPrefix("\tpath = ") }) == ["\tpath = /Library/LaunchDaemons/com.claudeguard.recovery.plist"] else { throw IdentityFailure.unknown("登记来源无法确认") }
     let programs = lines.filter { $0.hasPrefix("\tprogram = ") }
     guard programs.count == 1 else { throw IdentityFailure.unknown("无法读取唯一作业程序") }
     guard programs[0] == "\tprogram = " + executable else {
-        throw IdentityFailure.mismatch("program.expected=\(executable) actual=\(programs[0])")
+        throw IdentityFailure.mismatch("登记程序不匹配")
     }
     let ids = lines.filter { $0.hasPrefix("\tpid = ") }
     guard ids.count == 1, let pid = Int32(ids[0].dropFirst(7)), pid > 1 else { throw IdentityFailure.transient("尚未读到运行 PID") }

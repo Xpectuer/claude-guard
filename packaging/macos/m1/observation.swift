@@ -82,3 +82,16 @@ func incident(_ record:Group) -> Group? {
     let observation = record["observed"] as? Group
     return (observation?[metadata] as? Group)?["incident"] as? Group
 }
+
+func revokeObservedChange(_ record:inout Group, now:Group, observe:(Group) throws -> Group) rethrows -> Bool {
+    var changed = false
+    if let review = record["review"] as? Group, let snapshot = review["current"] as? Group, !equal(snapshot,now) {
+        record.removeValue(forKey:"review"); changed = true
+    }
+    if record["phase"] as? String == "handed-off", let previous = record["handoff"] as? Group,
+       !equal(previous,now), incident(record) == nil {
+        record["observed"] = try observe(previous)
+        changed = true
+    }
+    return changed
+}

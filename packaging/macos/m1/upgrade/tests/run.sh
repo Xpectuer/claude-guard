@@ -5,5 +5,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/tree"
 xcrun clang -c identity.c -o "$tmp/identity.o"
-xcrun swiftc -D INSTALL_FS_TEST model.swift transaction.swift repair.swift ../verifier/receipt.swift tests/constants.swift tests/main.swift "$tmp/identity.o" -o "$tmp/fs-check"
+xcrun clang -c ../trust.c -o "$tmp/trust.o"
+xcrun swiftc -D INSTALL_FS_TEST model.swift transaction.swift repair.swift ../verifier/receipt.swift tests/constants.swift tests/main.swift "$tmp/identity.o" "$tmp/trust.o" -o "$tmp/fs-check"
 "$tmp/fs-check" "$tmp/tree"
+mkdir "$tmp/fresh"
+xcrun swiftc -D INSTALL_FS_TEST model.swift ../fresh/first.swift ../verifier/receipt.swift tests/constants.swift ../fresh/tests/main.swift "$tmp/identity.o" "$tmp/trust.o" -o "$tmp/first-check"
+"$tmp/first-check" "$tmp/fresh"

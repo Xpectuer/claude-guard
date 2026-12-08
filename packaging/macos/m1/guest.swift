@@ -34,6 +34,14 @@ func attestSelf() throws -> (String,(String,String),Fields) {
     let pin = try signedDriverIdentity(path)
     return try (path,pin,attest(getpid(),role:"self",path:path,pin:pin))
 }
+func protectedGuest() throws {
+    let fixed = "/Library/PrivilegedHelperTools/com.claudeguard.guest/guest-driver"
+    let handle = try protectedFile(fixed)
+    try require(mapped(getpid(),handle.fileDescriptor) == 1,"演练驱动未从受保护对象运行")
+    _ = try protectedFile(fixed + ".identity")
+    let pin = try signedDriverIdentity(fixed)
+    try require(pinned(handle.fileDescriptor,pin.0) == 1,"演练驱动与签发摘要不符")
+}
 private func capture(_ path: String, _ args: [String]) throws -> String {
     let tool = Process(), pipe = Pipe()
     tool.executableURL = URL(fileURLWithPath: path); tool.arguments = args
@@ -67,6 +75,7 @@ func witness(_ token: String) throws -> Group {
 func serve(_ token: String) throws -> Never {
     try require(geteuid() == 0 && UUID(uuidString: token)?.uuidString == token, "需要本轮管理员代次")
     try requireGuest()
+    try protectedGuest()
     _ = try attestSelf()
     let queue = DispatchQueue(label: "qa.control")
     var listeners = [NWListener]()

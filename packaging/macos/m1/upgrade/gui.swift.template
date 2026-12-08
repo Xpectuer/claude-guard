@@ -1,10 +1,15 @@
 import AppKit
 import Foundation
+import CryptoKit
+@_silgen_name("cg_open_protected") func protectedOpen(_ path:String,_ directory:Int32) -> Int32
+let entry = "@ENTRY@"
+let entrySHA = "@ENTRY_SHA@"
 class RepairWindow: NSObject, NSApplicationDelegate {
     let window = NSWindow(contentRect:NSRect(x:0,y:0,width:840,height:600),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
     let details = NSTextView()
     let action = NSButton(title:"申请管理员修复…",target:nil,action:nil)
     var helper:String = ""
+    var role = ""
     var token:String?
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "Claude Guard 安装诊断与修复"
@@ -26,6 +31,7 @@ class RepairWindow: NSObject, NSApplicationDelegate {
         let journal = "/private/var/db/com.claudeguard.recovery.install/active/journal.json"
         let recorded = (try? Data(contentsOf:URL(fileURLWithPath:journal))).flatMap { try? JSONSerialization.jsonObject(with:$0) as? [String:Any] }
         let name = ["M1-R3-QA":"repair-qa", "M1-R3-HOLD":"repair-hold"][recorded?["build"] as? String ?? ""] ?? "repair-normal"
+        role = name
         helper = (Bundle.main.resourceURL?.path ?? "") + "/" + name
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath:helper); p.arguments = ["inspect"]
@@ -36,7 +42,7 @@ class RepairWindow: NSObject, NSApplicationDelegate {
             p.waitUntilExit(); details.string = String(decoding:raw,as:UTF8.self)
             token = details.string.components(separatedBy:"\n").first { $0.hasPrefix("批准指纹 ") }.map { String($0.dropFirst(5)) }
         } catch { details.string = "读取失败：\(error)。请从独立修复包重新打开工具，在升级前冷克隆的工作副本复核。"; token = nil }
-        action.isEnabled = helper.hasPrefix("/Applications/Claude Guard 修复.app/Contents/Resources/") && token?.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil
+        action.isEnabled = Bundle.main.bundleURL.path == "/Applications/Claude Guard 修复.app" && token?.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil
     }
     @objc func write() {
         guard let fingerprint = token, fingerprint.range(of:#"^[a-f0-9]{64}$"#,options:.regularExpression) != nil else { return }
@@ -45,7 +51,20 @@ class RepairWindow: NSObject, NSApplicationDelegate {
         confirm.informativeText = "系统将请求管理员授权，再次核对现场；可能重新注册和启动驻留服务。"
         confirm.addButton(withTitle:"继续"); confirm.addButton(withTitle:"取消")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
-        let script = NSAppleScript(source:"do shell script \"'" + helper + "' repair " + fingerprint + "\" with administrator privileges")
+        let fd = protectedOpen(entry,0)
+        guard fd >= 0 else { details.string = "受保护修复入口缺失或权限不可信"; return }
+        let file = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        guard let bytes = try? file.readToEnd(),
+              SHA256.hash(data:bytes).map({String(format:"%02x",$0)}).joined() == entrySHA,
+              ["repair-normal","repair-qa","repair-hold"].contains(role) else { details.string = "修复入口身份未核准"; return }
+        // Only build constants, a closed role and hex nonce enter this command.
+        // Check the independent entry digest again after the system authorization dialog.
+        let scope = ["/","/Library","/Library/PrivilegedHelperTools",URL(fileURLWithPath:entry).deletingLastPathComponent().path,entry]
+        let paths = scope.map { "'" + $0 + "'" }.joined(separator:" ")
+        let guardPaths = "export LC_ALL=C; for p in " + paths + "; do [ ! -L \"$p\" ] && [ \"$(/usr/bin/stat -f %u \"$p\")\" = 0 ] || exit 77; m=$(/usr/bin/stat -f %Lp \"$p\") || exit 77; [ $((0$m & 022)) = 0 ] || exit 77; a=$(/bin/ls -ledn \"$p\") || exit 77; case \"$a\" in *' allow '*) exit 77;; esac; done; "
+        let cmd = guardPaths + "h=$(/usr/bin/shasum -a 256 '" + entry + "') && [ \"$" + "{h%% *}\" = '" + entrySHA + "' ] && exec '" + entry + "' " + role + " " + fingerprint
+        let quoted = cmd.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"\"",with:"\\\"")
+        let script = NSAppleScript(source:"do shell script \"" + quoted + "\" with administrator privileges")
         var error:NSDictionary?
         let result = script?.executeAndReturnError(&error)
         let text = error.map { String(describing:$0) } ?? result?.stringValue ?? "没有修复结果"

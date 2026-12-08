@@ -56,8 +56,13 @@ func fdID(_ fd: Int32) throws -> FileID {
     try need(fstat(fd,&st) == 0 && volumeID(fd,&vol) == 0, "卷或 inode 无法读取")
     return FileID(volume:String(cString:vol),inode:st.st_ino)
 }
+@_silgen_name("cg_open_protected") private func protectedOpen(_ path:String,_ directory:Int32) -> Int32
 func checkedFD(_ path: String, directory: Bool = false) throws -> Int32 {
+    #if INSTALL_FS_TEST
     let fd = open(path,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0))
+    #else
+    let fd = protectedOpen(path,directory ? 1 : 0)
+    #endif
     guard fd >= 0 else { throw Refusal("打开失败 \(path) errno=\(errno)") }
     var st = stat()
     guard fstat(fd,&st) == 0, st.st_uid == trustedOwner, st.st_mode & 0o022 == 0, trustedACL(fd) == 1,
@@ -111,16 +116,48 @@ struct Job: Codable, Equatable {
     let inode: UInt64
     let device: UInt64
 }
-func job() throws -> Job? {
+enum RegistrationState: Equatable {
+    case absent
+    case idle(String)
+    case running(Job)
+
+    var version: String? {
+        switch self {
+        case .absent: return nil
+        case .idle(let version): return version
+        case .running(let job): return job.version
+        }
+    }
+}
+
+// A thrown refusal is the fourth state: no mutation is authorized.
+func parseJob(_ code: Int32, _ data: Data, inspect: (Release, Int32) throws -> Job) throws -> RegistrationState {
+    let lines = String(decoding:data,as:UTF8.self).components(separatedBy:"\n")
+    if code == 113 && lines.contains("Could not find service \"com.claudeguard.recovery\" in domain for system") { return .absent }
+    try need(code == 0 && lines.first == domain + " = {","登记查询无法判定")
+    func fields(_ key: String) -> [String] {
+        let prefix = "\t" + key + " = "
+        return lines.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
+    }
+    guard fields("path") == [shared], let release = [oldRelease,newRelease].first(where: {
+        fields("program") == [$0.path + "/recovery"]
+    }) else { throw Refusal("登记来源或程序未经确认") }
+    let pids = fields("pid"), states = fields("state")
+    if pids.isEmpty && [["waiting"],["spawn scheduled"],["not running"],["exited"]].contains(states) {
+        return .idle(release.version)
+    }
+    guard states == ["running"], pids.count == 1, let pid = Int32(pids[0]), pid > 1 else { throw Refusal("登记状态或 PID 无法确认") }
+    return try .running(inspect(release,pid))
+}
+func registrationState() throws -> RegistrationState {
     let (code,data) = try runTool("/bin/launchctl",["print",domain])
-    let text = String(decoding:data,as:UTF8.self)
-    if code == 113 && text.contains("Could not find service") { return nil }
-    try need(code == 0,"launchctl print 未确认 rc=\(code) \(text)")
-    let lines = text.components(separatedBy:"\n")
-    let paths = lines.filter { $0.hasPrefix("\tprogram = ") }
-    let pids = lines.filter { $0.hasPrefix("\tpid = ") }
-    guard paths.count == 1, pids.count == 1, let pid = Int32(pids[0].dropFirst(7)),
-          let release = [oldRelease,newRelease].first(where:{ paths[0] == "\tprogram = " + $0.path + "/recovery" }) else { throw Refusal("作业路径、状态或 PID 未确认") }
+    return try parseJob(code,data,inspect:runningJob)
+}
+func job() throws -> Job? {
+    if case .running(let process) = try registrationState() { return process }
+    return nil
+}
+func runningJob(_ release:Release, _ pid:Int32) throws -> Job {
     var hash = [UInt8](repeating:0,count:20), stamp:UInt64 = 0
     try need(processIdentity(pid,&hash,&stamp) == 0 && hex(hash) == release.cdhash,"作业 UID/PPID、启动戳或内核映像未确认 pid=\(pid)")
     let (txtCode,txt) = try runTool("/usr/sbin/lsof",["-nP","-a","-p",String(pid),"-d","txt","-FfDin"])

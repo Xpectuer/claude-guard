@@ -1,6 +1,7 @@
 import Foundation
 import SystemConfiguration
 import Darwin
+@_silgen_name("cg_pinned") func pinned(_ fd:Int32,_ expected:String) -> Int32
 
 let install = "/Library/Application Support/ClaudeGuardRecovery"
 let state = "/private/var/db/com.claudeguard.recovery"
@@ -16,8 +17,18 @@ func decode(_ d: Data) throws -> Group {
     guard let g = try PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? Group else { throw Failure("日志格式错误") }
     return g
 }
+@_silgen_name("cg_open_protected") func openProtected(_ path:String,_ directory:Int32) -> Int32
+@_silgen_name("cg_run_verified") func runVerified(_ fd:Int32,_ path:String,_ owner:uid_t) -> Int32
+@_silgen_name("cg_acl") func safeACL(_ fd:Int32) -> Int32
+func protectedFile(_ path:String, directory:Bool = false) throws -> FileHandle {
+    let fd = openProtected(path,directory ? 1 : 0)
+    try require(fd >= 0,"对象、祖先或 ACL 未核准")
+    return FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+}
 func directory() throws {
+    _ = try protectedFile("/private/var/db",directory:true)
     if mkdir(state, 0o700) != 0 && errno != EEXIST { throw Failure("创建事务目录失败") }
+    _ = try protectedFile(state,directory:true)
     var s = stat()
     try require(lstat(state, &s) == 0 && s.st_uid == 0 && s.st_mode == (S_IFDIR | 0o700), "事务目录身份不符")
 }
@@ -27,7 +38,7 @@ func readJournal() throws -> Group? {
     try require(fd >= 0, "打开日志失败")
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var s = stat()
-    try require(fstat(fd, &s) == 0 && s.st_uid == 0 && s.st_mode == (S_IFREG | 0o600) && s.st_nlink == 1, "日志身份不符")
+    try require(fstat(fd, &s) == 0 && s.st_uid == 0 && s.st_mode == (S_IFREG | 0o600) && s.st_nlink == 1 && safeACL(fd) == 1, "日志身份不符")
     return try decode(h.readToEnd() ?? Data())
 }
 func save(_ record: Group) throws {
@@ -36,6 +47,7 @@ func save(_ record: Group) throws {
     try require(fd >= 0, "暂存日志失败")
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { unlink(tmp) }
+    try require(safeACL(fd) == 1,"暂存日志 ACL 不可信")
     try h.write(contentsOf: bytes(record))
     try require(fcntl(fd, F_FULLFSYNC) == 0 && rename(tmp, journal) == 0, "事务日志持久化失败")
     let dir = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -44,7 +56,10 @@ func save(_ record: Group) throws {
     try require(equal(try readJournal() ?? [:], record), "日志刷盘读回失败")
 }
 func primaryService(ipv4: Group?, ipv6: Group?) -> String {
-    let services = Set([ipv4, ipv6].compactMap { $0?["PrimaryService"] as? String })
+    let available = [ipv4, ipv6].compactMap { $0 }
+    let ids = available.compactMap { $0["PrimaryService"] as? String }
+    guard ids.count == available.count, ids.allSatisfy({ !$0.isEmpty }) else { return "" }
+    let services = Set(ids)
     return services.count == 1 ? services.first! : ""
 }
 struct Service {
@@ -72,11 +87,19 @@ struct Service {
         if active == nil { try require(SCError() == kSCStatusNoKey, "读取生效组失败") }
         guard let reader = SCPreferencesCreate(nil, label as CFString, nil),
               let current = SCNetworkServiceCopy(reader, uuid as CFString),
-              let liveProtocol = SCNetworkServiceCopyProtocol(current, kSCNetworkProtocolTypeProxies) else { throw Failure("独立重读持久组失败") }
+              let liveProtocol = SCNetworkServiceCopyProtocol(current, kSCNetworkProtocolTypeProxies),
+              SCNetworkProtocolGetEnabled(liveProtocol) else { throw Failure("独立重读持久组失败") }
         let persisted = SCNetworkProtocolGetConfiguration(liveProtocol)
         if persisted == nil { try require(SCError() == kSCStatusNoKey || SCError() == kSCStatusOK, "读取持久组失败") }
-        let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? Group
-        let ipv6 = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv6" as CFString) as? Group
+        let keys = ["State:/Network/Global/IPv4","State:/Network/Global/IPv6"]
+        guard let families = SCDynamicStoreCopyMultiple(store,keys as CFArray,nil) as? Group else { throw Failure("主服务证据读取失败") }
+        func family(_ key:String) throws -> Group? {
+            guard let value = families[key] else { return nil }
+            guard let group = value as? Group, let id = group["PrimaryService"] as? String,
+                  UUID(uuidString:id) != nil else { throw Failure("主服务证据不完整") }
+            return group
+        }
+        let ipv4 = try family(keys[0]), ipv6 = try family(keys[1])
         guard let effective = SCDynamicStoreCopyProxies(store) as? Group else { throw Failure("读取系统生效代理失败") }
         return ["persistent": wrap(persisted), "effective": wrap(active), "systemEffective": effective, "primary": primaryService(ipv4: ipv4, ipv6: ipv6)]
     }
@@ -92,11 +115,34 @@ func bootID() throws -> String {
 func checkApproval(_ record: Group, _ nonce: String, _ now: Group) throws {
     guard let review = record["review"] as? Group,
           review["nonce"] as? String == nonce, review["boot"] as? String == (try bootID()),
-          review["phase"] as? String == record["phase"] as? String,
+          let phase = record["phase"] as? String, review["phase"] as? String == phase,
+          let id = record["uuid"] as? String, review["uuid"] as? String == id,
+          let gen = record["generation"] as? String, review["generation"] as? String == gen,
+          let baseline = record["before"] as? Group, let target = review["target"] as? Group, equal(target,baseline),
           let issued = review["uptime"] as? Double,
           (0...120).contains(ProcessInfo.processInfo.systemUptime - issued),
           let reviewed = review["current"] as? Group, equal(reviewed, now)
     else { throw Failure("授权已失效，请重新显示现状和目标") }
+}
+// The preference lock serializes cooperating persistent writers. Dynamic Store
+// has no compare-and-apply API: it can change after the final read, before apply.
+func writeAuthorized(now:Group,target:Group,snapshot:() throws -> Group,prepare:() throws -> Void,
+                     commit:() throws -> Void,committed:(Bool,Group) throws -> Void,apply:() throws -> Void) throws {
+    try require(equal(try snapshot(),now),pending)
+    guard let current = now["persistent"] as? Group else { throw Failure("持久组缺失") }
+    let changed = !equal(current,target)
+    var expected = now
+    if changed {
+        try prepare()
+        try require(equal(try snapshot(),now),pending)
+        try commit()
+        expected["persistent"] = target
+    }
+    let confirmed = try snapshot()
+    try require(equal(confirmed,expected),pending)
+    try committed(changed,confirmed)
+    try require(equal(try snapshot(),expected),pending)
+    try apply()
 }
 func validateBaseline(_ baseline: Group) throws {
     for key in ["persistent", "effective"] {
@@ -107,22 +153,26 @@ func validateBaseline(_ baseline: Group) throws {
 func output(_ value: Group) throws {
     FileHandle.standardOutput.write(try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0))
 }
-func verifyResident() throws {
-    let config = try Data(contentsOf: URL(fileURLWithPath: "/Library/LaunchDaemons/" + label + ".plist"))
+@_silgen_name("cg_mapped") func mapped(_ pid:Int32,_ fd:Int32) -> Int32
+func residentDirectory() throws -> URL {
+    let config = try protectedFile("/Library/LaunchDaemons/" + label + ".plist").readToEnd() ?? Data()
     guard let path = (try decode(config)["ProgramArguments"] as? [String])?.first,
           path.hasPrefix(install + "/"), path.hasSuffix("/recovery") else { throw Failure("驻留作业路径不符") }
     let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
     let relative = dir.lastPathComponent
     try require(relative.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil && dir.path == install + "/" + relative, "驻留版本无效")
-    for object in [install, dir.path, dir.appendingPathComponent("verify").path] {
-        var metadata = stat()
-        try require(lstat(object, &metadata) == 0 && metadata.st_uid == 0 && metadata.st_mode & 0o022 == 0 && metadata.st_mode & S_IFMT != S_IFLNK, "组件权限不符")
-    }
-    let task = Process()
-    task.executableURL = dir.appendingPathComponent("verify")
-    task.standardOutput = FileHandle.standardError
-    try task.run(); task.waitUntilExit()
-    try require(task.terminationStatus == 0, "独立恢复主体身份未核准")
+    return dir
+}
+func verifyResident() throws {
+    let dir = try residentDirectory(), relative = dir.lastPathComponent
+    let verify = dir.appendingPathComponent("verify").path
+    let pinPath = "/private/var/db/com.claudeguard.recovery.pins/" + relative
+    let pin = try protectedFile(pinPath).readToEnd() ?? Data()
+    let handle = try protectedFile(verify)
+    guard pin.count == 65, pin.last == 10, let hash = String(data:pin.dropLast(),encoding:.ascii),
+          hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+          pinned(handle.fileDescriptor,hash) == 1 else { throw Failure("独立核验器摘要不符") }
+    try require(runVerified(handle.fileDescriptor,verify,0) == 0,"独立恢复主体身份未核准")
 }
 #if GUEST
 func directSettings(_ settings: Group) -> Bool {
@@ -149,17 +199,22 @@ func run(_ args: [String]) throws {
     try require(geteuid() == 0, "需要管理员授权")
     #if GUEST
     try requireGuest()
+    try protectedGuest()
+    #else
+    let selfFile = try protectedFile(residentDirectory().appendingPathComponent("recovery").path)
+    try require(mapped(getpid(),selfFile.fileDescriptor) == 1,"调用者与登记执行对象不符")
     #endif
     try directory()
     let lock = open(state + "/lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-    try require(lock >= 0 && flock(lock, LOCK_EX) == 0, "获取事务锁失败")
+    var lockStat = stat()
+    try require(lock >= 0 && fstat(lock,&lockStat) == 0 && lockStat.st_uid == 0 && lockStat.st_mode == (S_IFREG|0o600) && lockStat.st_nlink == 1 && safeACL(lock) == 1 && flock(lock, LOCK_EX) == 0, "获取事务锁失败")
     defer { close(lock) }
     #if GUEST
     if let op = args.first, ["prepare", "handoff", "install-test-pac", "commit-only"].contains(op) {
         let path = "/private/var/db/com.claudeguard.recovery.install/active/journal.json"
         var st = stat()
         if lstat(path,&st) == 0 {
-            let data = try Data(contentsOf:URL(fileURLWithPath:path))
+            let data = try protectedFile(path).readToEnd() ?? Data()
             let journal = try JSONSerialization.jsonObject(with:data) as? Group
             let phase = journal?["phase"] as? String ?? ""
             try require(phase.hasPrefix("verified-"), "安装事务尚未核准，暂停新会话；打开 Claude Guard 修复")
@@ -186,10 +241,17 @@ func run(_ args: [String]) throws {
     let service = try Service(id)
     defer { SCPreferencesUnlock(service.prefs) }
     let now = try service.snapshot()
+    if !["inspect","status","status-text"].contains(command), id == record["uuid"] as? String {
+        let prior = record["observed"] as? Group ?? [:]
+        if try revokeObservedChange(&record,now:now,observe:{ previous in
+            try observeHandoff(before:previous,prior:prior,now:now,serviceName:service.name,
+                               console:consoleIdentity(),boot:bootID(),at:Date())
+        }) { try save(record) }
+    }
     if command == "inspect" { try output(now); return }
     let phase = record["phase"] as? String ?? ""
     if command == "observe" {
-        if phase == "handoff-intent", let baseline = record["before"] as? Group {
+        if ["handoff-intent","handed-off"].contains(phase), let baseline = record["before"] as? Group {
             let prior = record["observed"] as? Group ?? [:]
             let next = try observeHandoff(before:baseline,prior:prior,now:now,serviceName:service.name,
                                           console:consoleIdentity(),boot:bootID(),at:Date())
@@ -231,7 +293,7 @@ func run(_ args: [String]) throws {
     if command == "review" {
         guard let target = record["before"] as? Group else { throw Failure("无可恢复事务") }
         let nonce = UUID().uuidString
-        record["review"] = ["nonce": nonce, "current": now, "boot": try bootID(), "phase": phase, "uptime": ProcessInfo.processInfo.systemUptime]
+        record["review"] = ["uuid": id, "generation": record["generation"]!, "target": target, "nonce": nonce, "current": now, "boot": try bootID(), "phase": phase, "uptime": ProcessInfo.processInfo.systemUptime]
         try save(record)
         try output(["authorization": nonce, "uuid": id, "current": now, "target": target, "phase": phase, "notice": pending]); return
     }
@@ -282,7 +344,7 @@ func run(_ args: [String]) throws {
         record["listener"] = try witness(record["generation"] as? String ?? ""); record["handoff"] = now; record["phase"] = "handed-off"; try save(record); return
     }
     if command == "install-test-pac" || command == "commit-only" {
-        guard phase == "handed-off", let previous = record["handoff"] as? Group, equal(previous, now),
+        guard phase == "handed-off", incident(record) == nil, let previous = record["handoff"] as? Group, equal(previous, now),
               let expected = record["expected"] as? Group else { throw Failure("交权后配置已变") }
         guard let owner = record["listener"] as? Group, equal(try witness(record["generation"] as? String ?? ""), owner) else { throw Failure("监听者已变") }
         target = expected; intent = "test-pac"; applying = true
@@ -292,6 +354,7 @@ func run(_ args: [String]) throws {
     try require(command == "restore", "未知命令")
     target = [:]; intent = "restore"
     #endif
+    let authorization = record
     if !applying {
         guard args.count == 2,
               let baseline = record["before"] as? Group, let group = baseline["persistent"] as? Group
@@ -317,27 +380,27 @@ func run(_ args: [String]) throws {
     #if GUEST
     interruptAt("before-write")
     #endif
-    try require(equal(try service.snapshot(), now), pending)
-    if let current = now["persistent"] as? Group, !equal(current, target) {
+    try writeAuthorized(now:now,target:target,snapshot:{
+        if !applying { try checkApproval(authorization,args[1],now) }
+        return try service.snapshot()
+    },prepare:{
         let value = target["value"] as? NSDictionary
         try require(SCNetworkProtocolSetConfiguration(service.proto, value as CFDictionary?), "准备整组配置失败")
+    },commit:{
+        let success = SCPreferencesCommitChanges(service.prefs)
         record["commitAttempts"] = (record["commitAttempts"] as? Int ?? 0) + 1
-        try save(record)
-        try require(equal(try service.snapshot(), now), pending)
-        try require(SCPreferencesCommitChanges(service.prefs), "commit 失败")
-    }
-    record["phase"] = intent + "-committed"; record["afterCommit"] = try service.snapshot()
-    try save(record)
-    #if GUEST
-    if command == "commit-only" { throw Failure("故障注入：commit 后跳过 apply") }
-    #endif
-    guard let committed = try service.snapshot()["persistent"] as? Group, equal(committed, target) else { throw Failure("commit 后独立读回不符") }
-    record["phase"] = intent + "-apply-intent"
-    record["applyAttempts"] = (record["applyAttempts"] as? Int ?? 0) + 1
-    try save(record)
-    let beforeApply = try service.snapshot()
-    try require(beforeApply["primary"] as? String == id && equal(beforeApply["persistent"] as? Group ?? [:], target), pending)
-    try require(SCPreferencesApplyChanges(service.prefs), "apply 失败")
+        try save(record); try require(success, "commit 失败")
+    },committed:{ _, confirmed in
+        record["afterCommit"] = confirmed; record["phase"] = intent + "-committed"; try save(record)
+        #if GUEST
+        if command == "commit-only" { throw Failure("故障注入：commit 后跳过 apply") }
+        #endif
+        record["phase"] = intent + "-apply-intent"; try save(record)
+    },apply:{
+        record["applyAttempts"] = (record["applyAttempts"] as? Int ?? 0) + 1
+        let success = SCPreferencesApplyChanges(service.prefs)
+        try save(record); try require(success, "apply 失败")
+    })
     #if GUEST
     interruptAt("after-apply")
     #endif

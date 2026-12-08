@@ -54,9 +54,7 @@ def repack(version, original, prior, current, out, tmp):
     for resource in ["pins.json", "capture", "control.py", "guest-driver", "复验.md", "M0勘误.md"]:
         shutil.copy(original / resource, out)
     shutil.copy(current, out / "verify-release")
-    wrapper = out / "install-verified"
-    wrapper.write_text((ROOT / "install-verified").read_text().replace("ClaudeGuard-Recovery.pkg", name))
-    wrapper.chmod(0o755)
+    runpy.run_path(str(ROOT / "wrapper.py"))["build"](out,name,version)
     (out / "revision.json").write_text(json.dumps({
         "build": "receipt-R2", "source": digest(source), "revised": digest(pkg),
         "pins": digest(out / "pins.json"), "before": before, "after": after}, indent=2) + "\n")

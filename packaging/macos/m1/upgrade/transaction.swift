@@ -9,6 +9,9 @@ struct Ledger: Codable {
     var phase: String
     var root: FileID
     var oldDir: FileID
+    var candidateDir: FileID?
+    var candidateImageDir: FileID?
+    var candidateFiles: [String:FileInfo]?
     var oldImageDir: FileID?
     var oldJob: Job
     var network: String
@@ -130,9 +133,55 @@ func initialSource() throws {
     try need(lstat(file(oldRelease,"recovery"),&st) == 0 && running.inode == st.st_ino && running.device == UInt64(UInt32(bitPattern:st.st_dev)),"旧运行 vnode 或卷不匹配")
     _ = try network()
 }
+// Re-enterable retirement preserves the failed candidate under its own ledger.
+func retireRollback(_ tx:inout Ledger) throws {
+    try need(try matches(tx,oldRelease) && ownedJob(tx,read:registrationState).version == oldRelease.version,"回退后旧运行或收据未核回")
+    try need(try checkedDir(product) == tx.root && checkedDir(oldRelease.path) == tx.oldDir,"旧目录换主")
+    for name in members { try need(try recorded(tx,"old-" + name).sha == oldRelease.files[name],"旧载荷签发来源不符") }
+    try archiveRollback(&tx)
+}
+func archiveRollback(_ tx:inout Ledger) throws {
+    guard let candidate = tx.candidateDir, let imageID = tx.candidateImageDir,
+          let issued = tx.candidateFiles else { throw Refusal("缺少候选目录创建期见证") }
+    let archived = active + "/retired-candidate"
+    let at = try exists(archived) ? archived : newRelease.path
+    try need(try checkedDir(at) == candidate,"候选目录换主")
+    try checkAnchor(at + "/" + marker,recorded(tx,"new-marker"))
+    let names = Set(try FileManager.default.contentsOfDirectory(atPath:at))
+    try need(names == Set(members + [marker]) || names == Set(members + [marker,"image"]),"候选目录有未知成员")
+    for name in members { try checkAnchor(at + "/" + name,recorded(tx,"deployed-" + name)) }
+    if names.contains("image") {
+        let image = at + "/image"
+        try need(try checkedDir(image) == imageID,"候选 BOM 目录换主")
+        for name in try FileManager.default.contentsOfDirectory(atPath:image) {
+            guard let w = issued[name] else { throw Refusal("候选 BOM 有未知成员") }
+            try checkAnchor(image + "/" + name,w)
+        }
+    }
+    let marks = oldUsesImage ? [(oldRelease.path + "/image/" + marker,"image-marker")] : [(file(oldRelease,marker),"old-marker")]
+    for (path,name) in marks where try exists(path) { try checkAnchor(path,recorded(tx,name)) }
+    if tx.phase != "retiring-rollback" { try phase(&tx,"retiring-rollback") }
+    if at != archived {
+        try need(renamex_np(at,archived,UInt32(RENAME_EXCL)) == 0,"候选归档失败")
+        try syncDir(product); try syncDir(active)
+    }
+    for (path,name) in marks where try exists(path) {
+        try checkAnchor(path,recorded(tx,name))
+        try need(unlink(path) == 0,"撤回旧目录标记失败"); try syncDir(URL(fileURLWithPath:path).deletingLastPathComponent().path)
+    }
+    try need(renamex_np(active,storage + "/rolled-back-" + tx.id,UInt32(RENAME_EXCL)) == 0,"回退事务归档失败")
+    try syncDir(storage)
+}
 func prepare() throws {
     if !(try exists(active)) { try initialSource() }
     try lock(create:true) {
+        if try exists(active) {
+            var previous = try readRecord(active)
+            if previous.phase == "verified-" + oldRelease.version || previous.phase == "retiring-rollback",
+               previous.candidateDir != nil, previous.oldJob.version == oldRelease.version {
+                try retireRollback(&previous)
+            }
+        }
         if oldUsesImage, try exists(active), try readRecord(active).build != buildID {
             try initialSource()
             try checkPredecessor(active)
@@ -232,15 +281,18 @@ func restoreOldFiles(_ tx:Ledger) throws {
     }
 }
 func captureNew(_ tx:inout Ledger) throws {
-    _ = try checkedDir(newRelease.path)
+    tx.candidateDir = try checkedDir(newRelease.path)
     try checkAnchor(newRelease.path + "/" + marker,recorded(tx,"new-marker"))
     try need(Set(try FileManager.default.contentsOfDirectory(atPath:newRelease.path)) == Set(members + [marker,"image"]),"新版本目录成员异常")
     let image = newRelease.path + "/image"
-    _ = try checkedDir(image)
+    tx.candidateImageDir = try checkedDir(image)
+    tx.candidateFiles = [:]
     try need(Set(try FileManager.default.contentsOfDirectory(atPath:image)) == Set(members),"PackageKit 私有载荷成员不完整")
     for name in members {
         try checkAnchor(file(newRelease,name),recorded(tx,"deployed-" + name))
-        try need(try info(image + "/" + name).sha == newRelease.files[name],"PackageKit 载荷与签发副本不匹配 " + name)
+        let value = try info(image + "/" + name)
+        tx.candidateFiles?[name] = value
+        try need(value.sha == newRelease.files[name],"PackageKit 载荷与签发副本不匹配 " + name)
     }
 }
 func registration(_ tx:Ledger) throws -> String? {
@@ -254,57 +306,66 @@ func registration(_ tx:Ledger) throws -> String? {
 }
 func changeJob(_ command:String,_ args:[String],_ phase:String) throws {
     log("phase=\(phase) begin /bin/launchctl \(command) \(args.joined(separator:" "))")
-    let (rc,data) = try runTool("/bin/launchctl",[command] + args)
-    log("phase=\(phase) actual_launchctl_rc=\(rc) \(String(decoding:data,as:UTF8.self))")
+    let (rc,_) = try runTool("/bin/launchctl",[command] + args)
+    log("phase=\(phase) actual_launchctl_rc=\(rc)")
     try need(rc == 0,"\(phase) 真实 launchctl 返回 \(rc)")
 }
-func waitJob(_ version:String?) throws {
-    for _ in 0..<100 {
-        do { if try job()?.version == version { return } } catch { /* launchd may still be transitioning */ }
-        usleep(100000)
+func ownedJob(_ tx:Ledger, read:() throws -> RegistrationState) throws -> RegistrationState {
+    let observed = try read()
+    let registered = try registration(tx)
+    guard let version = observed.version else { return observed }
+    let old = version == oldRelease.version
+    try need(registered == (old ? "old-job.plist" : "new-registration"),"登记来源与事务见证不符")
+    if case .running(let running) = observed {
+        let name = old ? "old-recovery" : "deployed-recovery"
+        let witness = try recorded(tx,name)
+        var st = stat()
+        try need(lstat(active + "/" + name,&st) == 0 && running.inode == witness.identity.inode && running.device == UInt64(UInt32(bitPattern:st.st_dev)),"运行映像 vnode 与事务见证不符")
     }
-    throw Refusal("作业转换后未读回目标版本 \(version ?? "缺席")")
+    return observed
 }
-func switchJob(_ tx:inout Ledger,to target:Release) throws {
-    let forward = target.version == newRelease.version
-    let next = forward ? "new-registration" : "old-job.plist"
-    var registered = try registration(tx)
-    let running = try job()
-    if let process = running {
-        let present = process.version == oldRelease.version ? "old-job.plist" : "new-registration"
-        try need(registered == present,"运行作业与共享注册归属不一致")
-        if present == next { return }
-        try phase(&tx,"bootout-\(process.version)-intent")
-        try need(try job() == process && registration(tx) == present,"停止前作业或注册换主")
-        try changeJob("bootout",[domain],"bootout-\(process.version)")
-        try waitJob(nil)
+func switchJob(_ tx:inout Ledger,to target:Release,
+               read:() throws -> RegistrationState = registrationState,
+               change:(String,[String],String) throws -> Void = changeJob, polls:Int = 100) throws {
+    let next = target.version == newRelease.version ? "new-registration" : "old-job.plist"
+    let registered = try registration(tx)
+    let state = try ownedJob(tx,read:read)
+    func waitFor(_ version:String?, _ tx:Ledger) throws {
+        for _ in 0..<polls {
+            if let result = try? ownedJob(tx,read:read) {
+                if version == nil && result == .absent { return }
+                if case .running(let item) = result, item.version == version { return }
+            }
+            usleep(100000)
+        }
+        throw Refusal("作业转换后未核回")
+    }
+    if let version = state.version {
+        if case .running = state, version == target.version { return }
+        try phase(&tx,"bootout-" + version + "-intent")
+        try need(try ownedJob(tx,read:read) == state,"停止前登记已变")
+        try change("bootout",["system",shared],"bootout-" + version)
+        try waitFor(nil,tx)
     }
     if registered != next {
         if let old = registered {
-            try phase(&tx,"unlink-\(old)-intent")
-            try need(try registration(tx) == old,"撤回前注册换主")
+            try phase(&tx,"unlink-" + old + "-intent")
+            try need(try ownedJob(tx,read:read) == .absent && registration(tx) == old,"撤回前登记已变")
             try need(unlink(shared) == 0,"撤回本事务的注册失败")
-            try syncDir("/Library/LaunchDaemons"); registered = nil
+            try syncDir(URL(fileURLWithPath:shared).deletingLastPathComponent().path)
         }
-        try phase(&tx,"link-\(next)-intent")
+        try phase(&tx,"link-" + next + "-intent")
+        try need(try read() == .absent,"登记已占用")
         try makeLink(active + "/" + next,shared)
     }
-    try phase(&tx,"bootstrap-\(target.version)-intent")
-    try need(try registration(tx) == next,"启动前注册无归属")
-    try changeJob("bootstrap",["system",shared],"bootstrap-\(target.version)")
-    try waitJob(target.version)
+    try phase(&tx,"bootstrap-" + target.version + "-intent")
+    try need(try ownedJob(tx,read:read) == .absent && registration(tx) == next,"启动前登记不符")
+    try change("bootstrap",["system",shared],"bootstrap-" + target.version)
+    try waitFor(target.version,tx)
 }
 func currentOwnership(_ tx:Ledger) throws {
     try verifyAnchors(tx)
-    let registered = try registration(tx)
-    if let running = try job() {
-        let old = running.version == oldRelease.version
-        try need(registered == (old ? "old-job.plist" : "new-registration"),"运行与注册归属矛盾")
-        let witness = try recorded(tx,old ? "old-recovery" : "deployed-recovery")
-        var st = stat()
-        let path = active + (old ? "/old-recovery" : "/deployed-recovery")
-        try need(lstat(path,&st) == 0 && running.inode == witness.identity.inode && running.device == UInt64(UInt32(bitPattern:st.st_dev)),"运行映像 vnode 与事务见证不符")
-    }
+    _ = try ownedJob(tx,read:registrationState)
     try need(try checkedDir(oldRelease.path) == tx.oldDir,"旧目录归属无法证明")
     try checkAnchor(oldRelease.path + "/" + marker,recorded(tx,"old-marker"))
     try need(Set(try FileManager.default.contentsOfDirectory(atPath:oldRelease.path)).isSubset(of:Set(members + [marker] + (oldUsesImage ? ["image"] : []))),"旧私有目录有未知成员")
@@ -343,6 +404,7 @@ func recover(_ tx:inout Ledger,to target:Release) throws {
     for name in members { try need(try info(file(target,name)).sha == target.files[name],"恢复后磁盘不符 " + name) }
     try need(try job()?.version == target.version && network() == tx.network,"恢复后运行或网络状态未核回")
 }
+@_silgen_name("cg_install_pin") func installPin(_ version:String,_ pin:String) -> Int32
 func activate() throws {
     try lock(create:false) {
         var tx = try readLedger()
@@ -350,6 +412,7 @@ func activate() throws {
         try need(try receipt() == oldRelease.version,"PackageKit 投放后原收据不匹配")
         try currentOwnership(tx)
         try captureNew(&tx)
+        try need(installPin(newRelease.version,newRelease.files["verify"]!) == 0,"独立版本摘要无法发布")
         try phase(&tx,"new-payload-witnessed")
         do {
             try recover(&tx,to:newRelease)

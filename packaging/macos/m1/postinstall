@@ -1,11 +1,4 @@
 #!/bin/sh
 set -eu
 [ "$3" = / ] || exit 77
-root='/Library/Application Support/ClaudeGuardRecovery'
-label=com.claudeguard.recovery
-job="/Library/LaunchDaemons/$label.plist"
-new="$root/@VERSION@/job.plist"
-[ ! -e "$job" ] && [ ! -L "$job" ] || { echo '注册路径已占用' >&2; exit 77; }
-/bin/ln "$new" "$job"
-/bin/launchctl bootstrap system "$job"
-echo '组件已注册。待 Installer 结束后独立核验收据、磁盘和运行映像。'
+exec "$(dirname "$0")/first-install" activate
