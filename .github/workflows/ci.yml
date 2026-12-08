@@ -79,6 +79,10 @@ jobs:
     steps: &native_steps
       - *checkout
 
+      - name: Verify macOS recovery payload and upgrade pins
+        if: runner.os == 'macOS'
+        run: packaging/macos/m1/test-local.sh
+
       - &source
         name: Verify checkout and lockfile
         id: source
