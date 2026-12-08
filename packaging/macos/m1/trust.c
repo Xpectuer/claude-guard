@@ -1,3 +1,4 @@
+#include "trust.h"
 #include <sys/acl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>

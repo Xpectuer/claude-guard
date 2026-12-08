@@ -1,3 +1,4 @@
+#include "../trust.h"
 #include <unistd.h>
 #include <sys/attr.h>
 #include <sys/acl.h>

@@ -1,13 +1,11 @@
+#include "../trust.h"
 // Privileged entry installed by the independent repair-tools Installer.
-int cg_pinned(int,const char *);
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "repair-pins.h"
-int cg_open_protected(const char *,int);
-int cg_run_argv(int,const char *,uid_t,char *const[],int);
 int main(int argc,char **argv) {
     if (geteuid() || argc != 3 || strlen(argv[2]) != 64 ||
         strspn(argv[2],"0123456789abcdef") != 64) return 77;

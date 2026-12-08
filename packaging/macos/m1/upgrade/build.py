@@ -13,7 +13,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
-SWIFT = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13"]
+SWIFT = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13", "-import-objc-header", BASE / "trust.h"]
 APP = "Claude Guard 修复.app"
 RELEASES = {
     "1.1.0": "6f4faa3b00a7a51e42e4882850dc7d93cc30832920f5961a592cd50537c90a1f",

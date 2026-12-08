@@ -1,7 +1,6 @@
 import Foundation
 import SystemConfiguration
 import Darwin
-@_silgen_name("cg_pinned") func pinned(_ fd:Int32,_ expected:String) -> Int32
 
 let install = "/Library/Application Support/ClaudeGuardRecovery"
 let state = "/private/var/db/com.claudeguard.recovery"
@@ -17,11 +16,8 @@ func decode(_ d: Data) throws -> Group {
     guard let g = try PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? Group else { throw Failure("日志格式错误") }
     return g
 }
-@_silgen_name("cg_open_protected") func openProtected(_ path:String,_ directory:Int32) -> Int32
-@_silgen_name("cg_run_verified") func runVerified(_ fd:Int32,_ path:String,_ owner:uid_t) -> Int32
-@_silgen_name("cg_acl") func safeACL(_ fd:Int32) -> Int32
 func protectedFile(_ path:String, directory:Bool = false) throws -> FileHandle {
-    let fd = openProtected(path,directory ? 1 : 0)
+    let fd = cg_open_protected(path,directory ? 1 : 0)
     try require(fd >= 0,"对象、祖先或 ACL 未核准")
     return FileHandle(fileDescriptor:fd,closeOnDealloc:true)
 }
@@ -38,7 +34,7 @@ func readJournal() throws -> Group? {
     try require(fd >= 0, "打开日志失败")
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var s = stat()
-    try require(fstat(fd, &s) == 0 && s.st_uid == 0 && s.st_mode == (S_IFREG | 0o600) && s.st_nlink == 1 && safeACL(fd) == 1, "日志身份不符")
+    try require(fstat(fd, &s) == 0 && s.st_uid == 0 && s.st_mode == (S_IFREG | 0o600) && s.st_nlink == 1 && cg_acl(fd) == 1, "日志身份不符")
     return try decode(h.readToEnd() ?? Data())
 }
 func save(_ record: Group) throws {
@@ -47,7 +43,7 @@ func save(_ record: Group) throws {
     try require(fd >= 0, "暂存日志失败")
     let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { unlink(tmp) }
-    try require(safeACL(fd) == 1,"暂存日志 ACL 不可信")
+    try require(cg_acl(fd) == 1,"暂存日志 ACL 不可信")
     try h.write(contentsOf: bytes(record))
     try require(fcntl(fd, F_FULLFSYNC) == 0 && rename(tmp, journal) == 0, "事务日志持久化失败")
     let dir = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -153,7 +149,6 @@ func validateBaseline(_ baseline: Group) throws {
 func output(_ value: Group) throws {
     FileHandle.standardOutput.write(try PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0))
 }
-@_silgen_name("cg_mapped") func mapped(_ pid:Int32,_ fd:Int32) -> Int32
 func residentDirectory() throws -> URL {
     let config = try protectedFile("/Library/LaunchDaemons/" + label + ".plist").readToEnd() ?? Data()
     guard let path = (try decode(config)["ProgramArguments"] as? [String])?.first,
@@ -171,8 +166,8 @@ func verifyResident() throws {
     let handle = try protectedFile(verify)
     guard pin.count == 65, pin.last == 10, let hash = String(data:pin.dropLast(),encoding:.ascii),
           hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-          pinned(handle.fileDescriptor,hash) == 1 else { throw Failure("独立核验器摘要不符") }
-    try require(runVerified(handle.fileDescriptor,verify,0) == 0,"独立恢复主体身份未核准")
+          cg_pinned(handle.fileDescriptor,hash) == 1 else { throw Failure("独立核验器摘要不符") }
+    try require(cg_run_verified(handle.fileDescriptor,verify,0) == 0,"独立恢复主体身份未核准")
 }
 #if GUEST
 func directSettings(_ settings: Group) -> Bool {
@@ -202,12 +197,12 @@ func run(_ args: [String]) throws {
     try protectedGuest()
     #else
     let selfFile = try protectedFile(residentDirectory().appendingPathComponent("recovery").path)
-    try require(mapped(getpid(),selfFile.fileDescriptor) == 1,"调用者与登记执行对象不符")
+    try require(cg_mapped(getpid(),selfFile.fileDescriptor) == 1,"调用者与登记执行对象不符")
     #endif
     try directory()
     let lock = open(state + "/lock", O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
     var lockStat = stat()
-    try require(lock >= 0 && fstat(lock,&lockStat) == 0 && lockStat.st_uid == 0 && lockStat.st_mode == (S_IFREG|0o600) && lockStat.st_nlink == 1 && safeACL(lock) == 1 && flock(lock, LOCK_EX) == 0, "获取事务锁失败")
+    try require(lock >= 0 && fstat(lock,&lockStat) == 0 && lockStat.st_uid == 0 && lockStat.st_mode == (S_IFREG|0o600) && lockStat.st_nlink == 1 && cg_acl(lock) == 1 && flock(lock, LOCK_EX) == 0, "获取事务锁失败")
     defer { close(lock) }
     #if GUEST
     if let op = args.first, ["prepare", "handoff", "install-test-pac", "commit-only"].contains(op) {

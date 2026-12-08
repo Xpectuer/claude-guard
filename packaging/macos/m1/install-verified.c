@@ -1,3 +1,4 @@
+#include "trust.h"
 // The independently authenticated entry and delivery are provisioned by the
 // administrator in the fixed, root-protected directory named in wrapper-pins.h.
 #include <spawn.h>
@@ -5,10 +6,6 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "wrapper-pins.h"
-int cg_open_protected(const char *,int);
-int cg_pinned(int,const char *);
-int cg_mapped(pid_t,int);
-int cg_run_argv(int,const char *,uid_t,char *const[],int);
 static int checked(const char *path,const char *pin) {
     int fd = cg_open_protected(path,0);
     if (fd >= 0 && cg_pinned(fd,pin)) return fd;

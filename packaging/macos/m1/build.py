@@ -30,7 +30,7 @@ def build(out, tmp, version, previous):
     swift = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13"]
     trust = tmp / "trust.o"
     run("xcrun","clang","-arch","arm64","-mmacosx-version-min=13","-c",SOURCE / "trust.c","-o",trust)
-    run(*swift, SOURCE / "main.swift", SOURCE / "observation.swift", trust,"-o", binary)
+    run(*swift, "-import-objc-header", SOURCE / "trust.h", SOURCE / "main.swift", SOURCE / "observation.swift", trust,"-o", binary)
     obj = tmp / "identity.o"
     run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13", "-c", SOURCE / "identity.c", "-o", obj)
     runpy.run_path(str(SOURCE / "driver-image/build.py"))["build_driver"](out / "guest-driver")
@@ -51,7 +51,7 @@ def build(out, tmp, version, previous):
     release = runpy.run_path(str(SOURCE / "upgrade/build.py"))["release"](version,payload,identity)
     first_pins = tmp / "first-pins.swift"
     first_pins.write_text("let newRelease = " + release + "\nlet oldRelease = newRelease\nlet oldUsesImage = false\n")
-    run(*swift,SOURCE / "fresh/main.swift",SOURCE / "fresh/first.swift",SOURCE / "upgrade/model.swift",SOURCE / "verifier/receipt.swift",
+    run(*swift,"-import-objc-header",SOURCE / "trust.h",SOURCE / "fresh/main.swift",SOURCE / "fresh/first.swift",SOURCE / "upgrade/model.swift",SOURCE / "verifier/receipt.swift",
         first_pins,trust,install_id,"-o",scripts / "first-install")
     for name in ["preinstall", "postinstall"]:
         text = (SOURCE / name).read_text()

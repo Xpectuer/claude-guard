@@ -24,7 +24,7 @@ def build_driver(output):
         run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=13", "-c", ROOT / "identity.c", "-o", obj)
         trust = tmp / "trust.o"
         run("xcrun","clang","-arch","arm64","-mmacosx-version-min=13","-c",ROOT / "trust.c","-o",trust)
-        run("xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13", "-D", "GUEST", ROOT / "main.swift",
+        run("xcrun", "swiftc", "-O", "-target", "arm64-apple-macos13", "-import-objc-header", ROOT / "trust.h", "-D", "GUEST", ROOT / "main.swift",
             ROOT / "observation.swift", ROOT / "guest.swift", ROOT / "driver-image/probe.swift", const, obj, trust, "-o", output)
         details = subprocess.check_output(["codesign", "-dvvv", output], stderr=subprocess.STDOUT)
         cdhash = re.search(rb"^CDHash=([0-9a-f]{40})$",details,re.M)[1].decode()

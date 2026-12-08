@@ -37,10 +37,10 @@ func attestSelf() throws -> (String,(String,String),Fields) {
 func protectedGuest() throws {
     let fixed = "/Library/PrivilegedHelperTools/com.claudeguard.guest/guest-driver"
     let handle = try protectedFile(fixed)
-    try require(mapped(getpid(),handle.fileDescriptor) == 1,"演练驱动未从受保护对象运行")
+    try require(cg_mapped(getpid(),handle.fileDescriptor) == 1,"演练驱动未从受保护对象运行")
     _ = try protectedFile(fixed + ".identity")
     let pin = try signedDriverIdentity(fixed)
-    try require(pinned(handle.fileDescriptor,pin.0) == 1,"演练驱动与签发摘要不符")
+    try require(cg_pinned(handle.fileDescriptor,pin.0) == 1,"演练驱动与签发摘要不符")
 }
 private func capture(_ path: String, _ args: [String]) throws -> String {
     let tool = Process(), pipe = Pipe()

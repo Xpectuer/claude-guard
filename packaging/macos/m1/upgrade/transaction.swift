@@ -404,7 +404,6 @@ func recover(_ tx:inout Ledger,to target:Release) throws {
     for name in members { try need(try info(file(target,name)).sha == target.files[name],"恢复后磁盘不符 " + name) }
     try need(try job()?.version == target.version && network() == tx.network,"恢复后运行或网络状态未核回")
 }
-@_silgen_name("cg_install_pin") func installPin(_ version:String,_ pin:String) -> Int32
 func activate() throws {
     try lock(create:false) {
         var tx = try readLedger()
@@ -412,7 +411,7 @@ func activate() throws {
         try need(try receipt() == oldRelease.version,"PackageKit 投放后原收据不匹配")
         try currentOwnership(tx)
         try captureNew(&tx)
-        try need(installPin(newRelease.version,newRelease.files["verify"]!) == 0,"独立版本摘要无法发布")
+        try need(cg_install_pin(newRelease.version,newRelease.files["verify"]!) == 0,"独立版本摘要无法发布")
         try phase(&tx,"new-payload-witnessed")
         do {
             try recover(&tx,to:newRelease)

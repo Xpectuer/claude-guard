@@ -3,9 +3,6 @@ import CryptoKit
 import Darwin
 import SystemConfiguration
 
-@_silgen_name("cg_vol") private func volumeID(_ fd: Int32, _ value: UnsafeMutablePointer<CChar>) -> Int32
-@_silgen_name("cg_acl") private func trustedACL(_ fd: Int32) -> Int32
-@_silgen_name("cg_proc") func processIdentity(_ pid: Int32, _ hash: UnsafeMutablePointer<UInt8>, _ start: UnsafeMutablePointer<UInt64>) -> Int32
 struct Refusal: Error, CustomStringConvertible { var description: String; init(_ reason: String) { description = reason } }
 func need(_ ok: Bool, _ reason: String) throws { if !ok { throw Refusal(reason) } }
 func hex(_ bytes: some Sequence<UInt8>) -> String { bytes.map { String(format:"%02x",$0) }.joined() }
@@ -53,19 +50,18 @@ func exists(_ path: String) throws -> Bool {
 }
 func fdID(_ fd: Int32) throws -> FileID {
     var st = stat(), vol = [CChar](repeating:0,count:37)
-    try need(fstat(fd,&st) == 0 && volumeID(fd,&vol) == 0, "卷或 inode 无法读取")
+    try need(fstat(fd,&st) == 0 && cg_vol(fd,&vol) == 0, "卷或 inode 无法读取")
     return FileID(volume:String(cString:vol),inode:st.st_ino)
 }
-@_silgen_name("cg_open_protected") private func protectedOpen(_ path:String,_ directory:Int32) -> Int32
 func checkedFD(_ path: String, directory: Bool = false) throws -> Int32 {
     #if INSTALL_FS_TEST
     let fd = open(path,O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0))
     #else
-    let fd = protectedOpen(path,directory ? 1 : 0)
+    let fd = cg_open_protected(path,directory ? 1 : 0)
     #endif
     guard fd >= 0 else { throw Refusal("打开失败 \(path) errno=\(errno)") }
     var st = stat()
-    guard fstat(fd,&st) == 0, st.st_uid == trustedOwner, st.st_mode & 0o022 == 0, trustedACL(fd) == 1,
+    guard fstat(fd,&st) == 0, st.st_uid == trustedOwner, st.st_mode & 0o022 == 0, cg_acl(fd) == 1,
           st.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) else {
         close(fd); throw Refusal("权限、类型或 ACL 不可信 \(path)")
     }
@@ -159,7 +155,7 @@ func job() throws -> Job? {
 }
 func runningJob(_ release:Release, _ pid:Int32) throws -> Job {
     var hash = [UInt8](repeating:0,count:20), stamp:UInt64 = 0
-    try need(processIdentity(pid,&hash,&stamp) == 0 && hex(hash) == release.cdhash,"作业 UID/PPID、启动戳或内核映像未确认 pid=\(pid)")
+    try need(cg_proc(pid,&hash,&stamp) == 0 && hex(hash) == release.cdhash,"作业 UID/PPID、启动戳或内核映像未确认 pid=\(pid)")
     let (txtCode,txt) = try runTool("/usr/sbin/lsof",["-nP","-a","-p",String(pid),"-d","txt","-FfDin"])
     var inode:UInt64?, device:UInt64?, candidates = [(UInt64,UInt64)]()
     let anchor = active + (release.version == oldRelease.version ? "/old-recovery" : "/deployed-recovery")
@@ -177,7 +173,7 @@ func runningJob(_ release:Release, _ pid:Int32) throws -> Job {
         }
     }
     var recheckHash = [UInt8](repeating:0,count:20), recheckStamp:UInt64 = 0
-    try need(txtCode == 0 && candidates.count == 1 && processIdentity(pid,&recheckHash,&recheckStamp) == 0 && recheckStamp == stamp && hash == recheckHash,"运行映像 vnode 或 PID 连续性无法核实")
+    try need(txtCode == 0 && candidates.count == 1 && cg_proc(pid,&recheckHash,&recheckStamp) == 0 && recheckStamp == stamp && hash == recheckHash,"运行映像 vnode 或 PID 连续性无法核实")
     return Job(version:release.version,pid:pid,start:stamp,cdhash:hex(hash),inode:candidates[0].0,device:candidates[0].1)
 }
 func receipt() throws -> String {

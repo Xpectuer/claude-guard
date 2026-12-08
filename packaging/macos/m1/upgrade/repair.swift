@@ -74,13 +74,12 @@ func matches(_ tx:Ledger,_ r:Release) throws -> Bool {
     }
     return true
 }
-@_silgen_name("cg_mapped") private func mappedRepair(_ pid:Int32,_ fd:Int32) -> Int32
 func repair(_ approved:String) throws {
     let base = "/Library/PrivilegedHelperTools/com.claudeguard.repair-" + newRelease.version
     let role = buildID.hasSuffix("-QA") ? "repair-qa" : (buildID.hasSuffix("-HOLD") ? "repair-hold" : "repair-normal")
     let entry = try checkedFD(base + "/repair-entry"); defer { close(entry) }
     let helper = try checkedFD(base + "/" + role); defer { close(helper) }
-    try need(mappedRepair(getppid(),entry) == 1 && mappedRepair(getpid(),helper) == 1,"管理员调用来源或执行映像不可证")
+    try need(cg_mapped(getppid(),entry) == 1 && cg_mapped(getpid(),helper) == 1,"管理员调用来源或执行映像不可证")
     try lock(create:false) {
         try need(approved == (try consentDigest(facts())),"授权后现场变化，请重新检查")
         var tx = try readLedger()

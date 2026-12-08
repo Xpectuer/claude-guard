@@ -127,7 +127,7 @@ func firstInstall(_ command:String) throws {
     }
     try checkDelivery(record)
     record.phase = "witnessed"; try durable(recordPath,json(record),replace:true)
-    try need(installPin(newRelease.version,newRelease.files["verify"]!) == 0,"独立版本摘要无法发布")
+    try need(cg_install_pin(newRelease.version,newRelease.files["verify"]!) == 0,"独立版本摘要无法发布")
     try need(try registrationState() == .absent && link(first + "/job.plist",shared) == 0,"注册已被占用")
     try syncDir("/Library/LaunchDaemons"); try verifyShared(record)
     try need(try registrationState() == .absent,"登记已被占用")
@@ -143,4 +143,3 @@ func firstInstall(_ command:String) throws {
     }
     throw Refusal("首装登记后未核回运行 PID，可从原包重试")
 }
-@_silgen_name("cg_install_pin") func installPin(_ version:String,_ pin:String) -> Int32

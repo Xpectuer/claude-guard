@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import CryptoKit
-@_silgen_name("cg_open_protected") func protectedOpen(_ path:String,_ directory:Int32) -> Int32
 let entry = "@ENTRY@"
 let entrySHA = "@ENTRY_SHA@"
 class RepairWindow: NSObject, NSApplicationDelegate {
@@ -51,7 +50,7 @@ class RepairWindow: NSObject, NSApplicationDelegate {
         confirm.informativeText = "系统将请求管理员授权，再次核对现场；可能重新注册和启动驻留服务。"
         confirm.addButton(withTitle:"继续"); confirm.addButton(withTitle:"取消")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
-        let fd = protectedOpen(entry,0)
+        let fd = cg_open_protected(entry,0)
         guard fd >= 0 else { details.string = "受保护修复入口缺失或权限不可信"; return }
         let file = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
         guard let bytes = try? file.readToEnd(),
