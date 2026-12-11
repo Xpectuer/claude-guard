@@ -228,6 +228,8 @@ pub enum StopOutcome {
 
 /// Handle to a running managed `mihomo` child process.
 pub struct RunningMihomo {
+    #[cfg(target_os = "macos")]
+    pub(crate) launch_identity: Option<crate::flclash::Instance>,
     pid: u32,
     controller: MihomoControllerClient,
     child: Arc<tokio::sync::Mutex<ManagedChild>>,
@@ -713,6 +715,8 @@ pub(crate) async fn spawn_mihomo_with_permit<Permit>(
         if controller.health_check().await.is_ok() {
             observe(MihomoStartupEvent::VersionReady(pid, start.elapsed()));
             return Ok(RunningMihomo {
+                #[cfg(target_os = "macos")]
+                launch_identity: crate::flclash::live_identity(pid),
                 pid,
                 controller,
                 child: Arc::new(tokio::sync::Mutex::new(child)),
@@ -2323,6 +2327,8 @@ mod tests {
             .unwrap();
         let pid_exited = exited_child.id().unwrap();
         let mut exited_handle = RunningMihomo {
+            #[cfg(target_os = "macos")]
+            launch_identity: None,
             pid: pid_exited,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: Arc::new(tokio::sync::Mutex::new(exited_child)),
@@ -2348,6 +2354,8 @@ mod tests {
             .unwrap();
         let pid_live_graceful = live_child_graceful.id().unwrap();
         let mut live_handle_graceful = RunningMihomo {
+            #[cfg(target_os = "macos")]
+            launch_identity: None,
             pid: pid_live_graceful,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: Arc::new(tokio::sync::Mutex::new(live_child_graceful)),
@@ -2370,6 +2378,8 @@ mod tests {
             .unwrap();
         let pid_live_force = live_child_force.id().unwrap();
         let mut live_handle_force = RunningMihomo {
+            #[cfg(target_os = "macos")]
+            launch_identity: None,
             pid: pid_live_force,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: Arc::new(tokio::sync::Mutex::new(live_child_force)),
@@ -2414,6 +2424,8 @@ mod tests {
             .unwrap();
         let pid_force_exited = force_exited.id().unwrap();
         let mut force_handle = RunningMihomo {
+            #[cfg(target_os = "macos")]
+            launch_identity: None,
             pid: pid_force_exited,
             controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into())).unwrap(),
             child: Arc::new(tokio::sync::Mutex::new(force_exited)),
@@ -2560,6 +2572,8 @@ mod tests {
             assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
             tokio::time::sleep(Duration::from_millis(80)).await;
             let mut handle = RunningMihomo {
+                #[cfg(target_os = "macos")]
+                launch_identity: None,
                 pid,
                 controller: MihomoControllerClient::new(1, Zeroizing::new("secret".into()))
                     .unwrap(),

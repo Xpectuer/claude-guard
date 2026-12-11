@@ -335,7 +335,7 @@ el.primaryBtn.addEventListener("click", async () => {
     return;
   }
   const view = describeTrafficLightView(currentSnapshot);
-  let observeOnly = false;
+  let observeOnly = view.primaryAction === "start";
   primaryBusy = true;
   renderSnapshot(currentSnapshot);
   showFeedback(el.actionFeedback, "");
@@ -343,6 +343,7 @@ el.primaryBtn.addEventListener("click", async () => {
   try {
     if (view.primaryAction === "start") {
       const res = await invokeCmd("start_tunnel");
+      observeOnly = res?.ok !== true;
       if (res.warnings && res.warnings.length > 0) {
         showFeedback(el.actionFeedback, `专线启动提示：${res.warnings.join("；")}`, !res.ok);
       } else if (res.ok) {
@@ -356,8 +357,8 @@ el.primaryBtn.addEventListener("click", async () => {
       showFeedback(el.actionFeedback, "已强制停止并确认内核退出");
     }
   } catch (err) {
-    observeOnly = typeof err?.mode_refusal === "string";
-    showFeedback(el.actionFeedback, observeOnly ? err.mode_refusal : String(err), true);
+    observeOnly = view.primaryAction === "start";
+    showFeedback(el.actionFeedback, typeof err?.mode_refusal === "string" ? err.mode_refusal : String(err), true);
   } finally {
     primaryBusy = false;
     await refreshSnapshot(observeOnly);

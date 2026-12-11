@@ -246,9 +246,14 @@ test("拒绝后按钮显示服务指引，快照刷新只读，刷新失败保�
     "请在 FlClash 中将 DNS 增强模式从 fake-ip 改为 redir-host，应用更改后回到 Claude Guard 重试。",
   ];
   let instruction = instructions[0];
+  let reply;
   const invoke = async (cmd, args) => {
     calls.push([cmd, args]);
-    if (cmd === "start_tunnel") throw { mode_refusal: instruction };
+    if (cmd === "start_tunnel") {
+      if (reply instanceof Error) throw reply;
+      if (reply !== undefined) return reply;
+      throw { mode_refusal: instruction };
+    }
     if (cmd === "get_snapshot" && args.observeOnly) throw new Error("刷新失败");
     if (cmd === "get_snapshot") return snapshot;
   };
@@ -264,5 +269,10 @@ test("拒绝后按钮显示服务指引，快照刷新只读，刷新失败保�
     await nodes.get("primary-switch-btn").click();
     assert.deepEqual(calls, [["start_tunnel",{}],["get_snapshot",{observeOnly:true}]]);
     assert.equal(nodes.get("action-feedback").textContent,instruction);
+  }
+  for (reply of [new Error("IPC response lost"), {ok:false}, {}, null]) {
+    calls.length = 0;
+    await nodes.get("primary-switch-btn").click();
+    assert.deepEqual(calls, [["start_tunnel",{}],["get_snapshot",{observeOnly:true}]]);
   }
 });

@@ -1078,9 +1078,21 @@ impl GuardService {
     }
 
     #[cfg(target_os = "macos")]
+    async fn admission_read<T: Send + 'static>(
+        deadline: std::time::Instant,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        // Dropping the set aborts work still in the blocking queue. A read already
+        // executing owns no service guard and its private result receiver is dropped.
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn_blocking(move || (std::time::Instant::now() < deadline).then(read));
+        workers.join_next().await?.ok()?
+    }
+
+    #[cfg(target_os = "macos")]
     async fn flclash_sample(&self, deadline: std::time::Instant) -> crate::flclash::Sample {
         let env = self.env_ops.clone();
-        tokio::task::spawn_blocking(move || env.flclash_sample(deadline))
+        Self::admission_read(deadline, move || env.flclash_sample(deadline))
             .await
             .unwrap_or_default()
     }
@@ -1092,9 +1104,8 @@ impl GuardService {
     ) -> Result<TunnelStartResult, ServiceError> {
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
+        #[cfg(not(target_os = "macos"))]
         let _op_guard = self.operation_lock.lock().await;
-        self.reject_if_shutting_down()?;
-        Self::check_session_revocation(session)?;
         let cancellation = self.tun_cancel.subscribe();
         let cancellation_revision = cancellation.borrow().revision;
 
@@ -1107,9 +1118,64 @@ impl GuardService {
         }
 
         #[cfg(target_os = "macos")]
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        #[cfg(target_os = "macos")]
-        let first_sample = self.flclash_sample(deadline).await;
+        let (_op_guard, admission_runtime) = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut signal = cancellation.clone();
+            let mut request_session = session.cloned();
+            let admission = async {
+                let op = self.operation_lock.lock().await;
+                let mut first = self.flclash_sample(deadline).await;
+                let rt = self.runtime.lock().await;
+                // Hold this Guard generation while validating the controller between
+                // enumerations. Either endpoint of the window can veto exclusion.
+                let owned = match rt.running.as_ref() {
+                    Some(child) => match child.launch_identity.as_ref() {
+                        Some(id)
+                            if first.instances.contains_key(id)
+                                && child.controller().health_check().await.is_ok() =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let mut last = self.flclash_sample(deadline).await;
+                if let Some(id) = owned {
+                    if last.instances.contains_key(id) {
+                        first.instances.remove(id);
+                        last.instances.remove(id);
+                    }
+                }
+                let decision =
+                    Self::admission_read(deadline, move || crate::flclash::decide(&first, &last))
+                        .await
+                        .unwrap_or_else(|| Err(crate::flclash::unknown()));
+                (op, rt, decision)
+            };
+            let (op, rt, decision) = tokio::select! {
+                biased;
+                _ = wait_for_tun_cancellation(&mut signal, cancellation_revision, &mut request_session) =>
+                    return Err(ServiceError::ConflictDetected("启动已取消".into())),
+                _ = tokio::time::sleep_until(deadline.into()) =>
+                    return Err(ServiceError::FlClashRefused(crate::flclash::unknown())),
+                result = admission => result,
+            };
+            // A synchronous final poll may have crossed the deadline. Check before
+            // publishing ANY decision, including a refusal with a qualified basis.
+            if std::time::Instant::now() >= deadline {
+                return Err(ServiceError::FlClashRefused(crate::flclash::unknown()));
+            }
+            self.reject_if_shutting_down()?;
+            Self::check_session_revocation(session)?;
+            if cancellation.borrow().revision != cancellation_revision {
+                return Err(ServiceError::ConflictDetected("启动已取消".into()));
+            }
+            decision.map_err(ServiceError::FlClashRefused)?;
+            (op, rt)
+        };
+        self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         let (
             teamkey,
@@ -1119,28 +1185,9 @@ impl GuardService {
             prior_lock,
         ) = {
             #[cfg(target_os = "macos")]
-            let mut rt = tokio::time::timeout_at(deadline.into(), self.runtime.lock())
-                .await
-                .map_err(|_| ServiceError::FlClashRefused(crate::flclash::unknown()))?;
+            let mut rt = admission_runtime;
             #[cfg(not(target_os = "macos"))]
             let mut rt = self.runtime.lock().await;
-            #[cfg(target_os = "macos")]
-            {
-                // The final read is inside the mutation lock, before orphan recovery or stop.
-                let last_sample = self.flclash_sample(deadline).await;
-                crate::flclash::decide(&first_sample, &last_sample)
-                    .map_err(ServiceError::FlClashRefused)?;
-                if std::time::Instant::now() >= deadline {
-                    return Err(ServiceError::FlClashRefused(crate::flclash::unknown()));
-                }
-                self.reject_if_shutting_down()?;
-                Self::check_session_revocation(session)?;
-                if cancellation.borrow().revision != cancellation_revision {
-                    return Err(ServiceError::ConflictDetected(
-                        "启动已被停止请求取消".into(),
-                    ));
-                }
-            }
             // DEF-NP-02: Refuse starting a new tunnel while a prior stop has not confirmed exit.
             if rt.stop_unconfirmed {
                 return Err(ServiceError::ConflictDetected(

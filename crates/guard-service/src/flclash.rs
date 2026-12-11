@@ -101,6 +101,39 @@ fn signing_id(pid: i32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (n == size && info.pbi_pid == pid).then_some(info)
+}
+
+/// Identity recorded while the controller belongs to the spawned child. A name or PID
+/// alone never establishes ownership.
+#[cfg(target_os = "macos")]
+pub fn live_identity(pid: u32) -> Option<Instance> {
+    let info = process_info(pid)?;
+    if info.pbi_start_tvsec == 0 || info.pbi_status == 5 {
+        return None;
+    }
+    Some(Instance {
+        pid,
+        started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        uid: info.pbi_uid,
+        image: crate::platform_user::resolve_unix_pid_executable_path(pid).ok()?,
+        signing_id: Some(signing_id(pid as i32)?),
+    })
+}
+
+#[cfg(target_os = "macos")]
 pub fn system_sample(until: std::time::Instant) -> Sample {
     // No authorized controller discovery currently binds this console, image and applied generation.
     enumerate_with(until, |_, _| Evidence::Unknown)
@@ -139,21 +172,10 @@ fn enumerate_with(
             sample.complete = false;
             break;
         }
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of_val(&info) as i32;
-        let got = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        if got != size || info.pbi_pid != pid as u32 {
+        let Some(info) = process_info(pid as u32) else {
             sample.complete = false;
             continue;
-        }
+        };
         if info.pbi_status == 5 {
             continue;
         } // Darwin SZOMB
@@ -182,7 +204,10 @@ fn enumerate_with(
                 image,
                 signing_id,
             };
-            let evidence = if info.pbi_start_tvsec == 0 || instance.signing_id.is_none() {
+            // Name and path matches only nominate candidates. Recheck that all fields
+            // were collected from the same live image before any positive attribution.
+            let evidence = if live_identity(instance.pid).as_ref() != Some(&instance) {
+                sample.complete = false;
                 Evidence::Unknown
             } else {
                 read_mode(&instance, console)
