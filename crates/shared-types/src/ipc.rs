@@ -27,6 +27,7 @@ pub mod methods {
 
 /// Standard JSON-RPC 2.0 and Claude Guard application error codes.
 pub mod error_codes {
+    pub const FLCLASH_REFUSED: i32 = -32008;
     pub const PARSE_ERROR: i32 = -32700;
     pub const INVALID_REQUEST: i32 = -32600;
     pub const METHOD_NOT_FOUND: i32 = -32601;
@@ -204,6 +205,11 @@ impl RpcRequest {
 
         match self.method.as_str() {
             methods::SERVICE_STATUS => {
+                if self.params.as_ref().is_some_and(|p| {
+                    p.0.len() == 1 && p.0.get("observe_only") == Some(&Value::Bool(true))
+                }) {
+                    return Ok(TypedRpcCall::ServiceStatusObserveOnly);
+                }
                 ensure_empty_params()?;
                 Ok(TypedRpcCall::ServiceStatus)
             }
@@ -261,6 +267,11 @@ impl RpcRequest {
                 Ok(TypedRpcCall::ProxiesSelect(parsed))
             }
             methods::ENV_INSPECT => {
+                if self.params.as_ref().is_some_and(|p| {
+                    p.0.len() == 1 && p.0.get("observe_only") == Some(&Value::Bool(true))
+                }) {
+                    return Ok(TypedRpcCall::EnvInspectObserveOnly);
+                }
                 ensure_empty_params()?;
                 Ok(TypedRpcCall::EnvInspect)
             }
@@ -289,6 +300,7 @@ impl RpcRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedRpcCall {
     ServiceStatus,
+    ServiceStatusObserveOnly,
     TeamKeyImport(TeamKeyImportParams),
     TunnelStart(TunnelStartParams),
     TunnelStop(TunnelStopParams),
@@ -296,6 +308,7 @@ pub enum TypedRpcCall {
     ProxiesList,
     ProxiesSelect(ProxiesSelectParams),
     EnvInspect,
+    EnvInspectObserveOnly,
     EnvDisableSystemProxy,
     EnvStopLegacySingbox,
     DiagnosticsBundle,
@@ -787,4 +800,45 @@ pub struct DiagnosticCheck {
 pub struct DiagnosticsBundleResult {
     pub summary_text: String,
     pub checks: Vec<DiagnosticCheck>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FlClashRefusal {
+    pub tun: bool,
+    pub fake_ip: bool,
+    pub unknown: bool,
+    /// A complete stable enumeration contained a bound TUN-on read but no attributable DNS answer.
+    pub unknown_after_verified_tun_on: bool,
+}
+
+impl FlClashRefusal {
+    pub fn codes(&self) -> Vec<&'static str> {
+        let mut codes = Vec::new();
+        if self.tun {
+            codes.push("TUN_ACTIVE");
+        }
+        if self.fake_ip {
+            codes.push("FAKE_IP_ACTIVE");
+        }
+        if self.unknown {
+            codes.push("MODE_UNKNOWN");
+        }
+        codes
+    }
+}
+
+impl std::fmt::Display for FlClashRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut messages = Vec::new();
+        if self.tun {
+            messages.push("请在 FlClash 中关闭 TUN，然后回到 Claude Guard 重试。");
+        }
+        if self.fake_ip {
+            messages.push("请在 FlClash 中将 DNS 增强模式从 fake-ip 改为 redir-host，应用更改后回到 Claude Guard 重试。");
+        }
+        if self.unknown {
+            messages.push("无法确认 FlClash 当前生效模式，请确认设置已应用后重试。");
+        }
+        write!(f, "{}", messages.join(" "))
+    }
 }

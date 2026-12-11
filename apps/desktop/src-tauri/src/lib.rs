@@ -679,9 +679,12 @@ pub fn commit_snapshot_if_latest(
     Some(snap)
 }
 
-async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
+async fn collect_snapshot_checked(state: &AppState, observe_only: bool) -> (UiSnapshot, bool) {
     let capture_seq = state.snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let status_res = state.ipc.service_status().await;
+    let status_res = state
+        .ipc
+        .service_status_with_observation(observe_only)
+        .await;
 
     let mut ipc_identity_error = None;
     let mut ipc_error = None;
@@ -713,7 +716,13 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
     };
 
     let env_res = if status.is_some() {
-        Some(state.ipc.env_inspect().await.map_err(|e| e.to_string()))
+        Some(
+            state
+                .ipc
+                .env_inspect_with_observation(observe_only)
+                .await
+                .map_err(|e| e.to_string()),
+        )
     } else {
         None
     };
@@ -735,9 +744,10 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
             .map_err(|_| DesktopScanFailure::Task)
             .and_then(|result| result.map_err(DesktopScanFailure::from));
 
-    let (proxy_groups, proxy_map) = if status
-        .as_ref()
-        .is_some_and(|st| st.process_alive && !st.killswitch_active && !st.stop_unconfirmed)
+    let (proxy_groups, proxy_map) = if !observe_only
+        && status
+            .as_ref()
+            .is_some_and(|st| st.process_alive && !st.killswitch_active && !st.stop_unconfirmed)
     {
         match state.ipc.proxies_list().await {
             Ok(list) => sanitize_proxy_groups_with_map(list),
@@ -822,11 +832,11 @@ async fn collect_snapshot_checked(state: &AppState) -> (UiSnapshot, bool) {
 }
 
 async fn collect_snapshot(state: &AppState) -> UiSnapshot {
-    collect_snapshot_checked(state).await.0
+    collect_snapshot_checked(state, false).await.0
 }
 
 async fn refresh_and_emit(app: &AppHandle, state: &AppState) -> UiSnapshot {
-    let (snap, committed) = collect_snapshot_checked(state).await;
+    let (snap, committed) = collect_snapshot_checked(state, false).await;
     if committed {
         let _ = app.emit("claude-guard://snapshot", &snap);
     }
@@ -834,8 +844,15 @@ async fn refresh_and_emit(app: &AppHandle, state: &AppState) -> UiSnapshot {
 }
 
 #[tauri::command]
-async fn get_snapshot(state: State<'_, AppState>) -> Result<UiSnapshot, String> {
-    Ok(collect_snapshot(&state).await)
+async fn get_snapshot(
+    state: State<'_, AppState>,
+    observe_only: Option<bool>,
+) -> Result<UiSnapshot, String> {
+    Ok(
+        collect_snapshot_checked(&state, observe_only.unwrap_or(false))
+            .await
+            .0,
+    )
 }
 
 #[tauri::command]
@@ -869,11 +886,23 @@ async fn import_teamkey(
     Ok(res)
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum StartError {
+    Other(String),
+    Refused { mode_refusal: String },
+}
+impl From<String> for StartError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
 #[tauri::command]
 async fn start_tunnel(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<TunnelStartResult, String> {
+) -> Result<TunnelStartResult, StartError> {
     let _guard = state.lifecycle_lock.lock().await;
     let personal_yaml_opt = user_storage::load_personal_yaml()
         .map_err(|e| sanitize_display_text(&format!("读取本地个人订阅失败：{e}")))?
@@ -883,7 +912,12 @@ async fn start_tunnel(
         .ipc
         .tunnel_start(personal_yaml_opt)
         .await
-        .map_err(|e| sanitize_display_text(&e.to_string()))?;
+        .map_err(|e| match e {
+            ipc_client::IpcClientError::ModeRefusal(reason) => StartError::Refused {
+                mode_refusal: reason.to_string(),
+            },
+            other => StartError::Other(sanitize_display_text(&other.to_string())),
+        })?;
     res.warnings = res
         .warnings
         .into_iter()

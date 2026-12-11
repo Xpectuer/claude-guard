@@ -839,6 +839,10 @@ impl GuardService {
         }
 
         let result: Result<serde_json::Value, ServiceError> = match typed {
+            TypedRpcCall::ServiceStatusObserveOnly => to_json_val(self.status_snapshot(true).await),
+            TypedRpcCall::EnvInspectObserveOnly => {
+                to_json_val(self.environment_snapshot(true).await)
+            }
             TypedRpcCall::ServiceStatus => to_json_val(self.service_status().await),
             TypedRpcCall::TeamKeyImport(p) => self
                 .teamkey_import_with_session(p, session)
@@ -889,15 +893,21 @@ impl GuardService {
 
     /// `service.status` (SPEC Section 3.2) — never exposes `controller_addr` or `controller_secret`.
     pub async fn service_status(&self) -> ServiceStatusResult {
+        self.status_snapshot(false).await
+    }
+
+    async fn status_snapshot(&self, observe_only: bool) -> ServiceStatusResult {
         let mut rt = self.runtime.lock().await;
         // Crash termination is dispatched independently. A status read must
         // expose the Alert immediately even if it is the first to find the exit.
-        reap_crashed_mihomo_and_dispatch_fallback_locked(
-            &mut rt,
-            &mihomo_state_file_path(&self.config.data_dir),
-            &self.runtime,
-            &self.process_terminator,
-        );
+        if !observe_only {
+            reap_crashed_mihomo_and_dispatch_fallback_locked(
+                &mut rt,
+                &mihomo_state_file_path(&self.config.data_dir),
+                &self.runtime,
+                &self.process_terminator,
+            );
+        }
 
         let (active_member, expected_exit_ip, dns_profile, probe_urls) = match &rt.active_teamkey {
             Some(tk) => (
@@ -909,14 +919,32 @@ impl GuardService {
             None => (None, None, None, Vec::new()),
         };
 
+        // A passive view must not certify a cached READY after the child exited.
+        // WNOWAIT leaves the actual exit and all protection work for the normal watcher.
+        #[cfg(target_os = "macos")]
+        let stale = observe_only
+            && rt.running.as_ref().is_some_and(|child| {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child.pid(),
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                rc != 0 || info.si_pid != 0
+            });
+        #[cfg(not(target_os = "macos"))]
+        let stale = observe_only && rt.running.is_some();
         ServiceStatusResult {
-            state: rt.state,
+            state: if stale { ServiceState::Alert } else { rt.state },
             tun_up: rt.tun_up,
-            process_alive: rt.running.is_some(),
-            tun_interface_confirmed: rt.tun_interface_confirmed,
+            process_alive: !stale && rt.running.is_some(),
+            tun_interface_confirmed: !stale && rt.tun_interface_confirmed,
             exit_probe_generation: rt.exit_probe_generation,
             killswitch_active: rt.killswitch_active,
-            killswitch_network_blocking: rt.killswitch_network_blocking(),
+            killswitch_network_blocking: !stale && rt.killswitch_network_blocking(),
             stop_unconfirmed: rt.stop_unconfirmed || rt.orphan_unconfirmed,
             mihomo_pid: rt.running.as_ref().map(RunningMihomo::pid),
             active_member,
@@ -1049,6 +1077,14 @@ impl GuardService {
         self.tunnel_start_with_session(params, None).await
     }
 
+    #[cfg(target_os = "macos")]
+    async fn flclash_sample(&self, deadline: std::time::Instant) -> crate::flclash::Sample {
+        let env = self.env_ops.clone();
+        tokio::task::spawn_blocking(move || env.flclash_sample(deadline))
+            .await
+            .unwrap_or_default()
+    }
+
     async fn tunnel_start_with_session(
         &self,
         params: TunnelStartParams,
@@ -1070,6 +1106,10 @@ impl GuardService {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        #[cfg(target_os = "macos")]
+        let first_sample = self.flclash_sample(deadline).await;
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         let (
             teamkey,
@@ -1078,7 +1118,29 @@ impl GuardService {
             prior_already_exited,
             prior_lock,
         ) = {
+            #[cfg(target_os = "macos")]
+            let mut rt = tokio::time::timeout_at(deadline.into(), self.runtime.lock())
+                .await
+                .map_err(|_| ServiceError::FlClashRefused(crate::flclash::unknown()))?;
+            #[cfg(not(target_os = "macos"))]
             let mut rt = self.runtime.lock().await;
+            #[cfg(target_os = "macos")]
+            {
+                // The final read is inside the mutation lock, before orphan recovery or stop.
+                let last_sample = self.flclash_sample(deadline).await;
+                crate::flclash::decide(&first_sample, &last_sample)
+                    .map_err(ServiceError::FlClashRefused)?;
+                if std::time::Instant::now() >= deadline {
+                    return Err(ServiceError::FlClashRefused(crate::flclash::unknown()));
+                }
+                self.reject_if_shutting_down()?;
+                Self::check_session_revocation(session)?;
+                if cancellation.borrow().revision != cancellation_revision {
+                    return Err(ServiceError::ConflictDetected(
+                        "启动已被停止请求取消".into(),
+                    ));
+                }
+            }
             // DEF-NP-02: Refuse starting a new tunnel while a prior stop has not confirmed exit.
             if rt.stop_unconfirmed {
                 return Err(ServiceError::ConflictDetected(
@@ -3017,15 +3079,23 @@ impl GuardService {
     ///
     /// R3-11: Offloads blocking OS inspection commands to `spawn_blocking`.
     pub async fn env_inspect(&self) -> EnvInspectResult {
+        self.environment_snapshot(false).await
+    }
+
+    async fn environment_snapshot(&self, observe_only: bool) -> EnvInspectResult {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         let (managed_pid, crash_handle) = {
             let mut rt = self.runtime.lock().await;
-            let handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
-                &mut rt,
-                &state_path,
-                &self.runtime,
-                &self.process_terminator,
-            );
+            let handle = if observe_only {
+                None
+            } else {
+                reap_crashed_mihomo_and_dispatch_fallback_locked(
+                    &mut rt,
+                    &state_path,
+                    &self.runtime,
+                    &self.process_terminator,
+                )
+            };
             (rt.running.as_ref().map(RunningMihomo::pid), handle)
         };
         if let Some(handle) = crash_handle {

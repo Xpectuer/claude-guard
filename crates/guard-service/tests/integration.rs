@@ -163,6 +163,10 @@ impl ExitProbeRunner for ScriptedProbeRunner {
 /// Deterministic environment operations mock so tests never flake on host proxy apps.
 #[cfg(unix)]
 struct MockEnvOps {
+    #[cfg(target_os = "macos")]
+    flclash_reading: Option<guard_service::flclash::Evidence>,
+    #[cfg(target_os = "macos")]
+    flclash_samples: AtomicUsize,
     system_proxy_enabled: AtomicBool,
     system_proxy_unknown: AtomicBool,
     conflicts: Vec<ConflictProcess>,
@@ -184,6 +188,10 @@ struct MockEnvOps {
 impl MockEnvOps {
     fn clean() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            flclash_reading: None,
+            #[cfg(target_os = "macos")]
+            flclash_samples: AtomicUsize::new(0),
             system_proxy_enabled: AtomicBool::new(false),
             system_proxy_unknown: AtomicBool::new(false),
             conflicts: Vec::new(),
@@ -215,6 +223,29 @@ impl MockEnvOps {
 
 #[cfg(unix)]
 impl EnvOperations for MockEnvOps {
+    #[cfg(target_os = "macos")]
+    fn flclash_sample(&self, _: std::time::Instant) -> guard_service::flclash::Sample {
+        self.flclash_samples.fetch_add(1, Ordering::SeqCst);
+        let mut sample = guard_service::flclash::Sample {
+            console: Some((501, 1, 1)),
+            complete: true,
+            ..Default::default()
+        };
+        if let Some(evidence) = &self.flclash_reading {
+            sample.instances.insert(
+                guard_service::flclash::Instance {
+                    pid: 200,
+                    started: (1, 0),
+                    uid: 501,
+                    image: "/fixture/core".into(),
+                    signing_id: Some("fixture".into()),
+                },
+                evidence.clone(),
+            );
+        }
+        sample
+    }
+
     fn inspect(
         &self,
         _managed_mihomo_pid: Option<u32>,
@@ -2246,6 +2277,38 @@ async fn f5_and_f10_binary_sigterm_graceful_shutdown_and_invalid_key_rejection()
     );
 
     let daemon_pid = child.id().expect("daemon PID must exist");
+    #[cfg(target_os = "macos")]
+    {
+        // Exercise the real listener, OS sampler and start handler using an empty,
+        // isolated credential store. Neither possible outcome can start a tunnel.
+        let start = RpcRequest::with_typed_params(
+            RpcId::Number(31),
+            methods::TUNNEL_START,
+            &TunnelStartParams {
+                personal_yaml_opt: None,
+            },
+        )
+        .unwrap();
+        let reply = send_unix_rpc_with_handshake(&sock_path, Some(hs_token.trim()), &start)
+            .await
+            .unwrap();
+        assert_eq!(reply.id(), Some(&start.id));
+        let error = reply.error().expect("empty store cannot start a tunnel");
+        let basis = match error.code {
+            error_codes::FLCLASH_REFUSED => {
+                let data = error.data.as_ref().unwrap();
+                assert_eq!(data["reasons"], serde_json::json!(["MODE_UNKNOWN"]));
+                assert_eq!(
+                    error.message,
+                    "无法确认 FlClash 当前生效模式，请确认设置已应用后重试。"
+                );
+                data["unknown_basis"].as_str().unwrap()
+            }
+            error_codes::INVALID_TEAMKEY => "ORIGINAL_TEAMKEY_CHECK",
+            code => panic!("unexpected start result {code}"),
+        };
+        println!("entry=daemon-unix-v2 daemon_pid={daemon_pid} client_pid={} method=tunnel.start rpc_id=31 basis={basis}", std::process::id());
+    }
     let rc = unsafe { libc::kill(daemon_pid as libc::pid_t, libc::SIGTERM) };
     assert_eq!(rc, 0, "failed sending SIGTERM to daemon");
 
@@ -2817,6 +2880,142 @@ rules:
         .unwrap();
     assert!(ok.ok);
     assert!(ok.warnings.iter().any(|w| w.contains("未运行")));
+}
+
+#[cfg(all(target_os = "macos", not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn flclash_rpc_refusal_keeps_state_file_and_observe_only_status_intact() {
+    use guard_service::flclash::Evidence;
+    let observed = |tun| Evidence::Effective {
+        source: "fixture".into(),
+        applied_generation: "1".into(),
+        tun: Some(tun),
+    };
+    for (reading, expected) in [
+        (Evidence::Unknown, "MODE_OR_IDENTITY_UNVERIFIED"),
+        (observed(true), "TUN_ON_DNS_UNATTRIBUTED"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (sk, vk) = generate_keypair().unwrap();
+        let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
+        let token = "ephemeral-test-only";
+        cfg.peer_auth.handshake_token = Some(Zeroizing::new(token.into()));
+        let sock = PathBuf::from(&cfg.ipc.endpoint);
+        let state_file = cfg.data_dir.join("mihomo.state.json");
+        let svc = GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            Arc::new(MockEnvOps {
+                flclash_reading: Some(reading),
+                ..MockEnvOps::clean()
+            }),
+        )
+        .unwrap();
+        // Baseline starts after daemon construction and before the real RPC dispatch.
+        let sealed = seal_teamkey_to_json_with_policy(
+            &sample_teamkey(),
+            &sk,
+            ValidationPolicy::allow_documentation(),
+        )
+        .unwrap();
+        svc.teamkey_import(TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        })
+        .await
+        .unwrap();
+        fs::write(&state_file, b"previous generation").unwrap();
+        let status = svc.service_status().await;
+        let req = RpcRequest::with_typed_params(
+            RpcId::Number(1),
+            methods::TUNNEL_START,
+            &TunnelStartParams {
+                personal_yaml_opt: None,
+            },
+        )
+        .unwrap();
+        let listener = bind_unix_listener(&sock, 0o600).unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_unix_listener(listener, Arc::new(svc), rx));
+        let reply = send_unix_rpc_with_handshake(&sock, Some(token), &req)
+            .await
+            .unwrap();
+        let err = reply.error().unwrap();
+        assert_eq!(err.code, error_codes::FLCLASH_REFUSED);
+        assert_eq!(
+            err.data.as_ref().unwrap()["reasons"],
+            serde_json::json!(["MODE_UNKNOWN"])
+        );
+        assert_eq!(err.data.as_ref().unwrap()["unknown_basis"], expected);
+        assert_eq!(
+            err.message,
+            "无法确认 FlClash 当前生效模式，请确认设置已应用后重试。"
+        );
+        println!("fixture=unix-rpc root=direct id=1 code=MODE_UNKNOWN basis={expected} state_file_unchanged={}", fs::read(&state_file).unwrap() == b"previous generation");
+        for (request_id, method) in [(2, methods::SERVICE_STATUS), (3, methods::ENV_INSPECT)] {
+            let request = RpcRequest::with_typed_params(
+                RpcId::Number(request_id),
+                method,
+                &serde_json::json!({"observe_only":true}),
+            )
+            .unwrap();
+            let response = send_unix_rpc_with_handshake(&sock, Some(token), &request)
+                .await
+                .unwrap();
+            assert!(response.error().is_none());
+            if method == methods::SERVICE_STATUS {
+                assert_eq!(
+                    response.result().unwrap(),
+                    &serde_json::to_value(&status).unwrap()
+                );
+            }
+        }
+        assert_eq!(fs::read(&state_file).unwrap(), b"previous generation");
+        shutdown.send(true).unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[cfg(all(target_os = "macos", not(feature = "release-trust-root")))]
+#[tokio::test]
+async fn flclash_absent_or_all_tun_off_reaches_original_teamkey_check() {
+    for reading in [
+        None,
+        Some(guard_service::flclash::Evidence::Effective {
+            source: "fixture".into(),
+            applied_generation: "1".into(),
+            tun: Some(false),
+        }),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (_, vk) = generate_keypair().unwrap();
+        let env = Arc::new(MockEnvOps {
+            flclash_reading: reading,
+            ..MockEnvOps::clean()
+        });
+        let svc = GuardService::with_hooks(
+            build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]),
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            env.clone(),
+        )
+        .unwrap();
+        let req = RpcRequest::with_typed_params(
+            RpcId::Number(10),
+            methods::TUNNEL_START,
+            &TunnelStartParams {
+                personal_yaml_opt: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            svc.handle_rpc_request(req).await.error().unwrap().code,
+            error_codes::INVALID_TEAMKEY
+        );
+        assert_eq!(env.flclash_samples.load(Ordering::SeqCst), 2);
+    }
 }
 
 /// F-14: Conflict process enumeration failure in `tunnel.start` precheck fails closed (ALERT).
@@ -7601,6 +7800,23 @@ async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_lat
         );
         let crashed_pid = svc.service_status().await.mihomo_pid.unwrap();
         crash_child(crashed_pid);
+        // Exercise both passive reads before the normal caller claims the crash.
+        #[cfg(target_os = "macos")]
+        for method in [methods::SERVICE_STATUS, methods::ENV_INSPECT] {
+            let request = RpcRequest::with_typed_params(
+                RpcId::Number(4),
+                method,
+                &serde_json::json!({"observe_only":true}),
+            )
+            .unwrap();
+            let response = svc.handle_rpc_request(request).await;
+            assert!(response.error().is_none());
+            if method == methods::SERVICE_STATUS {
+                assert_eq!(response.result().unwrap()["process_alive"], false);
+                assert_eq!(response.result().unwrap()["state"], "ALERT");
+            }
+            assert_eq!(terminator.call_count(), 0);
+        }
 
         // Directly call `tunnel.start` WITHOUT calling `service.status` first!
         let restarted = svc
@@ -7659,6 +7875,21 @@ async fn p0_d_implicit_tunnel_start_after_crash_still_invokes_terminator_and_lat
         tokio::time::timeout(Duration::from_secs(5), term.entered.notified())
             .await
             .expect("crash fallback never entered the terminator");
+        #[cfg(target_os = "macos")]
+        for method in [methods::ENV_INSPECT, methods::SERVICE_STATUS] {
+            let request = RpcRequest::with_typed_params(
+                RpcId::Number(5),
+                method,
+                &serde_json::json!({"observe_only":true}),
+            )
+            .unwrap();
+            let response =
+                tokio::time::timeout(Duration::from_secs(2), svc.handle_rpc_request(request))
+                    .await
+                    .unwrap();
+            assert!(response.error().is_none());
+            assert_eq!(term.calls.load(Ordering::SeqCst), 1);
+        }
         let reaped = probe_retry_logging::next_event(&mut events, "mihomo_exited").await;
         assert_eq!(reaped["pid"], pid);
         assert_eq!(reaped["detail"]["stage"], "reaped");

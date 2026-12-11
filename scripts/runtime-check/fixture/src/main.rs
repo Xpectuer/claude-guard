@@ -295,6 +295,15 @@ struct FixtureEnv {
     stop: AtomicUsize,
 }
 impl EnvOperations for FixtureEnv {
+    #[cfg(target_os = "macos")]
+    fn flclash_sample(&self, _: std::time::Instant) -> guard_service::flclash::Sample {
+        guard_service::flclash::Sample {
+            console: Some((501, 1, 1)),
+            complete: true,
+            ..Default::default()
+        }
+    }
+
     fn inspect(&self, _: Option<u32>, _: u16, _: &[PathBuf]) -> EnvInspectResult {
         EnvInspectResult {
             system_proxy_enabled: false,

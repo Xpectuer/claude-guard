@@ -3,6 +3,7 @@ pub mod controller;
 pub mod env_inspect;
 pub mod error;
 pub mod fetcher;
+pub mod flclash;
 pub mod integrity;
 pub mod ipc;
 #[cfg(target_os = "macos")]
