@@ -226,3 +226,53 @@ test("entry display retains fresh proof but never promotes Desktop or expired ev
   }
   assert.equal(describeEntry({entry:"desktop",pac:"failed",bypass:true},5001).state,"已观察到旁路");
 });
+
+test("拒绝后按钮显示服务指引，快照刷新只读，刷新失败保留指引", async (t) => {
+  const nodes = new Map();
+  const document = {
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, {
+        classList: { toggle() {}, add() {}, remove() {} },
+        addEventListener(event, handler) { this[event] = handler; },
+      });
+      return nodes.get(id);
+    },
+  };
+  const calls = [];
+  const snapshot = { snapshot_seq: 1, traffic_light: "gray", ipc_connected: true,
+    status: { state: "STOPPED", active_member: "测试" }, env_state: "clean" };
+  const instructions = [
+    "请在 FlClash 中关闭 TUN，然后回到 Claude Guard 重试。",
+    "请在 FlClash 中将 DNS 增强模式从 fake-ip 改为 redir-host，应用更改后回到 Claude Guard 重试。",
+  ];
+  let instruction = instructions[0];
+  let reply;
+  const invoke = async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "start_tunnel") {
+      if (reply instanceof Error) throw reply;
+      if (reply !== undefined) return reply;
+      throw { mode_refusal: instruction };
+    }
+    if (cmd === "get_snapshot" && args.observeOnly) throw new Error("刷新失败");
+    if (cmd === "get_snapshot") return snapshot;
+  };
+  for (const [name, value] of Object.entries({document, window: {__TAURI__: {core: {invoke}}}, navigator: {platform:""}})) {
+    const prior = Object.getOwnPropertyDescriptor(globalThis,name);
+    Object.defineProperty(globalThis,name,{configurable:true,value});
+    t.after(() => prior ? Object.defineProperty(globalThis,name,prior) : delete globalThis[name]);
+  }
+  await import("../frontend/main.js");
+  await new Promise(resolve => setImmediate(resolve));
+  for (instruction of [...instructions,instructions.join(" "), "无法确认 FlClash 当前生效模式，请确认设置已应用后重试。"]) {
+    calls.length = 0;
+    await nodes.get("primary-switch-btn").click();
+    assert.deepEqual(calls, [["start_tunnel",{}],["get_snapshot",{observeOnly:true}]]);
+    assert.equal(nodes.get("action-feedback").textContent,instruction);
+  }
+  for (reply of [new Error("IPC response lost"), {ok:false}, {}, null]) {
+    calls.length = 0;
+    await nodes.get("primary-switch-btn").click();
+    assert.deepEqual(calls, [["start_tunnel",{}],["get_snapshot",{observeOnly:true}]]);
+  }
+});

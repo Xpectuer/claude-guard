@@ -181,6 +181,9 @@ const CONFLICT_PROCESS_PATTERNS: &[(&str, &str)] = &[
 
 /// Abstract host environment operations (real OS implementation in production, injectable in tests).
 pub trait EnvOperations: Send + Sync {
+    #[cfg(target_os = "macos")]
+    fn flclash_sample(&self, deadline: std::time::Instant) -> crate::flclash::Sample;
+
     fn inspect(
         &self,
         managed_mihomo_pid: Option<u32>,
@@ -303,6 +306,11 @@ impl ManagedProcessTerminator for SystemProcessTerminator {
 pub struct SystemEnvOperations;
 
 impl EnvOperations for SystemEnvOperations {
+    #[cfg(target_os = "macos")]
+    fn flclash_sample(&self, deadline: std::time::Instant) -> crate::flclash::Sample {
+        crate::flclash::system_sample(deadline)
+    }
+
     fn inspect(
         &self,
         managed_mihomo_pid: Option<u32>,

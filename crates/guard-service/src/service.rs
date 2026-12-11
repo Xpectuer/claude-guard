@@ -839,6 +839,10 @@ impl GuardService {
         }
 
         let result: Result<serde_json::Value, ServiceError> = match typed {
+            TypedRpcCall::ServiceStatusObserveOnly => to_json_val(self.status_snapshot(true).await),
+            TypedRpcCall::EnvInspectObserveOnly => {
+                to_json_val(self.environment_snapshot(true).await)
+            }
             TypedRpcCall::ServiceStatus => to_json_val(self.service_status().await),
             TypedRpcCall::TeamKeyImport(p) => self
                 .teamkey_import_with_session(p, session)
@@ -889,15 +893,21 @@ impl GuardService {
 
     /// `service.status` (SPEC Section 3.2) — never exposes `controller_addr` or `controller_secret`.
     pub async fn service_status(&self) -> ServiceStatusResult {
+        self.status_snapshot(false).await
+    }
+
+    async fn status_snapshot(&self, observe_only: bool) -> ServiceStatusResult {
         let mut rt = self.runtime.lock().await;
         // Crash termination is dispatched independently. A status read must
         // expose the Alert immediately even if it is the first to find the exit.
-        reap_crashed_mihomo_and_dispatch_fallback_locked(
-            &mut rt,
-            &mihomo_state_file_path(&self.config.data_dir),
-            &self.runtime,
-            &self.process_terminator,
-        );
+        if !observe_only {
+            reap_crashed_mihomo_and_dispatch_fallback_locked(
+                &mut rt,
+                &mihomo_state_file_path(&self.config.data_dir),
+                &self.runtime,
+                &self.process_terminator,
+            );
+        }
 
         let (active_member, expected_exit_ip, dns_profile, probe_urls) = match &rt.active_teamkey {
             Some(tk) => (
@@ -909,14 +919,32 @@ impl GuardService {
             None => (None, None, None, Vec::new()),
         };
 
+        // A passive view must not certify a cached READY after the child exited.
+        // WNOWAIT leaves the actual exit and all protection work for the normal watcher.
+        #[cfg(target_os = "macos")]
+        let stale = observe_only
+            && rt.running.as_ref().is_some_and(|child| {
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child.pid(),
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                rc != 0 || info.si_pid != 0
+            });
+        #[cfg(not(target_os = "macos"))]
+        let stale = observe_only && rt.running.is_some();
         ServiceStatusResult {
-            state: rt.state,
+            state: if stale { ServiceState::Alert } else { rt.state },
             tun_up: rt.tun_up,
-            process_alive: rt.running.is_some(),
-            tun_interface_confirmed: rt.tun_interface_confirmed,
+            process_alive: !stale && rt.running.is_some(),
+            tun_interface_confirmed: !stale && rt.tun_interface_confirmed,
             exit_probe_generation: rt.exit_probe_generation,
             killswitch_active: rt.killswitch_active,
-            killswitch_network_blocking: rt.killswitch_network_blocking(),
+            killswitch_network_blocking: !stale && rt.killswitch_network_blocking(),
             stop_unconfirmed: rt.stop_unconfirmed || rt.orphan_unconfirmed,
             mihomo_pid: rt.running.as_ref().map(RunningMihomo::pid),
             active_member,
@@ -1049,6 +1077,26 @@ impl GuardService {
         self.tunnel_start_with_session(params, None).await
     }
 
+    #[cfg(target_os = "macos")]
+    async fn admission_read<T: Send + 'static>(
+        deadline: std::time::Instant,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        // Dropping the set aborts work still in the blocking queue. A read already
+        // executing owns no service guard and its private result receiver is dropped.
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn_blocking(move || (std::time::Instant::now() < deadline).then(read));
+        workers.join_next().await?.ok()?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn flclash_sample(&self, deadline: std::time::Instant) -> crate::flclash::Sample {
+        let env = self.env_ops.clone();
+        Self::admission_read(deadline, move || env.flclash_sample(deadline))
+            .await
+            .unwrap_or_default()
+    }
+
     async fn tunnel_start_with_session(
         &self,
         params: TunnelStartParams,
@@ -1056,9 +1104,8 @@ impl GuardService {
     ) -> Result<TunnelStartResult, ServiceError> {
         self.reject_if_shutting_down()?;
         Self::check_session_revocation(session)?;
+        #[cfg(not(target_os = "macos"))]
         let _op_guard = self.operation_lock.lock().await;
-        self.reject_if_shutting_down()?;
-        Self::check_session_revocation(session)?;
         let cancellation = self.tun_cancel.subscribe();
         let cancellation_revision = cancellation.borrow().revision;
 
@@ -1070,6 +1117,65 @@ impl GuardService {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        let (_op_guard, admission_runtime) = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut signal = cancellation.clone();
+            let mut request_session = session.cloned();
+            let admission = async {
+                let op = self.operation_lock.lock().await;
+                let mut first = self.flclash_sample(deadline).await;
+                let rt = self.runtime.lock().await;
+                // Hold this Guard generation while validating the controller between
+                // enumerations. Either endpoint of the window can veto exclusion.
+                let owned = match rt.running.as_ref() {
+                    Some(child) => match child.launch_identity.as_ref() {
+                        Some(id)
+                            if first.instances.contains_key(id)
+                                && child.controller().health_check().await.is_ok() =>
+                        {
+                            Some(id)
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let mut last = self.flclash_sample(deadline).await;
+                if let Some(id) = owned {
+                    if last.instances.contains_key(id) {
+                        first.instances.remove(id);
+                        last.instances.remove(id);
+                    }
+                }
+                let decision =
+                    Self::admission_read(deadline, move || crate::flclash::decide(&first, &last))
+                        .await
+                        .unwrap_or_else(|| Err(crate::flclash::unknown()));
+                (op, rt, decision)
+            };
+            let (op, rt, decision) = tokio::select! {
+                biased;
+                _ = wait_for_tun_cancellation(&mut signal, cancellation_revision, &mut request_session) =>
+                    return Err(ServiceError::ConflictDetected("启动已取消".into())),
+                _ = tokio::time::sleep_until(deadline.into()) =>
+                    return Err(ServiceError::FlClashRefused(crate::flclash::unknown())),
+                result = admission => result,
+            };
+            // A synchronous final poll may have crossed the deadline. Check before
+            // publishing ANY decision, including a refusal with a qualified basis.
+            if std::time::Instant::now() >= deadline {
+                return Err(ServiceError::FlClashRefused(crate::flclash::unknown()));
+            }
+            self.reject_if_shutting_down()?;
+            Self::check_session_revocation(session)?;
+            if cancellation.borrow().revision != cancellation_revision {
+                return Err(ServiceError::ConflictDetected("启动已取消".into()));
+            }
+            decision.map_err(ServiceError::FlClashRefused)?;
+            (op, rt)
+        };
+        self.reject_if_shutting_down()?;
+        Self::check_session_revocation(session)?;
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         let (
             teamkey,
@@ -1078,6 +1184,9 @@ impl GuardService {
             prior_already_exited,
             prior_lock,
         ) = {
+            #[cfg(target_os = "macos")]
+            let mut rt = admission_runtime;
+            #[cfg(not(target_os = "macos"))]
             let mut rt = self.runtime.lock().await;
             // DEF-NP-02: Refuse starting a new tunnel while a prior stop has not confirmed exit.
             if rt.stop_unconfirmed {
@@ -3017,15 +3126,23 @@ impl GuardService {
     ///
     /// R3-11: Offloads blocking OS inspection commands to `spawn_blocking`.
     pub async fn env_inspect(&self) -> EnvInspectResult {
+        self.environment_snapshot(false).await
+    }
+
+    async fn environment_snapshot(&self, observe_only: bool) -> EnvInspectResult {
         let state_path = mihomo_state_file_path(&self.config.data_dir);
         let (managed_pid, crash_handle) = {
             let mut rt = self.runtime.lock().await;
-            let handle = reap_crashed_mihomo_and_dispatch_fallback_locked(
-                &mut rt,
-                &state_path,
-                &self.runtime,
-                &self.process_terminator,
-            );
+            let handle = if observe_only {
+                None
+            } else {
+                reap_crashed_mihomo_and_dispatch_fallback_locked(
+                    &mut rt,
+                    &state_path,
+                    &self.runtime,
+                    &self.process_terminator,
+                )
+            };
             (rt.running.as_ref().map(RunningMihomo::pid), handle)
         };
         if let Some(handle) = crash_handle {

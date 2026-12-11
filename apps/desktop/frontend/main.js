@@ -321,12 +321,12 @@ function renderSnapshot(snapshot) {
     : "未检测到本地安装";
 }
 
-async function refreshSnapshot() {
+async function refreshSnapshot(observeOnly = false) {
   try {
-    const snap = await invokeCmd("get_snapshot");
+    const snap = await invokeCmd("get_snapshot", { observeOnly: observeOnly === true });
     renderSnapshot(snap);
   } catch (err) {
-    showFeedback(el.actionFeedback, String(err), true);
+    if (!observeOnly) showFeedback(el.actionFeedback, String(err), true);
   }
 }
 
@@ -335,6 +335,7 @@ el.primaryBtn.addEventListener("click", async () => {
     return;
   }
   const view = describeTrafficLightView(currentSnapshot);
+  let observeOnly = view.primaryAction === "start";
   primaryBusy = true;
   renderSnapshot(currentSnapshot);
   showFeedback(el.actionFeedback, "");
@@ -342,6 +343,7 @@ el.primaryBtn.addEventListener("click", async () => {
   try {
     if (view.primaryAction === "start") {
       const res = await invokeCmd("start_tunnel");
+      observeOnly = res?.ok !== true;
       if (res.warnings && res.warnings.length > 0) {
         showFeedback(el.actionFeedback, `专线启动提示：${res.warnings.join("；")}`, !res.ok);
       } else if (res.ok) {
@@ -355,10 +357,11 @@ el.primaryBtn.addEventListener("click", async () => {
       showFeedback(el.actionFeedback, "已强制停止并确认内核退出");
     }
   } catch (err) {
-    showFeedback(el.actionFeedback, String(err), true);
+    observeOnly = view.primaryAction === "start";
+    showFeedback(el.actionFeedback, typeof err?.mode_refusal === "string" ? err.mode_refusal : String(err), true);
   } finally {
     primaryBusy = false;
-    await refreshSnapshot();
+    await refreshSnapshot(observeOnly);
   }
 });
 
