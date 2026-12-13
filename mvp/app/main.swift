@@ -601,6 +601,345 @@ enum Prober {
         }
         return nil
     }
+
+    /// HTTPS GET through an explicit local HTTP proxy (mihomo mixed port).
+    /// Used by the no-admin quick check; no env vars, no system proxy involved.
+    static func fetchVia(_ urlString: String, host: String, port: Int,
+                         timeout: TimeInterval = 10) async -> String? {
+        guard let url = URL(string: urlString) else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [
+            "HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port,
+            "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port,
+        ]
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        cfg.httpShouldSetCookies = false
+        let session = URLSession(configuration: cfg)
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.timeoutInterval = timeout
+        req.setValue("claude-guard-mvp/0.1", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return nil
+        }
+    }
+}
+
+// MARK: - No-admin quick check
+
+/// Starts the bundled mihomo in user mode on a loopback mixed port (no TUN, no
+/// root, no system proxy), probes the first `constraints.probe_urls` entry
+/// through it, compares the exit IP with `expected_exit_ip`, then always stops
+/// mihomo and removes its temp config (success, failure and SIGINT).
+enum CorePathCheck {
+    struct Result {
+        let passed: Bool
+        let exitIP: String?
+        /// One-line label for the UI; the CLI prints the step log separately.
+        let summary: String
+    }
+
+    private final class Cleanup {
+        let dir: URL
+        private let lock = NSLock()
+        private var process: Process?
+        private var done = false
+
+        init(dir: URL) { self.dir = dir }
+
+        func adopt(_ p: Process) {
+            lock.lock(); process = p; lock.unlock()
+        }
+
+        /// Kill the exact mihomo PID and delete the temp dir. Idempotent; safe
+        /// to call from a dispatch signal handler.
+        func perform() {
+            lock.lock()
+            if done { lock.unlock(); return }
+            done = true
+            let p = process
+            process = nil
+            lock.unlock()
+
+            if let p {
+                let pid = p.processIdentifier
+                if p.isRunning { p.terminate() }
+                var waited = 0
+                while p.isRunning, waited < 30 {  // up to 3s
+                    usleep(100_000)
+                    waited += 1
+                }
+                if p.isRunning { kill(pid, SIGKILL) }
+                p.waitUntilExit()
+            }
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    // MARK: socket helpers
+
+    private static func canBind(_ port: UInt16) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+    }
+
+    /// Prefer a stable port in 17890-17910 so the log is reproducible; fall
+    /// back to an ephemeral port picked by the kernel.
+    private static func freePort() -> Int? {
+        for candidate in 17890...17910 where canBind(UInt16(candidate)) {
+            return candidate
+        }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard bound else { return nil }
+        var out = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &out) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len) == 0
+            }
+        }
+        return named ? Int(UInt16(bigEndian: out.sin_port)) : nil
+    }
+
+    private static func portAccepts(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+    }
+
+    private static func logTailText(_ url: URL, lines: Int = 6) -> String {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return raw.split(separator: "\n").suffix(lines).joined(separator: "\n")
+    }
+
+    private final class Box {
+        var value: String?
+    }
+
+    /// Set by the signal trap, polled by the blocking wait loops, so cleanup
+    /// always happens on the thread that owns the temp dir and the child PID.
+    private final class SignalState {
+        private let lock = NSLock()
+        private var sig: Int32 = 0
+
+        var value: Int32 {
+            get { lock.lock(); defer { lock.unlock() }; return sig }
+            set { lock.lock(); sig = newValue; lock.unlock() }
+        }
+    }
+
+    private static let signals = SignalState()
+    private static var signalSources: [DispatchSourceSignal] = []
+
+    static var interrupted: Bool { signals.value != 0 }
+
+    private static func signalName(_ s: Int32) -> String? {
+        switch s {
+        case 0: return nil
+        case SIGINT: return "SIGINT"
+        case SIGTERM: return "SIGTERM"
+        default: return "signal \(s)"
+        }
+    }
+
+    private static func interruptResult(_ log: (String) -> Void) -> Result {
+        let name = signalName(signals.value) ?? "signal"
+        log("收到 \(name)，已停止 mihomo 并删除临时配置")
+        log("FAIL: 自检被中断（\(name)）")
+        return Result(passed: false, exitIP: nil, summary: "自检中断（\(name)）")
+    }
+
+    /// Synchronous wrapper: poll so a SIGINT/SIGTERM aborts the probe quickly.
+    private static func fetchThrough(_ urlString: String, port: Int) -> String? {
+        let sem = DispatchSemaphore(value: 0)
+        let box = Box()
+        Task {
+            if let body = await Prober.fetchVia(urlString, host: "127.0.0.1", port: port) {
+                let first = body.split(separator: "\n").first.map(String.init) ?? body
+                let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                box.value = trimmed.isEmpty || trimmed.count > 64 ? nil : trimmed
+            }
+            sem.signal()
+        }
+        while sem.wait(timeout: .now() + 0.1) == .timedOut {
+            if signals.value != 0 { return nil }
+        }
+        return box.value
+    }
+
+    private static func installSignalTrap() {
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            src.setEventHandler { signals.value = sig }
+            src.resume()
+            signalSources.append(src)  // keep the source alive
+        }
+    }
+
+    // MARK: main entry
+
+    /// Synchronous by design (CLI + background queue in the UI). `log` receives
+    /// one line per step and must not contain any credential material.
+    static func run(teamkeyPath: String, log: (String) -> Void) -> Result {
+        let tk: TeamKey
+        do {
+            tk = try TeamKeyReader.load(path: URL(fileURLWithPath: teamkeyPath))
+            log("teamkey: OK（验签 + 解密通过，仅内存）")
+            log("expected_exit_ip: \(tk.constraints.expectedExitIP)")
+        } catch {
+            let why = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            log("teamkey: FAIL — \(why)")
+            return Result(passed: false, exitIP: nil, summary: "自检失败：teamkey 不可用")
+        }
+
+        guard let probeURL = tk.constraints.probeURLs.first,
+              let host = URL(string: probeURL)?.host else {
+            log("probe: FAIL — teamkey 里没有可用的 probe_urls")
+            return Result(passed: false, exitIP: nil, summary: "自检失败：teamkey 没有 probe_urls")
+        }
+
+        guard let port = freePort() else {
+            log("port: FAIL — 找不到空闲本地端口")
+            return Result(passed: false, exitIP: nil, summary: "自检失败：找不到空闲本地端口")
+        }
+
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("claude-guard-quickcheck-\(getpid())", isDirectory: true)
+        let cfgURL = dir.appendingPathComponent("quickcheck.yaml")
+        let logURL = dir.appendingPathComponent("mihomo.log")
+        let cleanup = Cleanup(dir: dir)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            log("temp dir: FAIL — \(error.localizedDescription)")
+            return Result(passed: false, exitIP: nil, summary: "自检失败：无法创建临时目录")
+        }
+        installSignalTrap()
+        if interrupted {
+            cleanup.perform()
+            return interruptResult(log)
+        }
+
+        do {
+            let yaml = try ConfigBuilder.mixedConfig(tk, port: port)
+            try yaml.data(using: .utf8)?.write(to: cfgURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+            log("mixed config: mode 600, 127.0.0.1:\(port)（无 TUN、无 root、不改系统代理）")
+            let check = Shell.run(Env.mihomoPath.path, ["-t", "-d", dir.path, "-f", cfgURL.path])
+            log("mihomo -t: \(check.status == 0 ? "PASS" : "FAIL")")
+            guard check.status == 0 else {
+                if !check.output.isEmpty { log(check.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                cleanup.perform()
+                return Result(passed: false, exitIP: nil, summary: "自检失败：配置校验未通过")
+            }
+        } catch {
+            let why = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            log("mixed config: FAIL — \(why)")
+            cleanup.perform()
+            return Result(passed: false, exitIP: nil, summary: "自检失败：无法生成临时配置")
+        }
+
+        let proc = Process()
+        proc.executableURL = Env.mihomoPath
+        proc.arguments = ["-d", dir.path, "-f", cfgURL.path]
+        FileManager.default.createFile(atPath: logURL.path, contents: nil,
+                                       attributes: [.posixPermissions: 0o600])
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            proc.standardOutput = handle
+            proc.standardError = handle
+        }
+        do {
+            try proc.run()
+        } catch {
+            log("mihomo: FAIL — 无法启动（\(error.localizedDescription)）")
+            cleanup.perform()
+            return Result(passed: false, exitIP: nil, summary: "自检失败：无法启动 mihomo")
+        }
+        cleanup.adopt(proc)
+        log("mihomo: started pid \(proc.processIdentifier)（user 模式）")
+
+        var listening = false
+        for _ in 0..<80 {  // up to 8s
+            if signals.value != 0 { break }
+            if !proc.isRunning { break }
+            if portAccepts(port) { listening = true; break }
+            usleep(100_000)
+        }
+        guard listening else {
+            let wasInterrupted = interrupted
+            if !wasInterrupted { log("mihomo listening: FAIL — 127.0.0.1:\(port) 未就绪") }
+            let tailText = logTailText(logURL)
+            cleanup.perform()
+            if wasInterrupted { return interruptResult(log) }
+            if !tailText.isEmpty { log("mihomo log tail:\n\(tailText)") }
+            return Result(passed: false, exitIP: nil, summary: "自检失败：mihomo 未监听 \(port)")
+        }
+        log("mihomo listening: 127.0.0.1:\(port)（mixed）")
+        log("probe: \(host)")
+
+        let exitIP = fetchThrough(probeURL, port: port)
+        cleanup.perform()
+        log("mihomo: stopped, 临时配置已删除")
+
+        guard let exitIP else {
+            if interrupted { return interruptResult(log) }
+            let tailText = logTailText(logURL)
+            if !tailText.isEmpty { log("mihomo log tail:\n\(tailText)") }
+            log("exit ip: 无响应（服务端关闭连接 / 链路不通）")
+            log("FAIL: 服务端未放行该身份或链路不通")
+            return Result(passed: false, exitIP: nil, summary: "自检失败：服务端未放行 / 链路不通")
+        }
+
+        log("exit ip: \(exitIP)")
+        if exitIP == tk.constraints.expectedExitIP {
+            log("PASS: 出口等于 expected_exit_ip（\(exitIP)）")
+            return Result(passed: true, exitIP: exitIP, summary: "自检通过：出口 \(exitIP)")
+        }
+        log("FAIL: 出口 \(exitIP) 与期望 \(tk.constraints.expectedExitIP) 不一致")
+        return Result(passed: false, exitIP: exitIP,
+                      summary: "自检失败：出口 \(exitIP)（期望 \(tk.constraints.expectedExitIP)）")
+    }
 }
 
 // MARK: - App model
@@ -634,6 +973,8 @@ final class AppModel: ObservableObject {
     @Published var tunConflict: String?
     @Published var hasProxyBackup = false
     @Published var probeResult: String?
+    @Published var quickCheckBusy = false
+    @Published var quickCheckResult: String?
     @Published var logTail: String = ""
 
     private var teamKey: TeamKey?
@@ -796,6 +1137,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// No-admin core-path check: bundled mihomo in user mode on a loopback mixed
+    /// port, probe through it, never touches the system proxy or TUN.
+    func quickCheck() async {
+        guard !quickCheckBusy, !phase.isBusy, !phase.isConnected else { return }
+        if teamKey == nil { loadTeamKey() }
+        guard teamKey != nil else {
+            quickCheckResult = "自检失败：teamkey 不可用"
+            return
+        }
+        let path = teamKeyPath
+        quickCheckBusy = true
+        quickCheckResult = "自检中…"
+        let result = await Task.detached(priority: .userInitiated) { () -> CorePathCheck.Result in
+            CorePathCheck.run(teamkeyPath: path) { _ in }
+        }.value
+        quickCheckBusy = false
+        quickCheckResult = result.summary
+    }
+
     func openIPLocation() {
         guard let url = URL(string: "https://iplocation.net") else { return }
         NSWorkspace.shared.open(url)
@@ -877,6 +1237,19 @@ struct ContentView: View {
                     Task { await model.checkExit() }
                 }
                 .disabled(model.phase.isBusy)
+
+                Button("快速自检（免管理员）") {
+                    Task { await model.quickCheck() }
+                }
+                .disabled(model.quickCheckBusy || model.phase.isBusy || model.phase.isConnected)
+            }
+
+            if let check = model.quickCheckResult {
+                Text(check)
+                    .font(.system(size: 10))
+                    .foregroundStyle(check.hasPrefix("自检通过") ? Color.secondary : Color.red)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
 
             HStack(spacing: 6) {
@@ -949,7 +1322,7 @@ struct ContentView: View {
             Spacer(minLength: 0)
         }
         .padding(12)
-        .frame(width: 380, height: 280, alignment: .topLeading)
+        .frame(width: 380, height: 300, alignment: .topLeading)
         .onAppear { model.refreshEnvironment() }
     }
 
@@ -979,6 +1352,8 @@ enum CLI {
                           teamkeyPath: args.count > 4 ? args[4] : Env.defaultTeamKey.path)
         case "--probe":
             probe(urls: Array(args.dropFirst(2)))
+        case "--core-path-check":
+            corePathCheck(teamkeyPath: args.count > 2 ? args[2] : Env.defaultTeamKey.path)
         case "--proxy-off":
             if let err = SystemProxyControl.disable() {
                 print("FAIL: \(err)")
@@ -1017,10 +1392,11 @@ enum CLI {
             RunLoop.main.run()
         case "--snapshot-ui":
             guard args.count > 2 else {
-                print("usage: --snapshot-ui <out.png>")
+                print("usage: --snapshot-ui <out.png> [--with-quick-check]")
                 exit(2)
             }
-            Task { @MainActor in snapshotUI(out: args[2]) }
+            let withCheck = args.contains("--with-quick-check")
+            Task { @MainActor in await snapshotUI(out: args[2], quickCheck: withCheck) }
             RunLoop.main.run()
         default:
             return false
@@ -1032,24 +1408,44 @@ enum CLI {
     /// inside the process. Works without Screen Recording permission because the
     /// app draws its own view hierarchy.
     @MainActor
-    private static func snapshotUI(out: String) {
+    private static func snapshotUI(out: String, quickCheck: Bool = false) async {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.regular)
         let model = AppModel()
         model.refreshEnvironment()
+        if quickCheck {
+            // Drive the real UI action (not a shortcut) so the PNG proves the
+            // button path end to end: detached check + published result label.
+            await model.quickCheck()
+            print("quick check: \(model.quickCheckResult ?? "-")")
+        }
         let host = NSHostingView(rootView: ContentView().environmentObject(model))
-        host.frame = NSRect(x: 0, y: 0, width: 380, height: 280)
+        host.frame = NSRect(x: 0, y: 0, width: 380, height: 300)
         let win = NSWindow(contentRect: host.frame,
                            styleMask: [.titled], backing: .buffered, defer: false)
         win.title = "Claude Guard MVP"
+        // Force the light appearance: this box runs dark mode, and cached text
+        // (white) on a transparent bitmap is unreadable in the PNG.
+        win.appearance = NSAppearance(named: .aqua)
+        host.appearance = NSAppearance(named: .aqua)
         win.contentView = host
-        win.orderFrontRegardless()
-        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        win.makeKeyAndOrderFront(nil)
+        app.activate(ignoringOtherApps: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(2.0))
         host.layoutSubtreeIfNeeded()
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+        // 2x backing store so button titles stay legible in the PNG.
+        let scale: CGFloat = 2
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                         pixelsWide: Int(host.bounds.width * scale),
+                                         pixelsHigh: Int(host.bounds.height * scale),
+                                         bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else {
             print("snapshot failed: no bitmap rep")
             exit(4)
         }
+        rep.size = host.bounds.size
         host.cacheDisplay(in: host.bounds, to: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else {
             print("snapshot failed: no png data")
@@ -1064,6 +1460,7 @@ enum CLI {
         print("teamkey: \(model.teamKeySummary ?? model.teamKeyError ?? "-")")
         print("system proxy: \(model.systemProxy.isEnabled ? model.systemProxy.summary : "off")")
         print("tun conflict: \(model.tunConflict ?? "none")")
+        if let qc = model.quickCheckResult { print("quick check: \(qc)") }
         exit(0)
     }
 
@@ -1073,7 +1470,7 @@ enum CLI {
     private static func renderUI(out: String) {
         let model = AppModel()
         model.refreshEnvironment()
-        let view = ContentView().environmentObject(model).frame(width: 380, height: 280)
+        let view = ContentView().environmentObject(model).frame(width: 380, height: 300)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2
         guard let cg = renderer.cgImage else {
@@ -1155,6 +1552,13 @@ enum CLI {
         }
         sem.wait()
     }
+
+    /// No-admin quick check. Exit 0 only when the probe through the local mixed
+    /// proxy returns exactly `expected_exit_ip`.
+    private static func corePathCheck(teamkeyPath: String) {
+        let result = CorePathCheck.run(teamkeyPath: teamkeyPath) { print($0); fflush(stdout) }
+        exit(result.passed ? 0 : (CorePathCheck.interrupted ? 130 : 1))
+    }
 }
 
 // MARK: - App lifecycle
@@ -1167,7 +1571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
         let view = ContentView().environmentObject(model)
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 280),
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 300),
                            styleMask: [.titled, .closable, .miniaturizable],
                            backing: .buffered, defer: false)
         win.title = "Claude Guard MVP"

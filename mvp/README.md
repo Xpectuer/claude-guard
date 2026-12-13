@@ -124,8 +124,9 @@ APP=~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/Claude
 $APP --selftest [teamkey]     # 验签+解密+生成 TUN 配置+mihomo -t，打印脱敏摘要
 $APP --env                    # 系统代理 / 默认路由接口 / TUN 冲突 / mihomo 是否在跑
 $APP --probe https://ipinfo.io/ip   # 不走代理的探测，直接打印出口 IP
+$APP --core-path-check [teamkey]    # 免管理员快速自检：mixed 端口起 mihomo → 探针 → 比对出口 IP
 $APP --proxy-status | --proxy-off | --proxy-restore
-$APP --snapshot-ui out.png    # 进程内自绘窗口截图（无屏幕录制权限时也可用）
+$APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图（无屏幕录制权限时也可用）
 ```
 
 ## 已知限制（2026-12-13 实测）

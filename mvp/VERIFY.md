@@ -35,6 +35,33 @@
 # 期望最后两行：tun config: generated … lines / mihomo -t: PASS
 ```
 
+### 2b. 免管理员快速自检（不弹密码、不起 TUN、不改系统代理）
+
+用途：在还没恢复机主 UUID、或只想确认「链路通不通 + 出口 IP 对不对」时先跑一遍。
+它用当前选中的 `.teamkey`，以 **user 模式**在本机回环端口起一个临时 mihomo（mixed 端口），
+只探 teamkey 里第一条 `probe_urls`，比对 `expected_exit_ip`，然后停进程、删临时配置。
+
+操作：点「快速自检（免管理员）」按钮（在「检查出口」旁边）。
+
+预期：
+- 通过：按钮下方一行 `自检通过：出口 <expected_exit_ip>`。
+- 失败：`自检失败：服务端未放行 / 链路不通`，或 `自检失败：出口 x.x.x.x（期望 y.y.y.y）`。
+- 全程不弹管理员密码、不改系统代理、不新增 `utun`；「连接」按钮的状态不变。
+
+命令行等价（退出码 0 只在 PASS）：
+
+```sh
+APP=~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP
+$APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中的 teamkey
+```
+
+输出逐步一行：`teamkey: OK` → `mixed config: mode 600, 127.0.0.1:<port>` →
+`mihomo -t: PASS` → `mihomo listening: 127.0.0.1:<port>` → `probe: <host>` →
+`exit ip: …` → `PASS`/`FAIL`。端口优先取 17890–17910 里第一个空闲的，被占用就顺延或改用临时端口；
+临时配置在 `/tmp` 下（目录 700 / 文件 600），成功、失败、Ctrl-C 都会 kill 掉那个 mihomo PID 并删目录。
+
+注意：这条只证明「客户端参数 + 中转 + 落地」这一段；**它不证明 TUN 能起**，真实 TUN 仍需第 3 步。
+
 ### 3. 连接
 
 操作：点「连接」→ 系统弹窗里输入管理员密码。
@@ -86,4 +113,6 @@
 | 系统代理关闭/恢复 | 已执行：`scutil --proxy` 关闭前后 + 恢复后与初始逐字节一致 |
 | App 启动、窗口、UI 渲染 | 已执行：进程存活、CGWindowList 里 380×308 窗口在屏、`--snapshot-ui` 自绘截图 |
 | 真实 TUN 起停（第 3、5 步） | **未执行**：需要管理员密码，本轮无免密 sudo，按约束没有尝试提权 |
+| 免管理员快速自检（按钮 / `--core-path-check`） | 已执行：QA 身份 PASS（`163.61.199.95`），机主身份 FAIL（服务端关闭连接） |
+| 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |
