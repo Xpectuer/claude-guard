@@ -1,0 +1,89 @@
+# 真机验收（5 步，macOS）
+
+前置：
+
+- 用 `~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
+- 服务器侧必须先恢复机主的 UUID：本轮实测机主的 teamkey REALITY 认证通过、但 VLESS 首包后
+  被服务端关闭（详见 `EXPERIENCE.md` §4）。UUID 不恢复，第 3 步一定停在「错误」。
+- 需要管理员密码（连接、断开各弹一次）。
+
+---
+
+### 1. 打开 app，处理系统代理警告
+
+预期：
+- 状态点是灰色，文字「未连接」。
+- teamkey 一行显示 `✓ <成员名> · 出口 163.61.199.95 · 11 个 Claude 域`。
+- 如果本机系统代理是开着的，出现红字「⚠️ 检测到系统代理已开启（…:7890），会绕过 TUN」
+  和「关闭系统代理」按钮。
+
+操作：点「关闭系统代理」。
+
+预期：警告消失；此时 `scutil --proxy` 里 `HTTPEnable/HTTPSEnable/SOCKSEnable` 都变成 0。
+（想还原就点「恢复系统代理」，会按点击前的快照恢复。）
+
+### 2. 确认 teamkey
+
+预期：第 1 步的 `✓` 行存在（默认读 `~/.claude-guard-admin/dist/ClaudeGuard-jiaye.teamkey`）。
+换文件用「导入 .teamkey…」；文件不存在或被改过时显示红字
+「找不到 .teamkey 文件」/「teamkey 验签失败」。
+
+可选命令行复核（不打印任何明文凭据）：
+
+```sh
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP --selftest
+# 期望最后两行：tun config: generated … lines / mihomo -t: PASS
+```
+
+### 3. 连接
+
+操作：点「连接」→ 系统弹窗里输入管理员密码。
+
+预期：
+- 状态先变「连接中…」，25 秒内变成「已连接（出口 163.61.199.95）」。
+- 同一时间 `ifconfig | grep utun` 会多一个 utun 接口，`route -n get default` 的 `interface`
+  变成该 `utun*`。
+- 失败时状态显示「错误：…」，界面下方会贴出 `mihomo.log` 尾部几行。
+
+失败时按顺序排查：
+1. 系统代理是否还开着（回到第 1 步）。
+2. 是否已有别的 TUN（FlClash/ClashX）占着默认路由 —— 界面会提示。
+3. 服务器侧 UUID/白名单是否已恢复（见前置）。
+
+### 4. 浏览器看出口
+
+操作：点「打开 iplocation.net」。
+
+预期：浏览器（默认浏览器，走 TUN）打开 `iplocation.net`，页面上的 IP 是 `163.61.199.95`，
+归属新加坡。可再点一次「检查出口」，界面应显示「出口 163.61.199.95（符合预期）」。
+
+> 若机主的身份还没恢复、临时用 QA teamkey 测试：`ipinfo.io` 能出 `163.61.199.95`，
+> 但 `iplocation.net` 会被服务端关闭（QA 身份不在白名单），这是服务端限制，不是客户端问题。
+
+### 5. 断开与清理
+
+操作：点「断开」→ 再输一次管理员密码。
+
+预期：
+- 状态回到「未连接」。
+- `route -n get default` 的 `interface` 回到 `en0`（或原物理网卡），新增的 `utun` 消失。
+- `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 被删除，
+  `mihomo.pid` 不存在，`engine/` 被清掉。
+- 直接关窗口/退出 app 时：如果 TUN 还在跑，会先弹「TUN 可能仍在运行」，确认后尝试断开；
+  断开失败会再提示一次，不会静默留下 root 进程。
+
+收尾（可选）：确认系统代理状态符合预期，必要时点「恢复系统代理」。
+
+---
+
+## 本轮实际执行到哪一步（别过度声称）
+
+| 项目 | 状态 |
+| --- | --- |
+| teamkey 验签+解密（机主 / QA 两份） | 已执行，通过 |
+| 生成 TUN 配置 + `mihomo -t` 校验 | 已执行，PASS（机主 59 行 / QA 58 行） |
+| 核心链路（user 模式 mixed 端口，无 TUN 无 root） | 已执行：QA 身份 `https://ipinfo.io/ip` → `163.61.199.95`；`https://claude.ai/login` → 403 + `cf-mitigated: challenge`；机主身份 → 首包后服务端关闭 |
+| 系统代理关闭/恢复 | 已执行：`scutil --proxy` 关闭前后 + 恢复后与初始逐字节一致 |
+| App 启动、窗口、UI 渲染 | 已执行：进程存活、CGWindowList 里 380×308 窗口在屏、`--snapshot-ui` 自绘截图 |
+| 真实 TUN 起停（第 3、5 步） | **未执行**：需要管理员密码，本轮无免密 sudo，按约束没有尝试提权 |
+| 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |
