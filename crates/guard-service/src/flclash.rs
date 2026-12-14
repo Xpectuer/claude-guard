@@ -180,6 +180,30 @@ fn matches_known_candidate_identity(instance: &Instance) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn is_apple_system_binary_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/System/")
+        || s.starts_with("/usr/libexec/")
+        || s.starts_with("/usr/sbin/")
+        || s.starts_with("/usr/bin/")
+        || s.starts_with("/sbin/")
+        || s.starts_with("/bin/")
+        || s.starts_with("/Library/Apple/")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_verified_apple_platform_process(obs: &ProcessObservation) -> bool {
+    obs.is_platform_binary
+        && obs.team_id.is_none()
+        && obs
+            .instance
+            .signing_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("com.apple."))
+        && is_apple_system_binary_path(&obs.instance.image)
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn observation_metadata_complete(obs: &ProcessObservation) -> bool {
     obs.instance.started.0 != 0
         && obs.cs_valid
@@ -208,7 +232,7 @@ pub(crate) fn classify_observations(
             for &(local, remote, is_v6) in &obs.endpoints.tcp_loopback_established {
                 self_tcp_pairs.insert((remote, local, is_v6));
             }
-        } else if obs.is_platform_binary && observation_metadata_complete(obs) {
+        } else if is_verified_apple_platform_process(obs) && observation_metadata_complete(obs) {
             for sock in &obs.endpoints.unix_sockets {
                 if sock.pcb != 0 {
                     platform_unix_pcbs.insert(sock.pcb);
@@ -220,7 +244,7 @@ pub(crate) fn classify_observations(
     let mut classes = BTreeMap::new();
 
     // Pass 1: seed explicitly identified candidates, FlClash/clash/mihomo socket holders,
-    // and unattributed (non-platform, no Apple Developer Team ID) utun control holders.
+    // and non-platform utun control holders regardless of any third-party Team ID.
     for obs in observations {
         let pid = obs.instance.pid;
         if pid == self_pid {
@@ -237,7 +261,7 @@ pub(crate) fn classify_observations(
                     .is_some_and(is_flclash_or_mihomo_socket_path)
         });
         let unattributed_utun =
-            obs.endpoints.has_utun_control && !obs.is_platform_binary && obs.team_id.is_none();
+            obs.endpoints.has_utun_control && !is_verified_apple_platform_process(obs);
 
         if known_identity {
             classes.insert(
@@ -304,7 +328,7 @@ pub(crate) fn classify_observations(
                 .tcp_loopback_established
                 .iter()
                 .any(|pair| flagged_tcp_peers.contains(pair));
-            let linked_pipe = !obs.is_platform_binary
+            let linked_pipe = !is_verified_apple_platform_process(obs)
                 && obs
                     .endpoints
                     .pipes
@@ -322,9 +346,10 @@ pub(crate) fn classify_observations(
     }
 
     // Pass 3: classify remaining processes. Require complete verifiable metadata to exclude.
-    // Apple platform binaries and Apple Developer TeamID-signed binaries without candidate
-    // linkage are excluded; ad-hoc/untrusted processes are only excluded when readable FDs
-    // prove they hold no control listeners or non-Guard/non-system management connections.
+    // Only verified Apple OS platform binaries without candidate linkage may bypass endpoint
+    // checks; any non-platform process (including those bearing an arbitrary Developer Team ID)
+    // is excluded ONLY when readable FDs prove it holds no control listeners or non-Guard /
+    // non-system management connections.
     for obs in observations {
         let pid = obs.instance.pid;
         if pid == self_pid || classes.contains_key(&pid) {
@@ -334,7 +359,7 @@ pub(crate) fn classify_observations(
             classes.insert(pid, ProcessClass::UnexcludableBackground);
             continue;
         }
-        if obs.is_platform_binary || obs.team_id.is_some() {
+        if is_verified_apple_platform_process(obs) {
             classes.insert(pid, ProcessClass::ExcludedUnrelated);
             continue;
         }
@@ -383,6 +408,42 @@ pub(crate) fn classify_observations(
     }
 
     classes
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn populate_sample_from_observations(
+    sample: &mut Sample,
+    console: (u32, i64, i64),
+    self_pid: u32,
+    observations: Vec<ProcessObservation>,
+    mut read_mode: impl FnMut(&Instance, (u32, i64, i64)) -> Evidence,
+) {
+    let classes = classify_observations(self_pid, &observations);
+    for obs in observations {
+        if obs.instance.pid == self_pid {
+            continue;
+        }
+        match classes
+            .get(&obs.instance.pid)
+            .copied()
+            .unwrap_or(ProcessClass::UnexcludableBackground)
+        {
+            ProcessClass::ExcludedUnrelated => {}
+            ProcessClass::Candidate => {
+                let evidence = if !obs.identity_consistent {
+                    sample.complete = false;
+                    Evidence::Unknown
+                } else {
+                    read_mode(&obs.instance, console)
+                };
+                sample.instances.insert(obs.instance, evidence);
+            }
+            ProcessClass::UnexcludableBackground => {
+                sample.complete = false;
+                sample.instances.insert(obs.instance, Evidence::Unknown);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -871,7 +932,7 @@ fn enumerate_with(
     until: std::time::Instant,
     console_stamp: impl Fn() -> Option<(u32, i64, i64)>,
     select_pids: impl FnOnce(&[u32]) -> (Vec<u32>, bool),
-    mut read_mode: impl FnMut(&Instance, (u32, i64, i64)) -> Evidence,
+    read_mode: impl FnMut(&Instance, (u32, i64, i64)) -> Evidence,
 ) -> Sample {
     use crate::platform_user::resolve_unix_pid_executable_path;
 
@@ -935,32 +996,7 @@ fn enumerate_with(
         });
     }
 
-    let classes = classify_observations(self_pid, &observations);
-    for obs in observations {
-        if obs.instance.pid == self_pid {
-            continue;
-        }
-        match classes
-            .get(&obs.instance.pid)
-            .copied()
-            .unwrap_or(ProcessClass::UnexcludableBackground)
-        {
-            ProcessClass::ExcludedUnrelated => {}
-            ProcessClass::Candidate => {
-                let evidence = if !obs.identity_consistent {
-                    sample.complete = false;
-                    Evidence::Unknown
-                } else {
-                    read_mode(&obs.instance, console)
-                };
-                sample.instances.insert(obs.instance, evidence);
-            }
-            ProcessClass::UnexcludableBackground => {
-                sample.complete = false;
-                sample.instances.insert(obs.instance, Evidence::Unknown);
-            }
-        }
-    }
+    populate_sample_from_observations(&mut sample, console, self_pid, observations, read_mode);
 
     if std::time::Instant::now() >= until {
         sample.complete = false;
@@ -1183,14 +1219,15 @@ mod tests {
         apple_daemon.is_platform_binary = true;
         apple_daemon.endpoints.tcp_listeners.push(49177);
 
-        // 2. Signed third-party app with Apple Developer Team ID listening on loopback TCP.
-        let mut signed_app = obs(
+        // 2. Signed third-party process with a Developer Team ID and an unattributed loopback TCP
+        //    listener MUST NOT be excluded merely for having a Team ID.
+        let mut signed_listener = obs(
             31,
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             Some("com.google.Chrome"),
         );
-        signed_app.team_id = Some("EQHXZ8M8AV".into());
-        signed_app.endpoints.tcp_listeners.push(9222);
+        signed_listener.team_id = Some("EQHXZ8M8AV".into());
+        signed_listener.endpoints.tcp_listeners.push(9222);
 
         // 3. Normal unrelated ad-hoc CLI binary with only internal socketpair + syslog.
         let mut unrelated_cli = obs(32, "/tmp/unrelated-tool", Some("unrelated-tool"));
@@ -1222,21 +1259,102 @@ mod tests {
             remote_path: Some("/var/run/claude-guard/claude-guard.sock".into()),
         });
 
+        // 5. Signed third-party app whose readable FDs prove zero control/management/TUN endpoints.
+        let mut signed_unrelated = obs(
+            34,
+            "/Applications/PlainEditor.app/Contents/MacOS/PlainEditor",
+            Some("com.example.PlainEditor"),
+        );
+        signed_unrelated.team_id = Some("EQHXZ8M8AV".into());
+
         let classes = classify_observations(
             self_pid,
             &[
                 guard_self,
                 apple_daemon,
-                signed_app,
+                signed_listener,
                 unrelated_cli,
                 guard_ui_client,
+                signed_unrelated,
             ],
         );
 
         assert_eq!(classes[&30], ProcessClass::ExcludedUnrelated);
-        assert_eq!(classes[&31], ProcessClass::ExcludedUnrelated);
+        assert_eq!(classes[&31], ProcessClass::UnexcludableBackground);
         assert_eq!(classes[&32], ProcessClass::ExcludedUnrelated);
         assert_eq!(classes[&33], ProcessClass::ExcludedUnrelated);
+        assert_eq!(classes[&34], ProcessClass::ExcludedUnrelated);
+    }
+
+    #[test]
+    fn signed_team_id_with_tcp_listener_or_utun_cannot_be_excluded_as_empty_set() {
+        let self_pid = 10;
+        let console = (501, 1, 1);
+        let guard_self = obs(
+            self_pid,
+            "/usr/local/bin/claude-guard-service",
+            Some("guard"),
+        );
+
+        // Counterexample 1: arbitrary Developer Team ID + loopback TCP listener + unattributed role.
+        let mut team_tcp = obs(
+            41,
+            "/Applications/VendorAgent.app/Contents/MacOS/agent",
+            Some("com.vendor.agent"),
+        );
+        team_tcp.team_id = Some("9ABC123DEF".into());
+        team_tcp.endpoints.tcp_listeners.push(19090);
+
+        // Counterexample 2: arbitrary Developer Team ID + utun control socket + unattributed role.
+        let mut team_utun = obs(
+            42,
+            "/Applications/VendorTunnel.app/Contents/MacOS/helper",
+            Some("com.vendor.helper"),
+        );
+        team_utun.team_id = Some("9ABC123DEF".into());
+        team_utun.endpoints.has_utun_control = true;
+
+        for target in [team_tcp, team_utun] {
+            let expected_instance = target.instance.clone();
+            let build_sample = || {
+                let mut sample = Sample {
+                    console: Some(console),
+                    complete: true,
+                    ..Default::default()
+                };
+                populate_sample_from_observations(
+                    &mut sample,
+                    console,
+                    self_pid,
+                    vec![guard_self.clone(), target.clone()],
+                    |_, _| Evidence::Unknown,
+                );
+                sample
+            };
+
+            let first = build_sample();
+            let second = build_sample();
+
+            assert_eq!(
+                first.instances.get(&expected_instance),
+                Some(&Evidence::Unknown),
+                "signed Team ID process with relevant endpoint must enter sample as Unknown: {first:?}"
+            );
+            assert!(
+                !first.complete && !second.complete,
+                "unattributed signed process with relevant endpoint must mark enumeration incomplete"
+            );
+            let refusal = decide(&first, &second)
+                .expect_err("double sampling must refuse and never admit via empty set");
+            assert_eq!(refusal, unknown());
+            assert_eq!(refusal.codes(), ["MODE_UNKNOWN"]);
+            assert!(!refusal.unknown_after_verified_tun_on);
+            let rpc = crate::error::ServiceError::FlClashRefused(refusal).to_rpc_error();
+            assert_eq!(
+                rpc.data.unwrap()["unknown_basis"],
+                "MODE_OR_IDENTITY_UNVERIFIED"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
