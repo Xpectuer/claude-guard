@@ -335,3 +335,11 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
    若日志有 `WARN: 残留外来 128.0.0.0/1 …`，把整行和 netstat 发回。
 7. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
    再用 `--env` / `--diagnostics` / `--selftest` / `--claude-trace` 收集状态。
+
+## 0.3.0 CLI（2026-12-14）
+
+- 从 0.2.10 的 34314a3 生成同源起停逻辑，保留 on-link/scoped 网关判断。CLI 版剥离用户目录初始化、chown 和按进程命令行批量停止的兜底逻辑。用户可写的 YAML 单做属主检查不足以作为免密 root 的可信输入，故在 root 隔离目录用签名文件重新生成并比对。
+- 本机旧服务在运行，未停止，也未修改系统代理、DNS、路由或 sudoers。用户态 check 得到 163.61.199.95，Claude trace SG 通过。实际管理员安装、免密起停和网络恢复仍需 Air 验收。
+- macOS 自带 Bash 的 set -e 对独立的双括号条件没有可靠退出行为。关键授权判断显式退出，安装桩在最终校验失败时复核旧规则、旧 helper 和首次安装清理。真实 visudo 可用普通用户检查临时规则。
+- 路由桩测并行复跑 38 个场景，316 项断言通过。CLI 测试同时覆盖真实 visudo 语法检查、安装/卸载拒绝时的 JSON、签名配置一致性和篡改拒绝。权限位在临时目录验证，真实 root 所有权和普通用户不可写性仍以 Air 验收为准。
+- 交付包 ClaudeGuardMVP-0.3.0.zip 的 SHA-256 为 `f8dfdba19fe9d532bcb8d33114bc367b2d18c797e8f28e31adc1e22ac105a722`。

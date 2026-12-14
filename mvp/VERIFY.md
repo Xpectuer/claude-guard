@@ -1,3 +1,22 @@
+# 0.3.0 CLI 验收（macOS arm64）
+
+1. 在构建机运行 `cd mvp && ./build.sh && python3 tests/cli_test.py`。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚与输入篡改拒绝。路由回归另跑 `python3 tests/route_cleanup_test.py`。
+2. Air 核对 ZIP 哈希和签名，按 README 设置 CLI 和 KEY_PATH。先跑 import-teamkey、preflight、selftest、check。检查旧服务、Tailscale DNS 和外来前缀告警，冲突由机主处理。
+3. 控制台管理员执行 install-helper。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，随后用普通用户运行 start，不应再次要求密码。
+4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。复查 status，1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。核对 logs 无密钥内容。
+5. stop 后确认 PID 已退出、路由回到连接前、DNS 和代理恢复。检查外来路由仍在。卸载后确认两个入口和规则已移除，start 和 stop 返回需要授权的非零状态。
+
+```sh
+H="/Library/Application Support/ClaudeGuardMVP/helper"
+for file in "$H" "$H/start-helper" "$H/stop-helper" "$H/mihomo"; do
+  stat -f '%Su %Sg %Sp' "$file"   # root wheel 755
+  test ! -w "$file" || exit 1
+done
+stat -f '%Su %Sg %Sp' /etc/sudoers.d/claudeguard-mvp  # root wheel 440
+```
+
+以下为 0.2.10 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
+
 # 真机验收（5 步，macOS，0.2.10）
 
 前置（**0.2.10 必做**，否则 start 会按设计 fail closed）：

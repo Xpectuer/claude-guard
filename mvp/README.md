@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.10`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.0`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -8,6 +8,7 @@
 
 ```
 mvp/
+├── cli/                            # CLI 入口、Swift 命令和管理员安装脚本
 ├── app/main.swift                  # 全部 App 逻辑（单文件，SwiftUI + CryptoKit）
 ├── app/Info.plist                  # bundle id com.claudeguard.mvp，min macOS 13
 ├── app/Resources/start-mihomo.sh   # root 启动脚本（固定路径，无参数）
@@ -18,6 +19,33 @@ mvp/
 ├── EXPERIENCE.md                   # 既有链路/探测经验与本轮实测结论
 └── VERIFY.md                       # 真机 5 步验收清单
 ```
+
+## 0.3.0 终端使用
+
+将 ZIP 解压到可信目录。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
+
+```sh
+CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
+"$CLI" --help
+"$CLI" import-teamkey "$KEY_PATH" --json
+"$CLI" env --json
+"$CLI" preflight --json
+"$CLI" selftest --json
+"$CLI" check --json
+"$CLI" install-helper --json
+"$CLI" start --json
+"$CLI" status --json
+"$CLI" logs --tail 30 --json
+"$CLI" stop --json
+# 不再使用时
+"$CLI" uninstall-helper --json
+```
+
+- 本地构建后也可用 `mvp/cli/claude-guard-mvp`。自定义位置用 `MVP_APP` 指向构建出的 .app。单次指定文件用 `start|selftest|check --teamkey PATH`。
+- `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，需另看 `mihomo`、`tun`、`routes` 和 `warnings`。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置和备份存在性，省略日志原文与配置内容。
+- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。连接会暂时关闭已开启的系统代理开关，stop 按 CLI 独立备份恢复。代理和 DNS 备份有 12 小时有效期，超时或异常中断请核对网络设置，过期备份不会自动套用。命令意外中断后先执行 status 和 stop。
+- 安装器只在管理员交互授权时执行。升级需先 stop，再用新版重新 install-helper。固定目录为 `/Library/Application Support/ClaudeGuardMVP/helper`。sudoers 仅授予安装时控制台用户两个绝对路径、无参数的 start-helper 和 stop-helper。运行时用 `sudo -n`，不会弹窗，也不会停止旧服务、修改 Tailscale 或代删外来路由。
+- 用户写入权限 600 的 runtime.yaml 和临时加密文件。helper 校验控制台、属主及目录，以该用户身份读取输入，使用已安装的公钥重新验签并生成配置，与用户配置逐字节比较。root mihomo 只读 root 的 session 副本。CLI 的 PID、TUN、DNS、路由记录与 GUI 分开，日志和路由记录只给控制台用户读权限。卸载移除规则与 helper，保留诊断目录。
 
 ## 范围（MVP）
 
@@ -53,8 +81,8 @@ cd mvp
 产物：
 
 ```
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.10.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-0.3.0/ClaudeGuardMVP.app
+~/Downloads/ClaudeGuardMVP-0.3.0/ClaudeGuardMVP-0.3.0.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。

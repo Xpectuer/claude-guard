@@ -120,8 +120,12 @@ enum TeamKeyReader {
     }
 
     static func adminPublicKeyData() throws -> Data {
+        #if VERIFY_ONLY
+        let candidates = [URL(fileURLWithPath: "/Library/Application Support/ClaudeGuardMVP/helper/admin.pub")]
+        #else
         let candidates = [Env.adminPubKey,
                           Env.runtimeDir.appendingPathComponent("admin.pub")]
+        #endif
         for url in candidates {
             guard let raw = try? String(contentsOf: url, encoding: .utf8) else { continue }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -134,9 +138,12 @@ enum TeamKeyReader {
         guard FileManager.default.fileExists(atPath: path.path) else {
             throw TeamKeyError.fileMissing(path.path)
         }
+        return try decode(Data(contentsOf: path))
+    }
+
+    static func decode(_ raw: Data) throws -> TeamKey {
         let envelope: [String: Any]
         do {
-            let raw = try Data(contentsOf: path)
             guard let obj = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
                 throw TeamKeyError.malformed("顶层不是 JSON 对象")
             }
@@ -147,7 +154,7 @@ enum TeamKeyReader {
             throw TeamKeyError.malformed("无法解析 JSON")
         }
 
-        guard let v = envelope["v"] as? Int else { throw TeamKeyError.malformed("缺少 v") }
+        guard let v = envelope["v"] as? Int, UInt32(exactly: v) != nil else { throw TeamKeyError.malformed("缺少 v") }
         guard let nonceB64 = envelope["nonce"] as? String,
               let ctB64 = envelope["ciphertext"] as? String,
               let sigB64 = envelope["signature"] as? String else {
@@ -399,6 +406,19 @@ enum ConfigBuilder {
     }
 }
 
+#if VERIFY_ONLY
+// Installed separately. No GUI, general CLI, user key fallback or output path.
+@main
+enum VerifyRuntime {
+    static func main() {
+        guard CommandLine.arguments.count == 2,
+              let key = try? TeamKeyReader.decode(FileHandle.standardInput.readDataToEndOfFile()),
+              let yaml = try? ConfigBuilder.tunConfig(key, physInterface: CommandLine.arguments[1])
+        else { exit(15) }
+        FileHandle.standardOutput.write(Data(yaml.utf8))
+    }
+}
+#else
 // MARK: - Process helpers
 
 struct CommandResult {
@@ -1055,8 +1075,8 @@ enum TunProbe {
     }
 
     // Include reused routes and pre-TUN resolutions of hostname proxies.
-    static func physicalRouteFailure(_ phys: String) -> String? {
-        guard let record = try? String(contentsOf: Env.routesOwned, encoding: .utf8) else {
+    static func physicalRouteFailure(_ phys: String, recordURL: URL = Env.routesOwned) -> String? {
+        guard let record = try? String(contentsOf: recordURL, encoding: .utf8) else {
             return "无法读取本次路由记录"
         }
         let lines = record.components(separatedBy: .newlines)
@@ -2753,6 +2773,8 @@ enum CLI {
         let args = CommandLine.arguments
         guard args.count > 1 else { return false }
         switch args[1] {
+        case "--mvp-cli":
+            AgentCLI.run(Array(args.dropFirst(2)))
         case "--selftest":
             selftest(teamkeyPath: args.count > 2 ? args[2] : Env.defaultTeamKey.path)
         case "--gen-tun-config":
@@ -3934,3 +3956,4 @@ enum ClaudeGuardMVPApp {
         app.run()
     }
 }
+#endif

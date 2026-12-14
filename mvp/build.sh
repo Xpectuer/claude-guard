@@ -10,7 +10,7 @@
 # this build machine's $HOME. The build fails if it finds one.
 #
 # Usage:
-#   ./build.sh                     # build + zip into ~/Downloads/ClaudeGuardMVP-20261213
+#   ./build.sh                     # build + zip into ~/Downloads/ClaudeGuardMVP-0.3.0
 #   MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh
 set -euo pipefail
 
@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 MIHOMO_SRC="${MIHOMO_SRC:-$HOME/.claude-guard-admin/stage-arm64/mihomo}"
 ADMIN_PUB_SRC="${ADMIN_PUB_SRC:-$HOME/.claude-guard-admin/admin.pub}"
 MIHOMO_SHA256_EXPECTED="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
-OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-20261213}"
+OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-0.3.0}"
 PLIST="$HERE/app/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 APP="$OUT_DIR/ClaudeGuardMVP.app"
@@ -50,7 +50,7 @@ mkdir -p "$BUILD"
 swiftc -O -parse-as-library \
   -target arm64-apple-macos13.0 \
   -o "$BUILD/ClaudeGuardMVP" \
-  "$HERE/app/main.swift"
+  "$HERE/app/main.swift" "$HERE/cli/AgentCLI.swift"
 
 step "assemble bundle"
 rm -rf "$APP"
@@ -65,6 +65,25 @@ for s in start-mihomo.sh stop-mihomo.sh; do
   cp "$HERE/app/Resources/$s" "$APP/Contents/Resources/$s"
   chmod 755 "$APP/Contents/Resources/$s"
 done
+
+CLI="$APP/Contents/Resources/cli"
+mkdir "$CLI"
+swiftc -O -parse-as-library -D VERIFY_ONLY -target arm64-apple-macos13.0 \
+  -o "$CLI/verify-runtime" "$HERE/app/main.swift"
+cp "$HERE/cli/"{claude-guard-mvp,session.sh,install.sh} "$CLI/"
+# Share the GUI route implementation. Strip its user-directory prologue,
+# ownership transfers and broad process scan for the isolated root session.
+for action in start stop; do
+  sed "s/ACTION/$action/" "$HERE/cli/helper.sh" > "$CLI/$action-helper"
+  sed -e '1,/^RUNTIME_DIR=/d' -e '/^RES=/d' -e '/^[[:space:]]*chown /d' \
+    -e 's/if \[ "$CFG_OWNER" != "$CONSOLE_USER" \]/if [ "$CFG_OWNER" != root ]/' \
+    -e '/^for p in .*ps -axo/,/^done/d' -e '/tail -n 20/d' \
+    "$HERE/app/Resources/$action-mihomo.sh" > "$CLI/$action-body"
+  grep -q '^CFG=' "$CLI/$action-body"
+  /bin/bash -n "$CLI/$action-body"
+done
+grep -Fq 'if [ "$CFG_OWNER" != root ]' "$CLI/start-body"
+chmod 755 "$CLI"/*
 
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
