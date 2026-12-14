@@ -22,7 +22,7 @@ mvp/
 
 ## 0.3.0 终端使用
 
-将 ZIP 解压到可信目录。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
+解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
 
 ```sh
 CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
@@ -938,7 +938,7 @@ sha256 43d966d7ea31a0ac3545ecf26958918a1e1e389523d6467e4d6d2a1c18f1b131
 ## 0.2.1（2026-12-14）：跨用户路径修复
 
 0.2.0 的 app 只在构建它的那个用户下能用（见「跨用户路径规则」）：M1 上构建的 bundle
-把 `/Users/zhengjiaye/…` 写死在两个 root helper 里，Air（用户 `zhengjy`）点「连接」就报
+把 `/Users/<builder>/…` 写死在两个 root helper 里，Air（用户 `zhengjy`）点「连接」就报
 `错误：启动 mihomo 失败 / 0:126: execution error: ERROR: runtime.yaml missing (12)`。
 0.2.1 把 `RUNTIME_DIR` 改成运行时从控制台用户推导，并在 `build.sh` 里对 bundle 做路径断言。
 
@@ -958,9 +958,9 @@ sha256 2ed86f623b635ae920fdc40c17d6cb7f30c9da7a3f3ae3a8c148f2bc6e462e63
 | 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies Designated Requirement |
 | 验签+解密+TUN 配置+`mihomo -t` | `--selftest <机主 teamkey>` | teamkey OK（jiaye，dns_profile cn，11 个 Claude 域，59 行配置），`mihomo -t: PASS` |
 | 免管理员核心链路 | `--core-path-check <机主 teamkey>` | PASS，`127.0.0.1:17890` mixed → `ipinfo.io` → `163.61.199.95`，退出 0 |
-| bundle 内构建机路径 | `grep -R -a '/Users/zhengjiaye' ClaudeGuardMVP.app` | 0 命中（构建脚本里同类断言已在装配阶段执行） |
+| bundle 内构建机路径 | `grep -R -a '/Users/<builder>' ClaudeGuardMVP.app` | 0 命中（构建脚本里同类断言已在装配阶段执行） |
 | helper 脚本真实执行 | 用 `--gen-test-config` 生成 mixed 配置放进运行时目录，再跑 bundle 里的两个脚本 | `started pid …` → 幂等 `already running` → `stopped`；`mihomo.pid` 为 644，`engine/`、`runtime.yaml`、`mihomo.log` 清理干净 |
-| 跨用户模拟 | 把脚本里的控制台用户置为 `zhengjy`/`root`/`a b` | 分别 `runtime.yaml missing (looked in /Users/zhengjy/…)` 退出 12、`cannot determine console user` 退出 10 |
+| 跨用户模拟 | 把脚本里的控制台用户置为 `zhengjy`/`root`/`a b` | 分别 `runtime.yaml missing (looked in /Users/<console-user>/…)` 退出 12、`cannot determine console user` 退出 10 |
 
 未在本机验证的：以 root 真实起停 TUN（要管理员密码，本轮约束不许提权），因此
 `chown` 日志给控制台用户、`runtime.yaml` owner 校验这两条只在代码层核对过，需要在 Air 上跑一次「连接/断开」确认。

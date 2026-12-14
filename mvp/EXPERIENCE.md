@@ -343,3 +343,4 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 - macOS 自带 Bash 的 set -e 对独立的双括号条件没有可靠退出行为。关键授权判断显式退出，安装桩在最终校验失败时复核旧规则、旧 helper 和首次安装清理。真实 visudo 可用普通用户检查临时规则。
 - 路由桩测并行复跑 38 个场景，316 项断言通过。CLI 测试同时覆盖真实 visudo 语法检查、安装/卸载拒绝时的 JSON、签名配置一致性和篡改拒绝。权限位在临时目录验证，真实 root 所有权和普通用户不可写性仍以 Air 验收为准。
 - 交付包 ClaudeGuardMVP-0.3.0.zip 的 SHA-256 为 `f8dfdba19fe9d532bcb8d33114bc367b2d18c797e8f28e31adc1e22ac105a722`。
+- 0.3.0 文档补包 `ClaudeGuardMVP-0.3.0-docs.zip` 的 SHA-256 为 `9cac538794884a8f013f2d1a1bb9b1cd59b8583e02d78ad9e29884b1a32c330a`。原始标签对应首包。补包把 README.md、VERIFY.md 放到签名范围内的 `Contents/Resources/docs/`，构建时从 ZIP 逐字节比对两份文档。解压后签名、CLI 帮助和 selftest 均通过。

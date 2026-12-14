@@ -85,6 +85,10 @@ done
 grep -Fq 'if [ "$CFG_OWNER" != root ]' "$CLI/start-body"
 chmod 755 "$CLI"/*
 
+DOCS="$APP/Contents/Resources/docs"
+mkdir "$DOCS"
+cp "$HERE/README.md" "$HERE/VERIFY.md" "$DOCS/"
+
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 step "check the bundle carries no build-machine path"
@@ -124,6 +128,10 @@ codesign --verify --deep --strict --verbose=2 "$APP"
 step "package"
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
+
+for doc in README.md VERIFY.md; do
+  unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Resources/docs/$doc" | cmp - "$HERE/$doc"
+done
 
 step "result"
 echo "version: $VERSION"
