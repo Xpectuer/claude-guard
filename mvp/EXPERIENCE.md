@@ -349,3 +349,11 @@ Air 日志包内 app 版本为 0.3.1 build 14，仓库修复基线为 0.2.11。�
 用同一内核和 OpenSSL QUIC Initial 做对照，`udp: false` 时先嗅探出 claude.ai，随后出现 `PROXY UDP is not supported`，再落入 DIRECT。设为 true 后命中 DomainSuffix 并收到真实中转的 QUIC 回包。这个实验解释了为什么增加嗅探规则仍可能泄漏。trace 的 ip 字段代表被观察到的出口，不能单凭它反推 DNS。中转按域名放行，裸 IP 命中代理也可能被拒绝。
 
 TUN 日志改为 debug。系统日志中的 `Claude trace window` 只表示探测期间出现的匹配行，并发请求可能共用该窗口。断开仍删除原始配置，失败快照另存不含 proxies 段的配置供复查。
+
+## 0.2.13 · IPv4 验收遗漏双栈流量
+
+Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN。禁用 mihomo 的 AAAA 应答无法阻止系统缓存、其他解析器或应用直接使用 IPv6。原有 trace 检查正确阻止了连接成功。
+
+本版在新 utun 建立两条 IPv6 拒绝路由。验证时同时读接口和 REJECT 标志，防止仅凭 utun 名称误判。mixed 端口实验还发现，嗅探出 claude.ai 后，域名会取代原 IPv6 目标，进入 PROXY 并返回 SG。因而裸 IP 规则只能兜底，双栈系统仍需在内核路由层拦截。M1 未起真实 TUN，Air 仍待授权验收。
+
+20:34 观察到退出后系统代理已回 ON 7890、备份已删除，无法据此推断拒绝连接时是否有文件。代码中先写入快照再拒绝连接，本版删去对文件存在的提示，补齐只关闭代理就退出的恢复路径，并在恢复后回读校验。

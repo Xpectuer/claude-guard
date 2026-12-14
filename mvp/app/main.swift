@@ -257,7 +257,8 @@ enum ConfigBuilder {
     }
 
     static func rulesBlock(_ tk: TeamKey) throws -> String {
-        var lines: [String] = []
+        // Secondary guard for literal IPv6 destinations reaching the core.
+        var lines = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
         var seen = Set<String>()
         for domain in tk.constraints.claudeDomains {
             let d = try check(domain, "[0-9A-Za-z.-]{3,253}", "claude_domains")
@@ -791,7 +792,20 @@ enum SystemProxyControl {
         }
         guard let backup = load(at: url) else { return "系统代理备份无法读取" }
         apply(backup)
-        try? FileManager.default.removeItem(at: url)
+        let live = snapshot()
+        func restored(_ expected: ProxyBackup.Entry, _ actual: ProxyBackup.Entry) -> Bool {
+            expected.enabled == actual.enabled && (!expected.enabled ||
+                (expected.server == actual.server && expected.port == actual.port))
+        }
+        for (name, before) in backup.services {
+            guard let now = live.services[name],
+                  restored(before.http, now.http), restored(before.https, now.https),
+                  restored(before.socks, now.socks), before.autoDiscoveryOn == now.autoDiscoveryOn else {
+                return "系统代理恢复校验失败（\(name)），已保留备份"
+            }
+        }
+        do { try FileManager.default.removeItem(at: url) }
+        catch { return "已恢复系统代理，但无法删除备份" }
         return nil
     }
 
@@ -1059,8 +1073,31 @@ enum TunProbe {
         explicitHalfRoutes().filter { !interfaceOwnsMVP($0.iface) }
     }
 
+    static let ipv6Targets = ["2606:4700::1111", "2607:6bc0::10", "8000::1"]
+
+    static func ipv6Lookup(_ ip: String) -> String {
+        let result = Shell.run("/sbin/route", ["-n", "get", "-inet6", ip])
+        return result.status == 0 ? result.output : ""
+    }
+
+    static func rejectsIPv6(_ lookup: String, on tun: String) -> Bool {
+        let rows = lookup.components(separatedBy: .newlines).map { $0.split(whereSeparator: \.isWhitespace) }
+        return rows.contains { $0 == ["interface:", Substring(tun)] }
+            && rows.contains { $0.count == 2 && $0[0] == "flags:" &&
+                $0[1].split(whereSeparator: { "<,>".contains($0) }).contains("REJECT") }
+    }
+
+    static func ipv6Failure() -> String? {
+        guard let tun = tunInterface() else { return "IPv6 防护缺少 MVP TUN" }
+        for ip in ipv6Targets where !rejectsIPv6(ipv6Lookup(ip), on: tun) {
+            return "IPv6 防护失效，\(ip) 未在 \(tun) 上拒绝"
+        }
+        return nil
+    }
+
     // Include reused routes and pre-TUN resolutions of hostname proxies.
     static func physicalRouteFailure(_ phys: String) -> String? {
+        if let failure = ipv6Failure() { return failure }
         guard let record = try? String(contentsOf: Env.routesOwned, encoding: .utf8) else {
             return "无法读取本次路由记录"
         }
@@ -1105,6 +1142,9 @@ enum TunProbe {
             let iface = routeInterface(ip) ?? "none"
             let gateway = routeGateway(ip) ?? "-"
             lines.append("route -n get \(ip): \(iface) (gateway \(gateway))")
+        }
+        for ip in ipv6Targets {
+            lines.append("route -n get -inet6 \(ip)\n\(ipv6Lookup(ip))")
         }
         let halves = explicitHalfRoutes()
         if halves.isEmpty {
@@ -2329,7 +2369,7 @@ final class AppModel: ObservableObject {
             let snapshot = SystemProxyControl.load()
             let summary = snapshot.map { SystemProxyControl.enabledSummary($0) } ?? ""
             let shown = summary.isEmpty ? SystemProxyState.current().summary : summary
-            phase = .failed("系统代理会绕过 TUN（\(shown)）；请先点「关闭系统代理」再连接（本轮备份已记录该状态，断开时可恢复）")
+            phase = .failed("系统代理会绕过 TUN（\(shown)）；请先点「关闭系统代理」再连接")
             systemProxy = SystemProxyState.current()
             refreshEnvironment(loadKey: false)
             return
@@ -2530,24 +2570,44 @@ final class AppModel: ObservableObject {
         refreshEnvironment(loadKey: false)
     }
 
+    func restoreProxyBeforeQuit() -> Bool {
+        guard proxySnapshotFromThisRun else { return true }
+        endProxySession()
+        return proxySession == nil
+    }
+
     /// Best-effort synchronous cleanup used when the app terminates.
     func cleanupBeforeQuit() -> Bool {
         let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
         let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
         guard TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes else {
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
-            return true
+            return restoreProxyBeforeQuit()
         }
         let result = Shell.runAsAdmin(script: Env.stopScript)
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
         let ok = result.status == 0 && !TunProbe.ourProcessRunning()
         if ok { endProxySession() }
-        return ok
+        return ok && proxySession == nil
     }
 
     // MARK: actions
 
+    func verifyIPv6Session() async -> Bool {
+        guard phase.isConnected else { return true }
+        let failure = await Task.detached { TunProbe.ipv6Failure() }.value
+        guard !Task.isCancelled, phase.isConnected else { return false }
+        if let why = failure {
+            saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
+            await disconnect()
+            if case .idle = phase { phase = .failed(why + "；已断开") }
+            return false
+        }
+        return true
+    }
+
     func checkExit() async {
+        guard await verifyIPv6Session() else { return }
         var urls = teamKey?.constraints.probeURLs ?? []
         if urls.isEmpty { urls = ["https://ipinfo.io/ip"] }
         let expected = teamKey?.constraints.expectedExitIP
@@ -2788,6 +2848,13 @@ struct ContentView: View {
         .padding(12)
         .frame(width: 380, height: 300, alignment: .topLeading)
         .onAppear { model.refreshEnvironment() }
+        .task(id: model.phase.isConnected) {
+            while model.phase.isConnected {
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                catch { return }
+                guard await model.verifyIPv6Session() else { return }
+            }
+        }
     }
 
     private func warningRow(_ text: String) -> some View {
@@ -3265,7 +3332,13 @@ enum ProxyBackupSessionTest {
         printf '%s\n' "$*" >> "\(callLog.path)"
         case "$1" in
           -listallnetworkservices) printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n' ;;
-          -getwebproxy|-getsecurewebproxy|-getsocksfirewallproxy) printf 'Enabled: No\nServer: \nPort: 0\n' ;;
+          -getwebproxy|-getsecurewebproxy)
+            if [ -f "\(dir.path)/restored" ]; then
+              printf 'Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\n'
+            else
+              printf 'Enabled: No\nServer: \nPort: 0\n'
+            fi ;;
+          -getsocksfirewallproxy) printf 'Enabled: No\nServer: \nPort: 0\n' ;;
           -getautoproxyurl) printf 'URL: (null)\nEnabled: No\n' ;;
         esac
         exit 0
@@ -3325,6 +3398,10 @@ enum ProxyBackupSessionTest {
 
         // 4) Current session: applied, then the file is deleted.
         resetCalls()
+        let incomplete = SystemProxyControl.restore(expectedSession: "s-current", at: cur)
+        check("silent restore failure keeps backup", incomplete != nil && SystemProxyControl.load(at: cur) != nil)
+        _ = FileManager.default.createFile(atPath: dir.appendingPathComponent("restored").path, contents: nil)
+        resetCalls()
         let okErr = SystemProxyControl.restore(expectedSession: "s-current", at: cur)
         let applied = calls()
         check("current session restores", okErr == nil, okErr ?? "")
@@ -3334,6 +3411,7 @@ enum ProxyBackupSessionTest {
         check("restore deletes the backup file",
               !FileManager.default.fileExists(atPath: cur.path))
 
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("restored"))
         // 5) An all-off snapshot is still written, with a session.
         let allOff = dir.appendingPathComponent("alloff.json")
         let off = SystemProxyControl.disable(to: allOff)
@@ -3379,6 +3457,13 @@ enum ClaudeTraceTest {
             }
         }
 
+        let ipv6 = ClaudeTrace.evaluate("ip=2408:820c::1\nloc=CN\n", expectedIP: "163.61.199.95")
+        if case .leaked = ipv6 { check("IPv6 CN fails", true) }
+        else { check("IPv6 CN fails", false) }
+        let lookup = "  interface: utun13\n  flags: <UP,REJECT,STATIC>"
+        check("IPv6 reject", TunProbe.rejectsIPv6(lookup, on: "utun13"))
+        check("IPv6 foreign", !TunProbe.rejectsIPv6(lookup, on: "utun12"))
+        check("IPv6 no reject", !TunProbe.rejectsIPv6("interface: utun13", on: "utun13"))
         let okBody = """
         fl=abc123
         h=claude.ai
@@ -3668,11 +3753,11 @@ enum ProxySessionFlowTest {
 
         func writeState(httpsEnabled: Bool) {
             let state: [String: Any] = ["services": ["Wi-Fi": [
-                "http": ["enabled": false, "server": "", "port": 0],
+                "http": ["enabled": httpsEnabled, "server": "127.0.0.1", "port": 7890],
                 "https": ["enabled": httpsEnabled,
                           "server": httpsEnabled ? "127.0.0.1" : "",
                           "port": httpsEnabled ? 7890 : 0],
-                "socks": ["enabled": false, "server": "", "port": 0],
+                "socks": ["enabled": httpsEnabled, "server": "127.0.0.1", "port": 7890],
                 "pac": "", "auto": false,
             ]]]
             let data = try! JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
@@ -3727,6 +3812,13 @@ enum ProxySessionFlowTest {
               && afterB.services["Wi-Fi"]?.https.server == "127.0.0.1"
               && afterB.services["Wi-Fi"]?.https.port == 7890,
               "\(String(describing: afterB.services["Wi-Fi"]?.https))")
+
+        if let wifi = afterB.services["Wi-Fi"] {
+            check("B: HTTP/HTTPS/SOCKS ON 7890 and PAC OFF",
+                  [wifi.http, wifi.https, wifi.socks].allSatisfy {
+                      $0.enabled && $0.server == "127.0.0.1" && $0.port == 7890
+                  } && !wifi.autoDiscoveryOn && wifi.pacURL == nil)
+        } else { check("B: Wi-Fi missing", false) }
 
         // ---- C: an old file is overwritten, never reused by beginSession
         writeState(httpsEnabled: false)
@@ -3955,6 +4047,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 warn.addButton(withTitle: "取消")
                 return warn.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
             }
+        } else if !model.restoreProxyBeforeQuit() {
+            let alert = NSAlert()
+            alert.messageText = "系统代理恢复失败，请检查代理设置后重试"
+            alert.runModal()
+            return .terminateCancel
         }
         return .terminateNow
     }

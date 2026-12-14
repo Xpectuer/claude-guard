@@ -548,6 +548,19 @@ destroy_tun() {
     say "not destroying $gone: no MVP address 198.18.0.1"
     return 0
   fi
+  # A Darwin utun can survive close. Only remove our two exact,
+  # unscoped reject routes while both MVP addresses still identify it.
+  if /sbin/ifconfig "$gone" | grep -Fq 'inet6 fdca:6a75:6172::1 '; then
+    for half6 in ::/1 8000::/1; do
+      if /usr/sbin/netstat -rn -f inet6 | /usr/bin/awk -v p="$half6" -v dev="$gone" '
+        $1==p && $3 ~ /R/ && $3 !~ /I/ && $4==dev { found=1 }
+        END { exit !found }'; then
+        /sbin/route -n delete -inet6 "$half6" -interface "$gone" ||
+          say "WARN: could not remove IPv6 reject $half6 on $gone"
+      fi
+    done
+    /sbin/ifconfig "$gone" inet6 fdca:6a75:6172::1 -alias || say "WARN: IPv6 alias cleanup failed"
+  fi
   /sbin/ifconfig "$gone" down >/dev/null 2>&1 || true
   /bin/sleep 0.2
   if /sbin/ifconfig "$gone" destroy >/dev/null 2>&1 || ! owns_mvp_v4 "$gone"; then
@@ -939,6 +952,27 @@ chown "$CONSOLE_USER" "$TUN_NAME_FILE" 2>/dev/null || true
 chmod 644 "$TUN_NAME_FILE" 2>/dev/null || true
 say "TUN $TUN up, recorded in tun.name"
 
+# Kernel rejection covers TCP, UDP and cached AAAA answers independently of
+# mihomo DNS/sniffing. Bind to this new utun so detach reclaims both routes.
+verify_ipv6() {
+  for v6 in 2606:4700::1111 2607:6bc0::10 8000::1; do
+    lookup="$(/sbin/route -n get -inet6 "$v6" 2>&1)" || abort_start "IPv6 lookup failed: $v6 ($lookup)"
+    printf '%s\n' "$lookup" | /usr/bin/awk -v tun="$TUN" '
+      $1=="interface:" && $2==tun { own=1 }
+      $1=="flags:" && $2 ~ /[<,]REJECT[,>]/ { reject=1 }
+      END { exit !(own && reject) }
+    ' || abort_start "IPv6 leak: expected REJECT on $TUN for $v6 ($lookup)"
+  done
+  say "IPv6 REJECT verified on $TUN"
+}
+
+/sbin/ifconfig "$TUN" inet6 fdca:6a75:6172::1 prefixlen 128 alias || abort_start "cannot configure IPv6 on $TUN"
+for prefix in ::/1 8000::/1; do
+  /sbin/route -n add -inet6 "$prefix" -interface "$TUN" -reject ||
+    abort_start "IPv6 REJECT install failed for $prefix; leaving foreign routes intact"
+done
+verify_ipv6
+
 # ---- 0.2.6: mihomo's auto-route owns 0/1 + 128/1 again ---------------------
 # 0.2.5 set tun.auto-route: false and installed both halves here. On the Air
 # neither half appeared, the script printed no ERROR, and the app's exit probe
@@ -1109,6 +1143,7 @@ say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
 # still resolve into $TUN. Any prefix that left $TUN aborts and rolls back
 # every route/DNS/TUN change from this run.
 verify_tun_prefixes "after host route install"
+verify_ipv6
 foreign="$(short_prefix_entries)" || abort_start "cannot read IPv4 routes after takeover"
 foreign="$(printf '%s\n' "$foreign" | /usr/bin/awk -v tun="$TUN" 'NF && $2 != tun { print $1 " -> " $2 }')"
 [ -z "$foreign" ] || abort_start "foreign prefix after takeover: $foreign"

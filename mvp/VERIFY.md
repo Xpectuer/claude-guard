@@ -1,8 +1,8 @@
-# 真机验收（5 步，macOS，0.2.12）
+# 真机验收（5 步，macOS，0.2.13）
 
-### 0.2.12 验证记录
+### 0.2.13 验证记录
 
-M1 从 zip 解压后验证签名、`--selftest`、`mihomo -t` 和核心链路通过。路由桩测 340/340、预检 19/19、代理会话 17/17、trace 16/16、连接保护 9/9。以下测试使用本机已签发的默认凭据，不启动 TUN。在 `mvp/` 下执行，QUIC 测试需要支持 `s_client -quic` 的 OpenSSL，可用 `OPENSSL` 指定路径。
+M1 从 zip 解压后验证签名、`--selftest`、`mihomo -t` 和核心链路通过。路由桩测 352/352、预检 19/19、代理备份 17/17、代理会话 18/18、trace 20/20、连接保护 9/9、脚本报错 5/5。以下测试使用本机已签发的默认凭据，不启动 TUN。在 `mvp/` 下执行，QUIC 测试需要支持 `s_client -quic` 的 OpenSSL，可用 `OPENSSL` 指定路径。
 
 ```sh
 APP="$HOME/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP"
@@ -15,17 +15,33 @@ python3 tests/air_trace_test.py "$APP" --live
 
 **Air 仍待机主验收**。先保留旧证据，获准重测后再执行下方步骤。检查 `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 中实际出现的 TCP/UDP `claude.ai:443` 均走 PROXY。任何 DIRECT 或 CN 都视为失败。失败后在下一次启动覆盖日志前保存该文件及 `last-connect-diagnostics.txt`。后者含路由、scutil DNS/代理、去掉代理凭据段的 runtime.yaml 和最多 2000 行、1 MiB 日志。请检查网络隐私信息后再回传，不发送原始配置。
 
-前置（**0.2.12 必做**，否则 start 会按设计 fail closed）：
+### IPv6 验收（待获准后进行）
 
-- 旧 ClaudeGuard 服务先停：`sudo launchctl bootout system/com.claudeguard.service`
-  （plist 保留；测完 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
-- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.12 只检测，不代删）：
-  `netstat -rn -f inet | awk '$1 ~ /[/][12]$/'`；若有，确认它不属于正在用的 VPN 后
-  `sudo route delete -net 64.0.0.0/2`（或对应的 `0.0.0.0/1` / `128.0.0.0/1` / `192.0.0.0/2`），
-  或者重启。0.2.12 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
-  FlClash 退出、系统代理关闭。
+构建机没有可用的公网 IPv6 默认路由，未获管理员授权启动 TUN。免管理员测试通过 SOCKS5 向 `2607:6bc0::10` 发出 TLS SNI、HTTP Host 和 QUIC Initial。嗅探后经域名代理，两个 trace 均返回 SG / 163.61.199.95，QUIC 收到回包。裸 IPv6 UDP 命中 REJECT。未验证中转直接拨原生 IPv6 地址，当前采用内核拒绝方案，不依赖该能力。
+
+保留 FlClash 和 Tailscale 现状。若旧服务或外来路由冲突，停止验收并记录。获准后分别在连接前、连接期间每 5 秒（至少 60 秒）、断开及退出后采集以下输出。
+
+```sh
+ifconfig | grep -E '(^utun|inet6 fdca:6a75:6172::1 )'
+netstat -rn -f inet6
+for addr in 2606:4700::1111 2607:6bc0::10 8000::1; do
+  route -n get -inet6 "$addr"
+done
+scutil --proxy
+```
+
+会话内三个查询均应显示本轮 utun 和 REJECT。另核验当前 Claude AAAA，若走 en0 立即判失败并断开。确认拒绝路由后才做下列探测。IPv4 应返回 SG / 163.61.199.95，IPv6 应明确不可达，单纯超时无法证明拒绝。断开和退出分别测试一次，要求本轮拒绝路由消失、DNS 恢复，原 HTTP/HTTPS/SOCKS 为 ON 7890、PAC 为 OFF 时应全部复原，成功后备份消失。
+
+```sh
+curl -q --noproxy '*' -4 --max-time 10 https://claude.ai/cdn-cgi/trace
+curl -q --noproxy '*' -6 --max-time 10 --resolve 'claude.ai:443:[2607:6bc0::10]' https://claude.ai/cdn-cgi/trace
+curl -q --noproxy '*' -6 --max-time 10 -H 'Host: claude.ai' 'http://[2607:6bc0::10]/cdn-cgi/trace'
+```
+
+前置准备
+
 - 在 Air 先启动路由监测，再打开本次压缩包解出的 `ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
-- 本次 zip 的 SHA-256 应为 `6aa8185853512828b8a3894f564eef54f14a22d35e12718fd84452f56a64f7e3`，版本 0.2.12，构建号 15。
+- 本次 zip 的 SHA-256 应为 `a397b59421a5668f0efbc43cce274d1037069bd34fa37f69714c826d2c628c6b`，版本 0.2.13，构建号 16。
 - 需要管理员密码（连接、断开各弹一次）。
 
 ---
@@ -45,7 +61,7 @@ python3 tests/air_trace_test.py "$APP" --live
 没有 session 的旧备份在启动时会被改名为 `system-proxy-backup.json.stale`，不会被应用。）
 
 0.2.7 起：如果代理开着就直接点「连接」，**不会弹管理员密码**，而是报
-「系统代理会绕过 TUN（…）；请先点「关闭系统代理」再连接（本轮备份已记录该状态，断开时可恢复）」。
+「系统代理会绕过 TUN（…）；请先点「关闭系统代理」再连接」。
 这份备份是**点击连接那一刻**的全服务快照（不是先关再快照，也不复用旧文件）；
 关闭后再连接，断开时恢复的仍是原状态（例如 7890）。连接前本来就全关，断开后仍全关。
 
