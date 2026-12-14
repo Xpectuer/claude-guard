@@ -3187,92 +3187,528 @@ async fn flclash_deadline_and_stop_release_locks_before_late_second_sample() {
 #[cfg(all(target_os = "macos", not(feature = "release-trust-root")))]
 #[tokio::test]
 async fn flclash_owned_child_restarts_without_excluding_a_second_background_core() {
-    use guard_service::flclash::{live_identity, Evidence, Instance};
+    use std::net::TcpListener as StdTcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
+
+    use guard_service::flclash::{live_identity, system_sample_for_process_tree, Evidence};
+
+    struct ChildGuard(Vec<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    struct ProductionTreeEnvOps {
+        samples: AtomicUsize,
+        last_complete: AtomicBool,
+        observed_pids: StdMutex<Vec<Vec<u32>>>,
+    }
+
+    impl ProductionTreeEnvOps {
+        fn new() -> Self {
+            Self {
+                samples: AtomicUsize::new(0),
+                last_complete: AtomicBool::new(false),
+                observed_pids: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl EnvOperations for ProductionTreeEnvOps {
+        fn flclash_sample(&self, deadline: std::time::Instant) -> guard_service::flclash::Sample {
+            self.samples.fetch_add(1, Ordering::SeqCst);
+            let sample = system_sample_for_process_tree(std::process::id(), &[], deadline);
+            self.last_complete.store(sample.complete, Ordering::SeqCst);
+            let pids: Vec<u32> = sample
+                .instances
+                .iter()
+                .filter_map(|(inst, ev)| (*ev == Evidence::Unknown).then_some(inst.pid))
+                .collect();
+            self.observed_pids.lock().unwrap().push(pids);
+            sample
+        }
+
+        fn inspect(
+            &self,
+            _managed_mihomo_pid: Option<u32>,
+            _legacy_port: u16,
+            _shell_profiles: &[PathBuf],
+        ) -> EnvInspectResult {
+            EnvInspectResult {
+                system_proxy_enabled: false,
+                system_proxy_state: DetectionState::Disabled,
+                conflict_detection_state: DetectionState::Disabled,
+                conflict_processes: Vec::new(),
+                tun_interfaces: vec!["utun9".into()],
+                legacy_rollout_findings: Vec::new(),
+            }
+        }
+
+        fn detect_conflicts(
+            &self,
+            _managed_mihomo_pid: Option<u32>,
+        ) -> Result<Vec<ConflictProcess>, ServiceError> {
+            Ok(Vec::new())
+        }
+
+        fn disable_system_proxy(&self) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        fn stop_legacy_singbox(&self, _legacy_port: u16) -> Result<Vec<u32>, ServiceError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn compile_c(dir: &Path, name: &str, src: &str) -> PathBuf {
+        let c_path = dir.join(format!("{name}.c"));
+        let out_path = dir.join(name);
+        fs::write(&c_path, src).unwrap();
+        let status = Command::new("cc")
+            .args(["-O2", "-Wall", "-Wextra"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&out_path)
+            .status()
+            .expect("failed invoking macOS C compiler");
+        assert!(status.success(), "cc failed compiling {name}");
+        fs::set_permissions(&out_path, fs::Permissions::from_mode(0o755)).unwrap();
+        out_path
+    }
+
+    const NATIVE_MIHOMO_C: &str = r#"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t running = 1;
+static void on_term(int sig) { (void)sig; running = 0; }
+
+static void trim_value(char *s) {
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'') p++;
+    size_t n = strlen(p);
+    while (n > 0 && (p[n - 1] == '\r' || p[n - 1] == '\n' || p[n - 1] == ' '
+                     || p[n - 1] == '\t' || p[n - 1] == '"' || p[n - 1] == '\'')) {
+        p[--n] = '\0';
+    }
+    memmove(s, p, n + 1);
+}
+
+static int has_bearer_auth(const char *req, const char *secret) {
+    if (secret[0] == '\0') return 1;
+    char expected[320];
+    snprintf(expected, sizeof(expected), "authorization: Bearer %s", secret);
+    size_t exp_len = strlen(expected);
+    const char *line = req;
+    while (line && *line) {
+        const char *eol = strstr(line, "\r\n");
+        size_t len = eol ? (size_t)(eol - line) : strlen(line);
+        if (len == exp_len && strncasecmp(line, expected, exp_len) == 0) return 1;
+        if (!eol) break;
+        line = eol + 2;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *cfg_path = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-t") == 0) return 0;
+        if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) cfg_path = argv[++i];
+    }
+    if (!cfg_path) return 2;
+
+    FILE *f = fopen(cfg_path, "r");
+    if (!f) return 3;
+    int port = 0;
+    char secret[256] = {0};
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "external-controller:", 20) == 0) {
+            char val[256];
+            strncpy(val, line + 20, sizeof(val) - 1);
+            val[sizeof(val) - 1] = '\0';
+            trim_value(val);
+            char *colon = strrchr(val, ':');
+            if (colon) port = atoi(colon + 1);
+        } else if (strncmp(line, "secret:", 7) == 0) {
+            strncpy(secret, line + 7, sizeof(secret) - 1);
+            secret[sizeof(secret) - 1] = '\0';
+            trim_value(secret);
+        }
+    }
+    fclose(f);
+    if (port <= 0 || port > 65535) return 4;
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 5;
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 6;
+    if (listen(srv, 16) != 0) return 7;
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_term;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
+    char ready_path[1024];
+    snprintf(ready_path, sizeof(ready_path), "%s.ready", cfg_path);
+    FILE *rf = fopen(ready_path, "w");
+    if (rf) { fputs("ready\n", rf); fclose(rf); }
+
+    char unhealthy_path[1024];
+    snprintf(unhealthy_path, sizeof(unhealthy_path), "%s.unhealthy", cfg_path);
+    char hits_path[1024];
+    snprintf(hits_path, sizeof(hits_path), "%s.version_hits.%d", cfg_path, (int)getpid());
+
+    while (running) {
+        int cli = accept(srv, NULL, NULL);
+        if (cli < 0) {
+            if (!running) break;
+            continue;
+        }
+        char req[4096];
+        size_t total = 0;
+        while (total + 1 < sizeof(req)) {
+            ssize_t n = read(cli, req + total, sizeof(req) - 1 - total);
+            if (n <= 0) break;
+            total += (size_t)n;
+            req[total] = '\0';
+            if (strstr(req, "\r\n\r\n") != NULL) break;
+        }
+        if (total > 0) {
+            const char *resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            if (!has_bearer_auth(req, secret)) {
+                resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            } else if (strncmp(req, "GET /version ", 13) == 0) {
+                if (access(unhealthy_path, F_OK) == 0) {
+                    resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                } else {
+                    FILE *hf = fopen(hits_path, "a");
+                    if (hf) { fputs("version\n", hf); fclose(hf); }
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"version\":\"v1.19.32\"}";
+                }
+            } else if (strncmp(req, "GET /configs ", 13) == 0 || strncmp(req, "GET /proxies ", 13) == 0) {
+                resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            } else if (strncmp(req, "DELETE /connections", 19) == 0 || strncmp(req, "PUT /configs", 12) == 0) {
+                resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            }
+            (void)write(cli, resp, strlen(resp));
+        }
+        close(cli);
+    }
+    close(srv);
+    return 0;
+}
+"#;
+
     let dir = TempDir::new().unwrap();
     let (sk, vk) = generate_keypair().unwrap();
-    let candidate = Arc::new(std::sync::Mutex::new(None::<Instance>));
-    let sampled = candidate.clone();
-    let env = MockEnvOps {
-        flclash_override: Some(Box::new(move |index, sample| {
-            if let Some(id) = sampled.lock().unwrap().as_ref() {
-                sample.instances.insert(id.clone(), Evidence::Unknown);
-                // Only the third start includes a separate, unowned GUI-less candidate.
-                if index >= 4 {
-                    let mut other = id.clone();
-                    other.pid = other.pid.wrapping_add(1);
-                    sample.instances.insert(other, Evidence::Unknown);
-                }
-            }
-        })),
-        ..MockEnvOps::clean()
-    };
     let mut cfg = build_test_service_config(&dir, vk, vec![std::env::current_exe().unwrap()]);
-    // Optional native-image replay: use a relocatable Python interpreter for the
-    // existing HTTP fixture and verify the kernel-reported executable basename.
-    let interpreter = std::env::var_os("GUARD_TEST_MIHOMO_INTERPRETER");
-    if let Some(source) = &interpreter {
-        let exe = dir.path().join("mihomo");
-        fs::copy(source, &exe).unwrap();
-        let script = fs::read_to_string(&cfg.mihomo_bin).unwrap();
-        fs::write(
-            &cfg.mihomo_bin,
-            script.replacen("#!/usr/bin/env python3", &format!("#!{}", exe.display()), 1),
-        )
-        .unwrap();
-        cfg.integrity.mihomo_sha256 = compute_file_sha256(&cfg.mihomo_bin, "mihomo").unwrap();
+    let token = "owned-native-mihomo-rpc-token";
+    cfg.peer_auth.handshake_token = Some(Zeroizing::new(token.into()));
+
+    // Replace the mock python script with a real native Mach-O executable literally named `mihomo`.
+    let bin_dir = cfg.mihomo_bin.parent().unwrap().to_path_buf();
+    let native_mihomo = compile_c(&bin_dir, "mihomo", NATIVE_MIHOMO_C);
+    cfg.mihomo_bin = native_mihomo.clone();
+    cfg.integrity.mihomo_sha256 = compute_file_sha256(&native_mihomo, "mihomo").unwrap();
+    let runtime_yaml_path = cfg.runtime_yaml_path.clone();
+    let sock_path = PathBuf::from(&cfg.ipc.endpoint);
+
+    let unrelated_bin = compile_c(
+        dir.path(),
+        "unrelated-tool",
+        "#include <unistd.h>\nint main(void){pause();return 0;}\n",
+    );
+    let unnamed_bg_bin = compile_c(
+        dir.path(),
+        "bg-worker",
+        r#"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 2;
+    if (listen(fd, 4) != 0) return 3;
+    if (argc > 1) {
+        FILE *f = fopen(argv[1], "w");
+        if (f) { fputs("ready\n", f); fclose(f); }
     }
-    let svc = GuardService::with_hooks(
-        cfg,
-        Arc::new(ScriptedProbeRunner::always_match(
-            "198.51.100.95".parse().unwrap(),
-        )),
-        Arc::new(env),
-    )
-    .unwrap();
+    pause();
+    return 0;
+}
+"#,
+    );
+
+    let env = Arc::new(ProductionTreeEnvOps::new());
+    let svc = Arc::new(
+        GuardService::with_hooks(
+            cfg,
+            Arc::new(ScriptedProbeRunner::always_match(
+                "198.51.100.95".parse().unwrap(),
+            )),
+            env.clone(),
+        )
+        .unwrap(),
+    );
+    let listener = bind_unix_listener(&sock_path, 0o600).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(serve_unix_listener(listener, svc.clone(), shutdown_rx));
+
     let sealed = seal_teamkey_to_json_with_policy(
         &sample_teamkey(),
         &sk,
         ValidationPolicy::allow_documentation(),
     )
     .unwrap();
-    svc.teamkey_import(TeamKeyImportParams {
-        raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
-    })
-    .await
+    let import_req = RpcRequest::with_typed_params(
+        RpcId::Number(1),
+        methods::TEAMKEY_IMPORT,
+        &TeamKeyImportParams {
+            raw_bytes_b64: BASE64.encode(sealed.as_bytes()),
+        },
+    )
     .unwrap();
-    let params = TunnelStartParams {
-        personal_yaml_opt: None,
+    assert!(
+        send_unix_rpc_with_handshake(&sock_path, Some(token), &import_req)
+            .await
+            .unwrap()
+            .is_success()
+    );
+
+    // Normal unrelated processes remain running throughout all start/restart steps.
+    let mut unrelated = ChildGuard(Vec::new());
+    unrelated.0.push(
+        Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    unrelated.0.push(
+        Command::new(&unrelated_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let rpc_start = |id: i64| {
+        let sock = sock_path.clone();
+        async move {
+            let req = RpcRequest::with_typed_params(
+                RpcId::Number(id),
+                methods::TUNNEL_START,
+                &TunnelStartParams {
+                    personal_yaml_opt: None,
+                },
+            )
+            .unwrap();
+            send_unix_rpc_with_handshake(&sock, Some(token), &req)
+                .await
+                .unwrap()
+        }
     };
+    let rpc_status = |id: i64| {
+        let sock = sock_path.clone();
+        async move {
+            let req = RpcRequest::with_typed_params(
+                RpcId::Number(id),
+                methods::SERVICE_STATUS,
+                &serde_json::json!({"observe_only": true}),
+            )
+            .unwrap();
+            let reply = send_unix_rpc_with_handshake(&sock, Some(token), &req)
+                .await
+                .unwrap();
+            serde_json::from_value::<ServiceStatusResult>(reply.result().unwrap().clone()).unwrap()
+        }
+    };
+    let version_hits = |pid: u32| -> usize {
+        let p = PathBuf::from(format!(
+            "{}.version_hits.{pid}",
+            runtime_yaml_path.display()
+        ));
+        fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // Start 1 & Restart 2 via external authenticated Unix RPC + production enumeration.
     let mut previous = None;
-    for _ in 0..2 {
-        assert_eq!(
-            svc.tunnel_start(params.clone()).await.unwrap().state,
-            ServiceState::Ready
-        );
-        let id = live_identity(svc.service_status().await.mihomo_pid.unwrap()).unwrap();
-        assert_ne!(previous.as_ref(), Some(&id));
-        if interpreter.is_some() {
-            assert_eq!(id.image.file_name().unwrap(), "mihomo");
-            println!(
-                "fixture=owned-kernel pid={} birth={:?} basename=mihomo controller=authenticated",
-                id.pid, id.started
+    for gen_idx in 1..=2i64 {
+        let prior_pid_and_hits = previous
+            .as_ref()
+            .map(|id: &guard_service::flclash::Instance| (id.pid, version_hits(id.pid)));
+        let reply = rpc_start(gen_idx * 10).await;
+        let started: TunnelStartResult = serde_json::from_value(
+            reply
+                .result()
+                .expect("authenticated RPC start/restart must succeed")
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(started.state, ServiceState::Ready);
+        let samples = env.samples.load(Ordering::SeqCst);
+        assert_eq!(samples, (gen_idx as usize) * 2);
+        assert!(env.last_complete.load(Ordering::SeqCst));
+        if let Some((old_pid, hits_before)) = prior_pid_and_hits {
+            let log = env.observed_pids.lock().unwrap();
+            assert!(
+                log[samples - 2].contains(&old_pid) && log[samples - 1].contains(&old_pid),
+                "production enumeration E1/E2 must observe own native mihomo pid={old_pid}"
+            );
+            assert!(
+                version_hits(old_pid) > hits_before,
+                "controller health check must run between E1 and E2 on own native mihomo"
             );
         }
-        *candidate.lock().unwrap() = Some(id.clone());
+        let pid = rpc_status(gen_idx * 10 + 1).await.mihomo_pid.unwrap();
+        let id = live_identity(pid).unwrap();
+        assert_ne!(previous.as_ref(), Some(&id));
+        assert_eq!(id.image.file_name().unwrap(), "mihomo");
+        assert!(id.signing_id.is_some());
+        println!(
+            "fixture=owned-kernel-rpc gen={gen_idx} pid={} birth={:?} basename=mihomo controller=authenticated samples={samples}",
+            id.pid, id.started
+        );
         previous = Some(id);
     }
-    let refused = svc.tunnel_start(params).await.unwrap_err().to_rpc_error();
+    let gen2_pid = previous.as_ref().unwrap().pid;
+
+    // Unhealthy controller on own child refuses restart.
+    let unhealthy_flag = PathBuf::from(format!("{}.unhealthy", runtime_yaml_path.display()));
+    fs::write(&unhealthy_flag, b"1").unwrap();
+    let unhealthy_reply = rpc_start(30).await;
+    let unhealthy_err = unhealthy_reply
+        .error()
+        .expect("unhealthy own controller must refuse restart");
+    assert_eq!(unhealthy_err.code, error_codes::FLCLASH_REFUSED);
+    assert_eq!(
+        unhealthy_err.data.as_ref().unwrap()["reasons"],
+        serde_json::json!(["MODE_UNKNOWN"])
+    );
+    assert_eq!(rpc_status(31).await.mihomo_pid, Some(gen2_pid));
+    fs::remove_file(&unhealthy_flag).unwrap();
+
+    // Unnamed background process with loopback TCP listener refuses and marks incomplete.
+    let bg_ready = dir.path().join("bg.ready");
+    let mut bg = Command::new(&unnamed_bg_bin)
+        .arg(&bg_ready)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..300 {
+        if bg_ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bg_ready.exists());
+    let bg_reply = rpc_start(40).await;
+    let bg_err = bg_reply
+        .error()
+        .expect("unnamed background listener must refuse restart");
+    assert_eq!(bg_err.code, error_codes::FLCLASH_REFUSED);
+    assert!(!env.last_complete.load(Ordering::SeqCst));
+    assert_eq!(rpc_status(41).await.mihomo_pid, Some(gen2_pid));
+    let _ = bg.kill();
+    let _ = bg.wait();
+
+    // Second unowned real native `mihomo` process refuses and preserves own gen2 child.
+    let extra_port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let extra_cfg = dir.path().join("unowned-mihomo.yaml");
+    fs::write(
+        &extra_cfg,
+        format!("external-controller: 127.0.0.1:{extra_port}\nsecret: other-secret\n"),
+    )
+    .unwrap();
+    let mut other_mihomo = Command::new(&native_mihomo)
+        .args([
+            "-d",
+            dir.path().to_str().unwrap(),
+            "-f",
+            extra_cfg.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let extra_ready = PathBuf::from(format!("{}.ready", extra_cfg.display()));
+    for _ in 0..300 {
+        if extra_ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(extra_ready.exists());
+    let refused = rpc_start(50)
+        .await
+        .error()
+        .expect("second unowned native mihomo must refuse")
+        .clone();
+    assert_eq!(refused.code, error_codes::FLCLASH_REFUSED);
     assert_eq!(
         refused.data.unwrap()["reasons"],
         serde_json::json!(["MODE_UNKNOWN"])
     );
-    assert_eq!(
-        svc.service_status().await.mihomo_pid,
-        previous.map(|id| id.pid)
+    assert_eq!(rpc_status(51).await.mihomo_pid, Some(gen2_pid));
+    let _ = other_mihomo.kill();
+    let _ = other_mihomo.wait();
+
+    // Clean stop via external authenticated Unix RPC.
+    let stop_req = RpcRequest::with_typed_params(
+        RpcId::Number(60),
+        methods::TUNNEL_STOP,
+        &TunnelStopParams { force: false },
+    )
+    .unwrap();
+    assert!(
+        send_unix_rpc_with_handshake(&sock_path, Some(token), &stop_req)
+            .await
+            .unwrap()
+            .is_success()
     );
-    svc.tunnel_stop(TunnelStopParams { force: false })
-        .await
-        .unwrap();
+
+    shutdown_tx.send(true).unwrap();
+    server.await.unwrap();
 }
 
 /// F-14: Conflict process enumeration failure in `tunnel.start` precheck fails closed (ALERT).
