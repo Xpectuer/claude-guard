@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.7`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.9`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -13,7 +13,7 @@ mvp/
 ├── app/Resources/start-mihomo.sh   # root 启动脚本（固定路径，无参数）
 ├── app/Resources/stop-mihomo.sh    # root 停止脚本（固定路径，无参数）
 ├── build.sh                        # swiftc 直出 .app + 签名 + zip
-├── tests/route_cleanup_test.py      # 桩测：-ifscope、DNS session、旧服务/Tailscale 预检、TUN 清理
+├── tests/route_cleanup_test.py      # 桩测：gateway/unscoped /32、双查询校验、全部 /1,/2、DNS session、TUN 清理
 ├── README.md                       # 本文件
 ├── EXPERIENCE.md                   # 既有链路/探测经验与本轮实测结论
 └── VERIFY.md                       # 真机 5 步验收清单
@@ -54,7 +54,7 @@ cd mvp
 
 ```
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.7.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.9.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -105,8 +105,8 @@ ClaudeGuardMVP.app/Contents/
    单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: false`）、
    `tun`（`gvisor` / `auto-route: true` / `auto-detect-interface` / `mtu 1500` /
    `dns-hijack any:53` / `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
-   `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起：TLS SNI / HTTP Host，
-   `override-destination: true`）、规则（每个 Claude 域 +
+   `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起 TLS SNI / HTTP Host，
+   0.2.9 起加 QUIC 443，`override-destination: true`）、规则（每个 Claude 域 +
    `ipinfo.io` + `iplocation.net` → `PROXY`，末尾 `MATCH,DIRECT`）。
    不监听任何 mixed/socks/http 端口，不写 PAC。
 3. 用 `mihomo -t` 校验配置；失败立刻报错并删掉 `runtime.yaml`。
@@ -120,17 +120,19 @@ ClaudeGuardMVP.app/Contents/
    0.2.4 起给 DNS 上游和代理服务器装 /32 host route，并把接口名写进 `runtime.yaml` 的
    `dns.interface-name` / `proxies[].interface-name`；0.2.6 起 `tun.auto-route: true`
    由 mihomo 装 `0.0.0.0/1` + `128.0.0.0/1`，脚本轮询 `route -n get` 等两半都进 TUN 后，
-   再装 /32（`-ifscope <物理接口>`），并用系统 DNS session 把解析器临时指到
-   223.5.5.5/119.29.29.29，见「0.2.7」「0.2.6」「0.2.5」「0.2.4」一节。
-   0.2.7 起脚本在任何 DNS/进程变更之前先 `netstat` 检查是否有人已经装了外来的
-   `0.0.0.0/1` / `128.0.0.0/1`；命中就 fail closed（`exit 17`），绝不删别人的路由。
-   启动成功时把本轮装过的 `0/1`、`128/1`、`/32` 写进 `routes-owned`，stop 只清这些。
+   0.2.9 起先把物理网关钉成 unscoped `/32`，再装 DNS/代理 `/32` 并检查两种 scope，确保 `route -n get 223.5.5.5`（不带 ifscope）也是 en0；系统 DNS
+   session 优先指到 TUN 的 `198.18.0.1`/`198.18.0.2`（fake-ip），探测失败则回退
+   223.5.5.5/119.29.29.29，见「0.2.9」「0.2.7」「0.2.6」「0.2.5」「0.2.4」一节。
+   0.2.7 起脚本在任何 DNS/进程变更之前先 `netstat` 检查外来路由；0.2.9 起覆盖
+   **所有** `/1`、`/2`（含 64/2、192/2），命中就 fail closed（`exit 17`），绝不删别人的路由。
+   启动成功时把本轮装过的 `0/1`、`128/1`、gateway /32、`/32` 写进 `routes-owned`，
+   stop 只清这些（gateway /32 最后删）。
 5. 每 2 秒请求一次 teamkey 的 `probe_urls`（URLSession，`connectionProxyDictionary = [:]`，
    完全绕开系统代理和代理环境变量），并同时请求 `https://claude.ai/cdn-cgi/trace`，
    最多 60 秒。只有三个条件同时满足才显示已连接：
-   (a) `route -n get 1.1.1.1` 和 `128.1.1.1` 都指向当前 MVP TUN；
+   (a) `route -n get 1.1.1.1` 、`64.1.1.1` 和 `128.1.1.1` 都指向当前 MVP TUN；
    (b) ipinfo 出口等于 `expected_exit_ip`；
-   (c) Claude trace 的 `ip` 等于 `expected_exit_ip`，`loc` 不是 `CN`（CN/HK/其它出口都 FAIL）。
+   (c) Claude trace 的 `ip` 等于 `expected_exit_ip`，`loc` 必须是 `SG`（CN/HK/其它出口都 FAIL）。
    60 秒内任何一次发现 `128/1` 离开 TUN 或 Claude trace 报 CN/非 SG，立刻调用 stop
    （kill mihomo、恢复 DNS/系统代理、清自己的路由），报「upper-half/Claude 泄漏」，
    不显示「已连接」。失败时把 `route -n get`、`netstat` 的 /1 显式条目、`scutil --dns`
@@ -159,6 +161,31 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+
+## 0.2.9（2026-12-14）物理网关、Claude 域名识别与路由归属
+
+Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scoped 查询通过，但两秒后普通查询又进入 utun13。该包已隔离，本次交付仅使用 0.2.9。
+
+- 启动前记录物理接口和 IPv4 网关，遇到外部 `/1` 或 `/2` 就停止。TUN 接管后先给网关添加直连主机路由，再为解析器和代理添加经该网关的 scoped 主机路由，按需补充 unscoped 路由。两种查询都要选中物理接口。DNS 设置完成后再等两秒复查，应用在出口探测前和变绿前复查普通查询。
+- 已有的正确路由直接复用。冲突时拒绝连接，避免 `route change -host` 误改覆盖目标的父网段。只登记成功新增的主机路由，回滚与断开时核对接口、scope 和下一跳，最后移除本次新增的网关路由。
+- TUN 和 mixed 共用 TLS、HTTP 和 QUIC 嗅探配置。用 `--sniffer-ip-test 117.131.35.214` 验证 SOCKS5 目标为 IP，TLS SNI 和 HTTP Host 仍为 claude.ai。日志须命中 `match DomainSuffix(claude.ai) using PROXY`，trace 须返回 `ip=163.61.199.95 loc=SG`。
+- 系统 DNS 仅在探测到 fake-ip 应答时使用 TUN 地址，系统解析复核失败则回退到两台上游。断开恢复本次 DNS 和代理快照。
+
+### 本机验证与交付物
+
+| 检查 | 结果 |
+| --- | --- |
+| 路由与 DNS 桩测 | 286 项通过，覆盖 scoped 单独成功、延迟漂移、外来路由和清理 |
+| `--selftest`、`mihomo -t`、签名验证 | 通过 |
+| 代理备份、代理流程、trace、连接判定、预检、报错 | 分别通过 16、17、15、9、19、5 项 |
+| `--core-path-check`、`--sniffer-ip-test` | 均为 163.61.199.95 / SG，嗅探 11 项通过 |
+| Air 真机 TUN | 待机主按 [VERIFY.md](VERIFY.md) 验收 |
+
+```
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.9.zip  (CFBundleVersion 11)
+zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa49f
+主二进制 sha256    235582338a4ac36250f4f797fdb1a95c242c5e5a3ad857767982a025ef07e9a8
+```
 
 ## 0.2.7（2026-12-14）：128/1 外来路由 fail-closed + Claude trace 自检 + stop 清自己的路由 + 连接前代理快照
 
@@ -957,8 +984,12 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
    连接/断开只恢复本轮，启动时不会应用 0.2.3 及更早的旧文件；没有可用快照时
    「恢复系统代理」不可用。0.2.7 起在连接前先对**所有**网络服务做实时快照（不再先关再快照，
    也不复用启动时 adopt 的旧文件）；代理已开时先提示机主点「关闭系统代理」再连接。
-8. 0.2.7 起接管前先检查显式 `0.0.0.0/1` / `128.0.0.0/1`：若已存在且不在 MVP TUN 上，
-   **直接 fail closed**，不覆盖、不删除别人的路由（旧服务 killswitch/FlClash 的路由由机主清理）。
+8. 0.2.7 起接管前先检查显式 `0.0.0.0/1` / `128.0.0.0/1`（0.2.9 起同时覆盖 `64.0.0.0/2`）：若已存在且不在 MVP TUN 上，
+   **直接 fail closed**，不覆盖、不删除别人的路由（旧服务 killswitch/FlClash 或 0.2.6 残留路由由机主清理）。
    接管成功后 stop 只删本 session 记录在 `routes-owned` 里、且仍指向 MVP TUN 的条目；
    外来 en0 路由只报告「可能泄漏」。同时运行的其它 VPN 仍会被「TUN 冲突」检测到，
    MVP 不鼓励共存。
+
+## 待办（独立缺陷，不在 0.2.9 本轮修改）
+
+- **0.2.6 系统代理入口刷新与断开恢复缺陷（独立排查/验证项）**：0.2.6 的 `connect()` 入口未刷新系统代理实时状态，断开时 `restore()` 又把 `127.0.0.1:7890` 重新打开。0.2.7 已在 `main.swift` 改为连接前调用 `SystemProxyControl.beginSession()` + `anyEnabled()`，但 0.2.9 聚焦路由脚本紧急修复，未再动 Swift 代理逻辑；后续需在真机 Air 上独立复核 `connect()` 入口状态刷新与 `restore()` 边界（确保全关进入、断开不误开 7890）。

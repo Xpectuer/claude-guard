@@ -1,15 +1,16 @@
-# 真机验收（5 步，macOS，0.2.7）
+# 真机验收（5 步，macOS，0.2.9）
 
-前置（**0.2.7 必做**，否则 start 会按设计 fail closed）：
+前置（**0.2.9 必做**，否则 start 会按设计 fail closed）：
 
 - 旧 ClaudeGuard 服务先停：`sudo launchctl bootout system/com.claudeguard.service`
   （plist 保留；测完 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
-- 清掉 Air 上 0.2.6 留下的外来/stale 路由（0.2.7 只检测，不代删）：
-  `netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'`；若有，确认它不属于正在用的 VPN 后
-  `sudo route delete -net 128.0.0.0/1`（或 `0.0.0.0/1`），或者重启。FlClash 退出、系统代理关闭。
+- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.9 只检测，不代删）：
+  `netstat -rn -f inet | awk '$1 ~ /[/][12]$/'`；若有，确认它不属于正在用的 VPN 后
+  `sudo route delete -net 64.0.0.0/2`（或对应的 `0.0.0.0/1` / `128.0.0.0/1` / `192.0.0.0/2`），
+  或者重启。0.2.9 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
+  FlClash 退出、系统代理关闭。
 - 用 `~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
-- 服务器侧必须先恢复机主的 UUID：本轮实测机主的 teamkey REALITY 认证通过、但 VLESS 首包后
-  被服务端关闭（详见 `EXPERIENCE.md` §4）。UUID 不恢复，第 3 步一定停在「错误」。
+- 本次 zip 的 SHA-256 应为 `8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa49f`，版本 0.2.9，构建号 11。
 - 需要管理员密码（连接、断开各弹一次）。
 
 ---
@@ -43,15 +44,16 @@
 
 ```sh
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP --selftest
-# 期望最后三行：tun config: generated … lines / mihomo -t: PASS / sniffer: PASS …
+# 期望：mihomo -t: PASS / sniffer: PASS (TLS 443 / HTTP 80 / QUIC 443 …) /
+#       rules: PASS (… Claude domains + probes before MATCH,DIRECT) …
 ```
 
 ### 2b. 免管理员快速自检（不弹密码、不起 TUN、不改系统代理）
 
-用途：在还没恢复机主 UUID、或只想确认「链路通不通 + 出口 IP 对不对」时先跑一遍。
+先确认链路和出口。
 它用当前选中的 `.teamkey`，以 **user 模式**在本机回环端口起一个临时 mihomo（mixed 端口），
 探 teamkey 里第一条 `probe_urls` 比对 `expected_exit_ip`，**再探 `https://claude.ai/cdn-cgi/trace`**
-（0.2.7）要求 `ip == expected_exit_ip` 且 `loc != CN`，然后停进程、删临时配置。
+要求 `ip == expected_exit_ip` 且 `loc == SG`，然后停进程、删临时配置。
 
 操作：点「快速自检（免管理员）」按钮（在「检查出口」旁边）。
 
@@ -130,6 +132,33 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
 - 若 `resolve ipinfo.io: FAIL`：先 `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`，
   修好系统 DNS 再点连接。
 
+### 2d. 无 root 证明「真实 IP + SNI/Host」能还原域名（0.2.9）
+
+TUN 里 `claude.ai` 可能被解析成被污染的真实 IP（Air 的 117.131.35.214 属于
+`64.0.0.0/2`）。这条不需要 root、不建 TUN、不改系统代理，用 mixed 端口复现
+「目的地址是 IP、SNI/Host 仍是域名」：
+
+```sh
+APP=~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP
+$APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路径
+```
+
+期望（退出码 0）：
+
+```
+  PASS  TLS 客户端发的是 IP 目标（SOCKS5 locally resolved）
+  PASS  TLS IP+SNI trace 走团队出口（ip=163.61.199.95 loc=SG）
+  PASS  HTTP IP+Host trace 走团队出口（ip=163.61.199.95 loc=SG）
+  PASS  mihomo 日志：TLS SNI → DomainSuffix(claude.ai) using PROXY
+  PASS  mihomo 日志：HTTP Host → DomainSuffix(claude.ai) using PROXY
+  PASS  mihomo 日志没有落到裸 IP 的 MATCH,DIRECT
+  log: … --> claude.ai:443 match DomainSuffix(claude.ai) using PROXY
+```
+
+若日志出现 `--> 117.131.35.214:443 match Match using DIRECT`，说明 sniffer 没生效；
+先确认 `--selftest` 的 `sniffer:` 与 `rules:` 都是 PASS，再发回日志。
+`mixedConfig` 现在带与 TUN 相同的 sniffer（TLS 443 / HTTP 80 / QUIC 443）。
+
 ### 3. 连接
 
 操作：点「连接」→ 系统弹窗里输入管理员密码。
@@ -143,11 +172,12 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   `route -n get` 等**两半都选中新 utun** 后，才装 /32 host route），查找必须选中它：
 
   ```sh
-  netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'  # 两条都应出现，Netif 都是新 utun
+  netstat -rn -f inet | grep -E '^(0/1|64\.0/2|128\.0/1)'  # 都应出现，Netif 都是新 utun
   route -n get 1.1.1.1   | grep interface:          # 必须是新 utun
+  route -n get 64.1.1.1  | grep interface:          # 必须是新 utun（64–127 段）
   route -n get 128.1.1.1 | grep interface:          # 必须是新 utun（0.2.2/0.2.6 这里回 en0）
   curl --noproxy '*' -sS https://claude.ai/cdn-cgi/trace | grep -E '^(ip|loc)='
-  # 0.2.7 主判据：必须 ip=163.61.199.95，loc=SG；CN/HK/其它都是泄漏
+  # 0.2.9 主判据：必须 ip=163.61.199.95，loc=SG；CN/HK/其它都是泄漏
   ```
 
   **连接后的 60 秒窗口里反复看**：`128.1.1.1` 必须一直是新 utun。0.2.6 的 Air 是启动日志
@@ -159,10 +189,14 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   连接成功后立刻：
 
   ```sh
-  route -n get 223.5.5.5        | grep interface:   # 必须是 en0（不是 utun）
-  route -n get 119.29.29.29     | grep interface:   # 必须是 en0
-  route -n get 140.235.96.213   | grep interface:   # 必须是 en0（当前代理服务器 IP）
-  networksetup -getdnsservers Wi-Fi                 # 连接期间应为 223.5.5.5 / 119.29.29.29
+  # 0.2.9：不带 ifscope 的查找也必须 en0，否则未绑定的 sockets 会进 TUN
+  route -n get 223.5.5.5        | grep -E 'gateway|interface'  # en0 via <物理网关>
+  route -n get 119.29.29.29     | grep -E 'gateway|interface'  # en0 via <物理网关>
+  route -n get 140.235.96.213   | grep -E 'gateway|interface'  # en0 via <物理网关>（代理服务器）
+  route -n get -ifscope en0 223.5.5.5 | grep interface:        # mihomo 绑定 socket 也必须 en0
+  route -n get 10.26.0.1        | grep interface:              # 网关本身已被 /32 钉在 en0
+  networksetup -getdnsservers Wi-Fi                 # 0.2.9：优先 198.18.0.1 或 198.18.0.2（fake-ip），
+                                                    # TUN DNS 不答时回退 223.5.5.5 / 119.29.29.29
   scutil --dns | head -20                          # 默认 resolver 不应是 100.100.100.100
   dig ipinfo.io +short                             # 必须有应答；空/超时说明 DNS 仍在回环
   curl --noproxy '*' -sS https://ipinfo.io/ip      # 不应是 Could not resolve host
@@ -172,9 +206,13 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   `preflight lookups: 1.1.1.1 -> en0, 128.1.1.1 -> en0`（默认路由正常答案，不是错误）、
   `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`（或先 `WARN: auto-route did not take
   both halves after 10s` 再 `fallback route installed: ...`），之后是
-  `host routes: … -> en0 via <网关> (ifscope en0)`、
+  `gateway host route: <网关> -> en0 (unscoped /32; …)`、
+  `host routes: … -> en0 via <网关>`、
+  （0.2.9 正常情况下）`system DNS: Wi-Fi -> 198.18.0.1 (tun-fakeip; session saved, stop restores it)`
+  （个别内核会选 `198.18.0.2`；以日志为准）、
+  `system resolver: claude.ai -> 198.18.x.x (fake-ip; …)`；TUN DNS 不答时则是
+  `WARN: MVP TUN DNS …` + `system DNS: Wi-Fi -> 223.5.5.5 119.29.29.29 (upstream; …)`、
   `host routes survived TUN takeover: … -> en0`、
-  `system DNS: Wi-Fi -> 223.5.5.5 119.29.29.29 (session saved, stop restores it)`、
   `final lookup check: 1.1.1.1 + 128.1.1.1 -> utunN`、
   `owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> en0`、
   `routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN`，且**不应**再有
@@ -190,9 +228,10 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
 失败时按顺序排查：
 1. 系统代理是否还开着（回到第 1 步）。
 2. 是否已有别的 TUN（FlClash/ClashX）占着默认路由 —— 界面会提示。
-3. `last-connect-diagnostics.txt` 里 `route -n get 223.5.5.5` / 代理 IP 是不是 utun；
-   是则说明 host route 没保住，把整份发回。
-4. 服务器侧 UUID/白名单是否已恢复（见前置）。
+3. `last-connect-diagnostics.txt` 里 `route -n get 223.5.5.5` / `64.1.1.1` / 代理 IP 是不是 utun；
+   是则说明 host route 或 64/2 没保住，把整份发回。0.2.9 的 unscoped /32 + 网关 /32
+   必须在 TUN 接管后仍答 en0；带与不带 `-ifscope` 都必须通过。
+4. 免管理员核心链路是否仍通过。
 
 ### 3b. 连接失败后没网，怎么恢复（按顺序）
 
@@ -290,5 +329,9 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 0.2.7 Claude trace 判据 | 已执行：`--claude-trace-test` 12 项、`--connect-guard-test` 8 项全过；`--core-path-check` 返回 `ip=163.61.199.95 loc=SG`；本机直连返回 `loc=CN` 并被判泄漏 |
 | 0.2.7 代理 session 两条流程 | 已执行：`--proxy-session-flow-test` 17 项全过（全关保持全关、7890 恢复 7890、旧文件不重用） |
 | 0.2.7 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务、清 stale 128/1（或重启），按前置与第 3、5 步验 |
+| 0.2.9 外来 64/2 与全部 /1,/2（桩） | 已执行：`route_cleanup_test.py` **286 passed, 0 failed**，含 64/2、192/2 外来 `exit 17`、0.2.9 的 8 前缀表、gateway /32、双查询校验、延迟漂移失败回滚、DNS fake-ip/回退 |
+| 0.2.9 真实 IP+SNI sniffer 证明 | 已执行：`--sniffer-ip-test` 11 项全过，117.131.35.214 + SNI/Host claude.ai → `DomainSuffix(claude.ai) using PROXY`，trace `ip=163.61.199.95 loc=SG` |
+| 0.2.9 DNS fake-ip 兜底（桩） | 已执行：TUN DNS 应答时 Wi-Fi DNS = 198.18.0.1 且 system resolver 拿到 fake-ip；不答时回退 223.5.5.5/119.29.29.29；stop 恢复原 DNS |
+| 0.2.9 真实 TUN + Air 复测 | **未执行**：仍需机主在 clean 环境按第 3 步复核 `route -n get 223.5.5.5`（不带 ifscope）为 en0 且 mihomo 不再 9 秒退出 |
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
-| 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |
+| 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 |

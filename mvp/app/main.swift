@@ -265,7 +265,7 @@ enum ConfigBuilder {
                 lines.append("  - DOMAIN-SUFFIX,\(d),PROXY")
             }
         }
-        for extra in ["ipinfo.io", "iplocation.net"] where seen.insert(extra).inserted {
+        for extra in ["claude.ai", "ipinfo.io", "iplocation.net"] where seen.insert(extra).inserted {
             lines.append("  - DOMAIN-SUFFIX,\(extra),PROXY")
         }
         lines.append("  - MATCH,DIRECT")
@@ -300,14 +300,20 @@ enum ConfigBuilder {
         return lines.joined(separator: "\n")
     }
 
-    /// Sniffer (0.2.3). With Tailscale's resolvers in force the system resolves
-    /// real addresses instead of fake-ip answers, so a connection arrives at the
-    /// TUN as a bare IP and no `DOMAIN-SUFFIX` rule can match (Air, 2026-12-14:
-    /// every connection logged `match Match using DIRECT`). Reading the TLS SNI
-    /// / HTTP Host restores the domain, and `override-destination` makes the
-    /// PROXY outbound dial that recovered domain name — the relay whitelists by
-    /// domain, not by IP.
-    private static let snifferBlock = """
+    /// Sniffer (0.2.3, hardened in 0.2.9). With Tailscale's resolvers in force
+    /// the system resolves real addresses instead of fake-ip answers, so a
+    /// connection arrives at the TUN as a bare IP and no `DOMAIN-SUFFIX` rule
+    /// can match (Air, 2026-12-14: every connection logged
+    /// `match Match using DIRECT`). Reading the TLS SNI / HTTP Host restores the
+    /// domain, and `override-destination` makes the PROXY outbound dial that
+    /// recovered domain name — the relay whitelists by domain, not by IP.
+    ///
+    /// 0.2.9 adds QUIC: Chrome/Safari prefer HTTP/3, and a UDP/443 flow with no
+    /// SNI parser would fall through to `MATCH,DIRECT` exactly like the 0.2.7
+    /// Air failure. It also ships in `mixedConfig`, so the no-root check can
+    /// prove the real TUN shape: connect to the poisoned IP, send SNI/Host =
+    /// claude.ai, and require PROXY.
+    static let snifferBlock = """
     sniffer:
       enable: true
       force-dns-mapping: true
@@ -318,6 +324,8 @@ enum ConfigBuilder {
           ports: [443]
         HTTP:
           ports: [80]
+        QUIC:
+          ports: [443]
     """
 
     /// runtime.yaml for the real TUN run.
@@ -334,6 +342,7 @@ enum ConfigBuilder {
         ipv6: false
         allow-lan: false
         unified-delay: true
+        interface-name: "\(iface)"
 
         \(dnsBlock(interface: iface))
 
@@ -378,6 +387,8 @@ enum ConfigBuilder {
         bind-address: 127.0.0.1
 
         \(dnsBlock(interface: nil))
+
+        \(snifferBlock)
 
         proxies:
         \(proxy)
@@ -981,12 +992,22 @@ enum TunProbe {
         var displayInterface: String { iface.isEmpty ? "未知接口" : iface }
     }
 
-    static func normalHalf(_ dest: String) -> String? {
-        switch dest {
-        case "0/1", "0.0/1", "0.0.0/1", "0.0.0.0/1": return "0.0.0.0/1"
-        case "128/1", "128.0/1", "128.0.0/1", "128.0.0.0/1": return "128.0.0.0/1"
-        default: return nil
+    /// 0.2.9: a netstat destination that is more specific than the default
+    /// route but no longer than a /2 — exactly the short prefixes a killswitch,
+    /// FlClash, or the old `route change -host` bug installs: 0/1, 64/2,
+    /// 128/1, 192/2 (and the remaining /2s). `netstat` prints them short
+    /// (`0/1`, `64.0/2`, `128.0/1`), so normalize to four octets for display
+    /// and comparison. Anything longer (/3..) is not our leak surface.
+    static func normalShortPrefix(_ dest: String) -> String? {
+        let parts = dest.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let plen = Int(parts[1]), plen == 1 || plen == 2 else { return nil }
+        var octets = parts[0].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard !octets.isEmpty, octets.count <= 4 else { return nil }
+        for o in octets {
+            guard !o.isEmpty, let v = Int(o), v >= 0, v <= 255 else { return nil }
         }
+        while octets.count < 4 { octets.append("0") }
+        return octets.joined(separator: ".") + "/\(plen)"
     }
 
     static func explicitHalfRoutes() -> [HalfRoute] {
@@ -994,25 +1015,36 @@ enum TunProbe {
         var result: [HalfRoute] = []
         for raw in out.split(separator: "\n") {
             let fields = raw.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-            guard fields.count >= 4, let net = normalHalf(fields[0]) else { continue }
-            if result.contains(where: { $0.net == net }) { continue }
+            guard fields.count >= 4, let net = normalShortPrefix(fields[0]) else { continue }
             result.append(HalfRoute(net: net, iface: fields[3], gateway: fields[1]))
         }
         return result
     }
 
-    /// True when the interface carries the MVP fake-ip address, i.e. it is our
-    /// own (possibly leftover) tunnel rather than somebody else's route.
-    static func interfaceOwnsMVP(_ iface: String) -> Bool {
-        if iface == tunInterface() { return true }
-        let out = Shell.run("/sbin/ifconfig", [iface]).output
-        for raw in out.split(separator: "\n") {
-            let fields = raw.trimmingCharacters(in: .whitespaces)
-                .split(separator: " ", omittingEmptySubsequences: true)
-            guard fields.count >= 2, fields[0] == "inet" else { continue }
-            if fields[1] == "198.18.0.1" || fields[1].hasPrefix("198.18.0.1:") { return true }
+    /// Human-readable IPv4 range for the short prefixes that can be hijacked.
+    static func shortPrefixRange(_ net: String) -> String? {
+        switch net {
+        case "0.0.0.0/1": return "0–127"
+        case "0.0.0.0/2": return "0–63"
+        case "64.0.0.0/2": return "64–127"
+        case "128.0.0.0/1": return "128–255"
+        case "128.0.0.0/2": return "128–191"
+        case "192.0.0.0/2": return "192–255"
+        default: return nil
         }
-        return false
+    }
+
+    /// One message for every foreign /1 or /2: the app never deletes another
+    /// daemon's route, it refuses to connect and names what to clean up.
+    static func foreignPrefixMessage(_ half: HalfRoute) -> String {
+        let range = shortPrefixRange(half.net).map { "（\($0) 段会绕过 TUN）" } ?? ""
+        return "\(half.net) 已被 \(half.displayInterface) 路由占用\(range)（比 default 更具体、不是 MVP TUN）；请先清理该路由或重启后再试。"
+    }
+
+    // Other clients can also use 198.18.0.1. Require the session record.
+    static func interfaceOwnsMVP(_ iface: String) -> Bool {
+        let recorded = try? String(contentsOf: Env.tunNameFile, encoding: .utf8)
+        return recorded?.trimmingCharacters(in: .whitespacesAndNewlines) == iface && iface == tunInterface()
     }
 
     /// Explicit half routes that are not on the MVP TUN. Any of these makes
@@ -1020,6 +1052,25 @@ enum TunProbe {
     /// prompt and repeats the message after stop.
     static func foreignHalfRoutes() -> [HalfRoute] {
         explicitHalfRoutes().filter { !interfaceOwnsMVP($0.iface) }
+    }
+
+    // Include reused routes and pre-TUN resolutions of hostname proxies.
+    static func physicalRouteFailure(_ phys: String) -> String? {
+        guard let record = try? String(contentsOf: Env.routesOwned, encoding: .utf8) else {
+            return "无法读取本次路由记录"
+        }
+        let lines = record.components(separatedBy: .newlines)
+        let targets = lines.filter { $0.hasPrefix("target: ") || $0.hasPrefix("via: ") }
+        guard lines.contains("iface: " + phys), targets.count >= 4 else {
+            return "物理接口变更或 DNS、代理、网关路由记录不全"
+        }
+        for line in targets {
+            let ip = String(line.split(separator: " ").last ?? "")
+            guard inet_addr(ip) != INADDR_NONE else { return "无效的物理路由目标" }
+            let actual = routeInterface(ip)
+            if actual != phys { return "\(ip) 经 \(actual ?? "未知接口")，期望 \(phys)" }
+        }
+        return nil
     }
 
     /// First few resolvers in force, in `scutil --dns` order. Read-only.
@@ -1045,7 +1096,7 @@ enum TunProbe {
         var lines: [String] = []
         lines.append("MVP TUN: \(tunInterface() ?? "未找到 inet 198.18.0.1 接口")")
         lines.append("default route: \(defaultInterface() ?? "?")")
-        for ip in ["1.1.1.1", "128.1.1.1"] {
+        for ip in ["1.1.1.1", "64.1.1.1", "128.1.1.1"] {
             let iface = routeInterface(ip) ?? "none"
             let gateway = routeGateway(ip) ?? "-"
             lines.append("route -n get \(ip): \(iface) (gateway \(gateway))")
@@ -1381,7 +1432,17 @@ enum ClaudeTrace {
         if loc.uppercased() == "CN" {
             return .leaked("upper-half/Claude 泄漏：Claude trace loc=CN（ip=\(ip)，走了直连/本地出口）")
         }
-        if let expectedIP, ip != expectedIP {
+        // 0.2.9: the team exit is fixed in Singapore. A Hong Kong answer is the
+        // other nearby local exit and must never be accepted as green, even if
+        // the IP field were missing from the teamkey.
+        if loc.uppercased() == "HK" {
+            return .leaked("upper-half/Claude 泄漏：Claude trace loc=HK（ip=\(ip)，走了香港本地出口）")
+        }
+        guard loc.uppercased() == "SG" else {
+            return .leaked("Claude trace loc=\(loc)，期望 SG")
+        }
+        let expectedIP = expectedIP ?? "163.61.199.95"
+        if ip != expectedIP {
             return .leaked("upper-half/Claude 出口 \(ip) ≠ 期望 \(expectedIP)（trace loc=\(loc)）")
         }
         return .ok
@@ -1408,15 +1469,18 @@ enum ConnectVerifier {
         case leaked(String)
     }
 
-    static func evaluate(tun: String?, lower: String?, upper: String?,
+    static func evaluate(tun: String?, lower: String?, mid: String?, upper: String?,
                          exitIP: String?, expectedIP: String?,
                          trace: ClaudeTrace.Verdict?) -> Outcome {
         guard let tun, !tun.isEmpty else {
             return .leaked("MVP TUN 消失，路由已无法证明在隧道里")
         }
-        let detail = "route -n get 1.1.1.1 -> \(lower ?? "none"), 128.1.1.1 -> \(upper ?? "none")，expected \(tun)"
+        let detail = "route -n get 1.1.1.1 -> \(lower ?? "none"), 64.1.1.1 -> \(mid ?? "none"), 128.1.1.1 -> \(upper ?? "none")，expected \(tun)"
         if upper != tun {
             return .leaked("128/1 已不在 MVP TUN（upper-half/Claude 会泄漏）：\(detail)")
+        }
+        if mid != tun {
+            return .leaked("64/2 已不在 MVP TUN（64–127 段会泄漏）：\(detail)")
         }
         if lower != tun {
             return .leaked("0/1 已不在 MVP TUN：\(detail)")
@@ -1510,7 +1574,7 @@ enum CorePathCheck {
         let summary: String
     }
 
-    private final class Cleanup {
+    final class Cleanup {
         let dir: URL
         private let lock = NSLock()
         private var process: Process?
@@ -1549,7 +1613,7 @@ enum CorePathCheck {
 
     // MARK: socket helpers
 
-    private static func canBind(_ port: UInt16) -> Bool {
+    static func canBind(_ port: UInt16) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -1567,7 +1631,7 @@ enum CorePathCheck {
 
     /// Prefer a stable port in 17890-17910 so the log is reproducible; fall
     /// back to an ephemeral port picked by the kernel.
-    private static func freePort() -> Int? {
+    static func freePort() -> Int? {
         for candidate in 17890...17910 where canBind(UInt16(candidate)) {
             return candidate
         }
@@ -1595,7 +1659,7 @@ enum CorePathCheck {
         return named ? Int(UInt16(bigEndian: out.sin_port)) : nil
     }
 
-    private static func portAccepts(_ port: Int) -> Bool {
+    static func portAccepts(_ port: Int) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -1611,7 +1675,7 @@ enum CorePathCheck {
         }
     }
 
-    private static func logTailText(_ url: URL, lines: Int = 6) -> String {
+    static func logTailText(_ url: URL, lines: Int = 6) -> String {
         guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return "" }
         return raw.split(separator: "\n").suffix(lines).joined(separator: "\n")
     }
@@ -1829,6 +1893,209 @@ enum CorePathCheck {
     }
 }
 
+// MARK: - No-root sniffer proof (0.2.9)
+
+/// The 0.2.7 Air failure was a *domain* gap on top of the route gap: `claude.ai`
+/// resolved to a CN address (117.131.35.214), the flow arrived at the rule
+/// engine as a bare IP, and no `DOMAIN-SUFFIX` rule could match. This test
+/// reproduces that exact shape without root: the loopback mixed port carries
+/// the same sniffer + rules block as the TUN config, the client is forced to
+/// send ATYP=IPv4 for the literal IP (`curl --socks5`, never
+/// `--socks5-hostname`), while TLS SNI / HTTP Host stay `claude.ai`. Only a
+/// working sniffer turns that into `DomainSuffix(claude.ai) using PROXY`, and
+/// the trace must then answer from the team exit instead of the local network.
+enum SnifferRouteTest {
+    static let defaultTrapIP = "117.131.35.214"
+
+    private static func isIPv4(_ s: String) -> Bool {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for p in parts {
+            guard !p.isEmpty, p.count <= 3, let v = Int(p), v >= 0, v <= 255 else { return false }
+        }
+        return true
+    }
+
+    /// `/usr/bin/curl` with every proxy environment variable removed, so the
+    /// only proxy in play is the explicit `--socks5` argument.
+    private static func curl(_ args: [String], dir: URL) -> (status: Int32, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        for key in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY",
+                    "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "no_proxy"] {
+            env.removeValue(forKey: key)
+        }
+        p.environment = env
+        p.currentDirectoryURL = dir
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return (-1, "无法执行 /usr/bin/curl") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    private static func tail(_ text: String, lines: Int = 6) -> String {
+        text.split(separator: "\n").suffix(lines).joined(separator: "\n")
+    }
+
+    static func run(teamkeyPath: String, trapIP: String) -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                let d = detail()
+                print("  FAIL  \(name)\(d.isEmpty ? "" : " — \(d)")")
+            }
+        }
+
+        guard isIPv4(trapIP) else {
+            print("FAIL: trap IP 不是 IPv4：\(trapIP)")
+            return 1
+        }
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/curl") else {
+            print("FAIL: /usr/bin/curl 不存在，无法做 IP+SNI 测试")
+            return 1
+        }
+        let tk: TeamKey
+        do {
+            tk = try TeamKeyReader.load(path: URL(fileURLWithPath: teamkeyPath))
+        } catch {
+            print("FAIL: teamkey — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
+            return 1
+        }
+        let domains = tk.constraints.claudeDomains
+        guard let domain = domains.first(where: { $0 == "claude.ai" }) ?? domains.first else {
+            print("FAIL: teamkey 里没有 Claude 域名")
+            return 1
+        }
+        guard let port = CorePathCheck.freePort() else {
+            print("FAIL: 找不到空闲本地端口")
+            return 1
+        }
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("claude-guard-sniffer-\(getpid())", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            print("FAIL: 无法创建临时目录：\(error.localizedDescription)")
+            return 1
+        }
+        let cfgURL = dir.appendingPathComponent("sniffer.yaml")
+        let logURL = dir.appendingPathComponent("mihomo.log")
+        let cleanup = CorePathCheck.Cleanup(dir: dir)
+        defer { cleanup.perform() }
+
+        do {
+            let yaml = try ConfigBuilder.mixedConfig(tk, port: port)
+            try yaml.data(using: .utf8)?.write(to: cfgURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+        } catch {
+            print("FAIL: 无法生成 mixed 配置 — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
+            return 1
+        }
+        let cfg = Shell.run(Env.mihomoPath.path, ["-t", "-d", dir.path, "-f", cfgURL.path])
+        check("mixed 配置 mihomo -t", cfg.status == 0,
+              cfg.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard cfg.status == 0 else { return 1 }
+
+        let proc = Process()
+        proc.executableURL = Env.mihomoPath
+        proc.arguments = ["-d", dir.path, "-f", cfgURL.path]
+        FileManager.default.createFile(atPath: logURL.path, contents: nil,
+                                       attributes: [.posixPermissions: 0o600])
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            proc.standardOutput = handle
+            proc.standardError = handle
+        }
+        do {
+            try proc.run()
+        } catch {
+            print("FAIL: 无法启动 mihomo — \(error.localizedDescription)")
+            return 1
+        }
+        cleanup.adopt(proc)
+        var listening = false
+        for _ in 0..<80 {
+            if !proc.isRunning { break }
+            if CorePathCheck.portAccepts(port) { listening = true; break }
+            usleep(100_000)
+        }
+        check("mihomo mixed 端口就绪", listening, "127.0.0.1:\(port)")
+        guard listening else {
+            if let text = try? String(contentsOf: logURL, encoding: .utf8) {
+                print(tail(text, lines: 10))
+            }
+            return 1
+        }
+        print("  trap IP: \(trapIP)  SNI/Host: \(domain)  mixed: 127.0.0.1:\(port)")
+
+        // 1) TLS: the client targets the literal IP, SNI stays the domain.
+        let tlsTraceURL = dir.appendingPathComponent("curl-tls.trace")
+        let tls = curl(["-sS", "--max-time", "30", "--noproxy", "", "--socks5", "127.0.0.1:\(port)",
+                        "--trace-ascii", tlsTraceURL.path,
+                        "--resolve", "\(domain):443:\(trapIP)",
+                        "https://\(domain)/cdn-cgi/trace"], dir: dir)
+        let tlsTrace = (try? String(contentsOf: tlsTraceURL, encoding: .utf8)) ?? ""
+        check("TLS 客户端发的是 IP 目标（SOCKS5 locally resolved）",
+              tlsTrace.contains("SOCKS5 connect to \(trapIP):443 (locally resolved)"),
+              tlsTrace.isEmpty ? "no curl trace" : tail(tlsTrace, lines: 4))
+        let tlsBody = tls.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tlsSnap = ClaudeTrace.parse(tlsBody)
+        let tlsVerdict = ClaudeTrace.evaluate(tlsBody, expectedIP: tk.constraints.expectedExitIP)
+        check("TLS IP+SNI trace 走团队出口（ip=\(tlsSnap.ip ?? "?") loc=\(tlsSnap.loc ?? "?")）",
+              tlsVerdict.isOk, tlsVerdict.reason)
+        check("TLS trace 由 \(domain) 应答（h=\(domain)）",
+              tlsBody.contains("h=\(domain)"), tail(tlsBody, lines: 4))
+
+        // 2) HTTP: Host header stays the domain while the destination is the IP.
+        let httpTraceURL = dir.appendingPathComponent("curl-http.trace")
+        let http = curl(["-sS", "--max-time", "20", "--noproxy", "", "--socks5", "127.0.0.1:\(port)",
+                         "--trace-ascii", httpTraceURL.path,
+                         "-H", "Host: \(domain)",
+                         "http://\(trapIP)/cdn-cgi/trace"], dir: dir)
+        let httpTrace = (try? String(contentsOf: httpTraceURL, encoding: .utf8)) ?? ""
+        check("HTTP 客户端发的是 IP 目标（SOCKS5 locally resolved）",
+              httpTrace.contains("SOCKS5 connect to \(trapIP):80 (locally resolved)"),
+              httpTrace.isEmpty ? "no curl trace" : tail(httpTrace, lines: 4))
+        let httpBody = http.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let httpSnap = ClaudeTrace.parse(httpBody)
+        let httpVerdict = ClaudeTrace.evaluate(httpBody, expectedIP: tk.constraints.expectedExitIP)
+        check("HTTP IP+Host trace 走团队出口（ip=\(httpSnap.ip ?? "?") loc=\(httpSnap.loc ?? "?")）",
+              httpVerdict.isOk, httpVerdict.reason)
+        check("HTTP trace 由 \(domain) 应答（h=\(domain)）",
+              httpBody.contains("h=\(domain)"), tail(httpBody, lines: 4))
+
+        // 3) The rule log must name the recovered domain, never a bare-IP MATCH.
+        let log = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+        let tlsLine = "--> \(domain):443 match DomainSuffix(\(domain)) using PROXY"
+        let httpLine = "--> \(domain):80 match DomainSuffix(\(domain)) using PROXY"
+        let directTLS = "--> \(trapIP):443 match Match using DIRECT"
+        let directHTTP = "--> \(trapIP):80 match Match using DIRECT"
+        check("mihomo 日志：TLS SNI → DomainSuffix(\(domain)) using PROXY",
+              log.contains(tlsLine), tail(log, lines: 8))
+        check("mihomo 日志：HTTP Host → DomainSuffix(\(domain)) using PROXY",
+              log.contains(httpLine), tail(log, lines: 8))
+        check("mihomo 日志没有落到裸 IP 的 MATCH,DIRECT",
+              !log.contains(directTLS) && !log.contains(directHTTP), "")
+        for line in log.split(separator: "\n") where line.contains("match DomainSuffix") {
+            print("  log: \(line)")
+        }
+
+        print("sniffer ip test: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
 // MARK: - App model
 
 @MainActor
@@ -1910,15 +2177,13 @@ final class AppModel: ObservableObject {
         // Tailscale DNS (the app never changes either).
         var warnings: [String] = []
         if let legacy = DNSProbe.legacyServiceWarning() { warnings.append(legacy) }
-        // 0.2.7: report — never delete — a foreign 0/1 or 128/1 entry. A stale
-        // 128/1 -> en0 route is exactly what leaked Claude's upper half on the
-        // Air; connect() and the start script both refuse to run over it.
+        // 0.2.7/0.2.9: report — never delete — any foreign /1 or /2 entry
+        // (0/1, 64/2, 128/1, 192/2 ...). A stale 128/1 -> en0 leaked Claude's
+        // upper half on the Air; a 64/2 -> en0 leaked the lower-middle and
+        // swallowed claude.ai's poisoned 117.131.35.214 answer. connect() and
+        // start-mihomo.sh both refuse to run over one.
         for half in TunProbe.foreignHalfRoutes() {
-            if half.net == "128.0.0.0/1" {
-                warnings.append("残留/外来 128/1 路由 -> \(half.displayInterface)（可能旧服务 killswitch/FlClash）：upper-half 会泄漏，连接会被拒绝；请先清理（sudo route delete -net 128.0.0.0/1）或重启")
-            } else {
-                warnings.append("残留/外来 0/1 路由 -> \(half.displayInterface)：mihomo 无法完整接管，连接会被拒绝；请先清理（sudo route delete -net 0.0.0.0/1）或重启")
-            }
+            warnings.append("残留/外来 \(half.net) 路由 -> \(half.displayInterface)：会绕过 TUN 泄漏，连接会被拒绝；请先清理（sudo route delete -net \(half.net)）或重启")
         }
         if DNSProbe.tailscaleOverridesDefault() {
             warnings.append("检测到 Tailscale DNS（100.100.100.100 是默认 resolver）会绕过 TUN；请临时关闭 Tailscale DNS 或把 Wi-Fi DNS 设为 223.5.5.5，可用 --dns-check 自检")
@@ -1968,14 +2233,11 @@ final class AppModel: ObservableObject {
             phase = .failed("teamkey 不可用")
             return
         }
-        // 0.2.7: a stale/foreign /1 route is the Air leak. Fail before asking
-        // for an admin password; start-mihomo.sh repeats the same check.
-        if let foreign = TunProbe.foreignHalfRoutes().first(where: { $0.net == "128.0.0.0/1" }) {
-            phase = .failed("128/1 已被 \(foreign.displayInterface) 路由占用（可能旧服务 killswitch/FlClash），upper-half 会泄漏；请先清理该路由或重启后再试。")
-            return
-        }
-        if let foreign = TunProbe.foreignHalfRoutes().first(where: { $0.net == "0.0.0.0/1" }) {
-            phase = .failed("0/1 已被 \(foreign.displayInterface) 路由占用（可能旧服务 killswitch/FlClash），mihomo 无法完整接管；请先清理该路由或重启后再试。")
+        // 0.2.7/0.2.9: a stale/foreign /1 or /2 route is the Air leak. Fail
+        // before asking for an admin password; start-mihomo.sh repeats the same
+        // generic check and refuses to delete somebody else's route.
+        if let foreign = TunProbe.foreignHalfRoutes().first {
+            phase = .failed(TunProbe.foreignPrefixMessage(foreign))
             return
         }
         if let conflict = tunConflict {
@@ -2091,28 +2353,32 @@ final class AppModel: ObservableObject {
         var leakReason: String?
         var lastNote = "等待出口探测"
         while Date() < deadline {
+            if let why = TunProbe.physicalRouteFailure(phys) { leakReason = why; break }
             let tun = TunProbe.tunInterface()
             let lower = TunProbe.routeInterface("1.1.1.1")
+            let mid = TunProbe.routeInterface("64.1.1.1")
             let upper = TunProbe.routeInterface("128.1.1.1")
             let exitIP = await Prober.firstIP(probes)
             let trace = await ClaudeTrace.live(expectedIP: expected)
-            let outcome = ConnectVerifier.evaluate(tun: tun, lower: lower, upper: upper,
+            let outcome = ConnectVerifier.evaluate(tun: tun, lower: lower, mid: mid, upper: upper,
                                                    exitIP: exitIP, expectedIP: expected,
                                                    trace: trace.verdict)
             switch outcome {
             case .connected:
                 // The probes take time; re-read the lookup before turning
                 // green so a leak during the probe window cannot slip by.
+                if let why = TunProbe.physicalRouteFailure(phys) { leakReason = why; break }
                 let nowTun = TunProbe.tunInterface()
                 if let nowTun,
                    TunProbe.routeInterface("1.1.1.1") == nowTun,
+                   TunProbe.routeInterface("64.1.1.1") == nowTun,
                    TunProbe.routeInterface("128.1.1.1") == nowTun {
                     phase = .connected(ip: exitIP ?? expected)
                     probeResult = "出口 \(exitIP ?? expected)（符合预期）；Claude trace ip=\(trace.snapshot?.ip ?? "?") loc=\(trace.snapshot?.loc ?? "?")"
                     refreshEnvironment(loadKey: false)
                     return
                 }
-                leakReason = "探针期间 0/1 或 128/1 离开了 MVP TUN"
+                leakReason = "探针期间 0/1、64/2 或 128/1 离开了 MVP TUN"
             case .leaked(let why):
                 leakReason = why
             case .waiting(let why):
@@ -2507,6 +2773,10 @@ enum CLI {
             probe(urls: Array(args.dropFirst(2)))
         case "--core-path-check":
             corePathCheck(teamkeyPath: args.count > 2 ? args[2] : Env.defaultTeamKey.path)
+        case "--sniffer-ip-test":
+            // usage: --sniffer-ip-test [trap-ip] [teamkey]
+            exit(SnifferRouteTest.run(teamkeyPath: args.count > 3 ? args[3] : Env.defaultTeamKey.path,
+                                      trapIP: args.count > 2 ? args[2] : SnifferRouteTest.defaultTrapIP))
         case "--proxy-off":
             let off = SystemProxyControl.disable()
             guard let session = off.session else {
@@ -2565,7 +2835,7 @@ enum CLI {
                 print("network service: unknown")
             }
             print("MVP TUN: \(TunProbe.tunInterface() ?? "none")")
-            for ip in ["1.1.1.1", "128.1.1.1"] {
+            for ip in ["1.1.1.1", "64.1.1.1", "128.1.1.1"] {
                 print("route \(ip): \(TunProbe.routeInterface(ip) ?? "?") (gateway \(TunProbe.routeGateway(ip) ?? "-"))")
             }
             let targets = RuntimeConfigProbe.hostRouteTargets()
@@ -2746,9 +3016,50 @@ enum CLI {
             let r = Shell.run(Env.mihomoPath.path, ["-t", "-d", Env.validateDir.path, "-f", tmp.path])
             print("mihomo -t: \(r.status == 0 ? "PASS" : "FAIL")")
             if r.status != 0 { print(r.output) }
-            let sniffer = yaml.contains("sniffer:") && yaml.contains("force-dns-mapping: true")
-                && yaml.contains("override-destination: true")
-            print("sniffer: \(sniffer ? "PASS (TLS 443 / HTTP 80, override-destination)" : "FAIL (missing from tun config)")")
+            let snifferFields = ["sniffer:", "force-dns-mapping: true", "parse-pure-ip: true",
+                                 "override-destination: true", "TLS:", "HTTP:", "QUIC:",
+                                 "ports: [443]", "ports: [80]"]
+            let missingSniffer = snifferFields.filter { !yaml.contains($0) }
+            let sniffer = missingSniffer.isEmpty
+            let snifferDetail = sniffer
+                ? "PASS (TLS 443 / HTTP 80 / QUIC 443, force-dns-mapping, parse-pure-ip, override-destination)"
+                : "FAIL (missing " + missingSniffer.joined(separator: ", ") + ")"
+            print("sniffer: " + snifferDetail)
+            // 0.2.9: every Claude DOMAIN-SUFFIX rule must sit before MATCH,DIRECT —
+            // a bare `MATCH,DIRECT` first would send a recovered SNI straight out.
+            var rulesOK = false
+            var rulesProblem = "MATCH,DIRECT missing"
+            if let matchRange = yaml.range(of: "MATCH,DIRECT") {
+                rulesOK = true
+                for d in tk.constraints.claudeDomains {
+                    guard let r = yaml.range(of: "DOMAIN-SUFFIX,\(d),PROXY") else {
+                        rulesOK = false
+                        rulesProblem = "missing DOMAIN-SUFFIX,\(d),PROXY"
+                        break
+                    }
+                    if r.lowerBound > matchRange.lowerBound {
+                        rulesOK = false
+                        rulesProblem = "DOMAIN-SUFFIX,\(d),PROXY is after MATCH,DIRECT"
+                        break
+                    }
+                }
+                for extra in ["claude.ai", "ipinfo.io", "iplocation.net"] where rulesOK {
+                    guard let r = yaml.range(of: "DOMAIN-SUFFIX,\(extra),PROXY") else {
+                        rulesOK = false
+                        rulesProblem = "missing DOMAIN-SUFFIX,\(extra),PROXY"
+                        break
+                    }
+                    if r.lowerBound > matchRange.lowerBound {
+                        rulesOK = false
+                        rulesProblem = "DOMAIN-SUFFIX,\(extra),PROXY is after MATCH,DIRECT"
+                        break
+                    }
+                }
+            }
+            let rulesDetail = rulesOK
+                ? "PASS (" + String(tk.constraints.claudeDomains.count) + " Claude domains + probes before MATCH,DIRECT)"
+                : "FAIL (" + rulesProblem + ")"
+            print("rules: " + rulesDetail)
             try? FileManager.default.removeItem(at: tmp)
             let bound = yaml.contains("interface-name: \"\(phys)\"")
                 && yaml.contains("auto-detect-interface: false")
@@ -2756,8 +3067,8 @@ enum CLI {
             // 0.2.6: mihomo's auto-route owns 0/1 + 128/1; start-mihomo.sh
             // waits for the lookup, then adds the /32 host routes with -ifscope.
             let autoRouteOn = yaml.range(of: "auto-route: true") != nil
-            print("tun auto-route: \(autoRouteOn ? "PASS (mihomo owns 0/1 + 128/1; script waits, then adds -ifscope host routes)" : "FAIL (auto-route must be true)")")
-            if r.status != 0 || !sniffer || !bound || !autoRouteOn { exit(1) }
+            print("tun auto-route: \(autoRouteOn ? "PASS (mihomo owns 0/1 + 128/1; script waits, pins the gateway, then adds unscoped host routes; -ifscope is the fallback)" : "FAIL (auto-route must be true)")")
+            if r.status != 0 || !sniffer || !rulesOK || !bound || !autoRouteOn { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             exit(1)
@@ -3082,16 +3393,28 @@ enum ClaudeTraceTest {
         } else {
             check("missing loc is unavailable", false)
         }
-        if case .ok = ClaudeTrace.evaluate("ip=1.2.3.4\nloc=SG\n", expectedIP: nil) {
-            check("no expected exit: a non-CN trace is usable", true)
+        if case .leaked = ClaudeTrace.evaluate("ip=1.2.3.4\nloc=SG\n", expectedIP: nil) {
+            check("no expected exit: enforce team IP", true)
         } else {
-            check("no expected exit: a non-CN trace is usable", false)
+            check("no expected exit: enforce team IP", false)
         }
-        // A trace with no expected IP still refuses CN.
+        check("non-SG with correct IP fails", !ClaudeTrace.evaluate("ip=163.61.199.95\nloc=US\n", expectedIP: nil).isOk)
+        // A trace with no expected IP still refuses CN and HK.
         if case .leaked = ClaudeTrace.evaluate(airBody, expectedIP: nil) {
             check("CN is refused without an expected exit", true)
         } else {
             check("CN is refused without an expected exit", false)
+        }
+        let hkBody = "ip=103.135.100.189\nloc=HK\n"
+        if case .leaked(let why) = ClaudeTrace.evaluate(hkBody, expectedIP: nil) {
+            check("HK is refused without an expected exit", why.contains("loc=HK"), why)
+        } else {
+            check("HK is refused without an expected exit", false)
+        }
+        if case .leaked(let why) = ClaudeTrace.evaluate(hkBody, expectedIP: "163.61.199.95") {
+            check("HK exit is a leak with the team exit configured", why.contains("loc=HK"), why)
+        } else {
+            check("HK exit is a leak with the team exit configured", false)
         }
 
         print("claude trace: \(passed) passed, \(failed) failed")
@@ -3117,11 +3440,11 @@ enum ConnectGuardTest {
         }
 
         let expected = "163.61.199.95"
-        let connected = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+        let connected = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "utun13",
                                                  exitIP: expected, expectedIP: expected, trace: .ok)
         check("both halves TUN + expected ip + trace → connected", connected == .connected, "\(connected)")
 
-        let upperMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "en0",
+        let upperMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "en0",
                                                   exitIP: expected, expectedIP: expected, trace: .ok)
         if case .leaked(let why) = upperMoved {
             check("128/1 moved to en0 is a leak", why.contains("128/1") && why.contains("upper-half/Claude"), why)
@@ -3129,7 +3452,7 @@ enum ConnectGuardTest {
             check("128/1 moved to en0 is a leak", false, "\(upperMoved)")
         }
 
-        let lowerMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "en0", upper: "utun13",
+        let lowerMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "en0", mid: "utun13", upper: "utun13",
                                                   exitIP: expected, expectedIP: expected, trace: .ok)
         if case .leaked(let why) = lowerMoved {
             check("0/1 moved to en0 is a leak", why.contains("0/1"), why)
@@ -3137,7 +3460,15 @@ enum ConnectGuardTest {
             check("0/1 moved to en0 is a leak", false, "\(lowerMoved)")
         }
 
-        let noTun = ConnectVerifier.evaluate(tun: nil, lower: "en0", upper: "en0",
+        let midMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "en0", upper: "utun13",
+                                                exitIP: expected, expectedIP: expected, trace: .ok)
+        if case .leaked(let why) = midMoved {
+            check("64/2 moved to en0 is a leak", why.contains("64/2") && why.contains("64–127"), why)
+        } else {
+            check("64/2 moved to en0 is a leak", false, "\(midMoved)")
+        }
+
+        let noTun = ConnectVerifier.evaluate(tun: nil, lower: "en0", mid: "en0", upper: "en0",
                                              exitIP: nil, expectedIP: expected, trace: nil)
         if case .leaked = noTun {
             check("a vanished TUN is a leak", true)
@@ -3145,7 +3476,7 @@ enum ConnectGuardTest {
             check("a vanished TUN is a leak", false, "\(noTun)")
         }
 
-        let cnTrace = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+        let cnTrace = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "utun13",
                                                exitIP: expected, expectedIP: expected,
                                                trace: .leaked("upper-half/Claude 泄漏：Claude trace loc=CN"))
         if case .leaked(let why) = cnTrace {
@@ -3154,7 +3485,7 @@ enum ConnectGuardTest {
             check("CN trace is a leak even with the right ipinfo", false, "\(cnTrace)")
         }
 
-        let waitingTrace = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+        let waitingTrace = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "utun13",
                                                     exitIP: expected, expectedIP: expected,
                                                     trace: .unavailable("无响应"))
         if case .waiting = waitingTrace {
@@ -3163,7 +3494,7 @@ enum ConnectGuardTest {
             check("an unavailable trace keeps polling", false, "\(waitingTrace)")
         }
 
-        let waitingIP = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+        let waitingIP = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "utun13",
                                                  exitIP: "1.2.3.4", expectedIP: expected, trace: .ok)
         if case .waiting(let why) = waitingIP {
             check("a wrong ipinfo exit keeps polling", why.contains("1.2.3.4"), why)
@@ -3171,7 +3502,7 @@ enum ConnectGuardTest {
             check("a wrong ipinfo exit keeps polling", false, "\(waitingIP)")
         }
 
-        let waitingExit = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+        let waitingExit = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "utun13",
                                                    exitIP: nil, expectedIP: expected, trace: .ok)
         if case .waiting = waitingExit {
             check("no ipinfo answer yet keeps polling", true)
@@ -3515,12 +3846,17 @@ enum PreflightTest {
         check("live process without launchd: warns",
               DNSProbe.legacyServiceWarning(pids: [549], launchdLoaded: false, plistExists: false) != nil)
 
-        // 0.2.7: netstat prints 0/1 and 128.0/1; both short and long forms
-        // must normalize, and a longer prefix must not look like a half.
-        check("0/1 normalizes", TunProbe.normalHalf("0/1") == "0.0.0.0/1")
-        check("128.0/1 normalizes", TunProbe.normalHalf("128.0/1") == "128.0.0.0/1")
-        check("long 128.0.0.0/1 normalizes", TunProbe.normalHalf("128.0.0.0/1") == "128.0.0.0/1")
-        check("a /24 is not a half", TunProbe.normalHalf("128.0.0.0/24") == nil)
+        // 0.2.7/0.2.9: netstat prints short forms (0/1, 64.0/2, 128.0/1);
+        // /1 and /2 must normalize, and anything longer must not look like one.
+        check("0/1 normalizes", TunProbe.normalShortPrefix("0/1") == "0.0.0.0/1")
+        check("64.0/2 normalizes", TunProbe.normalShortPrefix("64.0/2") == "64.0.0.0/2")
+        check("64/2 normalizes", TunProbe.normalShortPrefix("64/2") == "64.0.0.0/2")
+        check("128.0/1 normalizes", TunProbe.normalShortPrefix("128.0/1") == "128.0.0.0/1")
+        check("long 128.0.0.0/1 normalizes", TunProbe.normalShortPrefix("128.0.0.0/1") == "128.0.0.0/1")
+        check("192.0/2 normalizes", TunProbe.normalShortPrefix("192.0/2") == "192.0.0.0/2")
+        check("a /24 is not a short prefix", TunProbe.normalShortPrefix("128.0.0.0/24") == nil)
+        check("a /3 is not a short prefix", TunProbe.normalShortPrefix("16.0.0.0/3") == nil)
+        check("64/2 range hint", TunProbe.shortPrefixRange("64.0.0.0/2") == "64–127")
 
         print("preflight parsers: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

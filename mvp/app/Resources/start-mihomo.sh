@@ -47,7 +47,22 @@ ROUTES_OWNED_STALE="$RUNTIME_DIR/routes-owned.stale"
 NETSETUP="/usr/sbin/networksetup"
 DNS_SESSION="$RUNTIME_DIR/dns-session"
 DNS_SESSION_STALE="$RUNTIME_DIR/dns-session.stale"
-DNS_SET="223.5.5.5 119.29.29.29"
+# 0.2.9: two resolver modes for the session.
+#   tun-fakeip  -> 198.18.0.1 (the TUN itself). mihomo answers fake-ip, so
+#                  every app resolves names without depending on a sniffable
+#                  SNI (ECH/QUIC still match DOMAIN-SUFFIX after fake-ip
+#                  mapping). Verified at start; falls back on any doubt.
+#   upstream    -> 223.5.5.5/119.29.29.29, the 0.2.5-0.2.7 behaviour, where a
+#                  bare-IP flow is recovered by the sniffer.
+# 198.18.0.1 is the TUN address itself; on macOS a packet to the interface's
+# own address can be looped back locally, so also try 198.18.0.2 (inside the
+# /30, not the fake-ip pool's first answer .4.. and still hijacked by
+# dns-hijack any:53). Whichever answers is the session resolver.
+TUN_DNS_CANDIDATES="198.18.0.1 198.18.0.2"
+DNS_SET_TUN="198.18.0.1"
+DNS_SET_FALLBACK="223.5.5.5 119.29.29.29"
+DNS_SET="$DNS_SET_FALLBACK"
+DNS_MODE="upstream"
 SERVICE=""
 # Only a file this run wrote may be restored here; a leftover is renamed later.
 DNS_SESSION_OURS=0
@@ -61,6 +76,14 @@ TUN=""
 PRE_TUN=""
 OWN_TUN=0
 HOST_ROUTE_IPS=""
+# 0.2.9: track exactly which /32 host routes (scoped vs unscoped), the gateway
+# /32, and fallback net routes this run added, so abort_start rolls them back
+# and stop-mihomo.sh deletes them with the matching modifier.
+ADDED_SCOPED_HOSTS=""
+ADDED_UNSCOPED_HOSTS=""
+ADDED_NET_ROUTES=""
+# 0.2.9: the gateway's own unscoped /32, the hop every DNS/proxy /32 needs.
+GW_HOST_ADDED=0
 
 # One line to the caller (osascript output) and to mihomo.log, which is the only
 # artifact left on the owner's machine after the window is closed.
@@ -89,19 +112,77 @@ route_gateway() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
 }
 
-# 0.2.7: exact /1 entry from the kernel table. `netstat` prints 0.0.0.0/1 as
-# "0/1" and 128.0.0.0/1 as "128.0/1" (short forms); long forms are accepted
-# too. Output is "<iface> <gateway>" on one line, empty when no explicit half
-# route exists. This is the only way to tell a stale killswitch route from a
-# normal default-route answer: `route -n get` answers en0 in both cases.
+# 0.2.9: verify that a /32 host route actually exists as an exact static host
+# entry on $PHYS_IF (never a parent subnet like 128.0.0.0/1 or 64.0.0.0/2, and
+# never a WASCLONED entry without STATIC). When installed with -ifscope, the
+# lookup MUST use `route -n get -ifscope "$PHYS_IF" "$ip"`.
+# Prints a short failure reason to stdout and returns 1 on mismatch.
+host_route_check() {
+  hrc_ip="$1"
+  hrc_mode="$2" # "scoped" or "unscoped"
+  hrc_gw="${3:-}" # optional required next hop
+  if [ "$hrc_mode" = "scoped" ]; then
+    hrc_out="$(/sbin/route -n get -ifscope "$PHYS_IF" "$hrc_ip" 2>/dev/null || true)"
+  else
+    hrc_out="$(/sbin/route -n get "$hrc_ip" 2>/dev/null || true)"
+  fi
+  if [ -z "$hrc_out" ]; then
+    printf 'lookup empty (%s)' "$hrc_mode"
+    return 1
+  fi
+  printf '%s\n' "$hrc_out" | /usr/bin/awk -v want_ip="$hrc_ip" -v want_if="$PHYS_IF" -v want_mode="$hrc_mode" -v want_gw="$hrc_gw" '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function has_flag(fl, tok,   s, n, arr, i) {
+      s = fl
+      sub(/^.*</, "", s)
+      sub(/>.*$/, "", s)
+      n = split(s, arr, ",")
+      for (i = 1; i <= n; i++) {
+        if (arr[i] == tok) return 1
+      }
+      return 0
+    }
+    /^[ \t]*destination:/ { sub(/^[ \t]*destination:/, ""); dest = trim($0) }
+    /^[ \t]*gateway:/     { sub(/^[ \t]*gateway:/, "");     gw = trim($0) }
+    /^[ \t]*interface:/   { sub(/^[ \t]*interface:/, "");   iface = trim($0) }
+    /^[ \t]*flags:/       { sub(/^[ \t]*flags:/, "");       flags = trim($0) }
+    END {
+      bad = ""
+      if (want_mode == "unscoped" && has_flag(flags, "IFSCOPE")) bad = "scoped only"
+      if (want_gw == "" && has_flag(flags, "GATEWAY")) bad = "not directly attached"
+      if (dest != want_ip) bad = bad (bad ? "; " : "") "destination=" (dest ? dest : "none") " (expected " want_ip ")"
+      if (iface != want_if) bad = bad (bad ? "; " : "") "interface=" (iface ? iface : "none") " (expected " want_if ")"
+      if (want_gw != "" && gw != want_gw) bad = bad (bad ? "; " : "") "gateway=" (gw ? gw : "none") " (expected " want_gw ")"
+      if (!has_flag(flags, "HOST")) bad = bad (bad ? "; " : "") "flags missing HOST (" (flags ? flags : "none") ")"
+      if (!has_flag(flags, "STATIC")) bad = bad (bad ? "; " : "") "flags missing STATIC (" (flags ? flags : "none") ")"
+      if (bad != "") {
+        print bad
+        exit 1
+      }
+      exit 0
+    }'
+}
+
+# 0.2.7/0.2.9: exact /1 or /2 entry from the kernel table. `netstat` prints
+# 0.0.0.0/1 as "0/1", 64.0.0.0/2 as "64.0/2", and 128.0.0.0/1 as "128.0/1"
+# (short forms); long forms are accepted too. Output is "<iface> <gateway>" on
+# one line, empty when no explicit entry exists.
 half_route_entry() {
   /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v want="$1" '
     function is_want(d) {
       if (want == "0.0.0.0/1")
         return d == "0/1" || d == "0.0/1" || d == "0.0.0/1" || d == "0.0.0.0/1"
+      if (want == "64.0.0.0/2")
+        return d == "64/2" || d == "64.0/2" || d == "64.0.0/2" || d == "64.0.0.0/2"
       return d == "128/1" || d == "128.0/1" || d == "128.0.0/1" || d == "128.0.0.0/1"
     }
     NF >= 4 && is_want($1) { print $4, $2; exit }'
+}
+
+# Exact /32 entry from the kernel table (<iface> <gateway>), empty when absent.
+host_route_entry() {
+  /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v ip="$1" '
+    $1 == ip || $1 == ip "/32" { print $4, $2; exit }'
 }
 
 is_ipv4() {
@@ -120,6 +201,38 @@ is_ipv4() {
 flush_dns() {
   /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
   /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+}
+
+# 0.2.9: ask the MVP TUN's own DNS listener for a fake-ip answer. The generated
+# runtime.yaml uses enhanced-mode fake-ip + dns-hijack any:53, so a query to
+# 198.18.0.1 must answer 198.18.x.x without depending on the upstream. Empty
+# output means "not ready"; the caller then keeps the real upstream resolvers
+# and relies on the sniffer, as 0.2.5-0.2.7 did.
+tun_dns_fakeip() {
+  tdf_server="$1"
+  tdf_name="$2"
+  command -v dig >/dev/null 2>&1 || return 1
+  tdf_out="$(dig @"$tdf_server" +time=1 +tries=1 +short A "$tdf_name" 2>/dev/null || true)"
+  printf '%s\n' "$tdf_out" | /usr/bin/awk '/^198[.]18[.][0-9]+\.[0-9]+$/ { print; exit }'
+}
+
+# Returns 0 and sets DNS_SET_TUN to the first candidate that answers fake-ip.
+tun_dns_ready() {
+  # Three rounds, each query bounded by dig +time=1, so a dead listener costs
+  # at most a few seconds before the upstream fallback — not 20 s.
+  tdr_i=0
+  while [ "$tdr_i" -lt 3 ]; do
+    for tdr_srv in $TUN_DNS_CANDIDATES; do
+      tdr_ans="$(tun_dns_fakeip "$tdr_srv" claude.ai 2>/dev/null || true)"
+      if [ -n "$tdr_ans" ]; then
+        DNS_SET_TUN="$tdr_srv"
+        return 0
+      fi
+    done
+    sleep 0.2
+    tdr_i=$((tdr_i + 1))
+  done
+  return 1
 }
 
 # Which network service owns the physical interface? The DNS is set per
@@ -236,10 +349,19 @@ write_routes_owned() {
     printf 'created: %s\n' "$(/bin/date +%s)"
     printf 'tun: %s\n' "$TUN"
     printf 'iface: %s\n' "$PHYS_IF"
-    printf 'half: 0.0.0.0/1\n'
-    printf 'half: 128.0.0.0/1\n'
-    for ip in $HOST_ROUTE_IPS; do
+    if [ "$GW_HOST_ADDED" = "1" ]; then
+      printf 'gateway: %s\n' "$PHYS_GW"
+    fi
+    printf 'via: %s\n' "$PHYS_GW"
+    for ip in $HOST_ROUTE_IPS; do printf 'target: %s\n' "$ip"; done
+    short_prefix_entries | /usr/bin/awk -v tun="$TUN" '$2 == tun { print "half: " $1 }'
+    for ip in $ADDED_SCOPED_HOSTS; do
       printf 'host: %s\n' "$ip"
+      printf 'host-scoped: %s\n' "$ip"
+    done
+    for ip in $ADDED_UNSCOPED_HOSTS; do
+      printf 'host: %s\n' "$ip"
+      printf 'host-unscoped: %s\n' "$ip"
     done
   } >"$tmp" 2>/dev/null || return 1
   chown "$CONSOLE_USER" "$tmp" 2>/dev/null || true
@@ -363,28 +485,79 @@ owns_mvp_v4() {
     END { exit found ? 0 : 1 }'
 }
 
+# 0.2.9: every explicit /1 or /2 entry from the kernel table, printed as
+# "<net> <iface> <gateway>". netstat shortens them (0/1, 64.0/2, 128.0/1);
+# these are exactly the prefixes that must all point into the MVP TUN while
+# the tunnel owns IPv4. A foreign one leaks a quarter or half of the space
+# (the Air's 64.0.0.0/2 -> en0 swallowed claude.ai's 117.131.35.214 answer).
+short_prefix_entries() {
+  table="$(/usr/sbin/netstat -rn -f inet 2>/dev/null)" || return 1
+  [ -n "$table" ] || return 1
+  printf '%s\n' "$table" | /usr/bin/awk '
+    function norm(d,   parts, n, oct, addr, i, pad, plen) {
+      n = split(d, parts, "/")
+      if (n != 2) return ""
+      plen = parts[2] + 0
+      if (plen != 1 && plen != 2) return ""
+      oct = split(parts[1], addr, ".")
+      if (oct < 1 || oct > 4) return ""
+      for (i = 1; i <= oct; i++) {
+        if (addr[i] !~ /^[0-9]+$/ || addr[i] + 0 > 255) return ""
+      }
+      pad = parts[1]
+      for (i = oct; i < 4; i++) pad = pad ".0"
+      return pad "/" plen
+    }
+    NF >= 4 {
+      e = norm($1)
+      if (e != "") print e, $4, $2
+    }'
+}
+
 # 0.2.7: a stale/foreign 0/1 or 128/1 route is the Air 0.2.6 leak. mihomo's
 # auto-route can be replaced by another daemon (old ClaudeGuard killswitch,
 # FlClash) *after* the core installed it: 128/1 -> en0 sends every 128–255
 # destination — including Claude's 160.79.104.x — outside the tunnel while the
 # lower-half ipinfo probe still returns the team exit. Fail closed before any
 # DNS change or launch, and never delete a route this MVP did not install.
+# One human-readable range per short prefix, used by the fail-closed message.
+short_prefix_range() {
+  case "$1" in
+    0.0.0.0/1) printf '0–127' ;;
+    0.0.0.0/2) printf '0–63' ;;
+    64.0.0.0/2) printf '64–127' ;;
+    128.0.0.0/1) printf '128–255' ;;
+    128.0.0.0/2) printf '128–191' ;;
+    192.0.0.0/2) printf '192–255' ;;
+    *) printf '' ;;
+  esac
+}
+
 preflight_foreign_halves() {
-  for net in 0.0.0.0/1 128.0.0.0/1; do
-    entry="$(half_route_entry "$net")"
-    [ -n "$entry" ] || continue
-    e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
-    e_gw="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $2}')"
-    case "${e_iface:-}" in
-      utun*) owns_mvp_v4 "$e_iface" && continue ;;
-    esac
-    if [ "$net" = "128.0.0.0/1" ]; then
-      echo "ERROR: 128/1 已被 ${e_iface:-unknown} 路由占用（可能旧服务 killswitch/FlClash），upper-half 会泄漏；请先清理该路由或重启后再试。foreign 128.0.0.0/1 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 128.0.0.0/1, or reboot)" >&2
+  entries="$(short_prefix_entries)" || { echo "ERROR: cannot inspect IPv4 routing table" >&2; exit 17; }
+  [ -n "$entries" ] || return 0
+  found=0
+  while IFS=' ' read -r e_net e_iface e_gw; do
+    [ -n "$e_net" ] || continue
+    # A live MVP session returned above. No remaining prefix belongs to this launch.
+    found=1
+    if [ "$e_net" = "128.0.0.0/1" ]; then
+      echo "ERROR: 128/1 已被 ${e_iface:-unknown} 路由占用（可能旧服务 killswitch/FlClash 或 0.2.6 残留），upper-half 会泄漏；请先清理该路由或重启后再试。foreign 128.0.0.0/1 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 128.0.0.0/1, or reboot)" >&2
+    elif [ "$e_net" = "64.0.0.0/2" ]; then
+      echo "ERROR: 64/2 已被 ${e_iface:-unknown} 路由占用（可能旧版残留），64–127 段会绕过 TUN；请先清理该路由或重启后再试。foreign 64.0.0.0/2 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 64.0.0.0/2, or reboot)" >&2
+    elif [ "$e_net" = "0.0.0.0/1" ]; then
+      echo "ERROR: 0/1 已被 ${e_iface:-unknown} 路由占用（可能旧服务 killswitch/FlClash），0–127 段会绕过 TUN；请先清理该路由或重启后再试。foreign 0.0.0.0/1 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 0.0.0.0/1, or reboot)" >&2
     else
-      echo "ERROR: 0/1 已被 ${e_iface:-unknown} 路由占用（可能旧服务 killswitch/FlClash），mihomo 无法完整接管；请先清理该路由或重启后再试。foreign 0.0.0.0/1 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 0.0.0.0/1, or reboot)" >&2
+      e_range="$(short_prefix_range "$e_net")"
+      echo "ERROR: ${e_net} 已被 ${e_iface:-unknown} 路由占用${e_range:+（${e_range} 段会绕过 TUN）}（比 default 更具体的 /1 或 /2，不是 MVP TUN）；请先清理该路由或重启后再试。foreign ${e_net} -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net ${e_net}, or reboot)" >&2
     fi
+  done <<EOF
+$entries
+EOF
+  if [ "$found" = "1" ]; then
     exit 17
-  done
+  fi
+  return 0
 }
 
 # Destroy exactly one interface, and only when it still owns 198.18.0.1.
@@ -557,47 +730,147 @@ for server in $(config_proxy_servers); do
     esac
   done
 done
-[ -n "$PROXY_TARGETS" ] || say "WARN: no proxy server found in runtime.yaml; no proxy host route added"
+[ -n "$PROXY_TARGETS" ] || { echo "ERROR: no IPv4 proxy server in runtime.yaml" >&2; exit 16; }
 
-install_host_route() {
-  route_ip="$1"
-  if [ -n "$PHYS_GW" ]; then
-    # 0.2.5: -ifscope is the fix. `route add -host 223.5.5.5 10.26.0.1` only
-    # records the next hop; after 0/1 points at the TUN, the lookup for the
-    # gateway itself (10.26.x is inside 0-127) goes into utunN, and the /32
-    # follows it. Scoping the route to en0 keeps the hop on the physical NIC.
-    /sbin/route change -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1 || \
-      /sbin/route add -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1 || true
-    [ "$(route_iface "$route_ip")" = "$PHYS_IF" ] && return 0
-    # Fallback for a system that rejects -ifscope: pin the gateway itself to
-    # the physical interface first, then route the target through it.
-    /sbin/route change -host "$PHYS_GW" -interface "$PHYS_IF" >/dev/null 2>&1 || \
-      /sbin/route add -host "$PHYS_GW" -interface "$PHYS_IF" >/dev/null 2>&1 || true
-    /sbin/route change -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1 || \
-      /sbin/route add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1 || true
-  else
-    /sbin/route change -host "$route_ip" -interface "$PHYS_IF" >/dev/null 2>&1 || \
-      /sbin/route add -host "$route_ip" -interface "$PHYS_IF" >/dev/null 2>&1 || true
-  fi
-  return 0
+add_tracked_net() {
+  case " $ADDED_NET_ROUTES " in
+    *" $1 "*) ;;
+    *) ADDED_NET_ROUTES="${ADDED_NET_ROUTES:+$ADDED_NET_ROUTES }$1" ;;
+  esac
 }
 
-# The /32 routes are installed after mihomo's auto-route has taken 0/1 + 128/1
-# (with auto-route, anything installed first is rewritten at takeover), then
-# verified with the lookup that matters. If a route was lost, re-install it once
-# before failing: the Air's 0.2.4 failure was a host route that had silently
-# changed interface.
+# RTM_CHANGE can rewrite a covering prefix. Never delete or adopt a
+# pre-existing entry. Only successful adds belong to this session.
+install_host_route() {
+  route_ip="$1"
+  if ! same_host "$route_ip" scoped "$PHYS_IF" "$PHYS_GW" &&
+     /sbin/route -n add -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1; then
+    ADDED_SCOPED_HOSTS="$ADDED_SCOPED_HOSTS $route_ip"
+  fi
+  if ! host_route_check "$route_ip" unscoped "$PHYS_GW" >/dev/null &&
+     /sbin/route -n add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1; then
+    ADDED_UNSCOPED_HOSTS="$ADDED_UNSCOPED_HOSTS $route_ip"
+  fi
+}
+
+# 0.2.9: pin the physical gateway with an exact unscoped /32 on $PHYS_IF before
+# any DNS/proxy /32 is installed. Without it, `route -n get 10.26.0.1` follows
+# 0/1 into the TUN as soon as mihomo takes over, so the "via gateway" /32s have
+# no usable next hop. Never delete a foreign gateway route; fail closed instead.
+ensure_gateway_route() {
+  is_ipv4 "$PHYS_GW" || abort_start "missing physical IPv4 gateway on $PHYS_IF"
+  gw_entry="$(host_route_entry "$PHYS_GW")"
+  if [ -n "$gw_entry" ]; then
+    gw_if="$(printf '%s\n' "$gw_entry" | /usr/bin/awk '{print $1}')"
+    if [ "$gw_if" != "$PHYS_IF" ]; then
+      abort_start "gateway $PHYS_GW has a /32 on ${gw_if:-unknown}, not $PHYS_IF; not deleting another route"
+    fi
+    if host_route_check "$PHYS_GW" unscoped "" >/dev/null; then
+      say "gateway host route: $PHYS_GW already selected on $PHYS_IF"
+      return 0
+    fi
+    # A scoped /32 from an earlier session shows up in netstat but does not
+    # satisfy the unscoped lookup; add the unscoped entry alongside it.
+    say "gateway host route: $PHYS_GW exists but the unscoped lookup is $(route_iface "$PHYS_GW"); adding the unscoped /32"
+  fi
+  gw_out="$(/sbin/route -n add -host "$PHYS_GW" -interface "$PHYS_IF" 2>&1)"
+  gw_rc=$?
+  if [ "$gw_rc" -ne 0 ]; then
+    abort_start "cannot pin gateway $PHYS_GW to $PHYS_IF (exit $gw_rc): ${gw_out:-no output}"
+  fi
+  GW_HOST_ADDED=1
+  if ! gw_err="$(host_route_check "$PHYS_GW" unscoped "")"; then
+    abort_start "gateway host route $PHYS_GW is not selected on $PHYS_IF ($gw_err)"
+  fi
+  say "gateway host route: $PHYS_GW -> $PHYS_IF (unscoped /32; keeps the DNS/proxy next hop on the physical NIC)"
+}
+
+# Verify the DNS/proxy /32s the way the sockets actually look them up:
+#   - unscoped `route -n get` must select $PHYS_IF via $PHYS_GW (the Air's
+#     failing lookup);
+#   - the interface-bound lookup (-ifscope $PHYS_IF, used by mihomo's
+#     dns.interface-name / proxies[].interface-name) must also stay on $PHYS_IF.
 verify_host_routes() {
   stage="$1"
+  if ! check_err="$(host_route_check "$PHYS_GW" unscoped "")"; then
+    abort_start "gateway $PHYS_GW left $PHYS_IF $stage ($check_err)"
+  fi
   for ip in $HOST_ROUTE_IPS; do
-    picked="$(route_iface "$ip")"
-    [ "$picked" = "$PHYS_IF" ] && continue
-    install_host_route "$ip"
-    picked="$(route_iface "$ip")"
-    if [ "$picked" != "$PHYS_IF" ]; then
-      abort_start "DNS/proxy host route for $ip uses ${picked:-none} $stage, expected $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
+    for mode in unscoped scoped; do
+      if ! check_err="$(host_route_check "$ip" "$mode" "$PHYS_GW")"; then
+        picked="$(route_iface "$ip")"
+        abort_start "DNS/proxy host route for $ip uses ${picked:-none} $stage, expected $PHYS_IF via $PHYS_GW ($mode; $check_err)"
+      fi
+    done
+  done
+}
+
+# 0.2.9: after installing /32 host routes, re-verify that all key IPv4 prefixes
+# (covering every mihomo auto-route prefix 1/8..128/1 plus ipinfo and claude.ai)
+# still resolve into $TUN. Any escape fails closed and rolls back this session.
+TUN_VERIFY_PROBES="1.1.1.1 2.1.1.1 4.1.1.1 8.1.1.1 16.1.1.1 34.117.59.81 64.1.1.1 128.1.1.1 160.79.104.10"
+verify_tun_prefixes() {
+  stage="$1"
+  bad=""
+  for probe in $TUN_VERIFY_PROBES; do
+    case " $HOST_ROUTE_IPS " in
+      *" $probe "*) continue ;;
+    esac
+    got="$(route_iface "$probe")"
+    if [ "$got" != "$TUN" ]; then
+      bad="${bad:+$bad, }$probe -> ${got:-none}"
     fi
   done
+  if [ -n "$bad" ]; then
+    abort_start "key IPv4 prefixes left TUN $TUN $stage: $bad (expected $TUN); rolled back session changes"
+  fi
+}
+
+# Compare scope, interface and next hop before removing an added /32.
+same_host() {
+  /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v ip="$1" -v mode="$2" -v iface="$3" -v via="$4" '
+    ($1 == ip || $1 == ip "/32") && $4 == iface && $3 ~ /H/ && $3 ~ /S/ &&
+    (($3 ~ /I/) == (mode == "scoped")) &&
+    ((via != "" && $2 == via) || (via == "" && $2 ~ /^link#/)) { found = 1 }
+    END { exit !found }'
+}
+
+rollback_host_routes() {
+  rb=""
+  for ip in $ADDED_SCOPED_HOSTS; do
+    same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW" &&
+      /sbin/route -n delete -host "$ip" -ifscope "$PHYS_IF" >/dev/null 2>&1 || true
+    rb="${rb:+$rb }${ip}(ifscope:$PHYS_IF)"
+  done
+  for ip in $ADDED_UNSCOPED_HOSTS; do
+    same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW" &&
+      /sbin/route -n delete -host "$ip" >/dev/null 2>&1 || true
+    rb="${rb:+$rb }${ip}"
+  done
+  if [ "$GW_HOST_ADDED" = "1" ] && [ -n "$PHYS_GW" ]; then
+    same_host "$PHYS_GW" unscoped "$PHYS_IF" "" &&
+      /sbin/route -n delete -host "$PHYS_GW" >/dev/null 2>&1 || true
+    rb="${rb:+$rb }${PHYS_GW}(gateway)"
+    GW_HOST_ADDED=0
+  fi
+  ADDED_SCOPED_HOSTS=""
+  ADDED_UNSCOPED_HOSTS=""
+  if [ -n "$rb" ]; then
+    say "rolled back host routes: $rb"
+  fi
+}
+
+rollback_net_routes() {
+  for net in $ADDED_NET_ROUTES; do
+    entry="$(half_route_entry "$net")"
+    [ -n "$entry" ] || continue
+    e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
+    if [ -n "$TUN" ] && [ "${e_iface:-}" = "$TUN" ]; then
+      /sbin/route delete -net "$net" -interface "$TUN" >/dev/null 2>&1 || true
+      say "rolled back fallback net route: $net"
+    fi
+  done
+  ADDED_NET_ROUTES=""
 }
 
 # Start mihomo detached, without nohup (0.2.2).
@@ -653,6 +926,7 @@ abort_start() {
   done
   kill -KILL "$NEWPID" 2>/dev/null || true
   rm -f "$PIDF"
+  rollback_net_routes
   # 0.2.4: a failed start must not leave its own utun behind (0.2.3 did, and the
   # routeless interface stayed as the default route).
   if [ "$OWN_TUN" = "1" ] && [ -n "$TUN" ]; then
@@ -664,6 +938,8 @@ abort_start() {
     fi
   fi
   rm -f "$TUN_NAME_FILE"
+  rollback_host_routes
+  rm -f "$ROUTES_OWNED"
   if [ "$DNS_SESSION_OURS" = "1" ]; then
     restore_dns_session "start aborted"
   fi
@@ -699,37 +975,6 @@ printf '%s\n' "$TUN" > "$TUN_NAME_FILE" 2>/dev/null || true
 chown "$CONSOLE_USER" "$TUN_NAME_FILE" 2>/dev/null || true
 chmod 644 "$TUN_NAME_FILE" 2>/dev/null || true
 say "TUN $TUN up, recorded in tun.name"
-
-# ---- 0.2.5: system DNS for this session --------------------------------
-# The Air's default resolver was still Tailscale's 100.100.100.100, which the
-# TUN cannot see (dns-hijack only catches packets inside utunN). Point the
-# physical service at real resolvers for the session and save what was there so
-# stop (or abort_start) can put it back. Never touch Tailscale's own config.
-SERVICE="$(service_for_iface "$PHYS_IF")"
-if [ -z "$SERVICE" ]; then
-  say "WARN: cannot map $PHYS_IF to a network service; system DNS left unchanged"
-else
-  # A leftover session file from a crashed run is never applied; it can only
-  # confuse a later stop, so rename it out of the way.
-  if [ -f "$DNS_SESSION" ]; then
-    mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
-    say "WARN: leftover DNS session from an earlier run renamed to dns-session.stale (not applied)"
-  fi
-  if save_dns_session "$SERVICE"; then
-    DNS_SESSION_OURS=1
-    # shellcheck disable=SC2086 # two servers, no spaces in either
-    if "$NETSETUP" -setdnsservers "$SERVICE" $DNS_SET >/dev/null 2>&1; then
-      flush_dns
-      say "system DNS: $SERVICE -> $DNS_SET (session saved, stop restores it)"
-    else
-      say "WARN: cannot set system DNS on $SERVICE; the resolver may still bypass the TUN"
-    fi
-  else
-    say "WARN: cannot save the DNS session for $SERVICE; system DNS left unchanged"
-  fi
-fi
-warn_dns_environment
-
 
 # ---- 0.2.6: mihomo's auto-route owns 0/1 + 128/1 again ---------------------
 # 0.2.5 set tun.auto-route: false and installed both halves here. On the Air
@@ -779,6 +1024,7 @@ else
           fi
         fi
       fi
+      [ -n "$entry" ] || { say "ERROR: route add -net $net -interface $TUN failed (exit $rc): ${out:-no output}; no owned route to retry"; continue; }
       # "File exists" means an entry is present but the lookup does not select
       # it (a scoped route from the core). Drop and re-add: a plain interface
       # route is what unbound sockets actually follow.
@@ -792,6 +1038,7 @@ else
     if [ "$rc" -ne 0 ]; then
       say "ERROR: route add -net $net -interface $TUN failed (exit $rc): ${out:-no output}"
     else
+      add_tracked_net "$net"
       say "fallback route installed: $net -> $TUN"
     fi
   done
@@ -805,7 +1052,9 @@ fi
 
 # The /32 host routes go in only after the takeover. 0.2.4 installed them
 # first; auto-route then rewrote the gateway hop and moved them into the TUN.
-# -ifscope keeps them on the physical NIC even while 0/1 points into the tunnel.
+# 0.2.9 pins the gateway itself first, then installs unscoped /32s via it, so
+# both `route -n get 223.5.5.5` and the interface-bound lookup answer en0.
+ensure_gateway_route
 for ip in $HOST_ROUTE_IPS; do
   install_host_route "$ip"
 done
@@ -813,21 +1062,94 @@ say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW} (ifscope 
 
 # "Installed" is not "selected" on macOS (0.2.2). Verify every DNS/proxy target
 # after the takeover; a TUN answer here means DNS will loop back into mihomo and
-# die. A lost route is re-installed once (with -ifscope) before failing, and the
+# die. Both lookup modes must pass. The
 # error names the target and the interface actually selected.
 verify_host_routes "after TUN takeover"
+
+# ---- 0.2.5/0.2.9: system DNS for this session ---------------------------
+# The Air's default resolver was still Tailscale's 100.100.100.100, which the
+# TUN cannot see (dns-hijack only catches packets inside utunN). Point the
+# physical service at a working resolver for the session and save what was
+# there so stop (or abort_start) can put it back. Never touch Tailscale.
+#
+# 0.2.9 prefers the TUN's own fake-ip DNS (198.18.0.1). Then a name lookup
+# returns 198.18.x.x and mihomo maps the fake IP back to the domain, so
+# DOMAIN-SUFFIX rules apply even when no SNI can be parsed (ECH/QUIC). It is
+# only used after the listener demonstrably answers; otherwise the session
+# keeps 223.5.5.5/119.29.29.29 and the sniffer-only path from 0.2.5-0.2.7.
+SERVICE="$(service_for_iface "$PHYS_IF")"
+if [ -z "$SERVICE" ]; then
+  say "WARN: cannot map $PHYS_IF to a network service; system DNS left unchanged"
+else
+  # A leftover session file from a crashed run is never applied; it can only
+  # confuse a later stop, so rename it out of the way.
+  if [ -f "$DNS_SESSION" ]; then
+    mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
+    say "WARN: leftover DNS session from an earlier run renamed to dns-session.stale (not applied)"
+  fi
+  if save_dns_session "$SERVICE"; then
+    DNS_SESSION_OURS=1
+    if tun_dns_ready; then
+      DNS_SET="$DNS_SET_TUN"
+      DNS_MODE="tun-fakeip"
+    else
+      DNS_SET="$DNS_SET_FALLBACK"
+      DNS_MODE="upstream"
+      if command -v dig >/dev/null 2>&1; then
+        say "WARN: MVP TUN DNS ($TUN_DNS_CANDIDATES) 未在探测窗口内返回 claude.ai 的 fake-ip；使用 ${DNS_SET}（域名只靠 sniffer 恢复）"
+      else
+        say "WARN: dig 不存在，无法验证 MVP TUN DNS ($TUN_DNS_CANDIDATES)；使用 ${DNS_SET}（域名只靠 sniffer 恢复）"
+      fi
+    fi
+    # shellcheck disable=SC2086 # one or two servers, no spaces in any
+    if "$NETSETUP" -setdnsservers "$SERVICE" $DNS_SET >/dev/null 2>&1; then
+      flush_dns
+      say "system DNS: $SERVICE -> $DNS_SET ($DNS_MODE; session saved, stop restores it)"
+      if [ "$DNS_MODE" = "tun-fakeip" ]; then
+        # The direct query above proved the listener; now prove the *system*
+        # resolver actually uses it. Cached real answers or a resolver that
+        # rejects a DNS server on another interface must fall back, not leave
+        # the machine with a DNS setting nobody answers.
+        rdns="$(/usr/bin/dscacheutil -q host -a name claude.ai 2>/dev/null | /usr/bin/awk '/ip_address:/{print $2; exit}')"
+        case "${rdns:-}" in
+          198.18.*)
+            say "system resolver: claude.ai -> $rdns (fake-ip; DOMAIN-SUFFIX applies without SNI)"
+            ;;
+          *)
+            DNS_SET="$DNS_SET_FALLBACK"
+            DNS_MODE="upstream-fallback"
+            # shellcheck disable=SC2086
+            "$NETSETUP" -setdnsservers "$SERVICE" $DNS_SET >/dev/null 2>&1 || true
+            flush_dns
+            say "WARN: system resolver returned '${rdns:-nothing}' for claude.ai, not a fake-ip; fell back to $DNS_SET (域名只靠 sniffer 恢复)"
+            ;;
+        esac
+      fi
+    else
+      say "WARN: cannot set system DNS on $SERVICE; the resolver may still bypass the TUN"
+    fi
+  else
+    say "WARN: cannot save the DNS session for $SERVICE; system DNS left unchanged"
+  fi
+fi
+warn_dns_environment
+
+
+sleep 2
+kill -0 "$NEWPID" 2>/dev/null || abort_start "mihomo exited during route verification"
+verify_host_routes "2s after TUN takeover"
 say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
 
-# 0.2.7: one last lookup check immediately before the app is allowed to say
-# "connected", then record what stop may remove. The Air replaced 128/1 with an
-# en0 route after the start log had already claimed both halves; the app now
-# keeps checking for 60 s, but a drift caught here fails the start outright.
-if ! auto_route_ready; then
-  got_a="$(route_iface 1.1.1.1)"
-  got_b="$(route_iface 128.1.1.1)"
-  abort_start "IPv4 takeover lost before reporting success: 1.1.1.1 -> ${got_a:-none}, 128.1.1.1 -> ${got_b:-none}, expected $TUN"
-fi
-say "final lookup check: 1.1.1.1 + 128.1.1.1 -> $TUN"
+# 0.2.7/0.2.9: immediately after installing /32 host routes (and before
+# reporting success), re-verify that ALL key IPv4 prefixes — 1/8..128/1,
+# ipinfo (34.117.59.81), 64.1.1.1, 128.1.1.1, claude.ai (160.79.104.10) —
+# still resolve into $TUN. Any prefix that left $TUN aborts and rolls back
+# every route/DNS/TUN change from this run.
+verify_tun_prefixes "after host route install"
+foreign="$(short_prefix_entries)" || abort_start "cannot read IPv4 routes after takeover"
+foreign="$(printf '%s\n' "$foreign" | /usr/bin/awk -v tun="$TUN" 'NF && $2 != tun { print $1 " -> " $2 }')"
+[ -z "$foreign" ] || abort_start "foreign prefix after takeover: $foreign"
+say "final lookup check: 1.1.1.1 + 128.1.1.1 -> $TUN (all key prefixes verified: $TUN_VERIFY_PROBES)"
 if ! write_routes_owned; then
   abort_start "cannot record routes-owned; refusing to leave a tunnel whose routes stop cannot prove it owns"
 fi

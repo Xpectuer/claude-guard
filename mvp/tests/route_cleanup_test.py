@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Stub-based tests for the 0.2.6 start/stop scripts.
+"""Stub-based tests for the 0.2.9 start/stop scripts.
 
 Nothing here touches the real routing table, the real interfaces or the real
 system proxy: the scripts are copied into a temp dir with their absolute tool
 paths rewritten to stubs (`route`, `ifconfig`, `dscacheutil`, `dig`, `mihomo`)
 that keep a small JSON route/interface table.
 
-0.2.6 scenarios drive the core's auto-route behaviour (full / half / off) and
-prove the script waits for the lookup, falls back with an explicit command
-output, and only then installs the `-ifscope` /32 routes.
+Coverage: the XNU `route change -host` longest-prefix disaster and the 0.2.9
+exact delete+add fix; gateway pinning with an unscoped /32; unscoped DNS/proxy
+/32s with a scoped fallback; every foreign /1 and /2 (0/1, 64/2, 128/1, 192/2);
+key-prefix escape rollback; TUN fake-ip DNS vs upstream fallback; auto-route
+full/half/off; DNS session save/restore; old service/Tailscale preflight.
 
 Run: python3 mvp/tests/route_cleanup_test.py
 Exit 0 only when every scenario passes.
@@ -36,63 +38,183 @@ def save(s):
     with open(state_path, "w") as f: json.dump(s, f)
 with open(os.path.join(os.environ["MVP_TEST_STATE"], "route.log"), "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
-s = load(); args = sys.argv[1:]
-def find(dest):
+s = load()
+args = sys.argv[1:]
+if args and args[0] == "-n":
+    args = args[1:]
+
+def ip_to_int(ip):
+    o = [int(x) for x in ip.split(".")]
+    return (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
+
+def default_flags(key, r):
+    if r.get("flags"):
+        return list(r["flags"])
+    if key == "default":
+        fl = ["UP", "DONE", "STATIC", "PRCLONING", "GLOBAL"]
+        if r.get("gateway"): fl.insert(1, "GATEWAY")
+        return fl
+    if key.startswith("host:"):
+        fl = ["UP", "HOST", "DONE", "STATIC"]
+        if r.get("gateway"): fl.insert(1, "GATEWAY")
+        if r.get("ifscope"): fl.extend(["IFSCOPE", "IFREF"])
+        return fl
+    fl = ["UP", "DONE", "STATIC", "PRCLONING"]
+    if r.get("gateway"): fl.insert(1, "GATEWAY")
+    if r.get("ifscope"): fl.extend(["IFSCOPE", "IFREF"])
+    return fl
+
+def dest_label(key):
+    if key == "default": return "default"
+    if key.startswith("host:"): return key[5:]
+    net, _, _ = key.partition("/")
+    return net
+
+def lpm_find(dest, ifscope=None):
     routes = s["routes"]
-    if dest == "default": return routes.get("default")
-    if ("host:" + dest) in routes: return routes["host:" + dest]
+    if dest == "default":
+        r = routes.get("default")
+        return ("default", r) if r else (None, None)
     try:
-        o = [int(x) for x in dest.split(".")]
-        val = (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
+        val = ip_to_int(dest)
     except Exception:
         val = None
-    best, bestlen = None, -1
-    for k, v in routes.items():
-        if k.startswith("host:") or k == "default": continue
-        net, _, plen = k.partition("/")
-        try:
-            o = [int(x) for x in net.split(".")]
-            nval = (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
-            plen = int(plen)
-        except Exception:
-            continue
-        mask = (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF if plen else 0
-        if val is not None and (val & mask) == (nval & mask) and plen > bestlen:
-            best, bestlen = v, plen
-    return best or routes.get("default")
-if args[:2] == ["-n", "get"]:
-    r = find(args[2])
-    if not r: sys.exit(1)
-    print("   route to: %s" % args[2])
-    if r.get("gateway"): print("  gateway: %s" % r["gateway"])
+
+    def match_pool(pool):
+        if "scoped:" + dest in pool: return ("host:" + dest, pool["scoped:" + dest])
+        hk = "host:" + dest
+        if hk in pool:
+            return (hk, pool[hk])
+        best_k, best_r, bestlen = None, None, -1
+        for k, v in pool.items():
+            if k.startswith("host:") or k == "default": continue
+            net, _, plen = k.partition("/")
+            try:
+                nval = ip_to_int(net)
+                plen = int(plen)
+            except Exception:
+                continue
+            mask = (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF if plen else 0
+            if val is not None and (val & mask) == (nval & mask) and plen > bestlen:
+                best_k, best_r, bestlen = k, v, plen
+        if best_r is not None:
+            return (best_k, best_r)
+        if "default" in pool:
+            return ("default", pool["default"])
+        return (None, None)
+
+    if ifscope is not None:
+        scoped_pool = {k: v for k, v in routes.items() if v.get("ifscope") == ifscope}
+        k, r = match_pool(scoped_pool)
+        if r is not None:
+            return (k, r)
+        # XNU scoped lookup falls back to unscoped routes on the same interface.
+        unscoped_same_if = {k: v for k, v in routes.items() if not v.get("ifscope") and v.get("iface") == ifscope}
+        return match_pool(unscoped_same_if)
+
+    unscoped_pool = {k: v for k, v in routes.items() if not v.get("ifscope")}
+    return match_pool(unscoped_pool)
+
+if args and args[0] == "get":
+    rest = args[1:]
+    q_scope = None
+    if len(rest) >= 3 and rest[0] == "-ifscope":
+        q_scope = rest[1]
+        dest = rest[2]
+    elif len(rest) >= 1:
+        dest = rest[0]
+    else:
+        sys.exit(2)
+    if s.get("lose_after_check") == dest and q_scope and "host:" + dest in s["routes"]:
+        # Scoped lookup still succeeds. The following unscoped lookup must fail.
+        del s["routes"]["host:" + dest]
+        save(s)
+    k, r = lpm_find(dest, ifscope=q_scope)
+    if not r:
+        sys.exit(1)
+    flags = default_flags(k, r)
+    dlabel = dest_label(k)
+    if s.get("fake_wascloned_host") and k.startswith("host:"):
+        flags = ["UP", "HOST", "DONE", "WASCLONED"]
+        if r.get("ifscope"): flags.extend(["IFSCOPE", "IFREF"])
+    if s.get("fake_subnet_dest") and k.startswith("host:"):
+        dlabel = "128.0.0.0"
+        flags = ["UP", "GATEWAY", "DONE", "STATIC", "PRCLONING"]
+    print("   route to: %s" % dest)
+    print("destination: %s" % dlabel)
+    if r.get("gateway"): print("    gateway: %s" % r["gateway"])
     print("  interface: %s" % r["iface"])
+    print("      flags: <%s>" % ",".join(flags))
     sys.exit(0)
+
+if not args:
+    sys.exit(2)
 op = args[0]
 if op not in ("change", "add", "delete"): sys.exit(2)
+
 if "-host" in args:
-    key = "host:" + args[args.index("-host") + 1]
+    ip = args[args.index("-host") + 1]
+    key = "host:" + ip
+    ifscope = args[args.index("-ifscope") + 1] if "-ifscope" in args else None
+    if ifscope: key = "scoped:" + ip
     if op == "delete":
-        s["routes"].pop(key, None); save(s); sys.exit(0)
-    if op == "change" and key not in s["routes"]: sys.exit(1)
-    if op == "add" and key in s["routes"]: sys.exit(1)
-    if s.get("drop_host_routes"): sys.exit(0)  # pretend, do not install
-    if s.get("reject_ifscope") and "-ifscope" in args: sys.exit(1)
-    if s.get("ifscope_hidden") and "-ifscope" in args:
-        # Worst case: -ifscope is accepted but ordinary (unscoped) lookups do
-        # not select the entry. The script must notice and pin the gateway.
-        s.setdefault("hidden_routes", {})[key] = {"iface": args[args.index("-ifscope") + 1]}
-        save(s); sys.exit(0)
+        # XNU RTM_DELETE uses rnh_deladdr (exact host match, never deletes parent subnets).
+        cur = s["routes"].get(key)
+        if cur is not None and cur.get("ifscope") == ifscope:
+            del s["routes"][key]
+            save(s)
+            sys.exit(0)
+        sys.exit(1)
+    # The gateway /32 is a direct -interface route; dropping it would abort in
+    # ensure_gateway_route before the DNS/proxy target is exercised. Keep the
+    # gateway and drop only the via-gateway targets.
+    if s.get("drop_host_routes") and "-interface" not in args: sys.exit(0)
+    if s.get("reject_unscoped_host") and ifscope is None and "-interface" not in args: sys.exit(1)
+    if s.get("reject_ifscope") and ifscope is not None: sys.exit(1)
     if "-interface" in args:
         iface = args[args.index("-interface") + 1]; gw = None
     else:
         gw = args[args.index("-host") + 2]
-        if "-ifscope" in args:
-            # The real thing: the gateway hop stays on the scoped interface.
-            iface = args[args.index("-ifscope") + 1]
+        if ifscope is not None:
+            iface = ifscope
         else:
-            iface = s["gateways"].get(gw, "unknown")
-    s["routes"][key] = {"iface": iface, "gateway": gw}
+            # Resolve gateway interface through gateways map or routing table.
+            iface = s["gateways"].get(gw)
+            if not iface:
+                _, gr = lpm_find(gw, ifscope=None)
+                iface = gr["iface"] if gr else "unknown"
+    if op == "change":
+        # Simulate REAL XNU RTM_CHANGE: route.c omits RTA_NETMASK, rtsock.c uses
+        # rt_lookup -> radix longest-prefix match, and overwrites the matched
+        # entry (even a parent subnet like 64.0.0.0/2 or 128.0.0.0/1!) in place
+        # without checking RTF_HOST.
+        mk, mr = lpm_find(ip, ifscope=ifscope)
+        if mr is None:
+            sys.exit(1)
+        new_entry = {"iface": iface, "gateway": gw}
+        if mr.get("ifscope"):
+            new_entry["ifscope"] = mr["ifscope"]
+        s["routes"][mk] = new_entry
+        save(s)
+        sys.exit(0)
+    # op == "add"
+    if key in s["routes"] and s["routes"][key].get("ifscope") == ifscope:
+        sys.exit(1)
+    if s.get("ifscope_hidden") and ifscope is not None:
+        # Worst case: -ifscope is accepted silently, but no valid scoped entry
+        # appears in the routing table.
+        s.setdefault("hidden_routes", {})[key] = {"iface": ifscope}
+        save(s); sys.exit(0)
+    entry = {"iface": iface, "gateway": gw}
+    if ifscope is not None:
+        entry["ifscope"] = ifscope
+    s["routes"][key] = entry
+    corrupt = s.get("corrupt_prefix_on_host_add")
+    if corrupt:
+        for ck, cv in corrupt.items():
+            s["routes"][ck] = dict(cv)
     save(s); sys.exit(0)
+
 if "-net" in args:
     key = args[args.index("-net") + 1]
     if op == "delete":
@@ -128,16 +250,23 @@ if default:
     print("%-18s %-18s %-19s %s" % ("default", default.get("gateway") or "link#0", "UGScg", default["iface"]))
 for key, r in s["routes"].items():
     if key == "default": continue
-    if key.startswith("host:"):
-        dest = key[5:] + "/32"
+    if key.startswith(("host:", "scoped:")):
+        dest = key.split(":")[1] + "/32"
+        flags = "UGHSI" if r.get("ifscope") else "UGHS"
     elif key == "0.0.0.0/1":
         dest = "0/1"
+        flags = "UGSc" if r.get("gateway") else "USc"
+    elif key == "64.0.0.0/2":
+        dest = "64.0/2"
+        flags = "UGSc" if r.get("gateway") else "USc"
     elif key == "128.0.0.0/1":
         dest = "128.0/1"
+        flags = "UGSc" if r.get("gateway") else "USc"
     else:
         dest = key
+        flags = "UGSc" if r.get("gateway") else "USc"
     gw = r.get("gateway") or "link#17"
-    print("%-18s %-18s %-19s %s" % (dest, gw, "UGSc", r["iface"]))
+    print("%-18s %-18s %-19s %s" % (dest, gw, flags, r["iface"]))
 sys.exit(0)
 """
 
@@ -320,6 +449,12 @@ if tun:
     #   off  -> neither (the 0.2.5 silent failure the script must catch).
     mode = s.get("auto_route", "full")
     halves = ["0.0.0.0/1", "128.0.0.0/1"]
+    if mode == "macos_8prefix":
+        # Real macOS mihomo auto-route installs 8 prefixes covering 1.0.0.0-255.255.255.255.
+        halves = [
+            "1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5",
+            "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1",
+        ]
     if mode == "half": halves = ["128.0.0.0/1"]
     if mode == "off": halves = []
     if mode == "foreign":
@@ -566,9 +701,15 @@ def scenario_happy(t, e, proxy="140.235.96.213"):
     t.check("host routes installed after auto-route",
             host_lines and auto_lines and min(host_lines) > max(auto_lines),
             "auto=%s host=%s" % (auto_lines, host_lines))
-    t.check("host routes carry -ifscope en0",
-            any("-host 223.5.5.5 192.168.5.1 -ifscope en0" in line for line in log),
+    t.check("gateway is pinned with an unscoped /32 on en0",
+            any("-host 192.168.5.1 -interface en0" in line for line in log),
             "\n".join(log[i] for i in host_lines[:6]))
+    t.check("host routes are unscoped /32 via the pinned gateway",
+            any("-host 223.5.5.5 192.168.5.1" in line and "-ifscope" not in line for line in log),
+            "\n".join(log[i] for i in host_lines[:6]))
+    t.check("unscoped lookup for 223.5.5.5 is en0 via the gateway",
+            e.route("host:223.5.5.5") == {"iface": "en0", "gateway": "192.168.5.1"},
+            str(e.route("host:223.5.5.5")))
     t.check("tun.name records utun11", os.path.exists(os.path.join(e.runtime, "tun.name"))
             and open(os.path.join(e.runtime, "tun.name")).read().strip() == "utun11")
     t.check("output says auto-route took both halves", "auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utun11" in r.stderr,
@@ -583,6 +724,8 @@ def scenario_happy(t, e, proxy="140.235.96.213"):
     t.check("routes-owned is mode 600", os.path.exists(owned) and (os.stat(owned).st_mode & 0o777) == 0o600)
     t.check("routes-owned records the TUN and both halves",
             "tun: utun11" in body and "half: 0.0.0.0/1" in body and "half: 128.0.0.0/1" in body, body)
+    t.check("routes-owned records the gateway /32 it added",
+            "gateway: 192.168.5.1" in body, body)
     for ip in ("223.5.5.5", "119.29.29.29", proxy):
         t.check("routes-owned records host %s" % ip, "host: %s" % ip in body, body)
     t.check("output says the owned routes were recorded",
@@ -700,11 +843,8 @@ def scenario_host_route_lost(t):
         t.check("abort removed tun.name", not os.path.exists(os.path.join(e.runtime, "tun.name")))
         t.check("abort removed pid", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
         t.check("abort never touched system DNS", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
-        t.check("the session DNS had been applied before the abort",
-                any("-setdnsservers Wi-Fi 223.5.5.5 119.29.29.29" in line for line in e.networksetup_log()),
-                "\n".join(e.networksetup_log()))
-        t.check("abort restored the pre-session DNS",
-                "system DNS restored on Wi-Fi: 9.9.9.9 (start aborted)" in r.stderr, r.stderr[-600:])
+        t.check("DNS unchanged until physical routes pass",
+                not any("-setdnsservers" in line for line in e.networksetup_log()))
         t.check("abort left no DNS session file", not os.path.exists(e.dns_session_path()))
         t.check("abort flushed the DNS cache",
                 "dscacheutil -flushcache" in e.flush_log() and "killall -HUP mDNSResponder" in e.flush_log())
@@ -813,51 +953,81 @@ def scenario_tailscale_safe(t):
 
 
 def scenario_ifscope_fallback(t):
-    print("\n== -ifscope rejected: fall back to pinning the gateway to en0")
-    e = Env("no-ifscope")
-    e.state["reject_ifscope"] = True
+    print("\n== unscoped /32 rejected: scoped success alone fails closed")
+    e = Env("no-unscoped")
+    e.state["reject_unscoped_host"] = True
     e.save()
     try:
         r = e.run("start-mihomo.sh")
         e.load()
-        t.check("start rc=0", r.returncode == 0, r.stderr[-500:])
+        t.check("scoped alone fails closed", r.returncode == 16, r.stderr[-700:])
         log = e.route_log()
-        t.check("route was asked for -ifscope first", any("-ifscope en0" in line for line in log),
-                "\n".join(log[:8]))
         t.check("gateway pinned with -interface en0",
                 any("-host 192.168.5.1 -interface en0" in line for line in log), "\n".join(log[:8]))
-        t.check("target route falls back to via-gateway",
+        t.check("unscoped add was attempted and rejected",
                 any("-host 223.5.5.5 192.168.5.1" in line and "-ifscope" not in line for line in log),
-                "\n".join(log[:8]))
+                "\n".join(log[:12]))
+        t.check("target route falls back to -ifscope en0",
+                any("-host 223.5.5.5 192.168.5.1 -ifscope en0" in line for line in log),
+                "\n".join(log[:12]))
         route = e.route("host:223.5.5.5")
-        t.check("223.5.5.5 still resolves to en0", route is not None and route.get("iface") == "en0", str(route))
-        t.check("start still succeeds", "host routes survived TUN takeover" in r.stderr, r.stderr[-400:])
+        t.check("scoped route rolled back", e.route("scoped:223.5.5.5") is None)
+        t.check("unscoped error reported", "unscoped" in r.stderr, r.stderr[-600:])
     finally:
         e.run("stop-mihomo.sh")
         e.cleanup()
 
 
 def scenario_ifscope_hidden(t):
-    print("\n== -ifscope accepted but not selected: fall back to the gateway route")
+    print("\n== unscoped rejected and -ifscope hidden: fail closed, no silent leak")
     e = Env("ifscope-hidden")
+    e.state["reject_unscoped_host"] = True
     e.state["ifscope_hidden"] = True
     e.save()
     try:
         r = e.run("start-mihomo.sh")
         e.load()
-        t.check("start rc=0", r.returncode == 0, r.stderr[-500:])
+        t.check("start fails closed with rc=16", r.returncode == 16, r.stderr[-900:])
         log = e.route_log()
-        t.check("scoped route was attempted", any("-ifscope en0" in line for line in log))
-        t.check("gateway pinned with -interface en0",
-                any("-host 192.168.5.1 -interface en0" in line for line in log), "\n".join(log[:8]))
-        t.check("scoped route stayed hidden", e.load().get("hidden_routes", {}).get("host:223.5.5.5") is not None)
-        route = e.route("host:223.5.5.5")
-        t.check("223.5.5.5 still resolves to en0 via the gateway route",
-                route is not None and route.get("iface") == "en0" and route.get("gateway") == "192.168.5.1",
-                str(route))
-        t.check("verification message still printed", "host routes survived TUN takeover" in r.stderr)
+        t.check("scoped route was attempted", any("-ifscope en0" in line for line in log),
+                "\n".join(log[:12]))
+        t.check("error names the interface-bound lookup",
+                "interface-bound lookup" in r.stderr or "DNS/proxy host route" in r.stderr, r.stderr[-900:])
+        t.check("no DNS/proxy /32 was left behind",
+                all(e.route("host:" + ip) is None for ip in ("223.5.5.5", "119.29.29.29")),
+                str(e.route("host:223.5.5.5")))
+        t.check("gateway /32 rolled back", e.route("host:192.168.5.1") is None,
+                str(e.route("host:192.168.5.1")))
+        t.check("DNS restored", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
     finally:
         e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_scoped_gateway_reuse(t):
+    print("\n== 0.2.9: a scoped gateway /32 from an earlier session is upgraded to unscoped")
+    e = Env("scoped-gw")
+    e.state["routes"]["scoped:192.168.5.1"] = {"iface": "en0", "gateway": None, "ifscope": "en0"}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-700:])
+        t.check("log says the unscoped gateway entry was added",
+                "exists but the unscoped lookup is utun11; adding the unscoped /32" in r.stderr,
+                r.stderr[-900:])
+        t.check("unscoped gateway lookup is en0",
+                (e.route("host:192.168.5.1") or {}).get("ifscope") is None
+                and (e.route("host:192.168.5.1") or {}).get("iface") == "en0",
+                str(e.route("host:192.168.5.1")))
+        t.check("DNS /32 still resolves via the pinned gateway",
+                e.route("host:223.5.5.5") == {"iface": "en0", "gateway": "192.168.5.1"},
+                str(e.route("host:223.5.5.5")))
+        stop = e.run("stop-mihomo.sh")
+        t.check("stop rc=0", stop.returncode == 0, stop.stderr[-500:])
+        t.check("stop removed the session's unscoped gateway /32",
+                e.route("host:192.168.5.1") is None, str(e.route("host:192.168.5.1")))
+    finally:
         e.cleanup()
 
 
@@ -1105,9 +1275,8 @@ def scenario_auto_route_command_error(t):
         t.check("ERROR carries route's own output",
                 "ERROR: route add -net 0.0.0.0/1 -interface utun11 failed (exit 1): route: writing to routing socket: Network is down" in r.stderr,
                 r.stderr[-1200:])
-        t.check("the failed add was followed by delete + retry",
-                "deleting and retrying" in r.stderr and "route delete -net 0.0.0.0/1" in r.stderr,
-                r.stderr[-1200:])
+        t.check("failed add never deletes an unowned route",
+                not any("delete -net" in line for line in e.route_log()), str(e.route_log()[-10:]))
         t.check("TUN destroyed", e.iface("utun11") is None)
         t.check("DNS restored", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
     finally:
@@ -1137,7 +1306,9 @@ def scenario_foreign_upper_half(t):
         t.check("no networksetup DNS call",
                 not any("-setdnsservers" in line for line in e.networksetup_log()))
         t.check("no route add/delete attempted",
-                not any(line.split()[0] in ("add", "delete") for line in e.route_log() if line.strip()),
+                not any(tok in ("add", "delete", "change")
+                        for line in e.route_log() if line.strip()
+                        for tok in line.split()[:2]),
                 "\n".join(e.route_log()))
     finally:
         e.cleanup()
@@ -1159,6 +1330,102 @@ def scenario_foreign_lower_half(t):
                 str(e.route("0.0.0.0/1")))
         t.check("mihomo never started", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
         t.check("no DNS change", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+    finally:
+        e.cleanup()
+
+
+def scenario_foreign_mid_quarter(t):
+    print("\n== 0.2.9: a stale 64/2 -> en0 route fails closed (64-127 would leak)")
+    e = Env("foreign-mid", tun_on_start=None)
+    e.state["routes"]["64.0.0.0/2"] = {"iface": "en0", "gateway": "192.168.5.1"}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=17", r.returncode == 17, "rc=%s out=%s" % (r.returncode, r.stderr[-700:]))
+        t.check("error names 64/2, en0 and the 64-127 range",
+                "64/2 已被 en0 路由占用" in r.stderr and "64–127" in r.stderr,
+                r.stderr[-900:])
+        t.check("error says the foreign route is not deleted", "not deleting it" in r.stderr)
+        t.check("foreign 64/2 untouched",
+                e.route("64.0.0.0/2") == {"iface": "en0", "gateway": "192.168.5.1"},
+                str(e.route("64.0.0.0/2")))
+        t.check("mihomo never started", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("no DNS change", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("no networksetup DNS call",
+                not any("-setdnsservers" in line for line in e.networksetup_log()))
+        t.check("no route add/delete attempted",
+                not any(tok in ("add", "delete", "change")
+                        for line in e.route_log() if line.strip()
+                        for tok in line.split()[:2]),
+                "\n".join(e.route_log()))
+    finally:
+        e.cleanup()
+
+
+def scenario_foreign_other_slash2(t):
+    print("\n== 0.2.9: any foreign /1 or /2 is refused, even outside mihomo's 8 prefixes")
+    e = Env("foreign-192", tun_on_start=None)
+    e.state["routes"]["192.0.0.0/2"] = {"iface": "en0", "gateway": "192.168.5.1"}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=17", r.returncode == 17, "rc=%s out=%s" % (r.returncode, r.stderr[-700:]))
+        t.check("error names the generic short prefix",
+                "192.0.0.0/2 已被 en0 路由占用" in r.stderr and "192–255" in r.stderr,
+                r.stderr[-900:])
+        t.check("foreign 192/2 untouched",
+                e.route("192.0.0.0/2") == {"iface": "en0", "gateway": "192.168.5.1"},
+                str(e.route("192.0.0.0/2")))
+        t.check("mihomo never started", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+    finally:
+        e.cleanup()
+
+
+def scenario_tun_dns_fakeip(t):
+    print("\n== 0.2.9: a working TUN fake-ip DNS becomes the session resolver")
+    e = Env("tun-dns")
+    e.state["dns"]["claude.ai"] = ["198.18.0.4"]
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh", timeout=90)
+        e.load()
+        t.check("start rc=0", r.returncode == 0, "rc=%s out=%s" % (r.returncode, r.stderr[-900:]))
+        t.check("Wi-Fi DNS is the MVP TUN (198.18.0.1)",
+                e.service_dns() == ["198.18.0.1"], str(e.service_dns()))
+        t.check("log says the session uses fake-ip",
+                "system DNS: Wi-Fi -> 198.18.0.1 (tun-fakeip" in r.stderr, r.stderr[-1200:])
+        t.check("system resolver proof records the fake-ip answer",
+                "system resolver: claude.ai -> 198.18.0.4" in r.stderr, r.stderr[-1200:])
+        body = open(e.dns_session_path()).read()
+        t.check("session still records the original resolver",
+                "service: Wi-Fi" in body and "dns: 9.9.9.9" in body, body)
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", stop.returncode == 0, stop.stderr[-700:])
+        t.check("stop restores the pre-session DNS", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("stop deletes the DNS session file", not os.path.exists(e.dns_session_path()))
+    finally:
+        e.cleanup()
+
+
+def scenario_tun_dns_fallback(t):
+    print("\n== 0.2.9: no fake-ip answer -> upstream resolvers, sniffer-only path")
+    e = Env("tun-dns-fallback")
+    try:
+        r = e.run("start-mihomo.sh", timeout=90)
+        e.load()
+        t.check("start rc=0", r.returncode == 0, "rc=%s out=%s" % (r.returncode, r.stderr[-900:]))
+        t.check("Wi-Fi DNS falls back to 223.5.5.5 + 119.29.29.29",
+                e.service_dns() == ["223.5.5.5", "119.29.29.29"], str(e.service_dns()))
+        t.check("log warns the TUN DNS did not answer",
+                "MVP TUN DNS (198.18.0.1 198.18.0.2) 未在探测窗口内返回" in r.stderr and "sniffer" in r.stderr,
+                r.stderr[-1200:])
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop restores the pre-session DNS", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+
     finally:
         e.cleanup()
 
@@ -1225,8 +1492,251 @@ def scenario_stop_foreign_half(t):
     finally:
         e.cleanup()
 
+def scenario_static_no_route_change_host(t):
+    print("\n== 0.2.9 (static): no shell script in the repo uses `route change -host`")
+    import re
+    repo_root = MVP
+    # Match any shell invocation of `route` with `change` and `-host` (with or without -n).
+    pattern = re.compile(r"\broute\b[^\n#|;&]*\bchange\b[^\n#|;&]*-host\b")
+    hits = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in (".git", ".build", "target", "node_modules")]
+        for fn in sorted(filenames):
+            if not fn.endswith(".sh"):
+                continue
+            path = os.path.join(dirpath, fn)
+            scanned += 1
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for lineno, line in enumerate(f, 1):
+                    stripped = line.lstrip()
+                    if stripped.startswith("#"):
+                        continue
+                    if pattern.search(line):
+                        hits.append("%s:%d: %s" % (os.path.relpath(path, repo_root), lineno, line.strip()))
+    t.check("scanned repository shell scripts", scanned >= 2, "scanned=%d" % scanned)
+    t.check("zero shell scripts contain `route change -host`", not hits, "\n".join(hits))
+
+
+def scenario_xnu_lpm_disaster_and_fix(t):
+    print("\n== 0.2.9 (XNU LPM): reproduce 0.2.6/0.2.7 disaster vs verify 0.2.9 fix on 8-prefix table")
+    # Part A: Prove our XNU LPM stub reproduces the exact Air 0.2.6/0.2.7 disaster
+    # when the old `route change -host` sequence runs against mihomo's 8 prefixes.
+    e_old = Env("xnu-lpm-old", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    prefixes_8 = [
+        "1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5",
+        "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1",
+    ]
+    e_old.state["interfaces"]["utun13"] = {"inet": "198.18.0.1", "up": True}
+    for pfx in prefixes_8:
+        e_old.state["routes"][pfx] = {"iface": "utun13", "gateway": None}
+    e_old.save()
+    try:
+        env_old = dict(os.environ)
+        env_old["MVP_TEST_STATE"] = e_old.dir
+        route_bin = os.path.join(e_old.bin, "route")
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            subprocess.run([route_bin, "change", "-host", ip, "10.26.0.1"],
+                           env=env_old, capture_output=True, text=True)
+        e_old.load()
+        t.check("[repro] old `route change -host` overwrote 64.0.0.0/2 -> en0",
+                (e_old.route("64.0.0.0/2") or {}).get("iface") == "en0", str(e_old.route("64.0.0.0/2")))
+        t.check("[repro] old `route change -host` overwrote 128.0.0.0/1 -> en0",
+                (e_old.route("128.0.0.0/1") or {}).get("iface") == "en0", str(e_old.route("128.0.0.0/1")))
+        t.check("[repro] old `route change -host` left 32.0.0.0/3 (ipinfo) on utun13",
+                (e_old.route("32.0.0.0/3") or {}).get("iface") == "utun13", str(e_old.route("32.0.0.0/3")))
+        claude_get = subprocess.run([route_bin, "-n", "get", "160.79.104.10"],
+                                    env=env_old, capture_output=True, text=True).stdout
+        ipinfo_get = subprocess.run([route_bin, "-n", "get", "34.117.59.81"],
+                                    env=env_old, capture_output=True, text=True).stdout
+        t.check("[repro] claude.ai (160.79.104.10) leaked to en0 while ipinfo (34.117.59.81) stayed on utun13",
+                "interface: en0" in claude_get and "interface: utun13" in ipinfo_get,
+                "claude=%s ipinfo=%s" % (claude_get.strip(), ipinfo_get.strip()))
+        t.check("[repro] no /32 host routes were created by `route change -host`",
+                e_old.route("host:223.5.5.5") is None and e_old.route("host:119.29.29.29") is None)
+    finally:
+        e_old.cleanup()
+
+    # Part B: Run the fixed 0.2.9 start/stop scripts on the exact same 8-prefix XNU env.
+    e = Env("xnu-lpm-new", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e.state["auto_route"] = "macos_8prefix"
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("[0.2.9] start rc=0 on 8-prefix XNU table", r.returncode == 0,
+                "rc=%s err=%s" % (r.returncode, r.stderr[-700:]))
+        for pfx in prefixes_8:
+            t.check("[0.2.9] parent prefix %s stayed on utun13" % pfx,
+                    (e.route(pfx) or {}).get("iface") == "utun13", str(e.route(pfx)))
+        env_new = dict(os.environ)
+        env_new["MVP_TEST_STATE"] = e.dir
+        route_bin = os.path.join(e.bin, "route")
+        for probe in ("1.1.1.1", "34.117.59.81", "64.1.1.1", "128.1.1.1", "160.79.104.10"):
+            out = subprocess.run([route_bin, "-n", "get", probe],
+                                 env=env_new, capture_output=True, text=True).stdout
+            t.check("[0.2.9] %s resolves to utun13" % probe, "interface: utun13" in out, out.strip())
+        gw_out = subprocess.run([route_bin, "-n", "get", "10.26.0.1"],
+                                env=env_new, capture_output=True, text=True).stdout
+        t.check("[0.2.9] gateway 10.26.0.1 is pinned as an unscoped /32 on en0",
+                "destination: 10.26.0.1" in gw_out and "interface: en0" in gw_out
+                and "HOST" in gw_out and "STATIC" in gw_out, gw_out.strip())
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            out = subprocess.run([route_bin, "-n", "get", ip],
+                                 env=env_new, capture_output=True, text=True).stdout
+            t.check("[0.2.9] unscoped lookup for %s is en0 via 10.26.0.1" % ip,
+                    ("destination: %s" % ip) in out and "interface: en0" in out
+                    and "gateway: 10.26.0.1" in out and "HOST" in out and "STATIC" in out, out.strip())
+            sout = subprocess.run([route_bin, "-n", "get", "-ifscope", "en0", ip],
+                                  env=env_new, capture_output=True, text=True).stdout
+            t.check("[0.2.9] interface-bound lookup for %s also stays on en0" % ip,
+                    ("destination: %s" % ip) in sout and "interface: en0" in sout, sout.strip())
+        log = e.route_log()
+        t.check("[0.2.9] zero `route change` calls in route.log",
+                not any("change" in line.split()[:2] for line in log if line.strip()),
+                "\n".join(log))
+        t.check("[0.2.9] verification used `route -n get -ifscope en0`",
+                any("-n get -ifscope en0 223.5.5.5" in line for line in log), "\n".join(log))
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("[0.2.9] stop rc=0", stop.returncode == 0, stop.stderr[-600:])
+        t.check("[0.2.9] stop verified 64/2 + 128/1 were intact before teardown",
+                "pre-stop check: 64/2 (64.1.1.1) + 128/1 (128.1.1.1) -> utun13 (intact)" in stop.stderr,
+                stop.stderr[-700:])
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            t.check("[0.2.9] stop explicitly deleted /32 %s" % ip,
+                    e.route("host:" + ip) is None, str(e.route("host:" + ip)))
+        t.check("[0.2.9] stop deleted the unscoped DNS /32 via exact -host delete",
+                any("-n delete -host 223.5.5.5" in line for line in e.route_log()),
+                "\n".join(e.route_log()[-15:]))
+        t.check("[0.2.9] stop removed the owned gateway /32 last",
+                e.route("host:10.26.0.1") is None and "removed owned gateway host route: 10.26.0.1" in stop.stderr,
+                stop.stderr[-900:])
+    finally:
+        e.cleanup()
+
+
+def scenario_prefix_escape_rollback(t):
+    print("\n== 0.2.9: prefix escapes TUN after host-route install -> fail-closed & rollback /32")
+    e = Env("prefix-escape", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e.state["auto_route"] = "macos_8prefix"
+    e.state["leave_tun_on_exit"] = True
+    # Simulate 64.0.0.0/2 being corrupted to en0 at host-route install time.
+    e.state["corrupt_prefix_on_host_add"] = {
+        "64.0.0.0/2": {"iface": "en0", "gateway": "10.26.0.1"},
+    }
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start fails closed with rc=16", r.returncode == 16,
+                "rc=%s err=%s" % (r.returncode, r.stderr[-700:]))
+        t.check("error names escaped 64.1.1.1 -> en0",
+                "key IPv4 prefixes left TUN utun13" in r.stderr and "64.1.1.1 -> en0" in r.stderr,
+                r.stderr[-700:])
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            t.check("rollback removed added /32 host route %s" % ip,
+                    e.route("host:" + ip) is None, str(e.route("host:" + ip)))
+        t.check("TUN destroyed on rollback", e.iface("utun13") is None)
+        t.check("DNS restored on rollback", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("no routes-owned written on failed start",
+                not os.path.exists(os.path.join(e.runtime, "routes-owned")))
+    finally:
+        e.cleanup()
+
+
+def scenario_reject_wascloned_host_route(t):
+    print("\n== 0.2.9: host route without STATIC (WASCLONED) is rejected even when interface=en0")
+    e = Env("wascloned", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e.state["auto_route"] = "macos_8prefix"
+    e.state["fake_wascloned_host"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rejects WASCLONED host route (rc=16)", r.returncode == 16,
+                "rc=%s err=%s" % (r.returncode, r.stderr[-700:]))
+        t.check("error explains missing STATIC flag",
+                "flags missing STATIC" in r.stderr, r.stderr[-700:])
+        t.check("rollback cleaned up TUN", e.iface("utun13") is None)
+    finally:
+        e.cleanup()
+
+
+def scenario_stop_reports_corrupted_64_2(t):
+    print("\n== 0.2.9: stop reports corrupted 64.0.0.0/2 -> en0 (never silent) and cleans /32")
+    e = Env("stop-corrupt-64", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e.state["auto_route"] = "macos_8prefix"
+    e.save()
+    try:
+        start = e.run("start-mihomo.sh")
+        t.check("start rc=0", start.returncode == 0, start.stderr[-500:])
+        e.load()
+        # Simulate 64.0.0.0/2 getting overwritten to en0 mid-session.
+        e.state["routes"]["64.0.0.0/2"] = {"iface": "en0", "gateway": "10.26.0.1"}
+        e.save()
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", stop.returncode == 0, stop.stderr[-700:])
+        t.check("stop pre-check warns 64/2 was not on TUN",
+                "pre-stop check: 64.0.0.0/2 (64.1.1.1) pointed to en0 instead of TUN utun13" in stop.stderr,
+                stop.stderr[-900:])
+        t.check("stop post-check warns residual foreign 64.0.0.0/2 -> en0",
+                "残留外来 64.0.0.0/2 -> en0" in stop.stderr, stop.stderr[-900:])
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            t.check("owned scoped /32 %s still removed" % ip,
+                    e.route("host:" + ip) is None, str(e.route("host:" + ip)))
+    finally:
+        e.cleanup()
+
+
+def scenario_delayed_loss(t):
+    e = Env("delayed-loss")
+    e.state["lose_after_check"] = "223.5.5.5"
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("late unscoped loss aborts", r.returncode == 16 and
+                "223.5.5.5 uses utun11 2s after TUN takeover" in r.stderr, r.stderr[-700:])
+        t.check("no scoped residue", e.route("scoped:223.5.5.5") is None)
+        t.check("late loss restores DNS", e.service_dns() == ["9.9.9.9"])
+    finally:
+        e.cleanup()
+
+
+def scenario_foreign_host(t):
+    e = Env("foreign-host")
+    prior = {"iface": "en0", "gateway": "192.168.5.1"}
+    e.state["routes"]["host:223.5.5.5"] = prior
+    e.state["routes"]["scoped:119.29.29.29"] = dict(prior, ifscope="en0")
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("reuse existing host", r.returncode == 0, r.stderr[-600:])
+        e.load()
+        other = {"iface": "en0", "gateway": "192.168.5.7"}
+        e.state["routes"]["host:119.29.29.29"] = other
+        e.save()
+        e.run("stop-mihomo.sh")
+        e.load()
+        t.check("existing host survived", e.route("host:223.5.5.5") == prior)
+        t.check("foreign scoped route survived", e.route("scoped:119.29.29.29") == dict(prior, ifscope="en0"))
+        t.check("changed next hop survived", e.route("host:119.29.29.29") == other)
+        t.check("owned scoped host removed", e.route("scoped:223.5.5.5") is None)
+    finally:
+        e.cleanup()
+
+
 def main():
     t = Test()
+    scenario_delayed_loss(t)
+    scenario_foreign_host(t)
+    scenario_static_no_route_change_host(t)
+    scenario_xnu_lpm_disaster_and_fix(t)
+    scenario_prefix_escape_rollback(t)
+    scenario_reject_wascloned_host_route(t)
+    scenario_stop_reports_corrupted_64_2(t)
     scenario_stop_destroy(t)
     scenario_domain_proxy(t)
     scenario_unresolvable_proxy(t)
@@ -1239,6 +1749,7 @@ def main():
     scenario_tailscale_safe(t)
     scenario_ifscope_fallback(t)
     scenario_ifscope_hidden(t)
+    scenario_scoped_gateway_reuse(t)
     scenario_dns_empty_restore(t)
     scenario_stale_dns_session(t)
     scenario_leftover_session_at_start(t)
@@ -1250,6 +1761,10 @@ def main():
     scenario_auto_route_command_error(t)
     scenario_foreign_upper_half(t)
     scenario_foreign_lower_half(t)
+    scenario_foreign_mid_quarter(t)
+    scenario_foreign_other_slash2(t)
+    scenario_tun_dns_fakeip(t)
+    scenario_tun_dns_fallback(t)
     scenario_foreign_race_in_fallback(t)
     scenario_stop_foreign_half(t)
     return 0 if t.summary() else 1

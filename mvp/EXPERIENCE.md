@@ -283,6 +283,14 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
 5. **测试脚本的 `ps` 前缀**：`ps -axo comm=` 在 macOS 上输出带前导空格，`grep -qx mihomo`
    不匹配。用 `grep -q '[[:space:]]mihomo$'` 或 `ps -axo comm= | sed 's/^ *//'`。
 
+## 4h. Air 0.2.7 和非正式 0.2.8 现场（2026-12-14）
+
+两半路由都在 utun13 时，Claude trace 仍可能返回 CN。仅凭这两条查询不能区分域名嗅探失败与更具体的路由绕过 TUN。117.131.35.214 位于 64/2，必须单独检查。0.2.9 的桩测还模拟了主机路由 change 误改父前缀的情况，启动脚本避免对未知归属的路由执行 change 或 delete。
+
+另一次现场中，带 scope 的上游查询通过，两秒后普通查询却指向 198.18.0.1，mihomo 在第九秒退出。0.2.9 在切换 DNS 前先固定网关和上游，要求两种查询立即通过，随后再次检查。桩测让普通路由在首次 scoped 检查时消失，确认第二轮查询会阻止连接并恢复 DNS。
+
+本机 mixed 测试以 117.131.35.214 为 SOCKS5 目标，分别用 TLS SNI 和 HTTP Host 传递 claude.ai。两次日志均命中 DomainSuffix(claude.ai) using PROXY，出口为 163.61.199.95 / SG。该测试覆盖域名恢复和中继链路。Air 的内核路由及真实 TUN 仍需机主验收。
+
 ## 5. 旧代码里哪些路径故意没有复用
 
 | 旧实现 | 为什么不复用 |

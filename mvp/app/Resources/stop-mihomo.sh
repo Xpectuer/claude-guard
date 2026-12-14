@@ -76,27 +76,31 @@ route_gateway() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
 }
 
-# Exact /1 entry from the kernel table (netstat prints 0/1 and 128.0/1); see
-# start-mihomo.sh. Output "<iface> <gateway>" or empty.
+# Exact /1 or /2 entry from the kernel table (netstat prints 0/1, 64.0/2, and
+# 128.0/1); see start-mihomo.sh. Output "<iface> <gateway>" or empty.
 half_route_entry() {
   /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v want="$1" '
-    function is_want(d) {
-      if (want == "0.0.0.0/1")
-        return d == "0/1" || d == "0.0/1" || d == "0.0.0/1" || d == "0.0.0.0/1"
-      return d == "128/1" || d == "128.0/1" || d == "128.0.0/1" || d == "128.0.0.0/1"
+    function is_want(d, parts, n) {
+      split(d, parts, "/")
+      n = split(parts[1], octets, "[.]")
+      while (n++ < 4) parts[1] = parts[1] ".0"
+      return parts[1] "/" parts[2] == want
     }
     NF >= 4 && is_want($1) { print $4, $2; exit }'
 }
 
-# Explicit /32 host route interface, empty when the lookup only follows the
-# default route (after a delete the lookup still answers the physical NIC).
-host_route_entry() {
-  /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v ip="$1" '
-    $1 == ip || $1 == ip "/32" { print $4, $2; exit }'
+# Compare scope, interface and next hop before removing an added /32.
+same_host() {
+  /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v ip="$1" -v mode="$2" -v iface="$3" -v via="$4" '
+    ($1 == ip || $1 == ip "/32") && $4 == iface && $3 ~ /H/ && $3 ~ /S/ &&
+    (($3 ~ /I/) == (mode == "scoped")) &&
+    ((via != "" && $2 == via) || (via == "" && $2 ~ /^link#/)) { found = 1 }
+    END { exit !found }'
 }
 
 # The routes-owned file is line based: protocol/ session/ created/ tun/ iface/
-# half: <net>/ host: <ip>. Only a fresh, well-formed file may drive deletion.
+# gateway: <ip>/ half: <net>/ host: <ip>/ host-scoped:/host-unscoped: <ip>.
+# Only a fresh, well-formed file may drive deletion.
 owned_field() {
   /usr/bin/awk -v k="$1" 'index($0, k ":") == 1 { print substr($0, length(k) + 3); exit }' \
     "$ROUTES_OWNED" 2>/dev/null
@@ -124,7 +128,8 @@ load_routes_owned() {
   ROUTES_OWNED_VALID=1
   OWNED_TUN="$(owned_field tun)"
   OWNED_IFACE="$(owned_field iface)"
-  say "owned routes from start: tun ${OWNED_TUN:-unknown}, iface ${OWNED_IFACE:-unknown}, halves $(owned_list half | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//'), hosts $(owned_list host | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
+  OWNED_GW="$(owned_field gateway)"
+  say "owned routes from start: tun ${OWNED_TUN:-unknown}, iface ${OWNED_IFACE:-unknown}, gateway ${OWNED_GW:-none}, halves $(owned_list half | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//'), hosts $(owned_list host | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
 }
 
 # Negative DNS cache survives a route change: the Air had `dig` answering while
@@ -223,6 +228,29 @@ kill_wait() {
   return 0
 }
 
+# 0.2.9: before killing mihomo (while the MVP TUN is still up), check whether
+# 64.0.0.0/2 and 128.0.0.0/1 still resolve to the TUN. If either was corrupted
+# during the session (e.g. overwritten to en0), report it loudly — never silent.
+CORRUPTED_PREFIXES=""
+PRE_STOP_TUN="$(tun_iface)"
+if [ -n "$PRE_STOP_TUN" ] && owns_mvp_v4 "$PRE_STOP_TUN"; then
+  pre64="$(route_iface 64.1.1.1)"
+  pre128="$(route_iface 128.1.1.1)"
+  if [ "$pre64" != "$PRE_STOP_TUN" ]; then
+    say "WARN: pre-stop check: 64.0.0.0/2 (64.1.1.1) pointed to ${pre64:-none} instead of TUN $PRE_STOP_TUN (prefix corrupted/hijacked during session)"
+    CORRUPTED_PREFIXES="${CORRUPTED_PREFIXES}64.0.0.0/2 (64.1.1.1 -> ${pre64:-none}, expected $PRE_STOP_TUN)
+"
+  fi
+  if [ "$pre128" != "$PRE_STOP_TUN" ]; then
+    say "WARN: pre-stop check: 128.0.0.0/1 (128.1.1.1) pointed to ${pre128:-none} instead of TUN $PRE_STOP_TUN (prefix corrupted/hijacked during session)"
+    CORRUPTED_PREFIXES="${CORRUPTED_PREFIXES}128.0.0.0/1 (128.1.1.1 -> ${pre128:-none}, expected $PRE_STOP_TUN)
+"
+  fi
+  if [ -z "$CORRUPTED_PREFIXES" ]; then
+    say "pre-stop check: 64/2 (64.1.1.1) + 128/1 (128.1.1.1) -> $PRE_STOP_TUN (intact)"
+  fi
+fi
+
 if [ -f "$PIDF" ]; then
   PID="$(cat "$PIDF" 2>/dev/null || true)"
   case "${PID:-}" in
@@ -256,8 +284,7 @@ load_routes_owned
 # ---- 0.2.4: remove the MVP TUN, prove it is ours --------------------------
 # Killing mihomo normally destroys utun and macOS drops its routes with it.
 # 0.2.3 left utun11 alive after mihomo was gone, so stop now owns the cleanup:
-# a recorded tun.name is authoritative; without it, only an interface carrying
-# 198.18.0.1 may be considered at all.
+# a recorded tun.name is authoritative; without it require routes-owned. Other clients can also use 198.18.0.1.
 i=0
 while [ "$i" -lt 15 ] && [ -n "$(tun_iface)" ]; do
   sleep 0.2
@@ -270,9 +297,6 @@ if [ -f "$TUN_NAME_FILE" ]; then
 fi
 if [ -z "$TUN" ] && [ "$ROUTES_OWNED_VALID" = "1" ]; then
   TUN="$OWNED_TUN"
-fi
-if [ -z "$TUN" ]; then
-  TUN="$(tun_iface)"
 fi
 case "${TUN:-}" in
   utun[0-9]*) destroy_tun "$TUN" ;;
@@ -291,30 +315,13 @@ rm -f "$TUN_NAME_FILE"
 # en0` after stop; it is not ours, so it is not deleted, but leaving it silent
 # would hand the next session the exact upper-half leak 0.2.7 exists to stop.
 route_is_mvp() {
-  probe="$1"
-  net="$2"
-  [ "$(route_gateway "$probe")" = "198.18.0.1" ] && return 0
-  entry="$(half_route_entry "$net")"
-  if [ -n "$entry" ]; then
-    e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
-    e_gw="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $2}')"
-    [ "$e_gw" = "198.18.0.1" ] && return 0
-    case "${e_iface:-}" in
-      utun*) owns_mvp_v4 "$e_iface" && return 0 ;;
-    esac
-    return 1
-  fi
-  iface="$(route_iface "$probe")"
-  case "${iface:-}" in
-    utun*) ;;
-    *) return 1 ;;
-  esac
-  owns_mvp_v4 "$iface"
+  [ "$ROUTES_OWNED_VALID" = 1 ] && [ -n "$OWNED_TUN" ] &&
+    [ "${entry%% *}" = "$OWNED_TUN" ] && owned_list half | grep -Fxq "$2"
 }
 
 ROUTE_PROBLEM=""
 FOREIGN_HALVES=""
-for pair in "0.0.0.0/1:1.1.1.1" "128.0.0.0/1:128.1.1.1"; do
+for pair in "0.0.0.0/2:1.1.1.1" "128.0.0.0/2:128.1.1.1" "192.0.0.0/2:192.1.1.1" "0.0.0.0/1:1.1.1.1" "64.0.0.0/2:64.1.1.1" "128.0.0.0/1:128.1.1.1"; do
   net="${pair%%:*}"
   probe="${pair##*:}"
   entry="$(half_route_entry "$net")"
@@ -325,31 +332,13 @@ for pair in "0.0.0.0/1:1.1.1.1" "128.0.0.0/1:128.1.1.1"; do
       FOREIGN_HALVES="${FOREIGN_HALVES}${net} -> ${e_iface:-unknown} (gateway ${e_gw:-link})
 "
     else
-      # 0.2.7: macOS (or mihomo on exit) normally removes the /1 with the TUN.
-      # Say so explicitly instead of leaving the owner to infer it.
+      # 0.2.7/0.2.9: macOS (or mihomo on exit) normally removes the prefix with
+      # the TUN. Say so explicitly instead of leaving the owner to infer it.
       say "MVP route $net already gone (TUN teardown)"
     fi
     continue
   fi
-  iface="$(route_iface "$probe")"
-  case "${iface:-}" in
-    utun*) ;;
-    *) iface="" ;;
-  esac
-  if [ -z "$iface" ] && [ -n "$entry" ]; then
-    e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
-    case "${e_iface:-}" in
-      utun*) iface="$e_iface" ;;
-    esac
-  fi
-  if [ -n "$iface" ]; then
-    /sbin/route delete -net "$net" -interface "$iface" >/dev/null 2>&1 || \
-      /sbin/route delete -net "$net" >/dev/null 2>&1 || true
-  else
-    # Gateway says 198.18.0.1 but the interface is not the MVP tunnel (or is
-    # already gone): try a plain delete, then judge from the lookup.
-    /sbin/route delete -net "$net" >/dev/null 2>&1 || true
-  fi
+  /sbin/route delete -net "$net" -interface "$OWNED_TUN" >/dev/null 2>&1 || true
   after="$(half_route_entry "$net")"
   if [ "$(route_gateway "$probe")" = "198.18.0.1" ]; then
     ROUTE_PROBLEM="$probe still resolves through 198.18.0.1 ($net)"
@@ -370,35 +359,48 @@ for pair in "0.0.0.0/1:1.1.1.1" "128.0.0.0/1:128.1.1.1"; do
   fi
 done
 
-# 0.2.7: the /32 host routes were installed by start, so stop removes only the
-# ones recorded at start, and only while they still sit on the recorded
-# interface. They are not a leak; a failure here is a WARN, not exit 23.
+# 0.2.7/0.2.9: explicitly remove every /32 host route this session installed,
+# using -ifscope "$OWNED_IFACE" for scoped entries and unscoped delete for
+# unscoped entries (RTM_DELETE uses exact rnh_deladdr match). Only touch routes
+# on the recorded interface.
 HOSTS_REMOVED=""
-if [ "$ROUTES_OWNED_VALID" = "1" ]; then
-  for ip in $(owned_list host); do
-    entry="$(host_route_entry "$ip")"
-    [ -n "$entry" ] || continue
-    h_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
-    if [ -n "$OWNED_IFACE" ] && [ "$h_iface" = "$OWNED_IFACE" ]; then
-      /sbin/route delete -host "$ip" >/dev/null 2>&1 || true
-      if [ -z "$(host_route_entry "$ip")" ]; then
-        HOSTS_REMOVED="${HOSTS_REMOVED:+$HOSTS_REMOVED }$ip"
-      else
-        say "WARN: owned host route $ip is still on $OWNED_IFACE"
+if [ "$ROUTES_OWNED_VALID" = "1" ] && [ -n "$OWNED_IFACE" ]; then
+  via="$(owned_field via)"
+  for mode in scoped unscoped; do
+    for ip in $(owned_list "host-$mode"); do
+      if [ -z "$via" ] || ! same_host "$ip" "$mode" "$OWNED_IFACE" "$via"; then
+        say "host route $ip ($mode) missing or changed; left alone"
+        continue
       fi
-    else
-      say "host route $ip is on ${h_iface:-unknown}, not the recorded ${OWNED_IFACE:-unknown}; left alone"
-    fi
+      if [ "$mode" = scoped ]; then
+        /sbin/route -n delete -host "$ip" -ifscope "$OWNED_IFACE" >/dev/null 2>&1
+      else
+        /sbin/route -n delete -host "$ip" >/dev/null 2>&1
+      fi
+      if [ "$?" = 0 ]; then
+        HOSTS_REMOVED="$HOSTS_REMOVED $ip"
+      else
+        ROUTE_PROBLEM="failed to remove $mode host route $ip"
+        say "WARN: $ROUTE_PROBLEM"
+      fi
+    done
   done
-fi
-if [ -n "$HOSTS_REMOVED" ]; then
-  say "removed owned host routes: $HOSTS_REMOVED"
+  [ -z "$HOSTS_REMOVED" ] || say "removed owned host routes: $HOSTS_REMOVED"
+  if [ -n "$OWNED_GW" ]; then
+    if ! same_host "$OWNED_GW" unscoped "$OWNED_IFACE" ""; then
+      say "gateway host route $OWNED_GW missing or changed; left alone"
+    elif /sbin/route -n delete -host "$OWNED_GW" >/dev/null 2>&1; then
+      say "removed owned gateway host route: $OWNED_GW"
+    else
+      ROUTE_PROBLEM="failed to remove gateway host route $OWNED_GW"
+    fi
+  fi
 fi
 
 if [ -n "$FOREIGN_HALVES" ]; then
   printf '%s' "$FOREIGN_HALVES" | while IFS= read -r item; do
     [ -n "$item" ] || continue
-    say "WARN: 残留外来 ${item}，可能泄漏（不是 MVP 安装的，未删除；清理：sudo route delete -net ${item%% *} 或重启）。foreign half route left in place"
+    say "WARN: 残留外来 ${item}，可能泄漏（不是 MVP 安装的，未删除；清理：sudo route delete -net ${item%% *} 或重启）。foreign prefix route left in place"
   done
 fi
 
@@ -430,7 +432,9 @@ if [ -n "$ROUTE_PROBLEM" ]; then
 fi
 
 if [ -n "$FOREIGN_HALVES" ]; then
-  echo "WARN: foreign 0/1 or 128/1 route left in place (not MVP-owned); see log" >&2
+  echo "WARN: foreign 0/1 or 128/1 route left in place (not MVP-owned; check 64/2 and 128/1 in log)" >&2
+elif [ -n "$CORRUPTED_PREFIXES" ]; then
+  echo "WARN: 64/2 or 128/1 was not pointing to MVP TUN before stop; see log" >&2
 fi
 echo "stopped (console user $CONSOLE_USER), no MVP route left"
 exit 0
