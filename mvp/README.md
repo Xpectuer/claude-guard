@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.2`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.3`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -20,13 +20,15 @@ mvp/
 └── VERIFY.md                       # 真机 5 步验收清单
 ```
 
-## 0.3.2 终端使用
+## 0.3.3 终端使用
 
-构建号 16，合并 0.2.12（`7f72f6e`）。CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 UDP，让嗅探出 claude.ai 的 QUIC 流量命中 DomainSuffix 并走 PROXY。保留两条限制范围的 IP 兜底规则，详见下方 0.2.12 记录。
+构建号 17，合并 0.2.13（`f31e8b3`）。连接时在本轮 utun 上安装 `::/1` 和 `8000::/1` 两条 IPv6 拒绝路由。IPv6-only 站点可能不可用。连接成功后，CLI 留下一个普通用户进程，每 5 秒复查三个 IPv6 探针的接口和 REJECT 标志。失效时会尝试调用固定的 stop-helper 并恢复系统代理。手动 stop 后复核进程随会话结束。若进程被强制终止，复核不会自动重启，请执行 status 检查 `ipv6Monitor` 和 `ipv6Reject`，异常时执行 stop。
+
+CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 UDP，让嗅探出 claude.ai 的 QUIC 流量命中 DomainSuffix 并走 PROXY。保留两条限制范围的 IP 兜底规则，详见下方 0.2.12 记录。
 
 CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
 
-**Air 暂只做用户态验收。** 等机主完成 0.2.12 真机验证后再执行下面的 install-helper 及起停步骤。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.2 重新安装。
+**Air 暂只做用户态验收。** 等机主完成 0.2.13 真机验证后再执行下面的 install-helper 及起停步骤。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.3 重新安装。
 
 解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
 
@@ -38,7 +40,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 "$CLI" preflight --json
 "$CLI" selftest --json
 "$CLI" check --json
-# Air 完成 0.2.12 验收后才执行以下命令
+# Air 完成 0.2.13 验收后才执行以下命令
 "$CLI" install-helper --json
 "$CLI" start --json
 "$CLI" status --json
@@ -50,7 +52,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 
 - 本地构建后也可用 `mvp/cli/claude-guard-mvp`。自定义位置用 `MVP_APP` 指向构建出的 .app。单次指定文件用 `start|selftest|check --teamkey PATH`。
 - `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，需另看 `mihomo`、`tun`、`routes` 和 `warnings`。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置和备份存在性，省略日志原文与配置内容。
-- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。连接会暂时关闭已开启的系统代理开关，stop 按 CLI 独立备份恢复。代理和 DNS 备份有 12 小时有效期，超时或异常中断请核对网络设置，过期备份不会自动套用。命令意外中断后先执行 status 和 stop。
+- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。连接会暂时关闭已开启的系统代理开关，stop 按 CLI 独立备份恢复，回读开关和原先启用的 HTTP、HTTPS、SOCKS 地址与端口。校验失败会保留备份，核对设置后重试 stop。代理和 DNS 备份有 12 小时有效期，超时或异常中断请核对网络设置，过期备份不会自动套用。命令意外中断后先执行 status 和 stop。
 - 安装器只在管理员交互授权时执行。升级需先 stop，再用新版重新 install-helper。固定目录为 `/Library/Application Support/ClaudeGuardMVP/helper`。sudoers 仅授予安装时控制台用户两个绝对路径、无参数的 start-helper 和 stop-helper。运行时用 `sudo -n`，不会弹窗，也不会停止旧服务、修改 Tailscale 或代删外来路由。
 - 用户写入权限 600 的 runtime.yaml 和临时加密文件。helper 校验控制台、属主及目录，以该用户身份读取输入，使用已安装的公钥重新验签并生成配置，与用户配置逐字节比较。root mihomo 只读 root 的 session 副本。CLI 的 PID、TUN、DNS、路由记录与 GUI 分开，日志和路由记录只给控制台用户读权限。卸载移除规则与 helper，保留诊断目录。
 
@@ -69,7 +71,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 - 不做 FlClash/个人机场共存，不接管、不修改其它代理软件的配置，只检测并警告。
 - 不做个人订阅合并、策略组、测速、自动故障切换、多落地负载均衡（服务端只有一个新加坡固定出口）。
 - 不做 kill-switch 守护进程、launchd 常驻服务、IPC、`.pkg`/公证、自动更新。
-- 不做 IPv6 接管（`ipv6: false`），按规则代理 IPv4 QUIC；见「已知限制」。
+- 会话内在 MVP utun 拒绝 IPv6 默认流量。IPv4 QUIC 通过嗅探后按域名分流。
 
 ## 构建
 
@@ -88,8 +90,8 @@ cd mvp
 产物：
 
 ```
-~/Downloads/ClaudeGuardMVP-0.3.2/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-0.3.2/ClaudeGuardMVP-0.3.2.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-0.3.3/ClaudeGuardMVP.app
+~/Downloads/ClaudeGuardMVP-0.3.3/ClaudeGuardMVP-0.3.3.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -196,6 +198,13 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+
+## 0.2.13（2026-12-14）阻止 IPv6 默认路由绕过 TUN
+
+- `ClaudeGuardMVP-0.2.13.zip` 构建号 16，SHA-256 为 `a397b59421a5668f0efbc43cce274d1037069bd34fa37f69714c826d2c628c6b`。
+- 启动脚本只在新建的 MVP utun 上配置 `fdca:6a75:6172::1/128`，将 `::/1` 和 `8000::/1` 设为 REJECT。失败会回滚，遇到已有同前缀路由不会替换。接口消失时路由随之回收，残留接口只清理匹配本轮地址和接口的拒绝路由。
+- 启动前后核对 Cloudflare、Claude 和 IPv6 高半区的实际路由。连接后每 5 秒复查，异常时保存诊断并尝试断开。Claude trace 仍须返回指定 SG 出口。裸 IPv6 目标由 mihomo 的 `IP-CIDR6,::/0,REJECT,no-resolve` 兜底。
+- 代理开启时提示手动关闭。即使未启动 TUN，退出也恢复本次运行记录的代理状态。恢复后回读各服务，校验失败保留备份。测试边界和 Air 验收见 [VERIFY.md](VERIFY.md)。
 
 ## 0.2.12（2026-12-14）修复 Claude QUIC 直连
 
@@ -324,8 +333,7 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
   先用 `SystemProxyControl.beginSession()` 在**任何代理变更之前**快照所有网络服务并写
   `system-proxy-backup.json`（新 session + 时间戳），然后才判断/关闭。
 - 快照发现代理已开时不静默关闭：状态栏报
-  「系统代理会绕过 TUN（Wi-Fi HTTPS 127.0.0.1:7890）；请先点「关闭系统代理」再连接
-  （本轮备份已记录该状态，断开时可恢复）」。机主点按钮后复用这份快照关闭；断开时恢复
+  「系统代理会绕过 TUN（Wi-Fi HTTPS 127.0.0.1:7890）；请先点「关闭系统代理」再连接」。机主点按钮后复用这份快照关闭；断开时恢复
   7890。连接前本来就全关时，备份就是全关，断开仍全关。
 - 手工「关闭系统代理」只在本次运行已有快照时复用；启动时 adopt 的磁盘文件只用于
   「恢复系统代理」按钮，绝不作为 connect 的备份。
@@ -1035,11 +1043,8 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
 4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）。
    0.2.5 起只在连接期间把承载默认路由的网络服务改成这两个、并按 `dns-session` 恢复；
    Tailscale 的默认 resolver（100.100.100.100）不会被改动，只在 `--dns-check`/界面提示。
-5. 仅处理 IPv4 QUIC，不接管 IPv6：`ipv6: false` 时 mihomo 不建 IPv6 路由，双栈网络下
-   非 Claude 的 IPv6 流量走物理网卡直连（对 Claude 站点影响取决于站点是否启用 IPv6）。
-6. 连接后的 60 秒窗口内会持续校验路由两半和 Claude trace；窗口结束进入「已连接」后
-   **没有后台巡检**：断开或隧道中途失效时界面不会自动变红，需要手动「检查出口」
-   （0.2.7 起该按钮同时显示 Claude trace 的 ip/loc）。
+5. IPv6-only 站点可能不可用。拒绝路由作用于普通系统路由查找，更具体的外来路由、绑定物理接口的套接字和已有连接须在双栈真机另验。未改动系统防火墙、Tailscale 或 FlClash。
+6. 最多等待 60 秒确认出口，成功即可显示已连接。之后仅定时复核 IPv6 探针路由，完整出口可点「检查出口」。
 7. 「关闭系统代理」不弹管理员授权，直接改各网络服务。0.2.4 起快照带 session：
    连接/断开只恢复本轮，启动时不会应用 0.2.3 及更早的旧文件；没有可用快照时
    「恢复系统代理」不可用。0.2.7 起在连接前先对**所有**网络服务做实时快照（不再先关再快照，

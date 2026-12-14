@@ -10,7 +10,7 @@
 # this build machine's $HOME. The build fails if it finds one.
 #
 # Usage:
-#   ./build.sh                     # build + zip into ~/Downloads/ClaudeGuardMVP-0.3.2
+#   ./build.sh                     # build + zip into ~/Downloads/ClaudeGuardMVP-0.3.3
 #   MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh
 set -euo pipefail
 
@@ -18,7 +18,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 MIHOMO_SRC="${MIHOMO_SRC:-$HOME/.claude-guard-admin/stage-arm64/mihomo}"
 ADMIN_PUB_SRC="${ADMIN_PUB_SRC:-$HOME/.claude-guard-admin/admin.pub}"
 MIHOMO_SHA256_EXPECTED="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
-OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-0.3.2}"
+OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-0.3.3}"
 PLIST="$HERE/app/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 APP="$OUT_DIR/ClaudeGuardMVP.app"

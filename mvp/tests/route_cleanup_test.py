@@ -43,6 +43,25 @@ args = sys.argv[1:]
 if args and args[0] == "-n":
     args = args[1:]
 
+if args[1:2] == ["-inet6"]:
+    if args[0] == "delete":
+        s["interfaces"][args[4]]["reject"].remove(args[2])
+        save(s); sys.exit(0)
+    if args[0] == "add":
+        if args[2] == s.get("v6_conflict"): sys.exit(1)
+        iface = s["interfaces"][args[4]]
+        assert iface.get("inet6") and args[3:] == ["-interface", args[4], "-reject"]
+        iface.setdefault("reject", []).append(args[2])
+        save(s); sys.exit(0)
+    if args[0] == "get":
+        prefix = "8000::/1" if args[2].startswith("8") else "::/1"
+        for name, iface in s["interfaces"].items():
+            if prefix in iface.get("reject", []):
+                print("interface:", "en0" if args[2] == s.get("v6_escape") else name)
+                print("flags:", "<UP,STATIC>" if s.get("v6_open") else "<UP,REJECT,STATIC>")
+                sys.exit(0)
+    sys.exit(1)
+
 def ip_to_int(ip):
     o = [int(x) for x in ip.split(".")]
     return (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
@@ -247,6 +266,11 @@ sys.exit(2)
 NETSTAT_STUB = r"""#!/usr/bin/env python3
 import json, os, sys
 with open(os.path.join(os.environ["MVP_TEST_STATE"], "state.json")) as f: s = json.load(f)
+if sys.argv[1:] == ["-rn", "-f", "inet6"]:
+    for name, iface in s["interfaces"].items():
+        for prefix in iface.get("reject", []):
+            print(prefix, "link#17", "URS", name)
+    sys.exit(0)
 if sys.argv[1:] != ["-rn", "-f", "inet"]: sys.exit(2)
 print("Routing tables")
 print("")
@@ -382,6 +406,8 @@ def save(s):
 def render(name, i):
     flags = "UP,POINTOPOINT,RUNNING,MULTICAST" if i.get("up", True) else "POINTOPOINT,MULTICAST"
     print("%s: flags=8051<%s> mtu 1500" % (name, flags))
+    if i.get("inet6"):
+        print(" inet6", i["inet6"], "prefixlen 128")
     if i.get("inet"):
         print("\tinet %s netmask 0xffffffff" % i["inet"])
 s = load(); args = sys.argv[1:]
@@ -395,6 +421,10 @@ if name not in s["interfaces"]:
 if len(args) == 1:
     render(name, s["interfaces"][name]); sys.exit(0)
 cmd = args[1]
+if cmd == "inet6":
+    if args[-1] == "-alias":
+        del s["interfaces"][name]["inet6"]; save(s); sys.exit(0)
+    s["interfaces"][name]["inet6"] = args[2]; save(s); sys.exit(0)
 if cmd == "down":
     s["interfaces"][name]["up"] = False; save(s); sys.exit(0)
 if cmd == "destroy":
@@ -757,6 +787,8 @@ def scenario_stop_destroy(t):
     e = Env("happy")
     try:
         start = scenario_happy(t, e)
+        t.check("IPv6 both halves rejected", (e.iface("utun11") or {}).get("reject") == ["::/1", "8000::/1"])
+        t.check("Claude IPv6 checked twice", e.route_log().count("-n get -inet6 2607:6bc0::10") == 2)
         stop = e.run("stop-mihomo.sh")
         e.load()
         t.check("stop rc=0", stop.returncode == 0, "rc=%s out=%s" % (stop.returncode, stop.stderr[-300:]))
@@ -906,6 +938,7 @@ def scenario_destroy_unsupported(t):
         t.check("WARN mentions SIOCIFDESTROY/down", "SIOCIFDESTROY" in stop.stderr and "left down" in stop.stderr,
                 stop.stderr[-400:])
         tun = e.iface("utun11")
+        t.check("surviving utun has no IPv6 alias or reject routes", tun and not tun.get("reject") and not tun.get("inet6"))
         t.check("utun11 is down (not destroyed)", tun is not None and tun.get("up") is False, str(tun))
         t.check("tun.name removed", not os.path.exists(os.path.join(e.runtime, "tun.name")))
         t.check("MVP 0/1 routes removed", e.route("0.0.0.0/1") is None and e.route("128.0.0.0/1") is None)
@@ -1791,8 +1824,23 @@ def scenario_foreign_host(t):
         e.cleanup()
 
 
+def scenario_ipv6(t):
+    for key, value in [("v6_conflict", "8000::/1"), ("v6_escape", "2607:6bc0::10"), ("v6_open", True)]:
+        e = Env(key)
+        try:
+            e.state[key] = value
+            e.save()
+            result = e.run("start-mihomo.sh")
+            t.check(key + " refuses connect", result.returncode != 0 and "IPv6" in result.stderr)
+            t.check(key + " rollback", not e.iface("utun11") and not e.route("0.0.0.0/1"))
+            t.check(key + " preserves foreign routes", not any("delete -inet6" in row for row in e.route_log()))
+        finally:
+            e.cleanup()
+
+
 def main():
     t = Test()
+    scenario_ipv6(t)
     scenario_delayed_loss(t)
     scenario_foreign_host(t)
     scenario_static_no_route_change_host(t)

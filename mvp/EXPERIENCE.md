@@ -370,3 +370,18 @@ TUN 日志改为 debug。系统日志中的 `Claude trace window` 只表示探�
 - 合并 0.2.12 的 7f72f6e，构建号 16。交付包 `ClaudeGuardMVP-0.3.2.zip` 的 SHA-256 为 `018fbe1c28f982a4ddc29c7dea4c5ed2090e4bb30eb1ec8c1d4cdf4cbb396240`。
 - 解压后签名、文档、CLI 桩测通过。独立验签程序接受新配置并拒绝改回 UDP 关闭的配置。CLI 探针使用 session 日志，脱敏测试确认保留 TCP、UDP、DomainSuffix 和 PROXY/DIRECT，省略原文。路由 340/340、预检 19/19、代理会话 17/17、trace 16/16、连接保护 9/9、两组 SNI/Host 各 11/11。
 - 用户态 check 出口为 163.61.199.95，Claude trace SG 通过。QUIC 对照先复现 UDP 关闭时的 DIRECT，再用真实中转收到 1200 字节回包，日志命中 `DomainSuffix(claude.ai) using PROXY`。该测试仅检查 QUIC Initial 回包和分流，未完成 HTTP/3 trace。未执行真实安装，仍等 Air 0.2.12 验收。
+
+## 0.2.13 · IPv4 验收遗漏双栈流量
+
+Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN。禁用 mihomo 的 AAAA 应答无法阻止系统缓存、其他解析器或应用直接使用 IPv6。原有 trace 检查正确阻止了连接成功。
+
+本版在新 utun 建立两条 IPv6 拒绝路由。验证时同时读接口和 REJECT 标志，防止仅凭 utun 名称误判。mixed 端口实验还发现，嗅探出 claude.ai 后，域名会取代原 IPv6 目标，进入 PROXY 并返回 SG。因而裸 IP 规则只能兜底，双栈系统仍需在内核路由层拦截。M1 未起真实 TUN，Air 仍待授权验收。
+
+20:34 观察到退出后系统代理已回 ON 7890、备份已删除，无法据此推断拒绝连接时是否有文件。代码中先写入快照再拒绝连接，本版删去对文件存在的提示，补齐只关闭代理就退出的恢复路径，并在恢复后回读校验。
+
+## 0.3.3 CLI（2026-12-14）
+
+- 合并 0.2.13 的 f31e8b3，构建号 17。交付包 `ClaudeGuardMVP-0.3.3.zip` 的 SHA-256 为 `c0011dd21474729aa0334693b52d20559600aac2d22b86826852cf69c923ff9f`。
+- CLI 在返回连接成功前核验本轮 utun 的三个 IPv6 拒绝查询，启动随会话结束的普通用户复核进程。每五秒复查一次，异常时取得 CLI 锁并再对会话编号，避免停止新会话。安装目录中的起停逻辑和验签程序必须与当前包一致，旧 helper 需在获准后更新。
+- 路由 40 个场景共 352 项通过。解压包起停脚本在桩环境中另跑 IPv6 冲突、接口逃逸、缺 REJECT 和正常起停，55 项通过。CLI 隔离测试覆盖健康一轮后撤销 REJECT、自动请求 stop、代理端口回读不符保留备份及重试。签名、文档、自检、预检 19 项、代理备份 17 项、代理会话 18 项、trace 20 项、连接保护 9 项、报错 5 项、两组 SNI/Host 各 11 项通过。
+- 真实用户态 check 和 mixed IPv6 目标的 HTTP Host、TLS SNI 均返回 163.61.199.95 / SG，两次 QUIC Initial 各收到 1200 字节，裸 IPv6 UDP 命中 REJECT。未测完整 HTTP/3 或真实 root TUN，等待 Air 0.2.13 验收后再安装。

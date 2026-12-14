@@ -204,6 +204,19 @@ destroy_tun() {
     say "not destroying $gone: no MVP address 198.18.0.1"
     return 0
   fi
+  # A Darwin utun can survive close. Only remove our two exact,
+  # unscoped reject routes while both MVP addresses still identify it.
+  if /sbin/ifconfig "$gone" | grep -Fq 'inet6 fdca:6a75:6172::1 '; then
+    for half6 in ::/1 8000::/1; do
+      if /usr/sbin/netstat -rn -f inet6 | /usr/bin/awk -v p="$half6" -v dev="$gone" '
+        $1==p && $3 ~ /R/ && $3 !~ /I/ && $4==dev { found=1 }
+        END { exit !found }'; then
+        /sbin/route -n delete -inet6 "$half6" -interface "$gone" ||
+          say "WARN: could not remove IPv6 reject $half6 on $gone"
+      fi
+    done
+    /sbin/ifconfig "$gone" inet6 fdca:6a75:6172::1 -alias || say "WARN: IPv6 alias cleanup failed"
+  fi
   /sbin/ifconfig "$gone" down >/dev/null 2>&1 || true
   /bin/sleep 0.2
   if /sbin/ifconfig "$gone" destroy >/dev/null 2>&1 || ! owns_mvp_v4 "$gone"; then
