@@ -1,24 +1,38 @@
-"""Directional regression tests for all 30 macOS packaging SC2337 sites.
+"""Source-driven directional regression tests for all 30 macOS packaging SC2337 sites.
 
 Verifies under macOS /bin/bash (Bash 3.2) with `set -euo pipefail`:
-1. Source inventory: all 30 non-pipe `grep -Eq` sites match their exact form
-   (16 trailing-newline here-strings, 14 no-newline process substitutions,
-   0 multi-segment expansions) and zero `printf ... | grep -Eq` pipes remain.
-2. Per-site differential checks (30 x 6 = 180 normal pairs + 30 synthetic
-   >300KB early-match stress pairs):
-   - All 180 normal pairs: old (pipefail) == new (pipefail) byte-for-byte on
-     stdin stream, stdout, stderr, and exit code.
-   - All 30 synthetic >300KB early-match stress pairs: HARD-ASSERTS every site
+1. Source inventory & byte-for-byte pre-change baseline verification (no git
+   history required in CI):
+   - All 30 non-pipe `grep -Eq` sites across the 4 scripts match their exact
+     form (16 trailing-newline here-strings, 14 no-newline process
+     substitutions, 0 multi-segment expansions) and zero `printf ... | grep -Eq`
+     pipelines remain.
+   - Each site's reconstructed pre-change pipe line (with real double quotes
+     wrapping the variable and no stray backslashes) matches the exact
+     pre-change baseline line byte-for-byte.
+   - Each fixed-regex site matches its exact single-quoted regex literal in
+     source; each parameterized site matches `"${allowed_gid_regex}"`, and
+     every real caller-passed regex value in source is audited against the
+     tested value set.
+2. Source-extracted differential checks (30 x 6 = 180 normal pairs + 30
+   synthetic >300KB early-match stress pairs):
+   - Executes the ACTUAL `grep -Eq ...` expression extracted from each script
+     line (never a separate command copy in SITES).
+   - All 180 normal pairs: old (`set -o pipefail`) == new (`set -o pipefail`)
+     byte-for-byte on stdin stream, stdout, stderr, and exit code.
+   - All 30 synthetic >300KB early-match stress pairs: hard-asserts every site
      observes old_pipefail_rc == 141 (SIGPIPE -> shell false) and
      new_pipefail_rc == 0 (true), matching the old `set +o pipefail` baseline
      (rc == 0) with identical empty stdout/stderr. Note: >300KB scalar inputs
      (gid/port/count/sha256) are synthetic pipe-stress inputs exercising the
      pipefail mechanism, not claimed to be field-reachable OS scalar sizes.
-3. Outer conditional directional semantics for all 30 sites verbatim from the
-   4 scripts (distinguishing `grep -Eq` return status from outer polarity:
-   6 match->exit 1 ACL rejections, 6 match->return 1/continue rejections,
-   2 match->enter-ACL-validation branches, and 16 negated/allowlist checks
-   where valid match proceeds and invalid non-match rejects).
+3. Outer conditional directional semantics verbatim from the 4 scripts:
+   - Original 6 ACL checks: on the exact same >300KB ACL input, hard-asserts
+     old + `set +o pipefail` rejects (exit 1 + exact stderr, proving no word
+     splitting), old + `set -euo pipefail` leaks (exit 0 + empty stderr), and
+     new + `set -euo pipefail` rejects (exit 1 + exact stderr).
+   - Group B (6 return 1 / continue), Group C (2 enter-ACL-validation), and
+     Group D (16 negated/allowlist checks with valid pass + invalid rejection).
 4. Real macOS `chmod +a` ACL end-to-end verification in an isolated temp dir.
 """
 
@@ -34,7 +48,9 @@ import tempfile
 import unittest
 
 
-MACOS_DIR = Path(__file__).resolve().parents[1]
+MACOS_DIR = Path(
+    os.environ.get("CLAUDE_GUARD_MACOS_PKG_DIR", str(Path(__file__).resolve().parents[1]))
+)
 BASH = "/bin/bash"
 
 ALLOW_RE = r"^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]"
@@ -55,76 +71,249 @@ BIG_PAD = (
     * 4000
 )
 
-# (id, script, line, form, var, regex, polarity, match_single, nomatch_single, meta_val)
+HERESTRING_LINE_RE = re.compile(
+    r'^(?P<prefix>.*?)'
+    r'(?P<cmd>grep -Eq (?P<regex>\'[^\']+\'|"[^"]+") <<< "(?P<var>\$\{[A-Za-z_][A-Za-z0-9_]*\})")'
+    r'(?P<suffix>.*)$'
+)
+PROCSUB_LINE_RE = re.compile(
+    r'^(?P<prefix>.*?)'
+    r'(?P<cmd>grep -Eq (?P<regex>\'[^\']+\'|"[^"]+") < <\(printf \'%s\' "(?P<var>\$\{[A-Za-z_][A-Za-z0-9_]*\})"\))'
+    r'(?P<suffix>.*)$'
+)
+
+# Real caller-passed regex sets audited against source invocations (no git required).
+EXPECTED_CALLER_REGEXES: dict[tuple[str, str], set[str]] = {
+    ("preinstall", "verify_root_dir_component"): {"^0$", "^(0|80)$", "^(0|1)$"},
+    ("preinstall", "verify_root_file_if_exists"): {"^0$"},
+    ("postinstall", "verify_root_dir_component"): {"^0$", "^(0|80)$", "^(0|1)$"},
+    ("uninstall.sh", "verify_root_dir_component"): {"^0$", "^(0|80)$", "^(0|1)$"},
+    ("uninstall.sh", "verify_root_file_if_exists"): {"^0$"},
+}
+
+# Each site:
+# (id, script, line, func, form, var, regex_kind, regex_spec, test_regex_val,
+#  polarity, match_single, nomatch_single, meta_val, expected_old_line)
 SITES = [
     # preinstall (10)
-    (1,  "preinstall",   59,   "herestring", "acl_lines", ALLOW_RE,     "match_reject_exit1",
-         " 0: user:alice allow read", " 0: group:everyone deny delete", " 0: user:a.b[0]+(x)^$*? allow read"),
-    (2,  "preinstall",   69,   "herestring", "acl_lines", EXT_RE,       "match_reject_exit1",
-         " 0: group:everyone deny delete", "   ", "^$.*+?[](){}|\\"),
-    (3,  "preinstall",   109,  "procsub",    "gid",       r"^(0|80)$",  "nomatch_reject_exit1",
-         "80", "20", "^(0|80)$.*+?[0]"),
-    (4,  "preinstall",   114,  "procsub",    "gid",       r"^0$",       "nomatch_reject_exit1",
-         "0", "80", "^0$.*+?[0]"),
-    (5,  "preinstall",   145,  "procsub",    "gid",       r"^0$",       "nomatch_reject_exit1",
-         "0", "20", "^0$.*+?()"),
-    (6,  "preinstall",   303,  "herestring", "acl_lines", EXT_RE,       "match_return1",
-         " 0: user:bob deny write", "\t  ", ".*+?[]()^$|\\"),
-    (7,  "preinstall",   325,  "herestring", "acl_lines", EXT_RE,       "match_continue",
-         " 0: user:bob deny write", "  ", ".*+?[]()^$|\\"),
-    (8,  "preinstall",   926,  "herestring", "acl_lines", EXT_RE,       "match_enter_acl_validation",
-         " 0: user:alice allow read", " ", ".*+?[]()^$|\\"),
-    (9,  "preinstall",   946,  "herestring", "acl_line",  TOKEN_RE,     "nomatch_reject_exit1",
-         " 0: user:alice allow read", " 0: user:alice allow read,write", " 0: user:a.b[0]+(x)^$*? allow read"),
-    (10, "preinstall",   1333, "procsub",    "gid",       r"^(0|80)$",  "nomatch_scan_err_break",
-         "0", "20", "0.*80+[0-9]$"),
+    (
+        1, "preinstall", 59, "check_no_allow_acl", "herestring", "acl_lines",
+        "literal", ALLOW_RE, ALLOW_RE, "match_reject_exit1",
+        " 0: user:alice allow read", " 0: group:everyone deny delete", " 0: user:a.b[0]+(x)^$*? allow read",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]\'; then',
+    ),
+    (
+        2, "preinstall", 69, "check_no_extended_acl", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_reject_exit1",
+        " 0: group:everyone deny delete", "   ", "^$.*+?[](){}|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        3, "preinstall", 109, "verify_root_dir_component", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^(0|80)$", "nomatch_reject_exit1",
+        "80", "20", "^(0|80)$.*+?[0]",
+        '        if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        4, "preinstall", 114, "verify_root_dir_component", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^0$", "nomatch_reject_exit1",
+        "0", "80", "^0$.*+?[0]",
+        '        if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        5, "preinstall", 145, "verify_root_file_if_exists", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^0$", "nomatch_reject_exit1",
+        "0", "20", "^0$.*+?()",
+        '    if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        6, "preinstall", 303, "verify_static_root_service_binary", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_return1",
+        " 0: user:bob deny write", "\t  ", ".*+?[]()^$|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        7, "preinstall", 325, "verify_launchdaemon_bound_to_root", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_continue",
+        " 0: user:bob deny write", "  ", ".*+?[]()^$|\\",
+        '        if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        8, "preinstall", 926, "verify_handshake_token_file_if_exists", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_enter_acl_validation",
+        " 0: user:alice allow read", " ", ".*+?[]()^$|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        9, "preinstall", 946, "verify_handshake_token_file_if_exists", "herestring", "acl_line",
+        "literal", TOKEN_RE, TOKEN_RE, "nomatch_reject_exit1",
+        " 0: user:alice allow read", " 0: user:alice allow read,write", " 0: user:a.b[0]+(x)^$*? allow read",
+        '            if ! printf \'%s\\n\' "${acl_line}" | grep -Eq \'^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$\'; then',
+    ),
+    (
+        10, "preinstall", 1333, "verify_existing_app_bundle", "procsub", "gid",
+        "literal", r"^(0|80)$", r"^(0|80)$", "nomatch_scan_err_break",
+        "0", "20", "0.*80+[0-9]$",
+        '        if [ "${uid}" -ne 0 ] || ! printf \'%s\' "${gid}" | grep -Eq \'^(0|80)$\'; then',
+    ),
 
     # postinstall (8)
-    (11, "postinstall",  58,   "herestring", "acl_lines", ALLOW_RE,     "match_reject_exit1",
-         " 0: user:alice allow read", " 0: group:everyone deny delete", " 0: user:a.b[0]+(x)^$*? allow read"),
-    (12, "postinstall",  68,   "herestring", "acl_lines", EXT_RE,       "match_reject_exit1",
-         " 0: group:everyone deny delete", "   ", "^$.*+?[](){}|\\"),
-    (13, "postinstall",  108,  "procsub",    "gid",       r"^(0|80)$",  "nomatch_reject_exit1",
-         "80", "20", "^(0|80)$.*+?[0]"),
-    (14, "postinstall",  113,  "procsub",    "gid",       r"^0$",       "nomatch_reject_exit1",
-         "0", "80", "^0$.*+?[0]"),
-    (15, "postinstall",  269,  "herestring", "acl_lines", EXT_RE,       "match_return1",
-         " 0: user:bob deny write", "\t  ", ".*+?[]()^$|\\"),
-    (16, "postinstall",  291,  "herestring", "acl_lines", EXT_RE,       "match_continue",
-         " 0: user:bob deny write", "  ", ".*+?[]()^$|\\"),
-    (17, "postinstall",  894,  "herestring", "acl_lines", EXT_RE,       "match_enter_acl_validation",
-         " 0: user:alice allow read", " ", ".*+?[]()^$|\\"),
-    (18, "postinstall",  903,  "herestring", "acl_line",  TOKEN_RE,     "nomatch_scan_err_break",
-         " 0: 12345678-1234-1234-1234-1234567890ab allow read,readattr", " 0: user:alice allow write", " 0: user:a.b[0]+(x)^$*? allow read"),
+    (
+        11, "postinstall", 58, "check_no_allow_acl", "herestring", "acl_lines",
+        "literal", ALLOW_RE, ALLOW_RE, "match_reject_exit1",
+        " 0: user:alice allow read", " 0: group:everyone deny delete", " 0: user:a.b[0]+(x)^$*? allow read",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]\'; then',
+    ),
+    (
+        12, "postinstall", 68, "check_no_extended_acl", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_reject_exit1",
+        " 0: group:everyone deny delete", "   ", "^$.*+?[](){}|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        13, "postinstall", 108, "verify_root_dir_component", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^(0|1)$", "nomatch_reject_exit1",
+        "1", "80", "^(0|1)$.*+?[0]",
+        '        if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        14, "postinstall", 113, "verify_root_dir_component", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^0$", "nomatch_reject_exit1",
+        "0", "80", "^0$.*+?[0]",
+        '        if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        15, "postinstall", 269, "verify_static_root_service_binary", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_return1",
+        " 0: user:bob deny write", "\t  ", ".*+?[]()^$|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        16, "postinstall", 291, "verify_launchdaemon_bound_to_root", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_continue",
+        " 0: user:bob deny write", "  ", ".*+?[]()^$|\\",
+        '        if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        17, "postinstall", 894, "verify_existing_support_children_before_ownership", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_enter_acl_validation",
+        " 0: user:alice allow read", " ", ".*+?[]()^$|\\",
+        '                if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        18, "postinstall", 903, "verify_existing_support_children_before_ownership", "herestring", "acl_line",
+        "literal", TOKEN_RE, TOKEN_RE, "nomatch_scan_err_break",
+        " 0: 12345678-1234-1234-1234-1234567890ab allow read,readattr", " 0: user:alice allow write", " 0: user:a.b[0]+(x)^$*? allow read",
+        '                        if [ "${acl_count}" -gt 1 ] || ! printf \'%s\\n\' "${acl_line}" | grep -Eq \'^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$\'; then',
+    ),
 
     # uninstall.sh (11)
-    (19, "uninstall.sh", 76,   "herestring", "acl_lines", ALLOW_RE,     "match_reject_exit1",
-         " 0: user:alice allow read", " 0: group:everyone deny delete", " 0: user:a.b[0]+(x)^$*? allow read"),
-    (20, "uninstall.sh", 86,   "herestring", "acl_lines", EXT_RE,       "match_reject_exit1",
-         " 0: group:everyone deny delete", "   ", "^$.*+?[](){}|\\"),
-    (21, "uninstall.sh", 126,  "procsub",    "gid",       r"^(0|80)$",  "nomatch_reject_exit1",
-         "80", "20", "^(0|80)$.*+?[0]"),
-    (22, "uninstall.sh", 131,  "procsub",    "gid",       r"^0$",       "nomatch_reject_exit1",
-         "0", "80", "^0$.*+?[0]"),
-    (23, "uninstall.sh", 158,  "procsub",    "gid",       r"^0$",       "nomatch_reject_exit1",
-         "0", "20", "^0$.*+?()"),
-    (24, "uninstall.sh", 560,  "procsub",    "gid",       r"^(0|80)$",  "nomatch_scan_err_break",
-         "80", "20", "0.*80+[0-9]$"),
-    (25, "uninstall.sh", 784,  "herestring", "acl_lines", EXT_RE,       "match_return1",
-         " 0: user:bob deny write", "\t  ", ".*+?[]()^$|\\"),
-    (26, "uninstall.sh", 806,  "herestring", "acl_lines", EXT_RE,       "match_continue",
-         " 0: user:bob deny write", "  ", ".*+?[]()^$|\\"),
-    (27, "uninstall.sh", 1889, "procsub",    "port_raw",    r"^[0-9]+$", "nomatch_or_return1",
-         "7890", "abc", "^[0-9]+$.*+?()"),
-    (28, "uninstall.sh", 1993, "procsub",    "entry_count", r"^[0-9]+$", "nomatch_return1_err",
-         "0", "abc", "^[0-9]+$.*+?()"),
-    (29, "uninstall.sh", 2102, "procsub",    "cur_port",    r"^[0-9]+$", "nomatch_or_return1",
-         "8080", "(null)", "^[0-9]+$.*+?()"),
+    (
+        19, "uninstall.sh", 76, "check_no_allow_acl", "herestring", "acl_lines",
+        "literal", ALLOW_RE, ALLOW_RE, "match_reject_exit1",
+        " 0: user:alice allow read", " 0: group:everyone deny delete", " 0: user:a.b[0]+(x)^$*? allow read",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]\'; then',
+    ),
+    (
+        20, "uninstall.sh", 86, "check_no_extended_acl", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_reject_exit1",
+        " 0: group:everyone deny delete", "   ", "^$.*+?[](){}|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        21, "uninstall.sh", 126, "verify_root_dir_component", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^(0|80)$", "nomatch_reject_exit1",
+        "80", "20", "^(0|80)$.*+?[0]",
+        '        if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        22, "uninstall.sh", 131, "verify_root_dir_component", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^0$", "nomatch_reject_exit1",
+        "0", "80", "^0$.*+?[0]",
+        '        if ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        23, "uninstall.sh", 158, "verify_root_file_if_exists", "procsub", "gid",
+        "param", '"${allowed_gid_regex}"', r"^0$", "nomatch_reject_exit1",
+        "0", "20", "^0$.*+?()",
+        '    if [ "${uid}" -ne 0 ] || ! printf \'%s\' "${gid}" | grep -Eq "${allowed_gid_regex}"; then',
+    ),
+    (
+        24, "uninstall.sh", 560, "verify_app_bundle_if_exists", "procsub", "gid",
+        "literal", r"^(0|80)$", r"^(0|80)$", "nomatch_scan_err_break",
+        "80", "20", "0.*80+[0-9]$",
+        '        if [ "${uid}" -ne 0 ] || ! printf \'%s\' "${gid}" | grep -Eq \'^(0|80)$\'; then',
+    ),
+    (
+        25, "uninstall.sh", 784, "verify_static_root_service_binary", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_return1",
+        " 0: user:bob deny write", "\t  ", ".*+?[]()^$|\\",
+        '    if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        26, "uninstall.sh", 806, "verify_launchdaemon_bound_to_root", "herestring", "acl_lines",
+        "literal", EXT_RE, EXT_RE, "match_continue",
+        " 0: user:bob deny write", "  ", ".*+?[]()^$|\\",
+        '        if printf \'%s\\n\' "${acl_lines}" | grep -Eq \'[^[:space:]]\'; then',
+    ),
+    (
+        27, "uninstall.sh", 1889, "parse_proxy_state_tuple", "procsub", "port_raw",
+        "literal", r"^[0-9]+$", r"^[0-9]+$", "nomatch_or_return1",
+        "7890", "abc", "^[0-9]+$.*+?()",
+        '        printf \'%s\' "${port_raw}" | grep -Eq \'^[0-9]+$\' || return 1',
+    ),
+    (
+        28, "uninstall.sh", 1993, "restore_owned_system_proxies", "procsub", "entry_count",
+        "literal", r"^[0-9]+$", r"^[0-9]+$", "nomatch_return1_err",
+        "0", "abc", "^[0-9]+$.*+?()",
+        '    if ! printf \'%s\' "${entry_count}" | grep -Eq \'^[0-9]+$\'; then',
+    ),
+    (
+        29, "uninstall.sh", 2102, "restore_owned_system_proxies", "procsub", "cur_port",
+        "literal", r"^[0-9]+$", r"^[0-9]+$", "nomatch_or_return1",
+        "8080", "(null)", "^[0-9]+$.*+?()",
+        '            printf \'%s\' "${cur_port}" | grep -Eq \'^[0-9]+$\' || return 1',
+    ),
 
     # build-pkg.sh (1)
-    (30, "build-pkg.sh", 207,  "procsub",    "EXPECTED_PUBKEY_SHA256", r"^[0-9a-fA-F]{64}$", "nomatch_reject_exit2",
-         HEX64, "not-a-hex", "^[0-9a-fA-F]{64}$.*+?()"),
+    (
+        30, "build-pkg.sh", 207, "<top-level>", "procsub", "EXPECTED_PUBKEY_SHA256",
+        "literal", r"^[0-9a-fA-F]{64}$", r"^[0-9a-fA-F]{64}$", "nomatch_reject_exit2",
+        HEX64, "not-a-hex", "^[0-9a-fA-F]{64}$.*+?()",
+        '    if ! printf \'%s\' "${EXPECTED_PUBKEY_SHA256}" | grep -Eq \'^[0-9a-fA-F]{64}$\'; then',
+    ),
 ]
+
+
+def parse_source_site(line: str, form: str) -> dict[str, str]:
+    pattern = HERESTRING_LINE_RE if form == "herestring" else PROCSUB_LINE_RE
+    m = pattern.match(line)
+    if not m:
+        raise AssertionError(f"Line does not match strict {form} form with double-quoted variable: {line!r}")
+    prefix = m.group("prefix")
+    cmd = m.group("cmd")
+    regex_tok = m.group("regex")
+    var_expr = m.group("var")
+    suffix = m.group("suffix")
+    if form == "herestring":
+        old_producer = f'printf \'%s\\n\' "{var_expr}"'
+        new_redir = f'<<< "{var_expr}"'
+    else:
+        old_producer = f'printf \'%s\' "{var_expr}"'
+        new_redir = f'< <(printf \'%s\' "{var_expr}")'
+    old_cmd = f"{old_producer} | grep -Eq {regex_tok}"
+    old_line = f"{prefix}{old_cmd}{suffix}"
+    return {
+        "prefix": prefix,
+        "cmd": cmd,
+        "regex_tok": regex_tok,
+        "var_expr": var_expr,
+        "suffix": suffix,
+        "old_producer": old_producer,
+        "new_redir": new_redir,
+        "old_cmd": old_cmd,
+        "old_line": old_line,
+    }
 
 
 def run_bash(script: str, *args: str) -> subprocess.CompletedProcess:
@@ -153,20 +342,51 @@ def extract_function(script_name: str, func_name: str) -> str:
     return "\n".join(out)
 
 
+def reconstruct_old_function_from_site(fn_code: str, site_line: str, form: str, expected_old_line: str) -> str:
+    parsed = parse_source_site(site_line, form)
+    if parsed["old_line"].encode("utf-8") != expected_old_line.encode("utf-8"):
+        raise AssertionError(
+            f"Reconstructed old line differs from baseline:\n"
+            f"  got:      {parsed['old_line']!r}\n"
+            f"  expected: {expected_old_line!r}"
+        )
+    if r'\"' in parsed["old_line"] or r"\\n" in parsed["old_line"]:
+        raise AssertionError(f"Spurious backslash escaping in reconstructed old line: {parsed['old_line']!r}")
+    count = fn_code.count(site_line)
+    if count != 1:
+        raise AssertionError(f"Expected exact 1 occurrence of site line in function, found {count}: {site_line!r}")
+    return fn_code.replace(site_line, parsed["old_line"], 1)
+
+
+def collect_caller_regexes(script_name: str, func_name: str) -> set[str]:
+    call_re = re.compile(rf"^\s*{re.escape(func_name)}\s+(?:\"[^\"]+\"|\S+)\s+'([^']+)'(?:\s|$)")
+    found: set[str] = set()
+    lines = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(f"{func_name}()"):
+            continue
+        if re.match(rf"^{re.escape(func_name)}\b", stripped):
+            m = call_re.match(line)
+            if not m:
+                raise AssertionError(f"Unparseable call to {func_name} at {script_name}:{lineno}: {line!r}")
+            found.add(m.group(1))
+    return found
+
+
 class Sc2337RegressionTests(unittest.TestCase):
-    def test_01_source_inventory_matches_all_30_sites(self):
+    def test_01_source_inventory_baseline_bytes_and_caller_audit(self):
         self.assertEqual(len(SITES), 30)
-        herestring_count = sum(1 for s in SITES if s[3] == "herestring")
-        procsub_count = sum(1 for s in SITES if s[3] == "procsub")
-        self.assertEqual(herestring_count, 16)
-        self.assertEqual(procsub_count, 14)
+        self.assertEqual(sum(1 for s in SITES if s[4] == "herestring"), 16)
+        self.assertEqual(sum(1 for s in SITES if s[4] == "procsub"), 14)
 
         discovered: list[tuple[str, int]] = []
+        script_lines: dict[str, list[str]] = {}
         for script_name in ("preinstall", "postinstall", "uninstall.sh", "build-pkg.sh"):
             lines = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()
+            script_lines[script_name] = lines
             for lineno, line in enumerate(lines, 1):
-                stripped = line.lstrip()
-                if stripped.startswith("#"):
+                if line.lstrip().startswith("#"):
                     continue
                 self.assertIsNone(
                     re.search(r"printf\b.*\|\s*grep\s+-Eq\b", line),
@@ -175,18 +395,40 @@ class Sc2337RegressionTests(unittest.TestCase):
                 if "grep -Eq " in line:
                     discovered.append((script_name, lineno))
 
-        expected = [(s[1], s[2]) for s in SITES]
-        self.assertEqual(discovered, expected)
+        self.assertEqual(discovered, [(s[1], s[2]) for s in SITES])
 
-        for sid, script_name, lineno, form, var, _, polarity, _, _, _ in SITES:
-            line = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()[lineno - 1]
+        # Audit real caller-passed regex values for parameterized helpers.
+        observed_callers: dict[tuple[str, str], set[str]] = {}
+        for (script_name, func_name), expected_set in EXPECTED_CALLER_REGEXES.items():
+            actual_set = collect_caller_regexes(script_name, func_name)
+            with self.subTest(caller_audit=f"{script_name}:{func_name}"):
+                self.assertEqual(actual_set, expected_set)
+            observed_callers[(script_name, func_name)] = actual_set
+
+        param_test_values_seen: set[str] = set()
+        for (
+            sid, script_name, lineno, func_name, form, var,
+            regex_kind, regex_spec, test_regex_val, polarity,
+            _, _, _, expected_old_line,
+        ) in SITES:
+            line = script_lines[script_name][lineno - 1]
             with self.subTest(site=sid, location=f"{script_name}:{lineno}"):
-                if form == "herestring":
-                    self.assertIn(f'<<< "${{{var}}}"', line)
-                    self.assertNotIn(" | grep", line)
+                parsed = parse_source_site(line, form)
+                self.assertEqual(parsed["var_expr"], f"${{{var}}}")
+                self.assertIn(f'"${{{var}}}"', line)
+                self.assertIn(f'"${{{var}}}"', parsed["old_line"])
+                self.assertNotIn(r'\"', parsed["old_line"])
+                self.assertNotIn(r"\\n", parsed["old_line"])
+                self.assertEqual(parsed["old_line"].encode("utf-8"), expected_old_line.encode("utf-8"))
+
+                if regex_kind == "literal":
+                    self.assertEqual(parsed["regex_tok"], f"'{regex_spec}'")
+                    self.assertEqual(test_regex_val, regex_spec)
                 else:
-                    self.assertIn(f"< <(printf '%s' \"${{{var}}}\")", line)
-                    self.assertNotIn(" | grep", line)
+                    self.assertEqual(parsed["regex_tok"], regex_spec)
+                    self.assertEqual(regex_spec, '"${allowed_gid_regex}"')
+                    self.assertIn(test_regex_val, observed_callers[(script_name, func_name)])
+                    param_test_values_seen.add(test_regex_val)
 
                 if polarity in ("match_reject_exit1", "match_return1", "match_continue", "match_enter_acl_validation"):
                     self.assertIn("if grep -Eq ", line)
@@ -197,11 +439,37 @@ class Sc2337RegressionTests(unittest.TestCase):
                 elif polarity == "nomatch_or_return1":
                     self.assertIn("|| return 1", line)
 
-    def test_02_per_site_180_normal_and_30_synthetic_sigpipe_comparisons(self):
+        # Ensure parameterized test values cover every distinct real caller regex across scripts.
+        all_caller_regexes = set().union(*observed_callers.values())
+        self.assertEqual(param_test_values_seen, all_caller_regexes)
+
+    def test_02_source_extracted_180_normal_and_30_synthetic_sigpipe_comparisons(self):
         normal_checked = 0
         synthetic_checked = 0
+        script_lines = {
+            name: (MACOS_DIR / name).read_text(encoding="utf-8").splitlines()
+            for name in ("preinstall", "postinstall", "uninstall.sh", "build-pkg.sh")
+        }
 
-        for sid, script_name, lineno, form, _, regex, _, m_single, nm_single, meta_val in SITES:
+        for (
+            sid, script_name, lineno, _, form, var,
+            regex_kind, _, test_regex_val, _,
+            m_single, nm_single, meta_val, expected_old_line,
+        ) in SITES:
+            line = script_lines[script_name][lineno - 1]
+            parsed = parse_source_site(line, form)
+            self.assertEqual(parsed["old_line"].encode("utf-8"), expected_old_line.encode("utf-8"))
+
+            bind_prefix = f'{var}="$1"\n'
+            if regex_kind == "param":
+                bind_prefix += 'allowed_gid_regex="$2"\n'
+
+            old_bytes_cmd = f"set -euo pipefail\n{bind_prefix}{parsed['old_producer']}\n"
+            new_bytes_cmd = f"set -euo pipefail\n{bind_prefix}cat {parsed['new_redir']}\n"
+            old_nopf_cmd = f"set -u; set +o pipefail\n{bind_prefix}{parsed['old_cmd']}\n"
+            old_pf_cmd = f"set -u; set -o pipefail\n{bind_prefix}{parsed['old_cmd']}\n"
+            new_pf_cmd = f"set -u; set -o pipefail\n{bind_prefix}{parsed['cmd']}\n"
+
             normal_cases = [
                 ("multiline_acl", MULTILINE_ACL_MIX),
                 ("empty", ""),
@@ -210,42 +478,33 @@ class Sc2337RegressionTests(unittest.TestCase):
                 ("regex_metachars", meta_val),
                 ("trailing_nl", m_single + "\n"),
             ]
-            if form == "herestring":
-                old_bytes_cmd = 'printf "%s\\n" "$1"'
-                new_bytes_cmd = 'cat <<< "$1"'
-                old_nopf_cmd = 'set +o pipefail; printf "%s\\n" "$1" | grep -Eq "$2"'
-                old_pf_cmd = 'set -o pipefail; printf "%s\\n" "$1" | grep -Eq "$2"'
-                new_pf_cmd = 'set -o pipefail; grep -Eq "$2" <<< "$1"'
-            else:
-                old_bytes_cmd = 'printf "%s" "$1"'
-                new_bytes_cmd = 'cat < <(printf "%s" "$1")'
-                old_nopf_cmd = 'set +o pipefail; printf "%s" "$1" | grep -Eq "$2"'
-                old_pf_cmd = 'set -o pipefail; printf "%s" "$1" | grep -Eq "$2"'
-                new_pf_cmd = 'set -o pipefail; grep -Eq "$2" < <(printf "%s" "$1")'
-
             for cname, val in normal_cases:
                 with self.subTest(site=sid, location=f"{script_name}:{lineno}", case=cname):
-                    ob = run_bash(old_bytes_cmd, val, regex)
-                    nb = run_bash(new_bytes_cmd, val, regex)
+                    ob = run_bash(old_bytes_cmd, val, test_regex_val)
+                    nb = run_bash(new_bytes_cmd, val, test_regex_val)
                     self.assertEqual((ob.returncode, ob.stdout, ob.stderr), (nb.returncode, nb.stdout, nb.stderr))
 
-                    old_pf = run_bash(old_pf_cmd, val, regex)
-                    old_nopf = run_bash(old_nopf_cmd, val, regex)
-                    new_pf = run_bash(new_pf_cmd, val, regex)
+                    old_pf = run_bash(old_pf_cmd, val, test_regex_val)
+                    old_nopf = run_bash(old_nopf_cmd, val, test_regex_val)
+                    new_pf = run_bash(new_pf_cmd, val, test_regex_val)
                     self.assertEqual((old_pf.returncode, old_pf.stdout, old_pf.stderr), (new_pf.returncode, new_pf.stdout, new_pf.stderr))
                     self.assertEqual((old_nopf.returncode, old_nopf.stdout, old_nopf.stderr), (new_pf.returncode, new_pf.stdout, new_pf.stderr))
+                    if cname == "single_no_nl_match":
+                        self.assertEqual(new_pf.returncode, 0)
+                    elif cname == "single_no_nl_nomatch":
+                        self.assertEqual(new_pf.returncode, 1)
                     normal_checked += 1
 
-            # Synthetic >300KB early-match stress input: MUST assert old pipefail=141 (false) and new pipefail=0 (true)
+            # Synthetic >300KB early-match stress input: hard-assert old pipefail=141 (false), new pipefail=0 (true), old nopipefail=0
             big_val = m_single + "\n" + BIG_PAD
             with self.subTest(site=sid, location=f"{script_name}:{lineno}", case="synthetic_gt_pipebuf_early_match"):
-                ob = run_bash(old_bytes_cmd, big_val, regex)
-                nb = run_bash(new_bytes_cmd, big_val, regex)
+                ob = run_bash(old_bytes_cmd, big_val, test_regex_val)
+                nb = run_bash(new_bytes_cmd, big_val, test_regex_val)
                 self.assertEqual((ob.returncode, ob.stdout, ob.stderr), (nb.returncode, nb.stdout, nb.stderr))
 
-                old_pf = run_bash(old_pf_cmd, big_val, regex)
-                old_nopf = run_bash(old_nopf_cmd, big_val, regex)
-                new_pf = run_bash(new_pf_cmd, big_val, regex)
+                old_pf = run_bash(old_pf_cmd, big_val, test_regex_val)
+                old_nopf = run_bash(old_nopf_cmd, big_val, test_regex_val)
+                new_pf = run_bash(new_pf_cmd, big_val, test_regex_val)
 
                 self.assertEqual(old_pf.returncode, 141, f"Expected SIGPIPE (141) on old pipe at {script_name}:{lineno}")
                 self.assertEqual(old_pf.stdout, b"")
@@ -261,70 +520,78 @@ class Sc2337RegressionTests(unittest.TestCase):
         self.assertEqual(normal_checked, 180)
         self.assertEqual(synthetic_checked, 30)
 
-    def test_03_group_a_original_6_acl_rejections_leak_vs_reject(self):
+    def test_03_group_a_original_6_acl_rejections_nopipefail_vs_pipefail_vs_new(self):
         big_allow_first = " 0: user:attacker allow read,write\n" + BIG_PAD
         cases = [
-            ("preinstall", "check_no_allow_acl", "unexpected allow ACL entry on /fake/target", " 0: group:everyone deny delete"),
-            ("preinstall", "check_no_extended_acl", "unexpected extended ACL entry on /fake/target", "   \n\t "),
-            ("postinstall", "check_no_allow_acl", "unexpected allow ACL entry on /fake/target", " 0: group:everyone deny delete"),
-            ("postinstall", "check_no_extended_acl", "unexpected extended ACL entry on /fake/target", "   \n\t "),
-            ("uninstall.sh", "check_no_allow_acl", "unexpected allow ACL entry on /fake/target", " 0: group:everyone deny delete"),
-            ("uninstall.sh", "check_no_extended_acl", "unexpected extended ACL entry on /fake/target", "   \n\t "),
+            (1, "preinstall", 59, "check_no_allow_acl", "unexpected allow ACL entry on /fake/target", " 0: group:everyone deny delete"),
+            (2, "preinstall", 69, "check_no_extended_acl", "unexpected extended ACL entry on /fake/target", "   \n\t "),
+            (11, "postinstall", 58, "check_no_allow_acl", "unexpected allow ACL entry on /fake/target", " 0: group:everyone deny delete"),
+            (12, "postinstall", 68, "check_no_extended_acl", "unexpected extended ACL entry on /fake/target", "   \n\t "),
+            (19, "uninstall.sh", 76, "check_no_allow_acl", "unexpected allow ACL entry on /fake/target", " 0: group:everyone deny delete"),
+            (20, "uninstall.sh", 86, "check_no_extended_acl", "unexpected extended ACL entry on /fake/target", "   \n\t "),
         ]
-        for script_name, fn_name, err_frag, clean_input in cases:
+        by_id = {s[0]: s for s in SITES}
+        for sid, script_name, lineno, fn_name, err_frag, clean_input in cases:
+            site_line = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()[lineno - 1]
+            expected_old_line = by_id[sid][13]
             fn_code = extract_function(script_name, fn_name)
-            old_fn_code = re.sub(
-                r"if grep -Eq ('[^']+') <<< \"\$\{acl_lines\}\"; then",
-                r"if printf '%s\\n' \"${acl_lines}\" | grep -Eq \1; then",
-                fn_code,
-            )
-            self.assertNotEqual(fn_code, old_fn_code)
+            old_fn_code = reconstruct_old_function_from_site(fn_code, site_line, "herestring", expected_old_line)
+            self.assertNotIn(r'\"', old_fn_code)
+            self.assertIn('printf \'%s\\n\' "${acl_lines}" | grep -Eq', old_fn_code)
 
-            with self.subTest(script=script_name, fn=fn_name):
-                harness = (
-                    'set -euo pipefail\n'
-                    'MOCK_ACL="$1"\n'
-                    'inspect_extended_acl_lines() { printf "%s" "${MOCK_ACL}"; }\n'
-                    'eval "$2"\n'
-                    '"$3" "/fake/target"\n'
-                )
-                # Old pipe version leaks (rc=0, empty stderr) on >300KB early match
-                res_old_leak = run_bash(harness, big_allow_first, old_fn_code, fn_name)
+            expected_err = f"ERROR: security boundary violation: {err_frag}\n".encode()
+            harness_pf = (
+                'set -euo pipefail\n'
+                'MOCK_ACL="$1"\n'
+                'inspect_extended_acl_lines() { printf "%s" "${MOCK_ACL}"; }\n'
+                'eval "$2"\n'
+                '"$3" "/fake/target"\n'
+            )
+            harness_nopf = (
+                'set -eu; set +o pipefail\n'
+                'MOCK_ACL="$1"\n'
+                'inspect_extended_acl_lines() { printf "%s" "${MOCK_ACL}"; }\n'
+                'eval "$2"\n'
+                '"$3" "/fake/target"\n'
+            )
+            with self.subTest(site=sid, script=script_name, fn=fn_name):
+                # 1) Old pipe with pipefail OFF rejects cleanly (exit 1 + exact stderr), proving quotes/no word-splitting
+                res_old_nopf = run_bash(harness_nopf, big_allow_first, old_fn_code, fn_name)
+                self.assertEqual(res_old_nopf.returncode, 1)
+                self.assertEqual(res_old_nopf.stdout, b"")
+                self.assertEqual(res_old_nopf.stderr, expected_err)
+
+                # 2) Exact same >300KB input: old pipe with pipefail ON leaks (exit 0 + empty stderr)
+                res_old_leak = run_bash(harness_pf, big_allow_first, old_fn_code, fn_name)
                 self.assertEqual(res_old_leak.returncode, 0)
+                self.assertEqual(res_old_leak.stdout, b"")
                 self.assertEqual(res_old_leak.stderr, b"")
 
-                # New verbatim function takes true rejection branch (exit 1 + exact stderr)
-                expected_err = f"ERROR: security boundary violation: {err_frag}\n".encode()
-                res_new_big = run_bash(harness, big_allow_first, fn_code, fn_name)
+                # 3) Exact same >300KB input: new verbatim function with pipefail ON takes true rejection branch
+                res_new_big = run_bash(harness_pf, big_allow_first, fn_code, fn_name)
                 self.assertEqual(res_new_big.returncode, 1)
                 self.assertEqual(res_new_big.stdout, b"")
                 self.assertEqual(res_new_big.stderr, expected_err)
 
-                # Non-matching input passes cleanly
-                res_clean = run_bash(harness, clean_input, fn_code, fn_name)
-                self.assertEqual(res_clean.returncode, 0)
-                self.assertEqual(res_clean.stdout, b"")
-                self.assertEqual(res_clean.stderr, b"")
-
-                # Empty input passes cleanly
-                res_empty = run_bash(harness, "", fn_code, fn_name)
-                self.assertEqual(res_empty.returncode, 0)
-                self.assertEqual(res_empty.stderr, b"")
+                # Non-matching and empty inputs pass cleanly
+                res_clean = run_bash(harness_pf, clean_input, fn_code, fn_name)
+                self.assertEqual((res_clean.returncode, res_clean.stdout, res_clean.stderr), (0, b"", b""))
+                res_empty = run_bash(harness_pf, "", fn_code, fn_name)
+                self.assertEqual((res_empty.returncode, res_empty.stdout, res_empty.stderr), (0, b"", b""))
 
     def test_04_group_b_return1_and_continue_acl_sites(self):
         big_acl = " 0: user:bob deny write\n" + BIG_PAD
+        by_id = {s[0]: s for s in SITES}
 
         # 3x verify_static_root_service_binary (match -> return 1, non-match -> return 0)
-        for script_name in ("preinstall", "postinstall", "uninstall.sh"):
+        for sid, script_name, lineno in ((6, "preinstall", 303), (15, "postinstall", 269), (25, "uninstall.sh", 784)):
+            site_line = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()[lineno - 1]
             fn_code = extract_function(script_name, "verify_static_root_service_binary")
+            old_code = reconstruct_old_function_from_site(fn_code, site_line, "herestring", by_id[sid][13])
             fn_code_stubbed = fn_code.replace("/usr/bin/stat", "fake_stat")
-            old_code_stubbed = fn_code_stubbed.replace(
-                "if grep -Eq '[^[:space:]]' <<< \"${acl_lines}\"; then",
-                "if printf '%s\\n' \"${acl_lines}\" | grep -Eq '[^[:space:]]'; then",
-            )
-            self.assertNotEqual(fn_code_stubbed, old_code_stubbed)
+            old_code_stubbed = old_code.replace("/usr/bin/stat", "fake_stat")
 
-            harness = (
+            harness_pf = (
                 'set -euo pipefail\n'
                 'MOCK_ACL="$1"\n'
                 'is_valid_macos_macho_binary() { return 0; }\n'
@@ -333,11 +600,13 @@ class Sc2337RegressionTests(unittest.TestCase):
                 'eval "$2"\n'
                 'verify_static_root_service_binary "/fake/svc"\n'
             )
-            with self.subTest(script=script_name, fn="verify_static_root_service_binary"):
-                self.assertEqual(run_bash(harness, big_acl, old_code_stubbed).returncode, 0)  # old leaks
-                self.assertEqual(run_bash(harness, big_acl, fn_code_stubbed).returncode, 1)   # new returns 1
-                self.assertEqual(run_bash(harness, " 0: user:bob deny write", fn_code_stubbed).returncode, 1)
-                self.assertEqual(run_bash(harness, "", fn_code_stubbed).returncode, 0)
+            harness_nopf = harness_pf.replace("set -euo pipefail", "set -eu; set +o pipefail", 1)
+            with self.subTest(site=sid, script=script_name, fn="verify_static_root_service_binary"):
+                self.assertEqual(run_bash(harness_nopf, big_acl, old_code_stubbed).returncode, 1)
+                self.assertEqual(run_bash(harness_pf, big_acl, old_code_stubbed).returncode, 0)  # old leaks
+                self.assertEqual(run_bash(harness_pf, big_acl, fn_code_stubbed).returncode, 1)   # new returns 1
+                self.assertEqual(run_bash(harness_pf, " 0: user:bob deny write", fn_code_stubbed).returncode, 1)
+                self.assertEqual(run_bash(harness_pf, "", fn_code_stubbed).returncode, 0)
 
         # 3x verify_launchdaemon_bound_to_root (match -> continue/skip candidate -> return 1; empty -> proceed -> return 0)
         with tempfile.TemporaryDirectory() as tmp:
@@ -347,16 +616,14 @@ class Sc2337RegressionTests(unittest.TestCase):
             plist.write_text("dummy", encoding="utf-8")
             svc_real = str((support_dir.resolve() / "bin" / "claude-guard-service"))
 
-            for script_name in ("preinstall", "postinstall", "uninstall.sh"):
+            for sid, script_name, lineno in ((7, "preinstall", 325), (16, "postinstall", 291), (26, "uninstall.sh", 806)):
+                site_line = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()[lineno - 1]
                 fn_code = extract_function(script_name, "verify_launchdaemon_bound_to_root")
+                old_code = reconstruct_old_function_from_site(fn_code, site_line, "herestring", by_id[sid][13])
                 fn_stub = fn_code.replace("/usr/bin/stat", "fake_stat").replace("/usr/bin/plutil", "fake_plutil")
-                old_stub = fn_stub.replace(
-                    "if grep -Eq '[^[:space:]]' <<< \"${acl_lines}\"; then",
-                    "if printf '%s\\n' \"${acl_lines}\" | grep -Eq '[^[:space:]]'; then",
-                )
-                self.assertNotEqual(fn_stub, old_stub)
+                old_stub = old_code.replace("/usr/bin/stat", "fake_stat").replace("/usr/bin/plutil", "fake_plutil")
 
-                harness = (
+                harness_pf = (
                     'set -euo pipefail\n'
                     'MOCK_ACL="$1"\n'
                     'PLIST_PATH="$3"\n'
@@ -369,32 +636,31 @@ class Sc2337RegressionTests(unittest.TestCase):
                     'eval "$2"\n'
                     'verify_launchdaemon_bound_to_root "$5"\n'
                 )
-                with self.subTest(script=script_name, fn="verify_launchdaemon_bound_to_root"):
-                    # Old leaks (fails to continue -> accepts plist -> returns 0)
-                    self.assertEqual(run_bash(harness, big_acl, old_stub, str(plist), svc_real, str(support_dir)).returncode, 0)
-                    # New continues past untrusted plist -> returns 1
-                    self.assertEqual(run_bash(harness, big_acl, fn_stub, str(plist), svc_real, str(support_dir)).returncode, 1)
-                    # Empty ACL -> proceeds to plutil -> returns 0
-                    self.assertEqual(run_bash(harness, "", fn_stub, str(plist), svc_real, str(support_dir)).returncode, 0)
+                harness_nopf = harness_pf.replace("set -euo pipefail", "set -eu; set +o pipefail", 1)
+                with self.subTest(site=sid, script=script_name, fn="verify_launchdaemon_bound_to_root"):
+                    self.assertEqual(run_bash(harness_nopf, big_acl, old_stub, str(plist), svc_real, str(support_dir)).returncode, 1)
+                    self.assertEqual(run_bash(harness_pf, big_acl, old_stub, str(plist), svc_real, str(support_dir)).returncode, 0)
+                    self.assertEqual(run_bash(harness_pf, big_acl, fn_stub, str(plist), svc_real, str(support_dir)).returncode, 1)
+                    self.assertEqual(run_bash(harness_pf, "", fn_stub, str(plist), svc_real, str(support_dir)).returncode, 0)
 
     def test_05_group_c_enter_acl_validation_and_token_acl_line_checks(self):
         # Covers sites #08 (preinstall:926), #09 (preinstall:946), #17 (postinstall:894), #18 (postinstall:903)
         big_multi_acl = " 0: user:alice allow read\n" + BIG_PAD
         valid_single_acl = " 0: user:alice allow read"
         invalid_single_acl = " 0: user:alice allow read,write"
+        by_id = {s[0]: s for s in SITES}
 
         with tempfile.TemporaryDirectory() as tmp:
             # preinstall: verify_handshake_token_file_if_exists
             tok = Path(tmp) / "ipc-handshake.token"
             tok.write_text("tok", encoding="utf-8")
-            fn_pre = extract_function("preinstall", "verify_handshake_token_file_if_exists").replace(
-                "/usr/bin/stat", "fake_stat"
-            )
-            old_pre = fn_pre.replace(
-                "if grep -Eq '[^[:space:]]' <<< \"${acl_lines}\"; then",
-                "if printf '%s\\n' \"${acl_lines}\" | grep -Eq '[^[:space:]]'; then",
-            )
-            harness_pre = (
+            pre_line = (MACOS_DIR / "preinstall").read_text(encoding="utf-8").splitlines()[926 - 1]
+            fn_pre_raw = extract_function("preinstall", "verify_handshake_token_file_if_exists")
+            old_pre_raw = reconstruct_old_function_from_site(fn_pre_raw, pre_line, "herestring", by_id[8][13])
+            fn_pre = fn_pre_raw.replace("/usr/bin/stat", "fake_stat")
+            old_pre = old_pre_raw.replace("/usr/bin/stat", "fake_stat")
+
+            harness_pre_pf = (
                 'set -euo pipefail\n'
                 'MOCK_ACL="$1"\n'
                 'MOCK_MODE="$3"\n'
@@ -404,36 +670,36 @@ class Sc2337RegressionTests(unittest.TestCase):
                 'eval "$2"\n'
                 'verify_handshake_token_file_if_exists "$4"\n'
             )
+            harness_pre_nopf = harness_pre_pf.replace("set -euo pipefail", "set -eu; set +o pipefail", 1)
+
             # #08 + #09: valid single-UID read ACL enters ACL branch and PASSES (not reject!)
-            r_valid = run_bash(harness_pre, valid_single_acl, fn_pre, "0600", str(tok))
+            r_valid = run_bash(harness_pre_pf, valid_single_acl, fn_pre, "0600", str(tok))
             self.assertEqual(r_valid.returncode, 0, r_valid.stderr)
             # #09 negative: invalid ACL line rejected by `! grep -Eq` with exit 1 + exact stderr
-            r_invalid = run_bash(harness_pre, invalid_single_acl, fn_pre, "0600", str(tok))
+            r_invalid = run_bash(harness_pre_pf, invalid_single_acl, fn_pre, "0600", str(tok))
             self.assertEqual(r_invalid.returncode, 1)
             self.assertIn(b"unexpected ACL entry on ", r_invalid.stderr)
-            # #08 >300KB multi-line ACL: old pipe gets 141 -> jumps to else (no-ACL) -> LEAKS (rc=0)!
-            r_old_leak = run_bash(harness_pre, big_multi_acl, old_pre, "0600", str(tok))
-            self.assertEqual(r_old_leak.returncode, 0)
-            # New enters ACL validation branch and rejects extra entries (rc=1)
-            r_new_rej = run_bash(harness_pre, big_multi_acl, fn_pre, "0600", str(tok))
+            # #08 >300KB multi-line ACL: old nopipefail rejects, old pipefail leaks, new rejects
+            self.assertEqual(run_bash(harness_pre_nopf, big_multi_acl, old_pre, "0600", str(tok)).returncode, 1)
+            self.assertEqual(run_bash(harness_pre_pf, big_multi_acl, old_pre, "0600", str(tok)).returncode, 0)
+            r_new_rej = run_bash(harness_pre_pf, big_multi_acl, fn_pre, "0600", str(tok))
             self.assertEqual(r_new_rej.returncode, 1)
             self.assertIn(b"unexpected extra ACL entries on ", r_new_rej.stderr)
             # Empty ACL enters else branch: 0600 passes, 0644 rejects
-            self.assertEqual(run_bash(harness_pre, "", fn_pre, "0600", str(tok)).returncode, 0)
-            self.assertEqual(run_bash(harness_pre, "", fn_pre, "0644", str(tok)).returncode, 1)
+            self.assertEqual(run_bash(harness_pre_pf, "", fn_pre, "0600", str(tok)).returncode, 0)
+            self.assertEqual(run_bash(harness_pre_pf, "", fn_pre, "0644", str(tok)).returncode, 1)
 
             # postinstall: verify_existing_support_children_before_ownership
             sup = Path(tmp) / "ClaudeGuard"
             sup.mkdir()
             (sup / "ipc-handshake.token").write_text("tok", encoding="utf-8")
-            fn_post = extract_function("postinstall", "verify_existing_support_children_before_ownership").replace(
-                "/usr/bin/stat", "fake_stat"
-            )
-            old_post = fn_post.replace(
-                "if grep -Eq '[^[:space:]]' <<< \"${acl_lines}\"; then",
-                "if printf '%s\\n' \"${acl_lines}\" | grep -Eq '[^[:space:]]'; then",
-            )
-            harness_post = (
+            post_line = (MACOS_DIR / "postinstall").read_text(encoding="utf-8").splitlines()[894 - 1]
+            fn_post_raw = extract_function("postinstall", "verify_existing_support_children_before_ownership")
+            old_post_raw = reconstruct_old_function_from_site(fn_post_raw, post_line, "herestring", by_id[17][13])
+            fn_post = fn_post_raw.replace("/usr/bin/stat", "fake_stat")
+            old_post = old_post_raw.replace("/usr/bin/stat", "fake_stat")
+
+            harness_post_pf = (
                 'set -euo pipefail\n'
                 'MOCK_ACL="$1"\n'
                 'SUPPORT_DIR="$3"\n'
@@ -444,20 +710,19 @@ class Sc2337RegressionTests(unittest.TestCase):
                 'eval "$2"\n'
                 'verify_existing_support_children_before_ownership "${SUPPORT_DIR}"\n'
             )
-            # #17 + #18: valid single-UID read ACL enters ACL validation and PASSES
-            r_p_valid = run_bash(harness_post, valid_single_acl, fn_post, str(sup))
+            harness_post_nopf = harness_post_pf.replace("set -euo pipefail", "set -eu; set +o pipefail", 1)
+
+            r_p_valid = run_bash(harness_post_pf, valid_single_acl, fn_post, str(sup))
             self.assertEqual(r_p_valid.returncode, 0, r_p_valid.stderr)
-            # #18 negative: invalid ACL line rejected by `|| ! grep -Eq` with scan_err + exit 1
-            r_p_invalid = run_bash(harness_post, invalid_single_acl, fn_post, str(sup))
+            r_p_invalid = run_bash(harness_post_pf, invalid_single_acl, fn_post, str(sup))
             self.assertEqual(r_p_invalid.returncode, 1)
             self.assertIn(b"ERROR: unexpected ACL entry on token ", r_p_invalid.stderr)
-            # #17 >300KB multi-line ACL: old pipe leaks (rc=0), new rejects (rc=1)
-            self.assertEqual(run_bash(harness_post, big_multi_acl, old_post, str(sup)).returncode, 0)
-            r_p_new = run_bash(harness_post, big_multi_acl, fn_post, str(sup))
+            self.assertEqual(run_bash(harness_post_nopf, big_multi_acl, old_post, str(sup)).returncode, 1)
+            self.assertEqual(run_bash(harness_post_pf, big_multi_acl, old_post, str(sup)).returncode, 0)
+            r_p_new = run_bash(harness_post_pf, big_multi_acl, fn_post, str(sup))
             self.assertEqual(r_p_new.returncode, 1)
             self.assertIn(b"ERROR: unexpected ACL entry on token ", r_p_new.stderr)
-            # Empty ACL skips ACL validation and passes
-            self.assertEqual(run_bash(harness_post, "", fn_post, str(sup)).returncode, 0)
+            self.assertEqual(run_bash(harness_post_pf, "", fn_post, str(sup)).returncode, 0)
 
     def test_06_group_d_negated_allowlist_gid_port_count_sha256_directions(self):
         # Covers all 14 remaining Group D sites (#03,#04,#05,#10,#13,#14,#21,#22,#23,#24,#27,#28,#29,#30;
@@ -486,8 +751,8 @@ class Sc2337RegressionTests(unittest.TestCase):
                     'verify_root_dir_component "$4" "$5" "$6" "$7"\n'
                 )
                 with self.subTest(script=script_name, branch="group_writable_gid"):
-                    # Valid match -> passes (0); invalid non-match -> rejects (exit 1 + stderr)
                     self.assertEqual(run_bash(harness, "80", "775", fn_code, str(d), r"^(0|80)$", "1", "0").returncode, 0)
+                    self.assertEqual(run_bash(harness, "1", "775", fn_code, str(d), r"^(0|1)$", "1", "0").returncode, 0)
                     bad = run_bash(harness, "20", "775", fn_code, str(d), r"^(0|80)$", "1", "0")
                     self.assertEqual(bad.returncode, 1)
                     self.assertIn(b"ERROR: untrusted group gid=20 on group-writable directory", bad.stderr)
@@ -581,7 +846,6 @@ class Sc2337RegressionTests(unittest.TestCase):
             self.assertEqual(bad_count.returncode, 1)
             self.assertIn(b"ERROR: invalid owned_system_proxies count 'abc'", bad_count.stderr)
 
-            # Site #29 (uninstall.sh:2102 cur_port): verify actual line in restore_owned_system_proxies
             harness_curport = (
                 'set -euo pipefail\n'
                 'OWNERSHIP_MARKER="$1"\n'
@@ -600,9 +864,7 @@ class Sc2337RegressionTests(unittest.TestCase):
                 'eval "$3"\n'
                 'restore_owned_system_proxies\n'
             )
-            # Valid cur_port "0" matches previous_state -> passes (0)
             self.assertEqual(run_bash(harness_curport, str(marker), "0", fn_restore).returncode, 0)
-            # Invalid cur_port "(null)" -> rejected by `grep -Eq '^[0-9]+$' ... || return 1` -> returns 1
             self.assertEqual(run_bash(harness_curport, str(marker), "(null)", fn_restore).returncode, 1)
 
             # 6) build-pkg.sh:207 EXPECTED_PUBKEY_SHA256 (`if ! grep -Eq '^[0-9a-fA-F]{64}$' ...; then exit 2; fi`)
@@ -615,7 +877,6 @@ class Sc2337RegressionTests(unittest.TestCase):
             self.assertEqual(bad_sha.returncode, 2)
             self.assertIn(b"ERROR: --expected-pubkey-sha256 must be a 64-character hex string", bad_sha.stderr)
 
-            # Valid 64-hex passes the line 207 check and reaches staged asset verification
             ok_sha = subprocess.run(
                 [BASH, str(MACOS_DIR / "build-pkg.sh"), "--arch", "arm64", "--validate-only", "--stage-dir", str(Path(tmp) / "missing-stage"), "--expected-pubkey-sha256", HEX64],
                 stdout=subprocess.PIPE,
