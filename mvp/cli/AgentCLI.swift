@@ -9,12 +9,16 @@ enum AgentCLI {
     static let state = base.appendingPathComponent("session")
     static let input = Env.runtimeDir.appendingPathComponent("cli-input.teamkey")
     static let backup = Env.runtimeDir.appendingPathComponent("cli-proxy.json")
+    static let staleBackup = Env.runtimeDir.appendingPathComponent("cli-proxy.json.stale")
+    static let diagnosticsFile = Env.runtimeDir.appendingPathComponent("cli-last-diagnostics.txt")
     static let auth = "需要先 install-helper 或授权"
     static let help = """
     claude-guard-mvp 0.3.5  <command> [--json]
       install-helper | uninstall-helper   管理员授权
       start [--teamkey PATH] | stop | status
       check [--teamkey PATH] | selftest [--teamkey PATH]
+      dns-check | claude-trace [EXPECTED_IP]
+      sniffer-ip-test [TRAP_IP] [--teamkey PATH]
       env | preflight | logs [--tail N]
       import-teamkey PATH                 验签并保存路径
     """
@@ -126,6 +130,7 @@ enum AgentCLI {
             }
             guard sessionID == session else { break }
             let why = "CLI 会话进程、IPv6 拒绝路由或复核记录失效，已请求断开，请检查代理和 DNS"
+            saveFailureDiagnostics(why)
             try? Data(why.utf8).write(to: failureFile, options: .atomic)
             // During startup the parent holds the lock and acts on the error.
             guard acquireLock() else { sleep(1); continue }
@@ -133,6 +138,40 @@ enum AgentCLI {
             stop(why, fromMonitor: true)
         }
         exit(0)
+    }
+
+    static func writePrivate(_ data: Data, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// Save a redacted failure snapshot (mode 0600, proxies omitted, UUIDs redacted)
+    /// before stop/restore deletes live session files. Never emits raw content to stdout.
+    static func saveFailureDiagnostics(_ reason: String) {
+        let logURL = state.appendingPathComponent("mihomo.log")
+        let dnsURL = state.appendingPathComponent("dns-session")
+        let report = TunProbe.diagnosticReport(logURL: logURL, dnsSessionURL: dnsURL,
+                                               runtimeURL: Env.runtimeYAML, foreign: foreignRoutes())
+        var sections = ["# \(SessionClock.stamp())\nreason: \(TunProbe.redact(reason))"]
+        if let owned = read("routes-owned"), !owned.isEmpty {
+            sections.append("session/routes-owned\n" + TunProbe.redact(owned))
+        }
+        sections.append(TunProbe.failureSnapshot(report: report, logURL: logURL,
+                                                 runtimeURL: Env.runtimeYAML,
+                                                 dnsSessionURL: dnsURL, foreign: foreignRoutes()))
+        let text = TunProbe.redact(sections.joined(separator: "\n\n")) + "\n"
+        try? writePrivate(Data(text.utf8), to: diagnosticsFile)
+    }
+
+    static func conflictingTun() -> String? {
+        guard let iface = TunProbe.defaultInterface(), iface.hasPrefix("utun") else { return nil }
+        if running != nil || TunProbe.ourProcessRunning() { return nil }
+        if iface == TunProbe.tunInterface() {
+            return "默认路由被残留的 MVP TUN \(iface) 接管，请执行 stop 清理"
+        }
+        return "默认路由已被 \(iface) 接管（其他 TUN/VPN 正在运行）"
     }
 
     static func foreignRoutes() -> [TunProbe.HalfRoute] {
@@ -145,16 +184,38 @@ enum AgentCLI {
         return routes.filter { $0.iface != tun || !entries.contains("half: " + $0.net) }
     }
     static func warnings() -> [String] {
-        var result = [DNSProbe.legacyServiceWarning(), TunProbe.conflictingTun()].compactMap { $0 }
+        var result = [DNSProbe.legacyServiceWarning(), conflictingTun()].compactMap { $0 }
         if DNSProbe.tailscaleOverridesDefault() { result.append("Tailscale 覆盖默认 DNS") }
         result += foreignRoutes().map { "外来路由 \($0.net) → \($0.iface)" }
+        if running == nil && exists(state.appendingPathComponent("dns-session")) {
+            result.append("检测到未恢复的 CLI DNS 会话（dns-session），请执行 stop")
+        }
+        if running == nil && (exists(state.appendingPathComponent("routes-owned")) || exists(state.appendingPathComponent("tun.name"))) {
+            result.append("检测到残留 CLI 路由/TUN 会话记录，请执行 stop")
+        }
+        if running == nil && exists(backup) {
+            result.append("检测到未清理的 CLI 系统代理备份，请执行 stop")
+        }
         if running != nil && !monitored { result.append("CLI IPv6 复核进程未运行，请断开") }
         if exists(failureFile) { result.append("CLI 复核失败，已请求断开，请检查代理和 DNS") }
         return result
     }
+    static func routeProbeTargets() -> [String] {
+        var targets = ["default", "1.1.1.1", "64.1.1.1", "128.1.1.1", "223.5.5.5", "119.29.29.29", "140.235.96.213"]
+        if let record = read("routes-owned") {
+            for line in record.components(separatedBy: .newlines)
+                where line.hasPrefix("target: ") || line.hasPrefix("via: ") {
+                let ip = String(line.split(separator: " ").last ?? "")
+                if !ip.isEmpty, inet_addr(ip) != INADDR_NONE, !targets.contains(ip) {
+                    targets.append(ip)
+                }
+            }
+        }
+        return targets
+    }
     static func status() -> Object {
         var routes = [String: [String: String]]()
-        for ip in ["default", "1.1.1.1", "64.1.1.1", "128.1.1.1", "223.5.5.5", "119.29.29.29", "140.235.96.213"] {
+        for ip in routeProbeTargets() {
             routes[ip] = ["interface": TunProbe.routeInterface(ip) ?? "", "gateway": TunProbe.routeGateway(ip) ?? ""]
         }
         let pid = running
@@ -167,7 +228,11 @@ enum AgentCLI {
         return ["ipv6Reject": rejected, "ipv6Monitor": current != nil,
                 "monitorPid": current?.pid as Any, "monitorChecks": current?.checks ?? 0, "pid": pid as Any, "mihomo": pid != nil, "guiPids": TunProbe.runningPIDs(),
                 "tun": TunProbe.tunInterface() as Any, "routes": routes,
-                "systemProxy": SystemProxyState.current().isEnabled, "dns": DNSProbe.defaultResolvers(),
+                "systemProxy": SystemProxyState.current().isEnabled || SystemProxyControl.anyEnabled(),
+                "dns": DNSProbe.defaultResolvers(),
+                "dnsSession": exists(state.appendingPathComponent("dns-session")),
+                "routesOwned": exists(state.appendingPathComponent("routes-owned")),
+                "tailscaleDnsOverride": DNSProbe.tailscaleOverridesDefault(),
                 "legacyService": DNSProbe.legacyServiceWarning() as Any, "warnings": warnings(),
                 "helperInstalled": exists(base.appendingPathComponent("helper/start-helper"))]
     }
@@ -188,6 +253,7 @@ enum AgentCLI {
         }
         return ["mihomo.log": events, "runtime": exists(Env.runtimeYAML),
                 "tun.name": read("tun.name") as Any, "proxyBackup": exists(backup),
+                "diagnosticsSaved": exists(diagnosticsFile),
                 "guiProxyBackup": SystemProxyControl.validity().reason]
     }
     // osascript runs in the caller's desktop session. Pass paths as arguments,
@@ -245,15 +311,107 @@ enum AgentCLI {
         done(false, ["stage": reason.0, "code": number, "error": reason.1])
     }
 
+    static func dnsCheckCommand() -> Never {
+        let iface = TunProbe.defaultInterface()
+        let service = iface.flatMap { DNSProbe.service(for: $0) }
+        let serviceDNS = service.map { DNSProbe.serviceDNS($0) } ?? []
+        let defaults = DNSProbe.defaultResolvers()
+        let override = DNSProbe.tailscaleOverridesDefault()
+        let present = DNSProbe.tailscalePresent()
+        let legacy = DNSProbe.legacyServiceWarning()
+        let ips = DNSProbe.resolve("ipinfo.io")
+        let ok = !ips.isEmpty && !override && !defaults.isEmpty
+        var out: Object = [
+            "interface": iface as Any,
+            "service": service as Any,
+            "serviceDNS": serviceDNS,
+            "defaultResolvers": defaults,
+            "tailscaleDnsOverride": override,
+            "tailscalePresent": present,
+            "legacyService": legacy as Any,
+            "ipinfoResolved": !ips.isEmpty,
+            "resolvedCount": ips.count,
+        ]
+        if ips.isEmpty {
+            out["error"] = "系统 resolver 无法解析 ipinfo.io"
+        } else if override {
+            out["error"] = "Tailscale DNS（100.100.100.100）仍为默认 resolver，会绕过 TUN"
+        } else if defaults.isEmpty {
+            out["error"] = "无法读取 scutil --dns 默认 resolver"
+        }
+        done(ok, out, code: 4)
+    }
+
+    static func safeIP(_ value: String?) -> String? {
+        guard let value, !value.isEmpty, value.count <= 64 else { return nil }
+        if inet_addr(value) != INADDR_NONE { return value }
+        if value.contains(":"), value.range(of: "^[0-9A-Fa-f:]+$", options: .regularExpression) != nil {
+            return value
+        }
+        return nil
+    }
+
+    static func safeLoc(_ value: String?) -> String? {
+        guard let value, value.range(of: "^[A-Za-z]{2,8}$", options: .regularExpression) != nil else { return nil }
+        return value.uppercased()
+    }
+
+    static func claudeTraceCommand(expected: String?) -> Never {
+        final class Box { var snap: ClaudeTrace.Snapshot?; var verdict: ClaudeTrace.Verdict? }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            let r = await ClaudeTrace.live(expectedIP: expected, logURL: state.appendingPathComponent("mihomo.log"))
+            box.snap = r.snapshot
+            box.verdict = r.verdict
+            sem.signal()
+        }
+        sem.wait()
+        let verdict = box.verdict ?? .unavailable("no result")
+        let kind: String
+        switch verdict {
+        case .ok: kind = "ok"
+        case .leaked: kind = "leaked"
+        case .unavailable: kind = "unavailable"
+        }
+        var out: Object = [
+            "ip": safeIP(box.snap?.ip) as Any,
+            "loc": safeLoc(box.snap?.loc) as Any,
+            "verdict": kind,
+            "leaked": verdict.isLeaked,
+        ]
+        if !verdict.isOk { out["error"] = verdict.reason }
+        done(verdict.isOk, out)
+    }
+
     static func run(_ args: [String]) -> Never {
+        umask(0o077)
         var argv = args.filter { $0 != "--json" }
         let cmd = argv.isEmpty ? "--help" : argv.removeFirst()
         if cmd == "__monitor", argv.count == 1, getuid() != 0 { monitor(argv[0]) }
         var key = preferences.string(forKey: "teamKeyPath") ?? Env.defaultTeamKey.path
         var n = 30
+        var trapIP = SnifferRouteTest.defaultTrapIP
+        var expectedTraceIP: String? = nil
         if ["start","selftest","import-teamkey","check"].contains(cmd), argv.count == 2, argv[0] == "--teamkey" {
             key = argv[1]
             argv.removeAll()
+        } else if cmd == "sniffer-ip-test" {
+            if let idx = argv.firstIndex(of: "--teamkey") {
+                guard idx + 1 < argv.count else { done(false, ["error": help], code: 2) }
+                key = argv[idx + 1]
+                argv.removeSubrange(idx...(idx + 1))
+            }
+            if argv.count == 1 {
+                trapIP = argv.removeFirst()
+            }
+        } else if cmd == "claude-trace" {
+            if argv.count == 2, argv[0] == "--expected" {
+                expectedTraceIP = argv[1]
+                argv.removeAll()
+            } else if argv.count == 1 {
+                expectedTraceIP = argv.removeFirst()
+            }
         } else if cmd == "import-teamkey", argv.count == 1 {
             key = argv.removeFirst()
         } else if cmd == "import-teamkey" {
@@ -272,6 +430,22 @@ enum AgentCLI {
         case "install-helper", "uninstall-helper":
             administer(cmd)
         case "env", "status", "preflight": done(true, status())
+        case "dns-check":
+            dnsCheckCommand()
+        case "claude-trace":
+            if let expectedTraceIP, inet_addr(expectedTraceIP) == INADDR_NONE {
+                done(false, ["error": "期望出口 IP 格式不合法"], code: 2)
+            }
+            claudeTraceCommand(expected: expectedTraceIP)
+        case "sniffer-ip-test":
+            guard inet_addr(trapIP) != INADDR_NONE else {
+                done(false, ["error": "trap IP 不是合法 IPv4"], code: 2)
+            }
+            let rc = SnifferRouteTest.run(teamkeyPath: path.path, trapIP: trapIP, quiet: json)
+            if json {
+                done(rc == 0, ["trapIP": trapIP, "snifferPassed": rc == 0], code: rc == 0 ? 0 : 1)
+            }
+            exit(rc)
         case "logs": done(true, logs(n))
         case "selftest":
             let r = Shell.run(executable.path, ["--selftest", path.path])
@@ -297,16 +471,53 @@ enum AgentCLI {
         }
     }
 
-    static func restore() -> Bool {
-        try? FileManager.default.removeItem(at: input)
-        guard exists(backup) else { return true }
-        try? FileManager.default.removeItem(at: Env.runtimeYAML)
-        guard let data = try? Data(contentsOf: backup),
-              let saved = try? JSONDecoder().decode(ProxySwitches.self, from: data),
-              saved.apply(enabled: true) else { return false }
-        do { try FileManager.default.removeItem(at: backup); return true }
-        catch { return false }
+    enum RestoreOutcome {
+        case restored
+        case quarantinedStale
+        case failedKeepBackup
     }
+
+    static func restoreDetailed() -> RestoreOutcome {
+        try? FileManager.default.removeItem(at: input)
+        guard exists(backup) else { return .restored }
+        try? FileManager.default.removeItem(at: Env.runtimeYAML)
+        let data = try? Data(contentsOf: backup)
+        let saved = data.flatMap { try? JSONDecoder().decode(ProxySwitches.self, from: $0) }
+        guard let saved, saved.isFresh() else {
+            // 0.2.4: never apply an expired/corrupt proxy backup; quarantine it to .stale
+            // so stop/start are not permanently wedged. Valid fresh backups are never touched here.
+            try? FileManager.default.removeItem(at: staleBackup)
+            do {
+                try FileManager.default.moveItem(at: backup, to: staleBackup)
+                return .quarantinedStale
+            } catch {
+                return .failedKeepBackup
+            }
+        }
+        guard saved.apply(enabled: true) else { return .failedKeepBackup }
+        do { try FileManager.default.removeItem(at: backup); return .restored }
+        catch { return .failedKeepBackup }
+    }
+
+    static func restore() -> Bool { restoreDetailed() == .restored }
+
+    static func startHelperFailure(_ code: Int32) -> (String, String) {
+        switch code {
+        case 1: return ("authorization", auth)
+        case 10: return ("console", "无法识别当前控制台用户")
+        case 11: return ("binary", "helper 缺少 mihomo 核心，请重新 install-helper")
+        case 12: return ("config", "缺少运行时配置 runtime.yaml")
+        case 13: return ("engine", "无法创建 mihomo 运行目录")
+        case 14: return ("config-validate", "mihomo 配置校验失败（mihomo -t）")
+        case 15: return ("verify", "控制台用户、teamkey 验签或配置比对失败")
+        case 16: return ("routing", "路由、网关、DNS 或 IPv6 接管校验失败并已回滚")
+        case 17: return ("foreign-route", "存在外来 /1 或 /2 路由占用，已 fail-closed 拒绝启动")
+        case 18: return ("session-busy", "helper 正忙或存在未清理的会话记录，请先执行 stop")
+        case 20: return ("startup", "mihomo 启动后异常退出")
+        default: return ("helper", "helper 启动失败，请检查授权、配置和路由")
+        }
+    }
+
     static func stop(_ failure: String? = nil, fromMonitor: Bool = false) -> Never {
         let session = sessionID
         let r = helper("stop")
@@ -314,7 +525,9 @@ enum AgentCLI {
         if r.status == 18 { fail("helper 正忙") }
         if r.status == 15 { fail(auth) }
         if r.status == 0 { try? FileManager.default.removeItem(at: monitorFile) }
-        let restored = restore()
+        let restoreOutcome = restoreDetailed()
+        let restored = restoreOutcome == .restored
+        let quarantined = restoreOutcome == .quarantinedStale
         if let session, r.status == 0 || sessionID != session {
             // A monitor removing its own job can be terminated by launchd.
             // Complete restoration first and do not rely on a reply from it.
@@ -323,7 +536,14 @@ enum AgentCLI {
         if fromMonitor { exit(1) }
         var result = status()
         result["proxyRestored"] = restored
-        let clean = r.status == 0 && restored && running == nil && !exists(state.appendingPathComponent("dns-session"))
+        if quarantined {
+            result["proxyBackupQuarantined"] = true
+            var list = (result["warnings"] as? [String]) ?? []
+            list.append("已隔离过期或损坏的 CLI 代理备份（未套用），请核对系统代理设置")
+            result["warnings"] = list
+        }
+        let backupCleared = restored || quarantined
+        let clean = r.status == 0 && backupCleared && running == nil && !exists(state.appendingPathComponent("dns-session"))
         if let failure { result["error"] = failure }
         else if !clean { result["error"] = "请检查进程、路由、DNS 和代理备份" }
         done(clean && failure == nil, result)
@@ -337,7 +557,7 @@ enum AgentCLI {
                 fail("helper 版本不匹配，请先用当前版本 install-helper")
             }
         }
-        guard TunProbe.explicitHalfRoutes().isEmpty, TunProbe.conflictingTun() == nil,
+        guard TunProbe.explicitHalfRoutes().isEmpty, conflictingTun() == nil,
               let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) else {
             done(false, ["error": "物理路由或 TUN 冲突", "warnings": warnings()])
         }
@@ -345,49 +565,76 @@ enum AgentCLI {
               let yaml = try? ConfigBuilder.tunConfig(tk, physInterface: phys) else { fail("文件不可读或验签、配置生成失败") }
         guard let switches = ProxySwitches.snapshot() else { fail("无法读取系统代理") }
         do {
-            try JSONEncoder().encode(switches).write(to: backup, options: .atomic)
-            try raw.write(to: input, options: .atomic)
-            try Data(yaml.utf8).write(to: Env.runtimeYAML, options: .atomic)
+            try writePrivate(try JSONEncoder().encode(switches), to: backup)
+            try writePrivate(raw, to: input)
+            try writePrivate(Data(yaml.utf8), to: Env.runtimeYAML)
         } catch {
             done(false, ["error": "无法写入运行配置", "proxyRestored": restore()])
         }
-        if !switches.apply(enabled: false) || SystemProxyState.current().isEnabled {
+        if !switches.apply(enabled: false) || SystemProxyState.current().isEnabled || SystemProxyControl.anyEnabled() {
             done(false, ["error": "无法关闭系统代理", "proxyRestored": restore()])
         }
         let r = helper("start")
         try? FileManager.default.removeItem(at: input)
         guard r.status == 0 else {
+            let mapped = startHelperFailure(r.status)
+            saveFailureDiagnostics("helper start exit \(r.status) (\(mapped.0))")
             let restored = restore()
-            done(false, ["error": r.status == 1 ? auth : "helper 启动失败，请检查授权、配置和路由",
-                         "code": r.status, "proxyRestored": restored, "warnings": warnings()])
+            done(false, ["stage": mapped.0, "error": mapped.1,
+                         "code": r.status, "proxyRestored": restored,
+                         "diagnosticsSaved": exists(diagnosticsFile), "warnings": warnings()])
         }
         try? FileManager.default.removeItem(at: failureFile)
         let until = Date().addingTimeInterval(60)
         repeat {
-            if let why = TunProbe.ipv6Failure() { stop(why) }
+            if let why = TunProbe.ipv6Failure() {
+                saveFailureDiagnostics(why)
+                stop(why)
+            }
             let ip = await Prober.firstIP(tk.constraints.probeURLs)
             let trace = await ClaudeTrace.live(expectedIP: tk.constraints.expectedExitIP,
                                                logURL: state.appendingPathComponent("mihomo.log"))
             guard running != nil, TunProbe.physicalRouteFailure(phys, recordURL: state.appendingPathComponent("routes-owned")) == nil
-            else { stop("进程、IPv6 或物理路由校验失败") }
+            else {
+                saveFailureDiagnostics("进程、IPv6 或物理路由校验失败")
+                stop("进程、IPv6 或物理路由校验失败")
+            }
             switch ConnectVerifier.evaluate(tun: TunProbe.tunInterface(), lower: TunProbe.routeInterface("1.1.1.1"),
                 mid: TunProbe.routeInterface("64.1.1.1"), upper: TunProbe.routeInterface("128.1.1.1"),
                 exitIP: ip, expectedIP: tk.constraints.expectedExitIP, trace: trace.verdict) {
             case .connected:
                 guard read("tun.name") == TunProbe.tunInterface(), launchMonitor() else {
+                    saveFailureDiagnostics("IPv6 复核未就绪")
                     stop("IPv6 复核未就绪，请检查当前用户的 launchd 登录会话和 guard-cli 执行权限")
+                }
+                // Reuse the monitor startup window for a final pre-green check (no extra sleep).
+                guard running != nil,
+                      let activeTun = read("tun.name"), activeTun == TunProbe.tunInterface(),
+                      TunProbe.physicalRouteFailure(phys, recordURL: state.appendingPathComponent("routes-owned")) == nil,
+                      foreignRoutes().isEmpty,
+                      TunProbe.routeInterface("1.1.1.1") == activeTun,
+                      TunProbe.routeInterface("64.1.1.1") == activeTun,
+                      TunProbe.routeInterface("128.1.1.1") == activeTun else {
+                    saveFailureDiagnostics("监控就绪复查期间路由、物理出口或 IPv6 漂移")
+                    stop("检测到监控就绪期间路由、物理出口或 IPv6 漂移")
                 }
                 var result = status()
                 guard result["ipv6Monitor"] as? Bool == true,
                       let rejected = result["ipv6Reject"] as? [String: Bool],
-                      rejected.values.allSatisfy({ $0 }) else { stop("IPv6 复核失败") }
+                      rejected.values.allSatisfy({ $0 }) else {
+                    saveFailureDiagnostics("IPv6 复核失败")
+                    stop("IPv6 复核失败")
+                }
                 result["exitIP"] = ip
                 result["claudeTraceSG"] = true
                 done(true, result)
-            case .leaked: stop("检测到路由或 Claude 出口泄漏")
+            case .leaked(let why):
+                saveFailureDiagnostics(why)
+                stop("检测到路由或 Claude 出口泄漏")
             case .waiting: try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         } while Date() < until
+        saveFailureDiagnostics("出口或 Claude trace 验证超时")
         stop("出口或 Claude trace 验证超时")
     }
 }
@@ -435,8 +682,11 @@ private struct ProxySwitches: Codable {
         }
         return ProxySwitches(created: Date(), active: active, endpoints: endpoints)
     }
+    func isFresh(now: Date = Date()) -> Bool {
+        (-300...ProxyBackup.maxAge).contains(now.timeIntervalSince(created))
+    }
     func apply(enabled: Bool) -> Bool {
-        guard (-300...ProxyBackup.maxAge).contains(-created.timeIntervalSinceNow) else { return false }
+        guard isFresh() else { return false }
         var ok = true
         for (name, keys) in active {
             for key in keys {

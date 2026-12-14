@@ -398,3 +398,8 @@ Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN�
 - 旧版复用 app 主程序派生复核进程，只检查过瞬时存活。代码在初始化 NSApplication 前分派 CLI，未发现显式打开旧版 GUI 的调用。缺少现场 PID 79369 的父进程、路径和启动参数，无法确认 0.2.13 GUI 的来源或旧复核进程消失的原因。
 - 独立 guard-cli 通过当前用户的 launchd 登录会话运行每 5 秒一次的复核。启动要等两轮成功，状态核对会话、进程、命令行和心跳时效。隔离桩测使用真实的临时用户任务，模拟提权、网络与路由，覆盖安装、启动、独立 status、脱敏日志、手动停止、撤销 REJECT 后自动恢复和卸载。启动退出后 2 秒监控仍在，下一轮计数增长，GUI 进程集合未变，停止后无测试任务残留。
 - 构建号 19 的 ClaudeGuardMVP-0.3.5.zip SHA-256 为 fe87900b9edd875a08017e6b1829ee22ea0cdf0d7b9da13c6fb1c176c276bf85。解压签名、文档一致性、自检通过，用户态 check 返回 163.61.199.95 / SG。真实管理员安装、TUN 及 Air 桌面会话仍待机主验收。
+
+## 2.x 冻结与 3.x 跨版本迁移收口（2026-12-14）
+
+- **维护线口径**：2.x 线（`mvp/mac-tun`，最终提交 `f31e8b3` / `mvp-0.2.13`）已冻结，不再发布修复包；后续仅在 3.x 线（`mvp/cli`）持续维护，待桌面界面整合后统一核定 `0.3.6`（构建号 20）。
+- **迁移核对结论**：`mvp/app/Resources/{start,stop}-mihomo.sh` 与 `mvp/tests/{route_cleanup_test.py,air_trace_test.py}` 在 3.x 与 0.2.13 保持同源，`mvp/app/main.swift` 为 0.2.13 纯超集；3.x CLI 独立控制面补齐了 6 项缺口（Gap A–F）：(A) `start` 失败及 `monitor` 自动停机前落盘脱敏 `cli-last-diagnostics.txt`（0600，省略 `proxies:` 段并脱敏 UUID）；(B) 过期/损坏 `cli-proxy.json` 隔离为 `.stale` 而不套用，同时保留仍待恢复的有效备份；(C) 复用 `launchMonitor()` 既有等待窗口在返回成功前复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由（不增固定等待）；(D) `AgentCLI` 补 `umask 077` 与 `0600` 权限、全服务代理校验、`status` 动态涵盖 `routes-owned` 目标与 `dnsSession`/`routesOwned`/`tailscaleDnsOverride`、残留会话告警、helper 退出码 `10..20` 分阶段提示，以及无头 `dns-check`/`claude-trace`/`sniffer-ip-test` 子命令；(E) `route_cleanup_test.py --cli-bodies` 对打包生成的真实 `start-body`/`stop-body` 全量复跑 2.x 路由/清理/DNS/IPv6 回归；(F) 文档明确 2.x 冻结、只维护 3.x。

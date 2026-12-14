@@ -16,6 +16,8 @@ Run: python3 mvp/tests/route_cleanup_test.py
 Exit 0 only when every scenario passes.
 """
 
+import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -28,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MVP = os.path.dirname(HERE)
 START = os.path.join(MVP, "app", "Resources", "start-mihomo.sh")
 STOP = os.path.join(MVP, "app", "Resources", "stop-mihomo.sh")
+CLI_BODIES_DIR = None
 
 ROUTE_STUB = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -619,12 +622,30 @@ class Env:
         os.chmod(path, 0o755)
 
     def _prepare_script(self, src, name):
-        with open(src) as f:
-            text = f.read()
-        text = text.replace(
-            'RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"',
-            'RUNTIME_DIR="%s"' % self.runtime,
-        )
+        if CLI_BODIES_DIR:
+            body_name = "start-body" if name == "start-mihomo.sh" else "stop-body"
+            with open(os.path.join(CLI_BODIES_DIR, body_name)) as f:
+                body = f.read()
+            if body_name == "start-body":
+                assert 'if [ "$CFG_OWNER" != root ]' in body, "start-body must require root-owned runtime.yaml"
+                body = body.replace('if [ "$CFG_OWNER" != root ]', 'if [ "$CFG_OWNER" != "$CONSOLE_USER" ]', 1)
+            assert "chown " not in body, f"{body_name} must not chown"
+            assert "route change -host" not in body and "route -n change -host" not in body, f"{body_name} must not call route change -host"
+            text = (
+                "#!/bin/bash -p\n"
+                "set -u\n"
+                'CONSOLE_USER="$(id -un)"\n'
+                'RES="%s"\n'
+                'RUNTIME_DIR="%s"\n'
+                % (self.res, self.runtime)
+            ) + body
+        else:
+            with open(src) as f:
+                text = f.read()
+            text = text.replace(
+                'RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"',
+                'RUNTIME_DIR="%s"' % self.runtime,
+            )
         for tool in ("/sbin/route", "/sbin/ifconfig", "/usr/bin/dscacheutil", "/usr/bin/dig",
                      "/usr/sbin/netstat", "/usr/sbin/networksetup", "/usr/sbin/scutil",
                      "/usr/bin/killall", "/bin/launchctl", "/usr/bin/pgrep"):
@@ -703,17 +724,23 @@ class Env:
 
 
 class Test:
-    def __init__(self):
+    def __init__(self, quiet=False):
         self.passed = 0
         self.failed = 0
+        self.quiet = quiet
+        self.lines = []
 
     def check(self, name, ok, detail=""):
         if ok:
             self.passed += 1
-            print("  PASS  %s" % name)
+            line = "  PASS  %s" % name
         else:
             self.failed += 1
-            print("  FAIL  %s%s" % (name, (" — %s" % detail) if detail else ""))
+            line = "  FAIL  %s%s" % (name, (" — %s" % detail) if detail else "")
+        if self.quiet:
+            self.lines.append(line)
+        else:
+            print(line)
 
     def summary(self):
         print("summary: %d passed, %d failed" % (self.passed, self.failed))
@@ -1838,49 +1865,93 @@ def scenario_ipv6(t):
             e.cleanup()
 
 
+SCENARIOS = [
+    scenario_ipv6,
+    scenario_delayed_loss,
+    scenario_foreign_host,
+    scenario_static_no_route_change_host,
+    scenario_xnu_lpm_disaster_and_fix,
+    scenario_prefix_escape_rollback,
+    scenario_reject_wascloned_host_route,
+    scenario_stop_reports_corrupted_64_2,
+    scenario_stop_destroy,
+    scenario_domain_proxy,
+    scenario_unresolvable_proxy,
+    scenario_no_physical_default,
+    scenario_host_route_lost,
+    scenario_no_tun,
+    scenario_foreign_mvp_range_tun,
+    scenario_destroy_unsupported,
+    scenario_stale_tun_cleanup,
+    scenario_tailscale_safe,
+    scenario_ifscope_fallback,
+    scenario_ifscope_hidden,
+    scenario_air_scoped_targets,
+    scenario_on_link_gateway,
+    scenario_scoped_gateway_reuse,
+    scenario_dns_empty_restore,
+    scenario_stale_dns_session,
+    scenario_leftover_session_at_start,
+    scenario_tailscale_precheck,
+    scenario_legacy_service_precheck,
+    scenario_auto_route_missing,
+    scenario_auto_route_half,
+    scenario_auto_route_silent_failure,
+    scenario_auto_route_command_error,
+    scenario_foreign_upper_half,
+    scenario_foreign_lower_half,
+    scenario_foreign_mid_quarter,
+    scenario_foreign_other_slash2,
+    scenario_tun_dns_fakeip,
+    scenario_tun_dns_fallback,
+    scenario_foreign_race_in_fallback,
+    scenario_stop_foreign_half,
+]
+
+
 def main():
-    t = Test()
-    scenario_ipv6(t)
-    scenario_delayed_loss(t)
-    scenario_foreign_host(t)
-    scenario_static_no_route_change_host(t)
-    scenario_xnu_lpm_disaster_and_fix(t)
-    scenario_prefix_escape_rollback(t)
-    scenario_reject_wascloned_host_route(t)
-    scenario_stop_reports_corrupted_64_2(t)
-    scenario_stop_destroy(t)
-    scenario_domain_proxy(t)
-    scenario_unresolvable_proxy(t)
-    scenario_no_physical_default(t)
-    scenario_host_route_lost(t)
-    scenario_no_tun(t)
-    scenario_foreign_mvp_range_tun(t)
-    scenario_destroy_unsupported(t)
-    scenario_stale_tun_cleanup(t)
-    scenario_tailscale_safe(t)
-    scenario_ifscope_fallback(t)
-    scenario_ifscope_hidden(t)
-    scenario_air_scoped_targets(t)
-    scenario_on_link_gateway(t)
-    scenario_scoped_gateway_reuse(t)
-    scenario_dns_empty_restore(t)
-    scenario_stale_dns_session(t)
-    scenario_leftover_session_at_start(t)
-    scenario_tailscale_precheck(t)
-    scenario_legacy_service_precheck(t)
-    scenario_auto_route_missing(t)
-    scenario_auto_route_half(t)
-    scenario_auto_route_silent_failure(t)
-    scenario_auto_route_command_error(t)
-    scenario_foreign_upper_half(t)
-    scenario_foreign_lower_half(t)
-    scenario_foreign_mid_quarter(t)
-    scenario_foreign_other_slash2(t)
-    scenario_tun_dns_fakeip(t)
-    scenario_tun_dns_fallback(t)
-    scenario_foreign_race_in_fallback(t)
-    scenario_stop_foreign_half(t)
-    return 0 if t.summary() else 1
+    global CLI_BODIES_DIR
+    parser = argparse.ArgumentParser(description="Stub-based route/DNS/IPv6 tests for Claude Guard MVP")
+    parser.add_argument("--cli-bodies", default=os.environ.get("MVP_CLI_BODIES_DIR"),
+                        help="Run against packaged 3.x CLI start-body/stop-body in this directory")
+    parser.add_argument("--scenario", action="append", default=[],
+                        help="Only run scenario(s) matching exact name (repeatable or comma-separated)")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Parallel worker count across isolated scenario temp dirs (default 1)")
+    args = parser.parse_args()
+    CLI_BODIES_DIR = args.cli_bodies
+
+    selected = SCENARIOS
+    if args.scenario:
+        wanted = set()
+        for item in args.scenario:
+            wanted.update(part.strip() for part in item.split(",") if part.strip())
+        selected = [fn for fn in SCENARIOS if fn.__name__ in wanted]
+        missing = wanted - {fn.__name__ for fn in selected}
+        if missing:
+            print("unknown scenario(s): %s" % ", ".join(sorted(missing)), file=sys.stderr)
+            return 2
+
+    if args.workers <= 1:
+        t = Test()
+        for fn in selected:
+            fn(t)
+        return 0 if t.summary() else 1
+
+    def run_one(fn):
+        sub = Test(quiet=True)
+        fn(sub)
+        return fn.__name__, sub
+
+    total = Test()
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for name, sub in pool.map(run_one, selected):
+            print("\n== [%s]" % name)
+            for line in sub.lines:
+                print(line)
+            total.passed += sub.passed
+            total.failed += sub.failed
+    return 0 if total.summary() else 1
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 # Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.5`）
 
+> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与代理/DNS 会话修复均已迁移并在 3.x 持续维护（整合桌面界面后统一核定 `0.3.6`）。
+
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
 
@@ -42,8 +44,11 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 "$CLI" import-teamkey "$KEY_PATH" --json
 "$CLI" env --json
 "$CLI" preflight --json
+"$CLI" dns-check --json
 "$CLI" selftest --json
 "$CLI" check --json
+"$CLI" claude-trace --json
+"$CLI" sniffer-ip-test 117.131.35.214 --json
 # 机主授权安装，确认通过后再单独验收起停
 "$CLI" install-helper --json
 "$CLI" start --json
@@ -54,9 +59,10 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 "$CLI" uninstall-helper --json
 ```
 
-- 本地构建后也可用 `mvp/cli/claude-guard-mvp`。自定义位置用 `MVP_APP` 指向构建出的 .app。单次指定文件用 `start|selftest|check --teamkey PATH`。
-- `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，需另看 `mihomo`、`tun`、`routes` 和 `warnings`。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置和备份存在性，省略日志原文与配置内容。
-- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。连接会暂时关闭已开启的系统代理开关，stop 按 CLI 独立备份恢复，回读开关和原先启用的 HTTP、HTTPS、SOCKS 地址与端口。校验失败会保留备份，核对设置后重试 stop。代理和 DNS 备份有 12 小时有效期，超时或异常中断请核对网络设置，过期备份不会自动套用。命令意外中断后先执行 status 和 stop。
+- 本地构建后也可用 `mvp/cli/claude-guard-mvp`。自定义位置用 `MVP_APP` 指向构建出的 .app。单次指定文件用 `start|selftest|check|sniffer-ip-test --teamkey PATH`。
+- `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，包含 `mihomo`、`tun`、`routes`（动态涵盖本轮 `routes-owned` 目标与网关）、`systemProxy`（覆盖全部网络服务）、`dnsSession`、`routesOwned`、`tailscaleDnsOverride` 和 `warnings`（含残留 `dns-session`/`routes-owned`/代理备份提示）。`dns-check`、`claude-trace`、`sniffer-ip-test` 可在不触及 GUI 主程序的前提下独立执行。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置、备份与 `diagnosticsSaved` 状态，省略日志原文与配置内容。
+- 失败证据保留：`start` 失败（含 helper 退出码 `10..20` 分阶段报错、路由/物理出口/IPv6 漂移或超时）及 `monitor` 触发自动停机前，均将脱敏快照（省略 `proxies:` 凭据段、脱敏 UUID、权限 `0600`）落盘至 `~/Library/Application Support/ClaudeGuardMVP/cli-last-diagnostics.txt`，避免停机清理后现场证据丢失。`start` 在监控就绪窗口完成后、返回成功前，会复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由，任一漂移均拒绝绿灯并自动断开。
+- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。连接会暂时关闭已开启的系统代理开关，stop 按 CLI 独立备份恢复，回读开关和原先启用的 HTTP、HTTPS、SOCKS 地址与端口。校验失败会保留有效备份，核对设置后重试 stop。代理和 DNS 备份有 12 小时有效期；过期或损坏的 `cli-proxy.json` 在 `stop` 时不会套用，而是改名隔离为 `cli-proxy.json.stale` 并提示核对网络设置（避免永久阻塞后续 `start`）。命令意外中断后先执行 status 和 stop。
 - 安装器只在管理员交互授权时执行。升级需先 stop，再用新版重新 install-helper。固定目录为 `/Library/Application Support/ClaudeGuardMVP/helper`。sudoers 仅授予安装时控制台用户两个绝对路径、无参数的 start-helper 和 stop-helper。运行时用 `sudo -n`，不会弹窗，也不会停止旧服务、修改 Tailscale 或代删外来路由。
 - 用户写入权限 600 的 runtime.yaml 和临时加密文件。helper 校验控制台、属主及目录，以该用户身份读取输入，使用已安装的公钥重新验签并生成配置，与用户配置逐字节比较。root mihomo 只读 root 的 session 副本。CLI 的 PID、TUN、DNS、路由记录与 GUI 分开，日志和路由记录只给控制台用户读权限。卸载移除规则与 helper，保留诊断目录。
 
