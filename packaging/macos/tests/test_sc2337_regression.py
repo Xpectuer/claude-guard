@@ -12,8 +12,8 @@ Verifies under macOS /bin/bash (Bash 3.2) with `set -euo pipefail`:
      pre-change baseline line byte-for-byte.
    - Each fixed-regex site matches its exact single-quoted regex literal in
      source; each parameterized site matches `"${allowed_gid_regex}"`, and
-     every real caller-passed regex value in source is audited against the
-     tested value set.
+     each caller is checked by script, line, helper, target and regex before
+     checking coverage of the distinct regex values.
 2. Source-extracted differential checks (30 x 6 = 180 normal pairs + 30
    synthetic >300KB early-match stress pairs):
    - Executes the ACTUAL `grep -Eq ...` expression extracted from each script
@@ -89,6 +89,79 @@ EXPECTED_CALLER_REGEXES: dict[tuple[str, str], set[str]] = {
     ("postinstall", "verify_root_dir_component"): {"^0$", "^(0|80)$", "^(0|1)$"},
     ("uninstall.sh", "verify_root_dir_component"): {"^0$", "^(0|80)$", "^(0|1)$"},
     ("uninstall.sh", "verify_root_file_if_exists"): {"^0$"},
+}
+
+# Frozen direct calls: (script, line) -> (helper, target token, GID regex).
+EXPECTED_CALLERS = {
+    ("preinstall", 159): ("verify_root_file_if_exists", '"${file_path}"', "^0$"),
+    ("preinstall", 992): ("verify_root_dir_component", '"${entry}"', "^0$"),
+    ("preinstall", 1002): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1012): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1019): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1026): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1033): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1040): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1044): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("preinstall", 1289): ("verify_root_dir_component", '"${support_dir}"', "^0$"),
+    ("preinstall", 1290): ("verify_root_dir_component", '"${data_dir}"', "^0$"),
+    ("preinstall", 1320): ("verify_root_dir_component", '"${app_path}"', "^(0|80)$"),
+    ("preinstall", 1383): ("verify_root_dir_component", '"/Library"', "^0$"),
+    ("preinstall", 1384): ("verify_root_dir_component", '"/Library/Application Support"', "^0$"),
+    ("preinstall", 1385): ("verify_root_dir_component", '"${SUPPORT_DIR}"', "^0$"),
+    ("preinstall", 1386): ("verify_root_dir_component", '"${BIN_DIR}"', "^0$"),
+    ("preinstall", 1387): ("verify_root_dir_component", '"${DATA_DIR}"', "^0$"),
+    ("preinstall", 1388): ("verify_root_dir_component", '"${SUPPORT_DIR}/scripts"', "^0$"),
+    ("preinstall", 1389): ("verify_root_dir_component", '"/Library/Logs"', "^0$"),
+    ("preinstall", 1390): ("verify_root_dir_component", '"${LOG_DIR}"', "^0$"),
+    ("preinstall", 1391): ("verify_root_dir_component", '"/Library/LaunchDaemons"', "^0$"),
+    ("preinstall", 1392): ("verify_root_dir_component", '"/Applications"', "^(0|80)$"),
+    ("preinstall", 1393): ("verify_root_dir_component", '"/private"', "^0$"),
+    ("preinstall", 1394): ("verify_root_dir_component", '"/private/var"', "^0$"),
+    ("preinstall", 1395): ("verify_root_dir_component", '"${RUN_DIR}"', "^(0|1)$"),
+    ("preinstall", 1397): ("verify_root_file_if_exists", '"${PLIST_PATH}"', "^0$"),
+    ("preinstall", 1398): ("verify_root_file_if_exists", '"${LEGACY_PLIST_PATH}"', "^0$"),
+    ("postinstall", 880): ("verify_root_dir_component", '"${entry}"', "^0$"),
+    ("postinstall", 938): ("verify_root_dir_component", '"${SUPPORT_DIR}"', "^0$"),
+    ("postinstall", 939): ("verify_root_dir_component", '"${BIN_DIR}"', "^0$"),
+    ("postinstall", 940): ("verify_root_dir_component", '"${DATA_DIR}"', "^0$"),
+    ("postinstall", 941): ("verify_root_dir_component", '"${SUPPORT_DIR}/scripts"', "^0$"),
+    ("postinstall", 942): ("verify_root_dir_component", '"${LOG_DIR}"', "^0$"),
+    ("postinstall", 961): ("verify_root_dir_component", '"${dir_path}"', "^0$"),
+    ("postinstall", 1049): ("verify_root_dir_component", '"/Library"', "^0$"),
+    ("postinstall", 1050): ("verify_root_dir_component", '"/Library/Application Support"', "^0$"),
+    ("postinstall", 1051): ("verify_root_dir_component", '"/Library/Logs"', "^0$"),
+    ("postinstall", 1052): ("verify_root_dir_component", '"/Library/LaunchDaemons"', "^0$"),
+    ("postinstall", 1053): ("verify_root_dir_component", '"/Applications"', "^(0|80)$"),
+    ("postinstall", 1054): ("verify_root_dir_component", '"/private"', "^0$"),
+    ("postinstall", 1055): ("verify_root_dir_component", '"/private/var"', "^0$"),
+    ("postinstall", 1056): ("verify_root_dir_component", '"${RUN_DIR}"', "^(0|1)$"),
+    ("uninstall.sh", 442): ("verify_root_dir_component", '"${support_dir}"', "^0$"),
+    ("uninstall.sh", 443): ("verify_root_dir_component", '"${data_dir}"', "^0$"),
+    ("uninstall.sh", 445): ("verify_root_file_if_exists", '"${tx_path}"', "^0$"),
+    ("uninstall.sh", 486): ("verify_root_dir_component", '"${support_dir}"', "^0$"),
+    ("uninstall.sh", 498): ("verify_root_dir_component", '"${data_dir}"', "^0$"),
+    ("uninstall.sh", 528): ("verify_root_file_if_exists", '"${tx_path}"', "^0$"),
+    ("uninstall.sh", 547): ("verify_root_dir_component", '"${app_path}"', "^(0|80)$"),
+    ("uninstall.sh", 616): ("verify_root_file_if_exists", '"${marker_path}"', "^0$"),
+    ("uninstall.sh", 1320): ("verify_root_file_if_exists", '"${tx_file}"', "^0$"),
+    ("uninstall.sh", 1545): ("verify_root_dir_component", '"${entry}"', "^0$"),
+    ("uninstall.sh", 1550): ("verify_root_file_if_exists", '"${entry}"', "^0$"),
+    ("uninstall.sh", 1578): ("verify_root_dir_component", '"/Library"', "^0$"),
+    ("uninstall.sh", 1579): ("verify_root_dir_component", '"/Library/Application Support"', "^0$"),
+    ("uninstall.sh", 1580): ("verify_root_dir_component", '"${SUPPORT_DIR}"', "^0$"),
+    ("uninstall.sh", 1581): ("verify_root_dir_component", '"${BIN_DIR}"', "^0$"),
+    ("uninstall.sh", 1582): ("verify_root_dir_component", '"${DATA_DIR}"', "^0$"),
+    ("uninstall.sh", 1583): ("verify_root_dir_component", '"${SUPPORT_DIR}/scripts"', "^0$"),
+    ("uninstall.sh", 1584): ("verify_root_dir_component", '"/Library/Logs"', "^0$"),
+    ("uninstall.sh", 1585): ("verify_root_dir_component", '"${LOG_DIR}"', "^0$"),
+    ("uninstall.sh", 1586): ("verify_root_dir_component", '"/Library/LaunchDaemons"', "^0$"),
+    ("uninstall.sh", 1587): ("verify_root_dir_component", '"/Applications"', "^(0|80)$"),
+    ("uninstall.sh", 1588): ("verify_root_dir_component", '"/private"', "^0$"),
+    ("uninstall.sh", 1589): ("verify_root_dir_component", '"/private/var"', "^0$"),
+    ("uninstall.sh", 1590): ("verify_root_dir_component", '"${RUN_DIR}"', "^(0|1)$"),
+    ("uninstall.sh", 1591): ("verify_root_file_if_exists", '"${PLIST_PATH}"', "^0$"),
+    ("uninstall.sh", 1592): ("verify_root_file_if_exists", '"${LEGACY_PLIST_PATH}"', "^0$"),
+    ("uninstall.sh", 1598): ("verify_root_file_if_exists", '"${OWNERSHIP_MARKER}"', "^0$"),
 }
 
 # Each site:
@@ -358,20 +431,50 @@ def reconstruct_old_function_from_site(fn_code: str, site_line: str, form: str, 
     return fn_code.replace(site_line, parsed["old_line"], 1)
 
 
-def collect_caller_regexes(script_name: str, func_name: str) -> set[str]:
-    call_re = re.compile(rf"^\s*{re.escape(func_name)}\s+(?:\"[^\"]+\"|\S+)\s+'([^']+)'(?:\s|$)")
-    found: set[str] = set()
-    lines = (MACOS_DIR / script_name).read_text(encoding="utf-8").splitlines()
-    for lineno, line in enumerate(lines, 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith(f"{func_name}()"):
-            continue
-        if re.match(rf"^{re.escape(func_name)}\b", stripped):
-            m = call_re.match(line)
-            if not m:
-                raise AssertionError(f"Unparseable call to {func_name} at {script_name}:{lineno}: {line!r}")
-            found.add(m.group(1))
-    return found
+HELPER_RE = re.compile(r"\b(verify_root_dir_component|verify_root_file_if_exists)\b(?!\(\))")
+CALL_ARGS_RE = re.compile(
+    r"""\s+("[^"]+"|\S+)\s+'([^']+)'(?:\s|$)"""
+)
+
+
+def audit_callers(script_lines: dict[str, list[str]]) -> dict[tuple[str, str], set[str]]:
+    actual = {}
+    for script, lines in script_lines.items():
+        for lineno, line in enumerate(lines, 1):
+            if line.lstrip().startswith("#"):
+                continue
+            helper = HELPER_RE.search(line)
+            if not helper:
+                continue
+            args = CALL_ARGS_RE.match(line, helper.end())
+            if not args or HELPER_RE.search(line, helper.end()):
+                expected = EXPECTED_CALLERS.get((script, lineno), "<no call>")
+                raise AssertionError(
+                    f"{script}:{lineno}: expected {expected}, actual unparseable call {line.strip()!r}"
+                )
+            actual[script, lineno] = (helper.group(1), *args.groups())
+
+    def describe(call):
+        if call is None:
+            return "<no call>"
+        func, target, regex = call
+        return f"{func} {target} '{regex}'"
+
+    errors = []
+    for key in sorted(EXPECTED_CALLERS.keys() | actual.keys()):
+        expected = EXPECTED_CALLERS.get(key)
+        observed = actual.get(key)
+        if expected != observed:
+            script, lineno = key
+            errors.append(f"{script}:{lineno}: expected {describe(expected)}, actual {describe(observed)}")
+    if errors:
+        raise AssertionError("\n".join(errors))
+
+    # Deduplicate only for the separate test-value coverage assertions.
+    values: dict[tuple[str, str], set[str]] = {}
+    for (script, _), (func, _, regex) in actual.items():
+        values.setdefault((script, func), set()).add(regex)
+    return values
 
 
 class Sc2337RegressionTests(unittest.TestCase):
@@ -395,15 +498,9 @@ class Sc2337RegressionTests(unittest.TestCase):
                 if "grep -Eq " in line:
                     discovered.append((script_name, lineno))
 
+        observed_callers = audit_callers(script_lines)
+        self.assertEqual(observed_callers, EXPECTED_CALLER_REGEXES)
         self.assertEqual(discovered, [(s[1], s[2]) for s in SITES])
-
-        # Audit real caller-passed regex values for parameterized helpers.
-        observed_callers: dict[tuple[str, str], set[str]] = {}
-        for (script_name, func_name), expected_set in EXPECTED_CALLER_REGEXES.items():
-            actual_set = collect_caller_regexes(script_name, func_name)
-            with self.subTest(caller_audit=f"{script_name}:{func_name}"):
-                self.assertEqual(actual_set, expected_set)
-            observed_callers[(script_name, func_name)] = actual_set
 
         param_test_values_seen: set[str] = set()
         for (
@@ -442,6 +539,22 @@ class Sc2337RegressionTests(unittest.TestCase):
         # Ensure parameterized test values cover every distinct real caller regex across scripts.
         all_caller_regexes = set().union(*observed_callers.values())
         self.assertEqual(param_test_values_seen, all_caller_regexes)
+
+    def test_01b_reject_existing_regex_at_wrong_call_site(self):
+        scripts = {
+            name: (MACOS_DIR / name).read_text(encoding="utf-8").splitlines()
+            for name in ("preinstall", "postinstall", "uninstall.sh")
+        }
+        lines = scripts["preinstall"]
+        target = 'verify_root_dir_component "${app_path}"'
+        [lineno] = [i for i, line in enumerate(lines, 1) if line.strip().startswith(target)]
+        lines[lineno - 1] = lines[lineno - 1].replace("'^(0|80)$'", "'^0$'")
+        with self.assertRaises(AssertionError) as error:
+            audit_callers(scripts)
+        self.assertEqual(
+            str(error.exception),
+            f"preinstall:{lineno}: expected {target} '^(0|80)$', actual {target} '^0$'",
+        )
 
     def test_02_source_extracted_180_normal_and_30_synthetic_sigpipe_comparisons(self):
         normal_checked = 0
