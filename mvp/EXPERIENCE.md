@@ -403,3 +403,9 @@ Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN�
 
 - **维护线口径**：2.x 线（`mvp/mac-tun`，最终提交 `f31e8b3` / `mvp-0.2.13`）已冻结，不再发布修复包；后续仅在 3.x 线（`mvp/cli`）持续维护，待桌面界面整合后统一核定 `0.3.6`（构建号 20）。
 - **迁移核对结论**：`mvp/app/Resources/{start,stop}-mihomo.sh` 与 `mvp/tests/{route_cleanup_test.py,air_trace_test.py}` 在 3.x 与 0.2.13 保持同源，`mvp/app/main.swift` 为 0.2.13 纯超集；3.x CLI 独立控制面补齐了 6 项缺口（Gap A–F）：(A) `start` 失败及 `monitor` 自动停机前落盘脱敏 `cli-last-diagnostics.txt`（0600，省略 `proxies:` 段并脱敏 UUID）；(B) 过期/损坏 `cli-proxy.json` 隔离为 `.stale` 而不套用，同时保留仍待恢复的有效备份；(C) 复用 `launchMonitor()` 既有等待窗口在返回成功前复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由（不增固定等待）；(D) `AgentCLI` 补 `umask 077` 与 `0600` 权限、全服务代理校验、`status` 动态涵盖 `routes-owned` 目标与 `dnsSession`/`routesOwned`/`tailscaleDnsOverride`、残留会话告警、helper 退出码 `10..20` 分阶段提示，以及无头 `dns-check`/`claude-trace`/`sniffer-ip-test` 子命令；(E) `route_cleanup_test.py --cli-bodies` 对打包生成的真实 `start-body`/`stop-body` 全量复跑 2.x 路由/清理/DNS/IPv6 回归；(F) 文档明确 2.x 冻结、只维护 3.x。
+
+## 0.3.6 GUI 改版与 3.x 统一发布（2026-12-14）
+
+- 整合 3.x 桌面连接窗口改版与 2.x→3.x CLI 迁移收口（`ab2c7095`），构建号 20。桌面端采用 380×360 pt 原生 SwiftUI/AppKit 浅深自适应单窗，状态、出口、团队密钥（含行内「更换…」）与单一主操作按规格逐字文案与原位恢复落地；「帮助 → 诊断…」默认关闭且仅保留四项（最近结果、检查出口、快速自检、打开 iplocation.net ↗），手动网络探针与原始日志下沉 CLI，保留 CLI 全部功能与既有自动校验、授权、teamkey 导入更换及连接逻辑。
+- 正式包 `~/Downloads/ClaudeGuardMVP-0.3.6/ClaudeGuardMVP-0.3.6.zip`（21639689 字节）SHA-256 为 `db8dedd932f059187e106a2d7385d0d2f7b789cfc6e3f9232442e3dbc2cf505d`，主二进制 SHA-256 为 `4add6328cbecf8c06a8021abf15dd9f5e34c8771cbf5bd63ef99968e5e73a863`。解压后 `Info.plist`（0.3.6 / 20）、ad-hoc 签名、无构建机路径与无敏感信息检查均通过，原有 0.3.5 包未覆盖。
+- 回归结果：`--ui-state-test` 29/29、`--preflight-test` 19/19、`--claude-trace-test` 20/20、`--connect-guard-test` 9/9、`--proxy-backup-test` 17/17、`--proxy-session-flow-test` 18/18、`--failure-message-test` 5/5、`--selftest` PASS、`route_cleanup_test.py` 源码 352/352 与 `--cli-bodies` 352/352、`cli_test.py` 全过。真实 App 视图渲染覆盖浅色待机/已连接、深色连接中/断开失败、浅深诊断面板、高对比长警告、减动态与本机实态；真机管理员起停、VoiceOver 与键盘人工复核待 Air 验收。

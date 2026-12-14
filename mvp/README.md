@@ -1,6 +1,6 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.5`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.6`）
 
-> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与代理/DNS 会话修复均已迁移并在 3.x 持续维护（整合桌面界面后统一核定 `0.3.6`）。
+> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与代理/DNS 会话修复均已迁移并在 3.x 持续维护，现随 3.x 桌面界面改版统一发布 `0.3.6`（构建号 20）。
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -22,9 +22,9 @@ mvp/
 └── VERIFY.md                       # 真机 5 步验收清单
 ```
 
-## 0.3.5 终端使用
+## 0.3.6 桌面窗口与终端使用
 
-构建号 19。入口脚本和复核进程均运行独立的 `Contents/Resources/cli/guard-cli`，不会调用 GUI 主程序。CLI 只把运行中的本轮 mihomo、tun.name、活动接口和 routes-owned 同时确认的前缀视为自有路由。启动前遇到外来短前缀仍拒绝连接。
+构建号 20。桌面端升级为 380×360 pt 原生 SwiftUI/AppKit 浅深自适应单窗：仅展示状态图形与标题、两行核心信息（出口、团队密钥含行内「更换…」）及底部单一主操作，支持故障原位恢复；手动复核工具（最近结果、检查出口、快速自检、打开 iplocation.net ↗ 共四项）收进默认关闭的「帮助 → 诊断…」面板（Esc 关闭），原始日志与底层网络探针全部下沉至 CLI。入口脚本和复核进程均运行独立的 `Contents/Resources/cli/guard-cli`，不会调用 GUI 主程序。CLI 只把运行中的本轮 mihomo、tun.name、活动接口和 routes-owned 同时确认的前缀视为自有路由。启动前遇到外来短前缀仍拒绝连接。
 
 保留 0.2.13 的 IPv6 防护。安装和卸载通过 macOS 系统授权框请求管理员权限，无需终端 TTY。请在已解锁的登录桌面运行，等待授权完成，密码只在系统授权框输入。若系统已有有效授权，可能直接继续。取消或失败时，CLI 返回非零状态，JSON 中的 `stage` 和 `code` 标明失败阶段与错误码。请勿在 CLI 参数或日志中提供密码。
 
@@ -34,7 +34,7 @@ CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 
 
 CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
 
-**Air 由机主操作管理员授权。** 验收安装时无需启动 TUN。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.5 重新安装。
+**Air 由机主操作管理员授权。** 验收安装时无需启动 TUN。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.6 重新安装。
 
 解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
 
@@ -100,8 +100,8 @@ cd mvp
 产物：
 
 ```
-~/Downloads/ClaudeGuardMVP-0.3.5/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-0.3.5/ClaudeGuardMVP-0.3.5.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-0.3.6/ClaudeGuardMVP.app
+~/Downloads/ClaudeGuardMVP-0.3.6/ClaudeGuardMVP-0.3.6.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。

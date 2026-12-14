@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.5/ClaudeGuardMVP.app"))
+app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.6/ClaudeGuardMVP.app"))
 resources = app / "Contents/Resources"
 cli = resources / "cli"
 tool = cli / "claude-guard-mvp"
@@ -75,7 +75,7 @@ route_test = Path(__file__).resolve().with_name("route_cleanup_test.py")
 run(sys.executable, route_test, "--cli-bodies", cli, "--workers", "6", "--scenario", cli_route_scenarios)
 print("packaged CLI start-body/stop-body passed 13 core 2.x route/DNS/IPv6 scenarios")
 
-assert b"0.3.5" in run(tool, "--help")
+assert b"0.3.6" in run(tool, "--help")
 for command in ("status", "env", "preflight", "selftest"):
     result = check(command)
     if command != "selftest":

@@ -13,7 +13,7 @@ enum AgentCLI {
     static let diagnosticsFile = Env.runtimeDir.appendingPathComponent("cli-last-diagnostics.txt")
     static let auth = "需要先 install-helper 或授权"
     static let help = """
-    claude-guard-mvp 0.3.5  <command> [--json]
+    claude-guard-mvp 0.3.6  <command> [--json]
       install-helper | uninstall-helper   管理员授权
       start [--teamkey PATH] | stop | status
       check [--teamkey PATH] | selftest [--teamkey PATH]
