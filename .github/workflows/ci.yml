@@ -265,11 +265,7 @@ jobs:
           files=(packaging/macos/{preinstall,postinstall,uninstall.sh,build-pkg.sh} packaging/macos/tests/verify-{acl-and-lifecycle,desktop-pkg}.sh)
           for f in "${files[@]}"; do bash -n "$f"; echo "bash -n $f exit=0"; done
           if ! command -v shellcheck >/dev/null; then brew install shellcheck; fi
-          # ShellCheck 0.12.0 added SC2337 (pipefail + `grep -q` race), which flags
-          # pre-existing `printf ... | grep -Eq` checks in privileged macOS installer
-          # scripts. Exclude SC2337 here instead of rewriting root installer scripts
-          # or pinning an unmaintained older binary, while keeping all other checks.
-          shellcheck -s bash -e SC2337 "${files[@]}"
+          shellcheck -s bash "${files[@]}"
           echo 'shellcheck exit=0'
 
       - name: Test macOS packaging lifecycle as an ordinary user
