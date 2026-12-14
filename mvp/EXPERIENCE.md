@@ -335,3 +335,9 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
    若日志有 `WARN: 残留外来 128.0.0.0/1 …`，把整行和 netstat 发回。
 7. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
    再用 `--env` / `--diagnostics` / `--selftest` / `--claude-trace` 收集状态。
+
+## 0.2.11 · 普通查询也可能返回 IFSCOPE
+
+Air 在 16:13:20 报 `expected en0 via 10.26.0.1 (unscoped; scoped only)`。当时 223.5.5.5 的实际出口已经是 en0。普通查询描述调用方式，结果里的 `IFSCOPE` 描述内核选中的路由，两者可以同时成立。
+
+添加时仍优先经物理网关安装 scoped 主机路由，普通查询未选中物理接口时再补普通主机路由。验证时分别模拟普通 socket 和绑定物理接口的 socket，检查两者的实际出口。回归测试要区分普通查询能选中 scoped 路由和仅绑定查询能选中它的情况。后者若补路由失败，普通流量仍走 TUN，必须回滚。清理仍按记录的路由归属和下一跳核对。
