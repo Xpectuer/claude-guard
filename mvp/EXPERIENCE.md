@@ -341,3 +341,11 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 Air 在 16:13:20 报 `expected en0 via 10.26.0.1 (unscoped; scoped only)`。当时 223.5.5.5 的实际出口已经是 en0。普通查询描述调用方式，结果里的 `IFSCOPE` 描述内核选中的路由，两者可以同时成立。
 
 添加时仍优先经物理网关安装 scoped 主机路由，普通查询未选中物理接口时再补普通主机路由。验证时分别模拟普通 socket 和绑定物理接口的 socket，检查两者的实际出口。回归测试要区分普通查询能选中 scoped 路由和仅绑定查询能选中它的情况。后者若补路由失败，普通流量仍走 TUN，必须回滚。清理仍按记录的路由归属和下一跳核对。
+
+## 0.2.12 · 已识别域名的 QUIC 仍可能直连
+
+Air 日志包内 app 版本为 0.3.1 build 14，仓库修复基线为 0.2.11。原始 mihomo.log 的 SHA-256 为 `231fe83b4391c9d325142e582bc324719d79b8dc17fa0bae92af554e76e1ef2e`。同一域名的 TCP 58839 命中 DomainSuffix，UDP 55176、50328 命中 Match using DIRECT。停机后 runtime.yaml 已删除，无法直接核实当时的全部配置。
+
+用同一内核和 OpenSSL QUIC Initial 做对照，`udp: false` 时先嗅探出 claude.ai，随后出现 `PROXY UDP is not supported`，再落入 DIRECT。设为 true 后命中 DomainSuffix 并收到真实中转的 QUIC 回包。这个实验解释了为什么增加嗅探规则仍可能泄漏。trace 的 ip 字段代表被观察到的出口，不能单凭它反推 DNS。中转按域名放行，裸 IP 命中代理也可能被拒绝。
+
+TUN 日志改为 debug。系统日志中的 `Claude trace window` 只表示探测期间出现的匹配行，并发请求可能共用该窗口。断开仍删除原始配置，失败快照另存不含 proxies 段的配置供复查。

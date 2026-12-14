@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，发布标签 `mvp-0.2.11`）
+# Claude Guard MVP（macOS，发布标签 `mvp-0.2.12`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -54,7 +54,7 @@ cd mvp
 
 ```
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.11.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.12.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -102,7 +102,7 @@ ClaudeGuardMVP.app/Contents/
 
 1. 读取 teamkey（Ed25519 验签 → AES-256-GCM 解密），明文只在内存。
 2. 生成 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml`（`chmod 600`），内容：
-   单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: false`）、
+   单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: true`）、
    `tun`（`gvisor` / `auto-route: true` / `auto-detect-interface` / `mtu 1500` /
    `dns-hijack any:53` / `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
    `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起 TLS SNI / HTTP Host，
@@ -161,6 +161,13 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+
+## 0.2.12（2026-12-14）修复 Claude QUIC 直连
+
+- `ClaudeGuardMVP-0.2.12.zip`，构建号 15，SHA-256 为 `6aa8185853512828b8a3894f564eef54f14a22d35e12718fd84452f56a64f7e3`。
+- VLESS 开启 UDP，TLS、HTTP、QUIC 共享嗅探和域名规则。11 个 Claude 域优先匹配 PROXY。域名未命中时，[Anthropic 公布的入站段](https://platform.claude.com/docs/en/api/ip-addresses) `160.79.104.0/23` 走 PROXY。Air 的出口地址 `117.131.35.214/32` 只对没有域名的 80/443 流量兜底，这一小部分流量仍可能包含其他服务。两条规则均禁止主动解析。
+- 连接自检继续使用无代理的系统网络栈访问 `https://claude.ai/cdn-cgi/trace`，允许协商 HTTP/3。CN 或其他错误出口触发断开，手动检查已运行的 MVP 时同样处理。仅命中 PROXY 不足以判定成功，仍需团队 IP 和 SG。
+- 失败快照和 QUIC 复现步骤见 [VERIFY.md](VERIFY.md)。保留 0.2.11 的 DNS、代理 IFSCOPE 和外来路由检查。
 
 ## 0.2.11（2026-12-14）允许普通查询选中 scoped 路由
 
