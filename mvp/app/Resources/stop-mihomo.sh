@@ -32,6 +32,14 @@ PIDF="$RUNTIME_DIR/mihomo.pid"
 LOG="$RUNTIME_DIR/mihomo.log"
 TUN_NAME_FILE="$RUNTIME_DIR/tun.name"
 
+# 0.2.5: the system DNS is a per-session change too. start-mihomo.sh writes
+# dns-session before it points the physical service at 223.5.5.5/119.29.29.29;
+# stop restores exactly that file and deletes it. An old or broken file is
+# renamed `.stale` and never applied.
+NETSETUP="/usr/sbin/networksetup"
+DNS_SESSION="$RUNTIME_DIR/dns-session"
+DNS_SESSION_STALE="$RUNTIME_DIR/dns-session.stale"
+
 say() {
   printf '%s\n' "$*" >&2
   if [ -f "$LOG" ]; then
@@ -58,6 +66,60 @@ route_iface() {
 
 route_gateway() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
+}
+
+# Negative DNS cache survives a route change: the Air had `dig` answering while
+# `curl` still said "Could not resolve host". Flush before and after the restore.
+flush_dns() {
+  /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+  /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+}
+
+dns_session_field() {
+  /usr/bin/awk -v k="$1" 'index($0, k ":") == 1 { print substr($0, length(k) + 3); exit }' \
+    "$DNS_SESSION" 2>/dev/null
+}
+
+dns_session_servers() {
+  /usr/bin/awk 'index($0, "dns:") == 1 { print substr($0, 6) }' "$DNS_SESSION" 2>/dev/null
+}
+
+restore_dns_session() {
+  why="$1"
+  [ -f "$DNS_SESSION" ] || return 0
+  now="$(/bin/date +%s)"
+  created="$(dns_session_field created)"
+  svc="$(dns_session_field service)"
+  empty="$(dns_session_field empty)"
+  case "${created:-}" in
+    ''|*[!0-9]*) created=0 ;;
+  esac
+  age=$((now - created))
+  if [ -z "$svc" ] || [ "$created" -eq 0 ] || [ "$age" -gt 43200 ] || [ "$age" -lt -300 ]; then
+    mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
+    say "WARN: ignored stale DNS session (service: ${svc:-unknown}, ${age}s old); it was not applied"
+    flush_dns
+    return 0
+  fi
+  servers="$(dns_session_servers | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
+  if [ "$empty" = "1" ] || [ -z "$servers" ]; then
+    if "$NETSETUP" -setdnsservers "$svc" Empty >/dev/null 2>&1; then
+      say "system DNS restored on $svc: Empty ($why)"
+      rm -f "$DNS_SESSION"
+    else
+      say "WARN: cannot restore system DNS on $svc (networksetup failed); session file kept at $DNS_SESSION"
+    fi
+  else
+    # shellcheck disable=SC2086 # one argument per saved server, names may have spaces
+    if "$NETSETUP" -setdnsservers "$svc" $servers >/dev/null 2>&1; then
+      say "system DNS restored on $svc: $servers ($why)"
+      rm -f "$DNS_SESSION"
+    else
+      say "WARN: cannot restore system DNS on $svc (networksetup failed); session file kept at $DNS_SESSION"
+    fi
+  fi
+  flush_dns
+  return 0
 }
 
 # Destroy exactly the interface we recorded, and only while it owns
@@ -109,6 +171,8 @@ if [ -f "$PIDF" ]; then
     *)
       if kill -0 "$PID" 2>/dev/null && ps -p "$PID" -o command= 2>/dev/null | grep -Fq "$CFG"; then
         kill_wait "$PID" || {
+          restore_dns_session "stop: mihomo $PID did not exit"
+          flush_dns
           echo "ERROR: mihomo $PID did not exit" >&2
           exit 21
         }
@@ -117,6 +181,8 @@ if [ -f "$PIDF" ]; then
   esac
   rm -f "$PIDF"
 fi
+
+flush_dns
 
 # Safety net: any mihomo still bound to our exact config path (never another
 # user's, never FlClash/ClashX, never the old ClaudeGuard daemon).
@@ -185,6 +251,12 @@ done
 
 rm -f "$CFG"
 rm -rf "$ENGINE" 2>/dev/null || true
+
+# 0.2.5: put the system DNS back even when the route cleanup found a problem
+# (and even if mihomo is still around, handled above), so a failed stop cannot
+# leave the owner without DNS.
+restore_dns_session "stop"
+flush_dns
 
 if ps -axo command= 2>/dev/null | grep -F "$CFG" | grep -v grep >/dev/null 2>&1; then
   echo "ERROR: mihomo still running for $RUNTIME_DIR" >&2

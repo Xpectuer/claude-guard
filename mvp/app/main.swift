@@ -22,6 +22,9 @@ enum Env {
     static var runtimeYAML: URL { runtimeDir.appendingPathComponent("runtime.yaml") }
     static var pidFile: URL { runtimeDir.appendingPathComponent("mihomo.pid") }
     static var tunNameFile: URL { runtimeDir.appendingPathComponent("tun.name") }
+    /// 0.2.5: the saved pre-session system DNS. Written by start-mihomo.sh,
+    /// restored and deleted by stop-mihomo.sh.
+    static var dnsSession: URL { runtimeDir.appendingPathComponent("dns-session") }
     static var logFile: URL { runtimeDir.appendingPathComponent("mihomo.log") }
     /// Snapshot of routing/DNS/log state taken when a connect attempt fails.
     static var diagnosticFile: URL { runtimeDir.appendingPathComponent("last-connect-diagnostics.txt") }
@@ -339,7 +342,10 @@ enum ConfigBuilder {
         tun:
           enable: true
           stack: gvisor
-          auto-route: true
+          # 0.2.5: auto-route stays off. mihomo re-installed 0/1 + 128/1 *after*
+          # our /32 host routes and silently moved them into utunN; start-mihomo.sh
+          # now owns all three routes and adds -ifscope to the host routes.
+          auto-route: false
           auto-detect-interface: true
           mtu: 1500
           dns-hijack:
@@ -923,6 +929,19 @@ enum TunProbe {
             }
         }
         lines.append("dns: \(dnsSummary())")
+        let defaults = DNSProbe.defaultResolvers()
+        lines.append("dns default resolvers (scutil --dns): \(defaults.isEmpty ? "none" : defaults.joined(separator: ", "))")
+        lines.append("tailscale DNS override: \(DNSProbe.tailscaleOverridesDefault() ? "YES (100.100.100.100 bypasses the TUN)" : "no")")
+        if let service = DNSProbe.currentService() {
+            let dns = DNSProbe.serviceDNS(service.service)
+            lines.append("network service for \(service.iface): \(service.service), DNS \(dns.isEmpty ? "Empty" : dns.joined(separator: ", "))")
+        } else {
+            lines.append("network service: unknown (cannot map the default interface)")
+        }
+        if let legacy = DNSProbe.legacyServiceWarning() {
+            lines.append("legacy service: \(legacy)")
+        }
+        lines.append("dns session: \(FileManager.default.fileExists(atPath: Env.dnsSession.path) ? "present (stop restores it)" : "none")")
         let tail = logTail(12)
         if !tail.isEmpty { lines.append("mihomo.log tail:\n\(tail)") }
         return lines.joined(separator: "\n")
@@ -931,6 +950,199 @@ enum TunProbe {
     static func logTail(_ lines: Int = 8) -> String {
         guard let raw = try? String(contentsOf: Env.logFile, encoding: .utf8) else { return "" }
         return raw.split(separator: "\n").suffix(lines).joined(separator: "\n")
+    }
+}
+
+/// Read-only DNS / network-service probes for the 0.2.5 Air failures.
+///
+/// `networksetup` DNS is per *network service* (Wi-Fi), not per interface, so the
+/// script has to map the interface that owns the default route to its service.
+/// `scutil --dns` is the only place that shows whether Tailscale's
+/// 100.100.100.100 is the *default* resolver (it bypasses the TUN) or merely a
+/// supplemental one for ts.net (harmless).
+enum DNSProbe {
+    static let networksetup = "/usr/sbin/networksetup"
+
+    /// `(6) Wi-Fi` + `(Hardware Port: Wi-Fi, Device: en0)` blocks. The first
+    /// service listed for a device is the highest-priority one in the order.
+    static func service(for iface: String) -> String? {
+        let out = Shell.run(networksetup, ["-listnetworkserviceorder"]).output
+        var current: String?
+        for raw in out.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.range(of: "^\\((\\d+|\\*)\\) ", options: .regularExpression) != nil {
+                current = line.replacingOccurrences(of: "^\\((\\d+|\\*)\\) ", with: "",
+                                                    options: .regularExpression)
+                continue
+            }
+            guard line.hasPrefix("(Hardware Port:"), let r = line.range(of: "Device: ") else { continue }
+            var device = String(line[r.upperBound...])
+            device = device.trimmingCharacters(in: CharacterSet(charactersIn: ") "))
+            if device == iface, let name = current, !name.isEmpty { return name }
+        }
+        return nil
+    }
+
+    static func currentService() -> (iface: String, service: String)? {
+        guard let iface = TunProbe.defaultInterface(), let service = service(for: iface) else { return nil }
+        return (iface, service)
+    }
+
+    static func serviceDNS(_ service: String) -> [String] {
+        guard !service.isEmpty else { return [] }
+        let out = Shell.run(networksetup, ["-getdnsservers", service]).output
+        return out.split(separator: "\n").compactMap { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.contains("There aren't any DNS Servers") else { return nil }
+            let isV4 = line.range(of: "^\\d{1,3}(\\.\\d{1,3}){3}$", options: .regularExpression) != nil
+            let isV6 = line.range(of: "^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$", options: .regularExpression) != nil
+            return isV4 || isV6 ? line : nil
+        }
+    }
+
+    /// Split `scutil --dns` into resolver blocks.
+    private static func resolverBlocks() -> [(nameservers: [String], flags: String, hasDomain: Bool)] {
+        parseResolvers(Shell.run("/usr/sbin/scutil", ["--dns"]).output)
+    }
+
+    /// Pure parser (also covered by `--preflight-test` with Air-shaped output).
+    static func parseResolvers(_ out: String) -> [(nameservers: [String], flags: String, hasDomain: Bool)] {
+        var blocks: [(nameservers: [String], flags: String, hasDomain: Bool)] = []
+        var servers: [String] = []
+        var flags = ""
+        var hasDomain = false
+        var open = false
+        func flush() {
+            guard open else { return }
+            blocks.append((servers, flags, hasDomain))
+            servers = []
+            flags = ""
+            hasDomain = false
+        }
+        for raw in out.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("resolver #") {
+                flush()
+                open = true
+                continue
+            }
+            if line.isEmpty {
+                flush()
+                open = false
+                continue
+            }
+            if line.hasPrefix("nameserver[") {
+                let value = line.split(separator: ":", maxSplits: 1).last?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                if !value.isEmpty { servers.append(value) }
+            } else if line.hasPrefix("flags") {
+                flags = line
+            } else if line.hasPrefix("domain") {
+                hasDomain = true
+            }
+        }
+        flush()
+        return blocks
+    }
+
+    /// Default (non-supplemental, non-scoped, no search domain) resolvers.
+    static func defaultResolvers() -> [String] {
+        defaults(from: parseResolvers(Shell.run("/usr/sbin/scutil", ["--dns"]).output))
+    }
+
+    static func defaults(from blocks: [(nameservers: [String], flags: String, hasDomain: Bool)]) -> [String] {
+        var result: [String] = []
+        for block in blocks {
+            if block.flags.contains("Supplemental") || block.flags.contains("Scoped") || block.hasDomain { continue }
+            for server in block.nameservers where !result.contains(server) { result.append(server) }
+        }
+        return result
+    }
+
+    static func allResolvers() -> [String] {
+        var result: [String] = []
+        for block in resolverBlocks() {
+            for server in block.nameservers where !result.contains(server) { result.append(server) }
+        }
+        return result
+    }
+
+    /// Tailscale "override local DNS" puts 100.100.100.100 in the default resolver
+    /// list, where the TUN's dns-hijack cannot see it (Air 0.2.4: SERVFAIL).
+    static func tailscaleOverridesDefault() -> Bool {
+        tailscaleOverrides(parseResolvers(Shell.run("/usr/sbin/scutil", ["--dns"]).output))
+    }
+
+    static func tailscaleOverrides(_ blocks: [(nameservers: [String], flags: String, hasDomain: Bool)]) -> Bool {
+        defaults(from: blocks).contains("100.100.100.100")
+    }
+
+    static func tailscalePresent() -> Bool {
+        allResolvers().contains(where: { $0.hasPrefix("100.100.100.100") || $0.hasPrefix("fd7a:115c:a1e0:") })
+    }
+
+    /// The resolver the app's URLSession will actually use (getaddrinfo, same as
+    /// curl). Used by --dns-check before the owner starts a connect attempt.
+    static func resolve(_ host: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var info: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &info) == 0, let first = info else { return [] }
+        defer { freeaddrinfo(first) }
+        var out: [String] = []
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let cur = cursor {
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(cur.pointee.ai_addr, cur.pointee.ai_addrlen,
+                           &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let value = String(cString: buffer)
+                if !out.contains(value) { out.append(value) }
+            }
+            cursor = cur.pointee.ai_next
+        }
+        return out
+    }
+
+    /// The old product's root daemon may still own routes/DNS. Detect it for a
+    /// warning; never kill it (that needs its own admin approval, and the owner
+    /// may still be using it on that machine).
+    static func legacyServiceWarning() -> String? {
+        let pids = Shell.pgrep("claude-guard-service")
+        if !pids.isEmpty {
+            let list = pids.map(String.init).joined(separator: ",")
+            return "旧 ClaudeGuard 服务在跑（pid \(list)），可能与 TUN/路由/DNS 冲突；请先停旧服务或在干净环境测试"
+        }
+        let list = Shell.run("/bin/launchctl", ["list"]).output
+        if list.contains("com.claudeguard") {
+            return "launchd 里仍有 com.claudeguard，可能与 TUN/路由/DNS 冲突；请先停旧服务"
+        }
+        return nil
+    }
+}
+
+/// The start helper's failure text, recovered from osascript's wrapper line:
+///
+///   0:137: execution error: ERROR: DNS/proxy host route for 223.5.5.5 uses
+///   utun13 after TUN takeover, expected en0 (16)
+///
+/// A generic 「启动 mihomo 失败」 hides the one line the owner needs (0.2.4 Air).
+enum ScriptFailure {
+    static func detail(from output: String) -> String {
+        var lines: [String] = []
+        for raw in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            line = line.replacingOccurrences(of: " \\(-?\\d+\\)$", with: "", options: .regularExpression)
+            if let r = line.range(of: "ERROR:") {
+                line = String(line[r.lowerBound...])
+            } else if let r = line.range(of: "execution error:") {
+                line = String(line[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+            }
+            if !line.isEmpty { lines.append(line) }
+        }
+        if let error = lines.first(where: { $0.hasPrefix("ERROR:") }) { return error }
+        return lines.first ?? "脚本没有输出原因"
     }
 }
 
@@ -1338,6 +1550,7 @@ final class AppModel: ObservableObject {
     @Published var teamKeyError: String?
     @Published var systemProxy: SystemProxyState = SystemProxyState()
     @Published var tunConflict: String?
+    @Published var preflightWarnings: [String] = []
     @Published var hasProxyBackup = false
     @Published var probeResult: String?
     @Published var quickCheckBusy = false
@@ -1370,6 +1583,21 @@ final class AppModel: ObservableObject {
             logTail = logTail.isEmpty ? note : "\(note)\n\(logTail)"
         }
         tunConflict = TunProbe.conflictingTun()
+        // 0.2.5 preflight: the old daemon may own routes/DNS, and Tailscale DNS
+        // can make every lookup bypass the TUN. Both are warnings, not blocks:
+        // the Air owner decides when to stop the old service / turn off
+        // Tailscale DNS (the app never changes either).
+        var warnings: [String] = []
+        if let legacy = DNSProbe.legacyServiceWarning() { warnings.append(legacy) }
+        if DNSProbe.tailscaleOverridesDefault() {
+            warnings.append("检测到 Tailscale DNS（100.100.100.100 是默认 resolver）会绕过 TUN；请临时关闭 Tailscale DNS 或把 Wi-Fi DNS 设为 223.5.5.5，可用 --dns-check 自检")
+        }
+        // A session file with no live mihomo means a start/stop did not finish its
+        // DNS restore (networksetup failure, killed script): stop retries it.
+        if !TunProbe.ourProcessRunning(), FileManager.default.fileExists(atPath: Env.dnsSession.path) {
+            warnings.append("检测到未恢复的系统 DNS 会话（dns-session）；请点「断开」恢复原有 DNS")
+        }
+        preflightWarnings = warnings
         // Only speak for an idle app: a .failed phase already carries the real
         // diagnosis (and its log tail), and .connected must not be downgraded.
         if case .idle = phase {
@@ -1425,7 +1653,9 @@ final class AppModel: ObservableObject {
             return
         }
         phase = .connecting
-        logTail = ""
+        logTail = preflightWarnings.isEmpty
+            ? ""
+            : preflightWarnings.map { "⚠️ \($0)" }.joined(separator: "\n")
 
         // 0.2.4: every attempt gets a session snapshot of the system proxy, even
         // when everything is already off. A usable snapshot from the manual
@@ -1473,7 +1703,13 @@ final class AppModel: ObservableObject {
             if out.contains("-128") || out.localizedCaseInsensitiveContains("canceled") {
                 phase = .failed("已取消管理员授权")
             } else {
-                phase = .failed("启动 mihomo 失败")
+                // 0.2.5: show the script's own ERROR line (e.g. "DNS/proxy host
+                // route for 223.5.5.5 uses utun13 …"), not a generic message.
+                let detail = ScriptFailure.detail(from: out)
+                let cleanup = TunProbe.ourProcessRunning()
+                    ? "mihomo 仍在运行，请点「断开」清理"
+                    : "mihomo 未运行或已停止，无需清理"
+                phase = .failed("启动失败：\(detail)（\(cleanup)）")
                 logTail = out
             }
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
@@ -1564,6 +1800,7 @@ final class AppModel: ObservableObject {
         let leftoverTun = TunProbe.residualTun()
         let leftoverFiles = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
             || FileManager.default.fileExists(atPath: Env.pidFile.path)
+            || FileManager.default.fileExists(atPath: Env.dnsSession.path)
         guard TunProbe.ourProcessRunning() || leftoverTun != nil || leftoverFiles else {
             phase = .idle
             probeResult = nil
@@ -1595,7 +1832,8 @@ final class AppModel: ObservableObject {
 
     /// Best-effort synchronous cleanup used when the app terminates.
     func cleanupBeforeQuit() -> Bool {
-        guard TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil else {
+        let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
+        guard TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns else {
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
             return true
         }
@@ -1807,6 +2045,9 @@ struct ContentView: View {
                 if let conflict = model.tunConflict {
                     warningRow("⚠️ \(conflict)")
                 }
+                ForEach(model.preflightWarnings, id: \.self) { warning in
+                    warningRow("⚠️ \(warning)")
+                }
                 if !model.logTail.isEmpty {
                     Text(model.logTail)
                         .font(.system(size: 9, design: .monospaced))
@@ -1890,10 +2131,22 @@ enum CLI {
             exit(0)
         case "--proxy-backup-test":
             exit(ProxyBackupSessionTest.run())
+        case "--failure-message-test":
+            exit(ScriptFailureTest.run())
+        case "--preflight-test":
+            exit(PreflightTest.run())
+        case "--dns-check":
+            exit(dnsCheck())
         case "--env":
             let st = SystemProxyState.current()
             print("system proxy: \(st.isEnabled ? st.summary : "off")")
             print("default route interface: \(TunProbe.defaultInterface() ?? "?")")
+            if let svc = DNSProbe.currentService() {
+                let dns = DNSProbe.serviceDNS(svc.service)
+                print("network service for \(svc.iface): \(svc.service) (DNS: \(dns.isEmpty ? "Empty" : dns.joined(separator: ", ")))")
+            } else {
+                print("network service: unknown")
+            }
             print("MVP TUN: \(TunProbe.tunInterface() ?? "none")")
             for ip in ["1.1.1.1", "128.1.1.1"] {
                 print("route \(ip): \(TunProbe.routeInterface(ip) ?? "?") (gateway \(TunProbe.routeGateway(ip) ?? "-"))")
@@ -1904,6 +2157,10 @@ enum CLI {
                 print("route \(ip): \(TunProbe.routeInterface(ip) ?? "?") (gateway \(TunProbe.routeGateway(ip) ?? "-"))")
             }
             print("dns: \(TunProbe.dnsSummary())")
+            print("dns default resolvers: \(DNSProbe.defaultResolvers().joined(separator: ", "))")
+            print("tailscale dns override: \(DNSProbe.tailscaleOverridesDefault() ? "YES" : "no")")
+            print("legacy service: \(DNSProbe.legacyServiceWarning() ?? "none")")
+            print("dns session: \(FileManager.default.fileExists(atPath: Env.dnsSession.path) ? "present (stop restores it)" : "none")")
             print("tun conflict: \(TunProbe.conflictingTun() ?? "none")")
             print("mihomo running: \(TunProbe.ourProcessRunning()) pids \(TunProbe.runningPIDs().map { String($0) }.joined(separator: ","))")
             exit(0)
@@ -2054,7 +2311,11 @@ enum CLI {
             let bound = yaml.contains("interface-name: \"\(phys)\"")
                 && yaml.contains("auto-detect-interface: false")
             print("dns/proxy interface binding: \(bound ? "PASS (\(phys))" : "FAIL (missing interface-name/auto-detect-interface)")")
-            if r.status != 0 || !sniffer || !bound { exit(1) }
+            // 0.2.5: auto-route off; start-mihomo.sh installs 0/1 + 128/1 and
+            // the -ifscope /32 routes itself.
+            let autoRouteOff = yaml.range(of: "auto-route: false") != nil
+            print("tun auto-route: \(autoRouteOff ? "PASS (script owns 0/1 + 128/1 + /32 host routes)" : "FAIL (auto-route must be false)")")
+            if r.status != 0 || !sniffer || !bound || !autoRouteOff { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             exit(1)
@@ -2109,6 +2370,58 @@ enum CLI {
     private static func corePathCheck(teamkeyPath: String) {
         let result = CorePathCheck.run(teamkeyPath: teamkeyPath) { print($0); fflush(stdout) }
         exit(result.passed ? 0 : (CorePathCheck.interrupted ? 130 : 1))
+    }
+
+    /// 0.2.5 preflight the owner can run before clicking 「连接」: is the system
+    /// resolver actually answering, is Tailscale DNS bypassing the TUN, and is
+    /// the old ClaudeGuard service still around? Read-only.
+    /// Exit 0 = resolvable and no Tailscale default-resolver override.
+    static func dnsCheck() -> Int32 {
+        let iface = TunProbe.defaultInterface()
+        print("physical default interface: \(iface ?? "none")")
+        var service: String?
+        if let iface, let mapped = DNSProbe.service(for: iface) { service = mapped }
+        print("network service: \(service ?? "unknown (cannot map the default interface)")")
+        if let service {
+            let dns = DNSProbe.serviceDNS(service)
+            print("service DNS: \(dns.isEmpty ? "Empty (DHCP/Tailscale)" : dns.joined(separator: ", "))")
+        }
+        let defaults = DNSProbe.defaultResolvers()
+        print("default resolvers: \(defaults.isEmpty ? "none (cannot read scutil --dns)" : defaults.joined(separator: ", "))")
+        let all = DNSProbe.allResolvers()
+        print("all resolvers seen: \(all.isEmpty ? "none" : all.joined(separator: ", "))")
+        let override = DNSProbe.tailscaleOverridesDefault()
+        if override {
+            print("tailscale DNS override: YES — 100.100.100.100 是默认 resolver，会绕过 TUN")
+            print("  fix: 临时关闭 Tailscale DNS（tailscale set --accept-dns=false），或把 \(service ?? "Wi-Fi") 的 DNS 设为 223.5.5.5/119.29.29.29")
+            print("  0.2.5 不会修改 Tailscale 配置，只提示")
+        } else if DNSProbe.tailscalePresent() {
+            print("tailscale DNS override: NO（Tailscale 只提供 ts.net supplemental resolver，未接管默认解析）")
+        } else {
+            print("tailscale DNS override: NO（未检测到 100.100.100.100）")
+        }
+        if let legacy = DNSProbe.legacyServiceWarning() {
+            print("legacy service: \(legacy)")
+        } else {
+            print("legacy service: none")
+        }
+        let host = "ipinfo.io"
+        let ips = DNSProbe.resolve(host)
+        print("resolve \(host): \(ips.isEmpty ? "FAIL" : ips.joined(separator: ", "))")
+        if ips.isEmpty {
+            print("FAIL: 系统 resolver 解析不了 \(host)；先 flush DNS / 关 Tailscale DNS / 设 Wi-Fi DNS，再点连接")
+            return 4
+        }
+        if override {
+            print("WARN: 能解析，但 Tailscale 的 100.100.100.100 仍是默认 resolver；其上游不可达时会 SERVFAIL（Air 0.2.4）")
+            return 4
+        }
+        if defaults.isEmpty {
+            print("FAIL: 读不到 scutil --dns 的默认 resolver；无法确认系统解析是否健康")
+            return 4
+        }
+        print("OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析")
+        return 0
     }
 }
 
@@ -2243,6 +2556,144 @@ enum ProxyBackupSessionTest {
 }
 
 // MARK: - App lifecycle
+
+/// Built-in test for the 0.2.5 start-failure message. osascript wraps the
+/// helper's stderr in an "execution error: … (16)" line; the owner needs the
+/// script's own ERROR text (the Air showed only 「启动 mihomo 失败」).
+enum ScriptFailureTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ output: String, _ expected: String) {
+            let got = ScriptFailure.detail(from: output)
+            if got == expected {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name) — got \"\(got)\", expected \"\(expected)\"")
+            }
+        }
+
+        check("osascript location prefix and exit suffix",
+              "0:137: execution error: ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0 (16)\n",
+              "ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0")
+        check("plain execution error wrapper",
+              "execution error: ERROR: mihomo config validation failed (14)\n",
+              "ERROR: mihomo config validation failed")
+        check("multi-line output prefers the ERROR line",
+              "[start 13:11:02] physical default: en0 via 10.26.0.1\n"
+              + "ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0\n"
+              + "[mihomo.log tail]\n",
+              "ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0")
+        check("message without an ERROR: prefix",
+              "execution error: route lookup for 1.1.1.1 uses en0, expected utun11 (16)",
+              "route lookup for 1.1.1.1 uses en0, expected utun11")
+        check("empty output",
+              "  \n",
+              "脚本没有输出原因")
+
+        print("script failure message: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
+// MARK: - App lifecycle
+
+/// Built-in tests for the 0.2.5 preflight parsers, using the two `scutil --dns`
+/// shapes seen in the field: Tailscale as the default resolver (Air, bypasses the
+/// TUN) and Tailscale as a supplemental ts.net resolver (harmless).
+enum PreflightTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+
+        let air = """
+        DNS configuration
+
+        resolver #1
+          nameserver[0] : 100.100.100.100
+          nameserver[1] : fd7a:115c:a1e0::53
+          flags    : Request A records, Request AAAA records
+          reach    : 0x00000003 (Reachable,Transient Connection)
+          order    : 101200
+
+        resolver #2
+          nameserver[0] : 223.5.5.5
+          flags    : Request A records
+          order    : 200000
+
+        DNS configuration (for scoped queries)
+
+        resolver #1
+          nameserver[0] : 223.5.5.5
+          if_index : 17 (en0)
+          flags    : Scoped, Request A records
+        """
+        let airBlocks = DNSProbe.parseResolvers(air)
+        check("Air shape parses three resolver blocks", airBlocks.count == 3, "got \(airBlocks.count)")
+        check("Air shape: Tailscale overrides the default resolver",
+              DNSProbe.tailscaleOverrides(airBlocks))
+        check("Air shape: Tailscale is the first default resolver",
+              DNSProbe.defaults(from: airBlocks).first == "100.100.100.100",
+              DNSProbe.defaults(from: airBlocks).joined(separator: ","))
+
+        let supplemental = """
+        DNS configuration
+
+        resolver #1
+          search domain[0] : taild8267c.ts.net
+          nameserver[0] : 100.100.100.100
+          if_index : 32 (utun7)
+          flags    : Supplemental, Request A records
+
+        resolver #2
+          nameserver[0] : 223.5.5.5
+          nameserver[1] : 223.6.6.6
+          flags    : Request A records
+
+        DNS configuration (for scoped queries)
+
+        resolver #1
+          nameserver[0] : 100.100.100.100
+          if_index : 32 (utun7)
+          flags    : Scoped, Request A records
+        """
+        let supplementalBlocks = DNSProbe.parseResolvers(supplemental)
+        check("supplemental/scoped Tailscale does not override",
+              !DNSProbe.tailscaleOverrides(supplementalBlocks))
+        check("supplemental shape: default resolver is the Wi-Fi DNS",
+              DNSProbe.defaults(from: supplementalBlocks) == ["223.5.5.5", "223.6.6.6"],
+              DNSProbe.defaults(from: supplementalBlocks).joined(separator: ","))
+
+        let domainScoped = """
+        resolver #1
+          domain   : taild8267c.ts.net.
+          nameserver[0] : 100.100.100.100
+          flags    : Request A records
+
+        resolver #2
+          nameserver[0] : 223.5.5.5
+          flags    : Request A records
+        """
+        check("domain-scoped Tailscale does not override",
+              !DNSProbe.tailscaleOverrides(DNSProbe.parseResolvers(domainScoped)))
+        check("empty scutil output never claims an override",
+              !DNSProbe.tailscaleOverrides(DNSProbe.parseResolvers("")))
+
+        print("preflight parsers: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {

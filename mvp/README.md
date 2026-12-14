@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.4`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.5`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -13,7 +13,7 @@ mvp/
 ├── app/Resources/start-mihomo.sh   # root 启动脚本（固定路径，无参数）
 ├── app/Resources/stop-mihomo.sh    # root 停止脚本（固定路径，无参数）
 ├── build.sh                        # swiftc 直出 .app + 签名 + zip
-├── tests/route_cleanup_test.py      # 桩测：host route 顺序、失败分支、TUN 清理
+├── tests/route_cleanup_test.py      # 桩测：-ifscope、DNS session、旧服务/Tailscale 预检、TUN 清理
 ├── README.md                       # 本文件
 ├── EXPERIENCE.md                   # 既有链路/探测经验与本轮实测结论
 └── VERIFY.md                       # 真机 5 步验收清单
@@ -103,8 +103,8 @@ ClaudeGuardMVP.app/Contents/
 1. 读取 teamkey（Ed25519 验签 → AES-256-GCM 解密），明文只在内存。
 2. 生成 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml`（`chmod 600`），内容：
    单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: false`）、
-   `tun`（`gvisor` / `auto-route` / `auto-detect-interface` / `mtu 1500` / `dns-hijack any:53` /
-   `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
+   `tun`（`gvisor` / `auto-route: false` / `auto-detect-interface` / `mtu 1500` /
+   `dns-hijack any:53` / `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
    `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起：TLS SNI / HTTP Host，
    `override-destination: true`）、规则（每个 Claude 域 +
    `ipinfo.io` + `iplocation.net` → `PROXY`，末尾 `MATCH,DIRECT`）。
@@ -117,14 +117,15 @@ ClaudeGuardMVP.app/Contents/
    **不再经过 `nohup`**（无 tty 下 macOS `nohup` 会 `can't detach from console` 并拒绝 exec），
    见「0.2.2」一节。0.2.3 起脚本还会显式装 `0.0.0.0/1` + `128.0.0.0/1` 路由并用
    `route -n get` 验收，装不上就直接失败退出（不留下半接管状态），见「0.2.3」一节。
-   0.2.4 起在装这两条之前，先给 DNS 上游和代理服务器装 /32 host route、校验物理接口，
-   并把接口名写进 `runtime.yaml` 的 `dns.interface-name` / `proxies[].interface-name`，
-   见「0.2.4」一节。
+   0.2.4 起给 DNS 上游和代理服务器装 /32 host route，并把接口名写进 `runtime.yaml` 的
+   `dns.interface-name` / `proxies[].interface-name`；0.2.5 起 `tun.auto-route: false`，
+   由脚本在 TUN 起来后统一装 /32（`-ifscope <物理接口>`）和 `0.0.0.0/1` + `128.0.0.0/1`，
+   再用系统 DNS session 把解析器临时指到 223.5.5.5/119.29.29.29，见「0.2.5」「0.2.4」一节。
 5. 每 2 秒请求一次 teamkey 的 `probe_urls`（URLSession，`connectionProxyDictionary = [:]`，
    完全绕开系统代理和代理环境变量），最多约 25 秒；等于 `expected_exit_ip` 才显示已连接。
    25 秒不对就把 `route -n get` 的接口、`scutil --dns` 摘要、`mihomo.log` 尾部写进
    `last-connect-diagnostics.txt` 并显示在窗口里（0.2.3）；0.2.4 起同时调用 stop 断开，
-   不留下无路由的 utun。
+   不留下无路由的 utun；0.2.5 起 stop 同时恢复本轮系统 DNS 并 flush 缓存。
 
 运行时文件（都在 `~/Library/Application Support/ClaudeGuardMVP/`）：
 
@@ -137,6 +138,7 @@ ClaudeGuardMVP.app/Contents/
 | `engine/` | 700 root | mihomo 的 `-d` 工作目录（cache.db 等） |
 | `system-proxy-backup.json` | 600 | 本轮 session 的逐服务代理快照（含 session/createdAt）；恢复后删除；无 session 的旧文件改名 `.stale` |
 | `tun.name` | 644 | 0.2.4 起：本进程创建的 TUN 接口名，stop/下次 start 据此证明归属 |
+| `dns-session` | 600 | 0.2.5 起：本轮连接前的网络服务 DNS（service/created/dns…），stop 或启动失败时恢复并删除；过期/不符的旧文件改名 `.stale`，不应用 |
 | `validate/` | 700 | 生成配置的 `mihomo -t` 校验目录 |
 
 ## 安全边界
@@ -146,6 +148,149 @@ ClaudeGuardMVP.app/Contents/
 - 两个 helper 脚本不接受参数，只按写死路径操作；停止脚本只 kill 命令行里含
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
+
+## 0.2.5（2026-12-14）：host route 绑接口 + 系统 DNS 按 session 接管 + 旧服务/Tailscale 预检
+
+### Air 上 0.2.4 的现场（机主 13:11）
+
+app 报「启动 mihomo 失败」，但 mihomo 其实已经起来，被启动脚本的 host-route 校验
+`exit 16` 杀掉了。`pgrep -fl mihomo` 只剩旧 ClaudeGuard 服务（pid 549，也是 root，
+`--mihomo-bin` 指向旧产品），MVP 自己的 mihomo 已不在。启动日志：
+
+```
+[start 13:11:02] physical default: en0 via 10.26.0.1
+[start 13:11:02] host routes: 223.5.5.5 119.29.29.29 140.235.96.213 -> en0 via 10.26.0.1
+Sniffer is loaded and working
+[TUN] Tun adapter listening at: utun13([198.18.0.1/30]) ...
+[start 13:11:05] TUN utun13 up, recorded in tun.name
+[start 13:11:05] ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0
+```
+
+当时系统 DNS：`dig ipinfo.io` 默认走 `100.100.100.100#53`（Tailscale DNS），返回
+`SERVFAIL` / `recursion requested but not available`；`curl` 报 `Could not resolve host`；
+Tailscale 的上游 `192.168.24.132` / `10.18.6.254` 还是旧网段，当前 Wi-Fi 网关已是
+`10.26.20.1`。脚本失败清理后 `route -n get 223.5.5.5` 全部 `not in table`。
+
+### 根因
+
+1. **host route 只写了下一跳，没绑接口**。`route add -host 223.5.5.5 10.26.0.1` 写的是
+   “下一跳 10.26.0.1”；TUN 的 `0.0.0.0/1` 装上后，连网关 10.26.0.1 本身（0–127 段）都被
+   0/1 送进 utun13，223.5.5.5 的 /32 也跟着变成 utun13。脚本检查到后 exit 16。
+   而且 mihomo 的 `tun.auto-route: true` 会在 TUN 起来后重装 0/1 + 128/1，把 TUN 前装的
+   /32 再改道一次。
+2. **系统 DNS 仍走 Tailscale**。0.2.4 只给 mihomo 自己的 DNS 上游加 host route，没有改
+   系统 resolver；app/浏览器/curl 仍然用 100.100.100.100，Tailscale 上游旧网段不可达
+   → SERVFAIL。TUN 的 dns-hijack 看不到 100.64/10 的查询。
+3. **环境干扰**。旧 `com.claudeguard.service`（pid 549/624）还在跑，也可能管路由/DNS。
+
+### 1) `tun.auto-route` 关掉，host route 用 `-ifscope` 绑物理接口
+
+- 生成的 `runtime.yaml` 改为 `tun.auto-route: false`：0/1、128/1 和 /32 都由
+  `start-mihomo.sh` 在 TUN 起来之后统一装，避免 mihomo 二次改写。
+- 顺序：TUN 起来 → 先装每个 DNS/代理目标的 /32 → 再装 `0.0.0.0/1`、`128.0.0.0/1`
+  （`-interface <tun>`）→ 用 `route -n get` 逐个验收。
+- /32 的首选写法是
+  `route change -host <ip> <网关> -ifscope <物理接口>`（失败再 add）。若系统不接受
+  `-ifscope`，或装了以后查找仍不选 en0，fallback 为：先把网关自己钉成 en0 的 interface
+  route，再 `route add -host <ip> <网关>`。两条路径都以 `route -n get` 的结果为准。
+- 验收失败时的错误会写清具体目标、实际接口和期望接口，例如
+  `ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0 via 10.26.20.1`；
+  失败路径照旧 kill mihomo、destroy 自己的 utun、恢复 DNS。
+
+### 2) 系统 DNS 改成 session 级设置/恢复
+
+- start 用 `route -n get default` 的接口 + `networksetup -listnetworkserviceorder` 找到承载
+  默认路由的网络服务（Air 是 Wi-Fi/en0），先把该服务当前 DNS 写进
+  `$RUNTIME_DIR/dns-session`（600，含 service/created/iface/dns 或 `empty: 1`），
+  再 `networksetup -setdnsservers <service> 223.5.5.5 119.29.29.29`，
+  `dscacheutil -flushcache` + `killall -HUP mDNSResponder`。
+- stop（含 25 秒失败后的自动 stop）、start 失败（`abort_start`）只恢复**本轮**这个文件，
+  恢复后删除；没有文件就什么都不做。**旧文件不自动应用**：超过 12 小时、没有 service、
+  时间戳坏的 session 改名 `dns-session.stale` 并记 WARN。start 发现上一轮遗留的
+  `dns-session` 也只改名、不应用，然后按当前 DNS 重新保存。
+- start / stop / start-abort 都 flush DNS 缓存，避免“路由已回 en0，但 curl 还解析不了”。
+
+### 3) Tailscale DNS 与旧服务：只预检、只提示，不自动改
+
+- **Tailscale DNS**：`scutil --dns` 里若 `100.100.100.100` 是默认 resolver（不是
+  Supplemental/Scoped、也没有 domain），TUN 的 dns-hijack 看不到它，解析会绕过隧道。
+  0.2.5 不改 Tailscale，只在 `mihomo.log`/界面提示：
+  「检测到 Tailscale DNS，会绕过 TUN；请临时关闭 Tailscale DNS 或把 Wi-Fi DNS 设为
+  223.5.5.5」，并可用 `--dns-check` 自检。Air 测试时由机主手动关 Tailscale DNS。
+- **旧 ClaudeGuard 服务**：`pgrep -f claude-guard-service` 或
+  `launchctl list | grep com.claudeguard` 命中时，start 日志和 app 界面提示
+  「旧 ClaudeGuard 服务在跑，可能与 TUN/路由冲突；请在干净环境或先停旧服务」。
+  不自动杀、不 bootout；它是 root 服务，停不停由机主决定。
+
+### 4) 失败文案与 25 秒诊断
+
+- start 失败不再统一显示「启动 mihomo 失败」：app 从 osascript 的
+  `execution error: …` 里取脚本自己的 `ERROR:` 行（如上面的 host-route 具体 IP/接口），
+  再附「mihomo 未运行/已停止，无需清理」或「仍在运行，请点断开清理」。
+- 25 秒出口检查失败仍保留 route/DNS/log 诊断，并新增：默认 resolver、Tailscale override、
+  网络服务的 DNS、旧服务检测、`dns-session` 是否存在。
+
+### 本机验证（普通用户，未提权，未动真实路由/系统代理/DNS）
+
+| 检查 | 方法 | 结果 |
+| --- | --- | --- |
+| start/stop 语法 | `sh -n start-mihomo.sh stop-mihomo.sh` | 通过 |
+| 0.2.5 桩测（-ifscope / DNS session / 预检） | `python3 tests/route_cleanup_test.py` | **111 项全过**（见下） |
+| 失败文案解析 | `--failure-message-test` | **5 项全过**：osascript 前缀/退出码、多行取 ERROR、无 ERROR 前缀、空输出 |
+| Tailscale resolver 解析 | `--preflight-test` | **7 项全过**：Air 默认 TS 形状 → override；supplemental/scoped/domain 形状 → 不 override |
+| 配置/绑定/`mihomo -t` | `--selftest` | PASS，新增 `tun auto-route: PASS (script owns 0/1 + 128/1 + /32 host routes)` |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95` |
+| 真实 DNS 自检（本机） | `--dns-check` | `Wi-Fi` 服务/en0 可映射；默认 resolver 223.5.5.5/223.6.6.6；`resolve ipinfo.io: 34.117.59.81`；本机 Tailscale 只是 supplemental，故 `override: NO`；旧服务 pid 624 被提示 |
+| 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies its Designated Requirement |
+| bundle 无构建机路径 | `grep -R -a '/Users/<name>/' ClaudeGuardMVP.app` | 0 命中 |
+| 真实 root 起停 TUN / Air 的 DNS | — | **未在本机执行**（需密码且会改本机路由/DNS）；按下面入口由机主在 Air 上验 |
+
+桩测覆盖（111 项）：
+
+- host route 在 0/1 之前装；`route` 调用里带 `-ifscope en0`；`-ifscope` 被拒绝、
+  或被接受但查找不选它时，自动 gateway-pin fallback 仍让 `route -n get` 回 en0。
+- `tun.auto-route` 关掉后 0/1 + 128/1 由脚本装；失败清理 TUN / tun.name / pid。
+- DNS session：start 保存原 DNS（含 `Empty`）、设 223.5.5.5+119.29.29.29、stop 恢复并删除；
+  abort 也恢复；过期文件不应用、遗留文件 start 不应用；flush 在 start/stop/abort 都有。
+- 预检：Tailscale 默认 resolver 会警告但不阻断、supplemental 不误报；旧进程/launchd 标签
+  会警告、不 kill、start 仍成功。
+- Tailscale utun10、外来 0/1、destroy 报 SIOCIFDESTROY 时仍 rc=0。
+
+交付物：
+
+```
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app          # 0.2.5 (CFBundleVersion 7)
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.5.zip    # 不覆盖 0.2.4
+zip sha256         a9b7b60d2a6654436a993137b9ed35bae908d8f76cefae2600ef1548712f6de9
+主二进制 sha256    82d03880e60c922845e1bc9b7ab1eb6d95ab1fcba5ddb50ea33d37c50530b252
+```
+
+### Air 复测入口（0.2.5）
+
+0. Taildrop 收到 `ClaudeGuardMVP-0.2.5.zip`（**不要再传 teamkey**），sha256 应为
+   `a9b7b60…712f6de9`（以本机重算为准），`CFBundleShortVersionString` 为 `0.2.5`。
+   不覆盖/删除 Air 上的 0.2.4 zip。
+1. 先停旧 `com.claudeguard.service`（Air 上是 pid 549）或在干净环境测；它可能也在管路由/DNS。
+   0.2.5 只提示，不自动停。
+2. Tailscale DNS 会绕过 TUN：测试时临时关闭 Tailscale DNS，或把 Wi-Fi DNS 设为
+   223.5.5.5/119.29.29.29。0.2.5 只提示，不硬改 Tailscale。
+3. 先 flush 系统 DNS，再跑 `--dns-check`：`dig ipinfo.io` 与
+   `curl --noproxy '*' -sS https://ipinfo.io/ip` 都要正常（不报 Could not resolve host），
+   且 `--dns-check` 退出码 0。`--env` 里不应出现 `Tailscale DNS override: YES`。
+4. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`，跑 `$APP --selftest`
+   （`tun auto-route: PASS`）和 `$APP --core-path-check`（应 PASS，出口 `163.61.199.95`）。
+5. 点「连接」输密码。成功判据：
+   - `route -n get 223.5.5.5` / `119.29.29.29` / `140.235.96.213` 的 `interface:` 仍是 `en0`
+     （若出现 IFSCOPE 也行，只要查找结果是 en0）；
+   - `route -n get 1.1.1.1` / `128.1.1.1` 是新 utun；
+   - `dig ipinfo.io`、`curl --noproxy '*' -sS https://ipinfo.io/ip` 正常；
+   - 出口 `163.61.199.95`；窗口状态「已连接」。
+6. 「断开」：utun 消失/已 down、两条 /1 消失、`dig ipinfo.io` 仍正常、
+   `networksetup -getdnsservers Wi-Fi` 回到连接前的值、`dns-session` 被删除。
+   Air 若在连接前把 Wi-Fi DNS 改成 223.5.5.5，恢复后应还是 223.5.5.5。
+7. 失败时把窗口 log tail / `last-connect-diagnostics.txt` 发回；如果错误是
+   `DNS/proxy host route ... uses utunN`，说明两条 host-route 路径都没保住，
+   请连同 `route -n get 223.5.5.5`、`netstat -rn -f inet | grep -E '^(0/1|128|223|119|140)'` 一起发。
 
 ## 0.2.4（2026-12-14）：DNS/代理不再被 TUN 回环，系统代理按 session 恢复，TUN 一定清理
 
@@ -529,6 +674,9 @@ $APP --probe https://ipinfo.io/ip   # 不走代理的探测，直接打印出口
 $APP --core-path-check [teamkey]    # 免管理员快速自检：mixed 端口起 mihomo → 探针 → 比对出口 IP
 $APP --proxy-status | --proxy-off | --proxy-restore   # session 快照状态/关闭/恢复
 $APP --proxy-backup-test     # 内建桩测：旧备份不应用、session 匹配、恢复后删文件
+$APP --dns-check             # 0.2.5：默认 resolver / 网络服务 DNS / Tailscale override / 旧服务 / 解析 ipinfo.io
+$APP --preflight-test        # 内建桩测：Air 默认 TS / supplemental / scoped 的 resolver 解析
+$APP --failure-message-test  # 内建桩测：从 osascript 输出里取脚本的 ERROR 行
 $APP --gen-tun-config out.yaml [teamkey]   # 写出 app 真正会用的 TUN 配置（600），排障/核对 host route 解析用
 $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图（无屏幕录制权限时也可用）
 ```
@@ -543,10 +691,13 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
    机主身份恢复后按 SPEC 的白名单（含 `iplocation.net`）应可直连。客户端已把它写进 `PROXY` 规则。
 3. 本构建环境**没有执行过一次真实 TUN 起停**：需要管理员密码，按任务约束没有尝试提权。
    0.2.2 在 Air 上已经能起 mihomo/utun，但路由没有被查找选中（见「0.2.3」）；
-   0.2.3 的路由/sniffer 在 Air 上生效，但 DNS 被 TUN 回环（见「0.2.4」）。
-   0.2.4 的 host route + 接口绑定仍由桩测覆盖，真实 root 起停与 DNS 要机主在 Air 上验。
-4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）；
-   系统 DNS 维持机器原状（含 Tailscale），靠 0.2.3 的 sniffer 从 SNI 恢复域名。
+   0.2.3 的路由/sniffer 在 Air 上生效，但 DNS 被 TUN 回环（见「0.2.4」）；
+   0.2.4 的 host route 被 TUN 的 auto-route 改道，系统 DNS 仍走 Tailscale（见「0.2.5」）。
+   0.2.5 的 `-ifscope`/fallback、DNS session、预检仍由桩测覆盖，真实 root 起停与
+   系统 DNS 要机主在 Air 上验。
+4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）。
+   0.2.5 起只在连接期间把承载默认路由的网络服务改成这两个、并按 `dns-session` 恢复；
+   Tailscale 的默认 resolver（100.100.100.100）不会被改动，只在 `--dns-check`/界面提示。
 5. 没有 IPv6 接管、没有 QUIC 拦截：`ipv6: false` 时 mihomo 不建 IPv6 路由，双栈网络下
    非 Claude 的 IPv6 流量走物理网卡直连（对 Claude 站点影响取决于站点是否启用 IPv6）。
 6. 只有一轮探测、没有后台巡检：断开或隧道中途失效时界面不会自动变红，需要手动「检查出口」。

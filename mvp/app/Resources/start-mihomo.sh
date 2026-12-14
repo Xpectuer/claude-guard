@@ -35,6 +35,19 @@ PIDF="$RUNTIME_DIR/mihomo.pid"
 LOG="$RUNTIME_DIR/mihomo.log"
 TUN_NAME_FILE="$RUNTIME_DIR/tun.name"
 
+# 0.2.5: the system resolver is per-session too. The Air kept 100.100.100.100
+# (Tailscale DNS) as its default resolver while the TUN was up, so every app
+# lookup bypassed the tunnel and died on Tailscale's unreachable old upstream.
+# The physical service's DNS is saved here, set to 223.5.5.5/119.29.29.29 for
+# the session, and restored by stop-mihomo.sh (or by abort_start below).
+NETSETUP="/usr/sbin/networksetup"
+DNS_SESSION="$RUNTIME_DIR/dns-session"
+DNS_SESSION_STALE="$RUNTIME_DIR/dns-session.stale"
+DNS_SET="223.5.5.5 119.29.29.29"
+SERVICE=""
+# Only a file this run wrote may be restored here; a leftover is renamed later.
+DNS_SESSION_OURS=0
+
 # DNS upstreams and the proxy server must not be pulled into the TUN. The
 # default physical interface is read from the kernel at run time (the Air's
 # gateway moved from 10.26.0.1 to 10.26.20.1 between two boots — never hardcode).
@@ -80,6 +93,154 @@ is_ipv4() {
     NF != 4 { exit 1 }
     { for (i = 1; i <= 4; i++) { if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1 } }
     { exit 0 }'
+}
+
+# 0.2.5: negative answers survive a route/DNS change, and the Air showed
+# `dig ipinfo.io` answering while `curl` still said "Could not resolve host".
+# Flush on start, on stop and on every failed start (abort_start).
+flush_dns() {
+  /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+  /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+}
+
+# Which network service owns the physical interface? The DNS is set per
+# service (`networksetup -setdnsservers`), never per interface.
+service_for_iface() {
+  [ -n "${1:-}" ] || return 0
+  "$NETSETUP" -listnetworkserviceorder 2>/dev/null | /usr/bin/awk -v dev="$1" '
+    /^\(([0-9]+|\*)\) / { svc = $0; sub(/^\(([0-9]+|\*)\) /, "", svc); next }
+    /Device: / {
+      d = $0
+      sub(/.*Device: /, "", d)
+      sub(/\).*/, "", d)
+      gsub(/[ \t]+$/, "", d)
+      if (d == dev && svc != "") { print svc; exit }
+    }'
+}
+
+# DNS servers currently set on a service, one per line. Empty when the service
+# inherits DHCP/Tailscale DNS.
+service_dns() {
+  "$NETSETUP" -getdnsservers "$1" 2>/dev/null | /usr/bin/awk '
+    /There aren.t any DNS Servers/ { next }
+    /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print; next }
+    /^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$/ { print }'
+}
+
+# The session file is line based (no jq, no plistbuddy):
+#   protocol/ session/ created/ service/ iface/ dns: one per server | empty: 1
+dns_session_field() {
+  /usr/bin/awk -v k="$1" 'index($0, k ":") == 1 { print substr($0, length(k) + 3); exit }' \
+    "$DNS_SESSION" 2>/dev/null
+}
+
+dns_session_servers() {
+  /usr/bin/awk 'index($0, "dns:") == 1 { print substr($0, 6) }' "$DNS_SESSION" 2>/dev/null
+}
+
+save_dns_session() {
+  svc="$1"
+  tmp="$DNS_SESSION.tmp.$$"
+  {
+    printf '# Claude Guard MVP DNS session — stop-mihomo.sh restores and deletes this file.\n'
+    printf 'protocol: 1\n'
+    printf 'session: %s-%s\n' "$$" "$(/bin/date +%s)"
+    printf 'created: %s\n' "$(/bin/date +%s)"
+    printf 'service: %s\n' "$svc"
+    printf 'iface: %s\n' "$PHYS_IF"
+    saved="$(service_dns "$svc")"
+    if [ -n "$saved" ]; then
+      printf '%s\n' "$saved" | while IFS= read -r ip; do
+        [ -n "$ip" ] && printf 'dns: %s\n' "$ip"
+      done
+    else
+      printf 'empty: 1\n'
+    fi
+  } >"$tmp" 2>/dev/null || return 1
+  chown "$CONSOLE_USER" "$tmp" 2>/dev/null || true
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$DNS_SESSION" 2>/dev/null || return 1
+  return 0
+}
+
+# Restore only this round's file: a session older than 12h, without a service,
+# or with a broken timestamp is renamed `.stale` and never applied (same rule as
+# the 0.2.4 system-proxy backup). Safe to call with no file (no-op).
+restore_dns_session() {
+  why="$1"
+  [ -f "$DNS_SESSION" ] || return 0
+  now="$(/bin/date +%s)"
+  created="$(dns_session_field created)"
+  svc="$(dns_session_field service)"
+  empty="$(dns_session_field empty)"
+  case "${created:-}" in
+    ''|*[!0-9]*) created=0 ;;
+  esac
+  age=$((now - created))
+  if [ -z "$svc" ] || [ "$created" -eq 0 ] || [ "$age" -gt 43200 ] || [ "$age" -lt -300 ]; then
+    mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
+    say "WARN: ignored stale DNS session (service: ${svc:-unknown}, ${age}s old); it was not applied"
+    flush_dns
+    return 0
+  fi
+  servers="$(dns_session_servers | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
+  if [ "$empty" = "1" ] || [ -z "$servers" ]; then
+    if "$NETSETUP" -setdnsservers "$svc" Empty >/dev/null 2>&1; then
+      say "system DNS restored on $svc: Empty ($why)"
+      rm -f "$DNS_SESSION"
+    else
+      say "WARN: cannot restore system DNS on $svc (networksetup failed); session file kept"
+    fi
+  else
+    # shellcheck disable=SC2086 # one argument per saved server, names may have spaces
+    if "$NETSETUP" -setdnsservers "$svc" $servers >/dev/null 2>&1; then
+      say "system DNS restored on $svc: $servers ($why)"
+      rm -f "$DNS_SESSION"
+    else
+      say "WARN: cannot restore system DNS on $svc (networksetup failed); session file kept"
+    fi
+  fi
+  flush_dns
+  return 0
+}
+
+# Tailscale's "override local DNS" installs 100.100.100.100 as the *default*
+# resolver. Supplemental/scoped resolvers (ts.net, en0) are harmless: only a
+# default block without a domain and without the Supplemental/Scoped flags
+# bypasses the TUN. Never change Tailscale here; the owner decides.
+tailscale_dns_override() {
+  /usr/sbin/scutil --dns 2>/dev/null | /usr/bin/awk '
+    /^resolver #[0-9]+/ { sup = 0; scoped = 0; hasdomain = 0; ts = 0; next }
+    /flags.*Supplemental/ { sup = 1 }
+    /flags.*Scoped/ { scoped = 1 }
+    /domain[[:space:]]*:/ { hasdomain = 1 }
+    /nameserver\[[0-9]+\][[:space:]]*:[[:space:]]*100[.]100[.]100[.]100/ { ts = 1 }
+    /^$/ {
+      if (ts && !sup && !scoped && !hasdomain) found = 1
+      sup = 0; scoped = 0; hasdomain = 0; ts = 0
+    }
+    END {
+      if (ts && !sup && !scoped && !hasdomain) found = 1
+      exit found ? 0 : 1
+    }'
+}
+
+warn_dns_environment() {
+  if tailscale_dns_override; then
+    say "WARN: Tailscale DNS 100.100.100.100 is still the default resolver; queries bypass the TUN and the Tailscale upstream may be unreachable (Air 0.2.4 SERVFAIL)"
+    say "      turn off Tailscale DNS (tailscale set --accept-dns=false) or set the Wi-Fi DNS to 223.5.5.5; 0.2.5 does not change Tailscale"
+  fi
+}
+
+# The old product's daemon manages the same routes/DNS. Detect, never kill:
+# stopping it is the owner's call (and needs its own admin approval).
+warn_legacy_service() {
+  legacy_pids="$(/usr/bin/pgrep -f 'claude-guard-service' 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
+  legacy_label="$(/bin/launchctl list 2>/dev/null | /usr/bin/grep -F 'com.claudeguard' || true)"
+  if [ -n "$legacy_pids" ] || [ -n "$legacy_label" ]; then
+    say "WARN: old ClaudeGuard service is running (pids: ${legacy_pids:-none}${legacy_label:+; launchd: com.claudeguard}); it may also manage routes/DNS and conflict with the TUN"
+    say "      stop the old service first or test on a clean machine; 0.2.5 does not kill it"
+  fi
 }
 
 # Resolve a proxy server given as a name. The TUN does not exist yet, so this
@@ -263,6 +424,11 @@ case "$PHYS_IF" in
 esac
 say "physical default: $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
 
+# 0.2.5 preflight: the old product's daemon may still own routes/DNS, and the
+# system resolver may be pinned to Tailscale. Both are warnings, never actions.
+warn_legacy_service
+flush_dns
+
 add_target() {
   case " $HOST_ROUTE_IPS " in
     *" $1 "*) ;;
@@ -302,23 +468,42 @@ done
 install_host_route() {
   route_ip="$1"
   if [ -n "$PHYS_GW" ]; then
+    # 0.2.5: -ifscope is the fix. `route add -host 223.5.5.5 10.26.0.1` only
+    # records the next hop; after 0/1 points at the TUN, the lookup for the
+    # gateway itself (10.26.x is inside 0-127) goes into utunN, and the /32
+    # follows it. Scoping the route to en0 keeps the hop on the physical NIC.
+    /sbin/route change -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1 || \
+      /sbin/route add -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1 || true
+    [ "$(route_iface "$route_ip")" = "$PHYS_IF" ] && return 0
+    # Fallback for a system that rejects -ifscope: pin the gateway itself to
+    # the physical interface first, then route the target through it.
+    /sbin/route change -host "$PHYS_GW" -interface "$PHYS_IF" >/dev/null 2>&1 || \
+      /sbin/route add -host "$PHYS_GW" -interface "$PHYS_IF" >/dev/null 2>&1 || true
     /sbin/route change -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1 || \
       /sbin/route add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1 || true
   else
     /sbin/route change -host "$route_ip" -interface "$PHYS_IF" >/dev/null 2>&1 || \
       /sbin/route add -host "$route_ip" -interface "$PHYS_IF" >/dev/null 2>&1 || true
   fi
-  picked="$(route_iface "$route_ip")"
-  if [ "$picked" != "$PHYS_IF" ]; then
-    echo "ERROR: host route for $route_ip uses ${picked:-none}, expected $PHYS_IF" >&2
-    exit 16
-  fi
+  return 0
 }
 
-for ip in $HOST_ROUTE_IPS; do
-  install_host_route "$ip"
-done
-say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
+# The /32 routes are installed after the TUN exists (auto-route is off, so
+# nothing else rewrites them), then verified with the lookup that matters. If a
+# route was lost, re-install it once before failing: the Air's 0.2.4 failure was
+# a host route that had silently changed interface.
+verify_host_routes() {
+  stage="$1"
+  for ip in $HOST_ROUTE_IPS; do
+    picked="$(route_iface "$ip")"
+    [ "$picked" = "$PHYS_IF" ] && continue
+    install_host_route "$ip"
+    picked="$(route_iface "$ip")"
+    if [ "$picked" != "$PHYS_IF" ]; then
+      abort_start "DNS/proxy host route for $ip uses ${picked:-none} $stage, expected $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
+    fi
+  done
+}
 
 # Start mihomo detached, without nohup (0.2.2).
 #
@@ -355,6 +540,7 @@ if ! kill -0 "$NEWPID" 2>/dev/null; then
     say "not destroying $STALE_TUN: it existed before this launch"
   fi
   rm -f "$TUN_NAME_FILE"
+  flush_dns
   exit 20
 fi
 
@@ -383,6 +569,10 @@ abort_start() {
     fi
   fi
   rm -f "$TUN_NAME_FILE"
+  if [ "$DNS_SESSION_OURS" = "1" ]; then
+    restore_dns_session "start aborted"
+  fi
+  flush_dns
   tail -n 20 "$LOG" >&2 2>/dev/null || true
   exit 16
 }
@@ -415,6 +605,45 @@ chown "$CONSOLE_USER" "$TUN_NAME_FILE" 2>/dev/null || true
 chmod 644 "$TUN_NAME_FILE" 2>/dev/null || true
 say "TUN $TUN up, recorded in tun.name"
 
+# ---- 0.2.5: system DNS for this session --------------------------------
+# The Air's default resolver was still Tailscale's 100.100.100.100, which the
+# TUN cannot see (dns-hijack only catches packets inside utunN). Point the
+# physical service at real resolvers for the session and save what was there so
+# stop (or abort_start) can put it back. Never touch Tailscale's own config.
+SERVICE="$(service_for_iface "$PHYS_IF")"
+if [ -z "$SERVICE" ]; then
+  say "WARN: cannot map $PHYS_IF to a network service; system DNS left unchanged"
+else
+  # A leftover session file from a crashed run is never applied; it can only
+  # confuse a later stop, so rename it out of the way.
+  if [ -f "$DNS_SESSION" ]; then
+    mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
+    say "WARN: leftover DNS session from an earlier run renamed to dns-session.stale (not applied)"
+  fi
+  if save_dns_session "$SERVICE"; then
+    DNS_SESSION_OURS=1
+    # shellcheck disable=SC2086 # two servers, no spaces in either
+    if "$NETSETUP" -setdnsservers "$SERVICE" $DNS_SET >/dev/null 2>&1; then
+      flush_dns
+      say "system DNS: $SERVICE -> $DNS_SET (session saved, stop restores it)"
+    else
+      say "WARN: cannot set system DNS on $SERVICE; the resolver may still bypass the TUN"
+    fi
+  else
+    say "WARN: cannot save the DNS session for $SERVICE; system DNS left unchanged"
+  fi
+fi
+warn_dns_environment
+
+
+# ---- 0.2.5: install the /32 host routes after the TUN, with -ifscope -------
+# tun.auto-route is false in runtime.yaml; this script owns every route. The
+# /32 routes go in first (they are more specific), then the two /1 halves.
+for ip in $HOST_ROUTE_IPS; do
+  install_host_route "$ip"
+done
+say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW} (ifscope $PHYS_IF)"
+
 ensure_route() {
   net="$1"
   probe="$2"
@@ -439,14 +668,15 @@ ensure_route 128.0.0.0/1 128.1.1.1
 # The /32 host routes are more specific than 0/1 + 128/1, but "installed" is not
 # "selected" on macOS (0.2.2). Verify every DNS/proxy target again after the
 # takeover; a TUN answer here means DNS will loop back into mihomo and die.
-for ip in $HOST_ROUTE_IPS; do
-  picked="$(route_iface "$ip")"
-  if [ "$picked" != "$PHYS_IF" ]; then
-    abort_start "DNS/proxy host route for $ip uses ${picked:-none} after TUN takeover, expected $PHYS_IF"
-  fi
-done
+# 0.2.5 re-installs a lost route once (with -ifscope) before failing, and the
+# error names the target and the interface actually selected.
+verify_host_routes "after TUN takeover"
 say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
 
+# From here on the machine is fully taken over: everything below is read-only
+# reporting. A failure after this point would leave DNS on the session value,
+# so keep it to echoes.
+echo "dns: ${SERVICE:-unknown service} -> $(service_dns "${SERVICE:-}" 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
 echo "routes: 0.0.0.0/1 + 128.0.0.0/1 -> $TUN (route -n get verified)"
 echo "started pid $NEWPID"
 exit 0

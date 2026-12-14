@@ -156,7 +156,45 @@ dns resolve failed: all DNS requests failed, first error: dial udp ... interface
   destroy（只认 `198.18.0.1`），Air 上 `destroy` 报 `SIOCIFDESTROY` 时 fallback 到
   `down` 并继续，删不掉等重启回收。
 
-## 4d. 连接失败后没网，怎么恢复（给机主的顺序）
+## 4d. Air 0.2.4 实测：host route 被 auto-route 改道，系统 DNS 仍走 Tailscale（2026-12-14 13:11）
+
+0.2.4 的 mihomo 起来了、TUN utun13 也建了，但启动脚本在 TUN 起来后的验收里
+`exit 16` 把自己的 mihomo 杀了：
+
+```
+[start 13:11:02] host routes: 223.5.5.5 119.29.29.29 140.235.96.213 -> en0 via 10.26.0.1
+[start 13:11:05] ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0
+```
+
+同时 `dig ipinfo.io` 走 `100.100.100.100#53` 返回 SERVFAIL，`curl` 报
+`Could not resolve host`。可复用经验：
+
+1. **`route add -host <ip> <网关>` 不等于“这条路由走物理接口”**。它只记录下一跳；
+   0/1 覆盖到网关本身（Air 网关 10.26.x 在 0–127 段）后，下一跳也被送进 TUN，
+   /32 的目标跟着变成 utunN。必须 `-ifscope <物理接口>`；如果系统不接受，或装了以后
+   `route -n get` 仍不选 en0，就先给网关加 `-interface en0` 的 /32，再 `via 网关`。
+   **唯一可信的验收是 `route -n get`，不是 `netstat`。**
+2. **`tun.auto-route: true` 会和脚本抢路由**。mihomo 在 TUN 起来后会重装 0/1 + 128/1，
+   把先装的 /32 再改道一次；0.2.4 的“先装 /32、再起 TUN”顺序因此失效。0.2.5 改成
+   `auto-route: false`，TUN 起来后由脚本统一装 /32（ifscope）+ 0/1 + 128/1，并复查。
+3. **系统 resolver 不是 host route 能修的**。Tailscale 开“Override local DNS”时，
+   `scutil --dns` 的默认 resolver 是 100.100.100.100；`100.64/10` 比默认路由更精确，
+   DNS 报文根本不进 mihomo 的 TUN，`dns-hijack` 看不到。只给 mihomo 的 DNS 上游加 /32
+   救不了 app/浏览器/curl。0.2.5 在连接期间把承载默认路由的网络服务 DNS 设为
+   223.5.5.5/119.29.29.29，并保存 session 以便 stop 恢复；Tailscale 本身不改，只检测
+   “100.100.100.100 是否是默认 resolver”并提示机主临时关掉。
+4. **DNS 缓存/负缓存会晚于路由恢复**。Air 出现 `dig` 有答案而 `curl` 仍
+   `Could not resolve host`。start、stop、start 失败都要
+   `dscacheutil -flushcache` + `killall -HUP mDNSResponder`。
+5. **旧 ClaudeGuard 服务可能也在管路由/DNS**。Air 上旧 `claude-guard-service`
+   还在跑（`--mihomo-bin` 指向旧产品），`pgrep -fl mihomo` 只命中它。MVP 不能假定
+   机器干净：start/app 都要预检并提示，**不要自动 kill**（root 服务，停不停是机主决定）。
+6. **失败文案要保留脚本的 ERROR 行**。0.2.4 的 app 统一显示「启动 mihomo 失败」，
+   机主看不到真正原因。osascript 会把 stderr 包成
+   `0:137: execution error: ERROR: … (16)`，app 需要剥掉前缀/退出码，取出 `ERROR:` 行，
+   并说明 mihomo 是否已停、要不要点「断开」。
+
+## 4e. 连接失败后没网，怎么恢复（给机主的顺序）
 
 1. 打开 app 点「断开」，输管理员密码。
 2. 还不行，在 Terminal 跑
@@ -190,9 +228,11 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
    `ipinfo.io` + `iplocation.net`；必要时重新签发 teamkey（`teamkey-gen`）。
 2. 机主先清掉 Air 上 0.2.2 的残留：`ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`，
    确认无 `ClaudeGuardMVP/runtime.yaml` 进程、`route -n get 1.1.1.1` 回 en0。
-3. 打开 0.2.4 app → 「连接」→ 输管理员密码。验收不看 `netstat`，看
+3. 打开 0.2.5 app → 先跑 `--dns-check`（Tailscale 默认 resolver / 系统 DNS 是否正常），
+   再「连接」→ 输管理员密码。验收不看 `netstat`，看
    `route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 是否为新 utun，
-   **同时**看 `route -n get 223.5.5.5` / `140.235.96.213` 是否仍是 en0，以及 `dig ipinfo.io` 有没有应答。
+   **同时**看 `route -n get 223.5.5.5` / `140.235.96.213` 是否仍是 en0，以及 `dig ipinfo.io`、
+   `curl --noproxy '*'` 有没有应答。
 4. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核。
 5. 「断开」后再看两条 /1 路由是否消失、utun 是否消失（destroy 报 SIOCIFDESTROY 时 down 也算）、
    `tun.name`/`runtime.yaml` 是否被删、系统代理是否回到本轮之前的状态。

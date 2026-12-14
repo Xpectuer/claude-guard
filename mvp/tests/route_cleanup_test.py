@@ -72,11 +72,21 @@ if "-host" in args:
     if op == "change" and key not in s["routes"]: sys.exit(1)
     if op == "add" and key in s["routes"]: sys.exit(1)
     if s.get("drop_host_routes"): sys.exit(0)  # pretend, do not install
+    if s.get("reject_ifscope") and "-ifscope" in args: sys.exit(1)
+    if s.get("ifscope_hidden") and "-ifscope" in args:
+        # Worst case: -ifscope is accepted but ordinary (unscoped) lookups do
+        # not select the entry. The script must notice and pin the gateway.
+        s.setdefault("hidden_routes", {})[key] = {"iface": args[args.index("-ifscope") + 1]}
+        save(s); sys.exit(0)
     if "-interface" in args:
         iface = args[args.index("-interface") + 1]; gw = None
     else:
         gw = args[args.index("-host") + 2]
-        iface = s["gateways"].get(gw, "unknown")
+        if "-ifscope" in args:
+            # The real thing: the gateway hop stays on the scoped interface.
+            iface = args[args.index("-ifscope") + 1]
+        else:
+            iface = s["gateways"].get(gw, "unknown")
     s["routes"][key] = {"iface": iface, "gateway": gw}
     save(s); sys.exit(0)
 if "-net" in args:
@@ -92,6 +102,90 @@ if "-net" in args:
             if k.startswith("host:"): del s["routes"][k]
     save(s); sys.exit(0)
 sys.exit(2)
+"""
+
+NETWORKSETUP_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
+with open(state_path) as f: s = json.load(f)
+args = sys.argv[1:]
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "networksetup.log"), "a") as f:
+    f.write(" ".join(args) + "\n")
+def save():
+    with open(state_path, "w") as f: json.dump(s, f)
+if not args: sys.exit(2)
+cmd = args[0]
+if cmd == "-listnetworkserviceorder":
+    print("An asterisk (*) denotes that a network service is disabled.")
+    for i, pair in enumerate(s["services"]):
+        svc, dev = pair
+        print("(%d) %s" % (i + 1, svc))
+        print("(Hardware Port: %s, Device: %s)" % (svc, dev))
+        print("")
+    sys.exit(0)
+if cmd == "-listallnetworkservices":
+    print("An asterisk (*) denotes that a network service is disabled.")
+    for pair in s["services"]: print(pair[0])
+    sys.exit(0)
+if cmd == "-getdnsservers":
+    svc = args[1]
+    ips = s["service_dns"].get(svc, [])
+    if not ips:
+        print("There aren't any DNS Servers set on %s." % svc)
+    else:
+        for ip in ips: print(ip)
+    sys.exit(0)
+if cmd == "-setdnsservers":
+    svc = args[1]
+    rest = args[2:]
+    s["service_dns"][svc] = [] if rest == ["Empty"] or not rest else rest
+    save(); sys.exit(0)
+sys.exit(2)
+"""
+
+SCUTIL_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "state.json")) as f: s = json.load(f)
+if sys.argv[1:] != ["--dns"]:
+    sys.exit(2)
+print("DNS configuration")
+print("")
+for i, r in enumerate(s.get("dns_resolvers", [])):
+    print("resolver #%d" % (i + 1))
+    if r.get("domain"): print("  domain   : %s." % r["domain"])
+    for j, ns in enumerate(r["nameservers"]):
+        print("  nameserver[%d] : %s" % (j, ns))
+    if r.get("if_index"): print("  if_index : %s" % r["if_index"])
+    print("  flags    : %s" % ", ".join(r.get("flags", ["Request A records"])))
+    print("")
+"""
+
+KILLALL_STUB = r"""#!/usr/bin/env python3
+import os, sys
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "flush.log"), "a") as f:
+    f.write("killall " + " ".join(sys.argv[1:]) + "\n")
+sys.exit(0)
+"""
+
+LAUNCHCTL_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "state.json")) as f: s = json.load(f)
+if sys.argv[1:] != ["list"]:
+    sys.exit(2)
+print("PID\tStatus\tLabel")
+print("-\t0\tcom.apple.example")
+if s.get("legacy_launchd"):
+    print("-\t0\tcom.claudeguard.service")
+sys.exit(0)
+"""
+
+PGREP_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "state.json")) as f: s = json.load(f)
+if s.get("legacy_process"):
+    print(s.get("legacy_pid", 549))
+    sys.exit(0)
+sys.exit(1)
 """
 
 IFCONFIG_STUB = r"""#!/usr/bin/env python3
@@ -138,6 +232,10 @@ import json, os, sys
 state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
 with open(state_path) as f: s = json.load(f)
 args = sys.argv[1:]
+if args == ["-flushcache"]:
+    with open(os.path.join(os.environ["MVP_TEST_STATE"], "flush.log"), "a") as f:
+        f.write("dscacheutil -flushcache\n")
+    sys.exit(0)
 name = args[args.index("-a") + 2] if "-a" in args and args.index("-a") + 2 < len(args) else ""
 ips = s.get("dns", {}).get(name, [])
 if not ips: sys.exit(1)
@@ -228,6 +326,11 @@ class Env:
             "ifconfig": IFCONFIG_STUB,
             "dscacheutil": DSCACHEUTIL_STUB,
             "dig": DIG_STUB,
+            "networksetup": NETWORKSETUP_STUB,
+            "scutil": SCUTIL_STUB,
+            "killall": KILLALL_STUB,
+            "launchctl": LAUNCHCTL_STUB,
+            "pgrep": PGREP_STUB,
         }
         for name_, body in stubs.items():
             self._write(os.path.join(self.bin, name_), body)
@@ -245,6 +348,16 @@ class Env:
             "tun_on_start": tun if tun_on_start is _UNSET else tun_on_start,
             "leave_tun_on_exit": False,
             "fallback_default": {"iface": default_iface, "gateway": gateway} if default_iface == "en0" else None,
+            # 0.2.5: one Wi-Fi service on en0 with a pre-session DNS, no Tailscale
+            # override, no legacy daemon, unless a scenario changes these.
+            "services": [["Wi-Fi", default_iface]],
+            "service_dns": {"Wi-Fi": ["9.9.9.9"]},
+            "dns_resolvers": [{"nameservers": ["9.9.9.9"]}],
+            "legacy_process": False,
+            "legacy_pid": 549,
+            "legacy_launchd": False,
+            "reject_ifscope": False,
+            "ifscope_hidden": False,
         }
         self.save()
         self._prepare_script(START, "start-mihomo.sh")
@@ -263,7 +376,9 @@ class Env:
             'RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"',
             'RUNTIME_DIR="%s"' % self.runtime,
         )
-        for tool in ("/sbin/route", "/sbin/ifconfig", "/usr/bin/dscacheutil", "/usr/bin/dig"):
+        for tool in ("/sbin/route", "/sbin/ifconfig", "/usr/bin/dscacheutil", "/usr/bin/dig",
+                     "/usr/sbin/networksetup", "/usr/sbin/scutil", "/usr/bin/killall",
+                     "/bin/launchctl", "/usr/bin/pgrep"):
             text = text.replace(tool, os.path.basename(tool))
         self._write(os.path.join(self.res, name), text)
 
@@ -285,6 +400,26 @@ class Env:
             return []
         with open(self.log_path) as f:
             return f.read().splitlines()
+
+    def networksetup_log(self):
+        path = os.path.join(self.dir, "networksetup.log")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return f.read().splitlines()
+
+    def flush_log(self):
+        path = os.path.join(self.dir, "flush.log")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return f.read().splitlines()
+
+    def dns_session_path(self):
+        return os.path.join(self.runtime, "dns-session")
+
+    def service_dns(self, service="Wi-Fi"):
+        return self.load().get("service_dns", {}).get(service, [])
 
     def run(self, script, timeout=60):
         env = dict(os.environ)
@@ -352,14 +487,28 @@ def scenario_happy(t, e, proxy="140.235.96.213"):
     net_lines = [i for i, line in enumerate(log) if "-net 0.0.0.0/1" in line or "-net 128.0.0.0/1" in line]
     t.check("host routes installed before 0/1", host_lines and net_lines and max(host_lines[:3]) < min(net_lines),
             "host=%s net=%s" % (host_lines, net_lines))
+    t.check("host routes carry -ifscope en0",
+            any("-host 223.5.5.5 192.168.5.1 -ifscope en0" in line for line in log),
+            "\n".join(log[i] for i in host_lines[:6]))
     t.check("tun.name records utun11", os.path.exists(os.path.join(e.runtime, "tun.name"))
             and open(os.path.join(e.runtime, "tun.name")).read().strip() == "utun11")
     t.check("output says host routes survived", "host routes survived TUN takeover" in r.stderr)
+    # 0.2.5 system DNS session.
+    session = e.dns_session_path()
+    body = open(session).read() if os.path.exists(session) else ""
+    t.check("start writes a DNS session file", os.path.exists(session))
+    t.check("DNS session records the service and the original server",
+            "service: Wi-Fi" in body and "dns: 9.9.9.9" in body, body)
+    t.check("session file is mode 600", os.path.exists(session) and (os.stat(session).st_mode & 0o777) == 0o600)
+    t.check("Wi-Fi DNS is 223.5.5.5 + 119.29.29.29 for the session",
+            e.service_dns() == ["223.5.5.5", "119.29.29.29"], str(e.service_dns()))
+    t.check("start flushes the DNS cache and mDNSResponder",
+            "dscacheutil -flushcache" in e.flush_log() and "killall -HUP mDNSResponder" in e.flush_log())
     return r
 
 
 def scenario_stop_destroy(t):
-    print("\n== stop destroys the recorded TUN")
+    print("\n== stop destroys the recorded TUN and restores this session's DNS")
     e = Env("happy")
     try:
         start = scenario_happy(t, e)
@@ -371,6 +520,12 @@ def scenario_stop_destroy(t):
         t.check("0/1 routes gone", e.route("0.0.0.0/1") is None and e.route("128.0.0.0/1") is None)
         t.check("runtime.yaml removed", not os.path.exists(os.path.join(e.runtime, "runtime.yaml")))
         t.check("start reported pid", "started pid" in start.stdout)
+        t.check("stop restores the pre-session DNS", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("stop deletes the DNS session file", not os.path.exists(e.dns_session_path()))
+        t.check("stop flushed the DNS cache again",
+                e.flush_log().count("dscacheutil -flushcache") >= 2
+                and e.flush_log().count("killall -HUP mDNSResponder") >= 2)
+        t.check("stop log names the restore", "system DNS restored on Wi-Fi: 9.9.9.9" in stop.stderr, stop.stderr[-400:])
     finally:
         e.cleanup()
 
@@ -420,19 +575,33 @@ def scenario_no_physical_default(t):
 
 
 def scenario_host_route_lost(t):
-    print("\n== host route lost after the /1 takeover: abort 16 and destroy the TUN")
+    print("\n== host route lost after the /1 takeover: re-install fails, abort 16, destroy the TUN")
     e = Env("host-lost")
+    # auto-route is off, but a host route that cannot be (re)installed must still
+    # fail the start rather than leave DNS going into the tunnel.
     e.state["drop_host_on_tun_takeover"] = True
+    e.state["drop_host_routes"] = True
     e.state["leave_tun_on_exit"] = True
     e.save()
     try:
         r = e.run("start-mihomo.sh")
         e.load()
         t.check("start rc=16", r.returncode == 16, "rc=%s" % r.returncode)
-        t.check("error names the DNS target", "DNS/proxy host route for 223.5.5.5" in r.stderr, r.stderr[-500:])
+        t.check("error names the DNS target and actual interface",
+                "DNS/proxy host route for 223.5.5.5 uses utun11 after TUN takeover, expected en0" in r.stderr,
+                r.stderr[-500:])
         t.check("abort destroyed utun11", e.iface("utun11") is None)
         t.check("abort removed tun.name", not os.path.exists(os.path.join(e.runtime, "tun.name")))
         t.check("abort removed pid", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("abort never touched system DNS", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("the session DNS had been applied before the abort",
+                any("-setdnsservers Wi-Fi 223.5.5.5 119.29.29.29" in line for line in e.networksetup_log()),
+                "\n".join(e.networksetup_log()))
+        t.check("abort restored the pre-session DNS",
+                "system DNS restored on Wi-Fi: 9.9.9.9 (start aborted)" in r.stderr, r.stderr[-600:])
+        t.check("abort left no DNS session file", not os.path.exists(e.dns_session_path()))
+        t.check("abort flushed the DNS cache",
+                "dscacheutil -flushcache" in e.flush_log() and "killall -HUP mDNSResponder" in e.flush_log())
     finally:
         e.cleanup()
 
@@ -488,6 +657,8 @@ def scenario_destroy_unsupported(t):
         t.check("tun.name removed", not os.path.exists(os.path.join(e.runtime, "tun.name")))
         t.check("MVP 0/1 routes removed", e.route("0.0.0.0/1") is None and e.route("128.0.0.0/1") is None)
         t.check("pid removed", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("stop restored DNS even though destroy failed", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("DNS session removed", not os.path.exists(e.dns_session_path()))
     finally:
         e.cleanup()
 
@@ -535,6 +706,190 @@ def scenario_tailscale_safe(t):
         e.cleanup()
 
 
+def scenario_ifscope_fallback(t):
+    print("\n== -ifscope rejected: fall back to pinning the gateway to en0")
+    e = Env("no-ifscope")
+    e.state["reject_ifscope"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-500:])
+        log = e.route_log()
+        t.check("route was asked for -ifscope first", any("-ifscope en0" in line for line in log),
+                "\n".join(log[:8]))
+        t.check("gateway pinned with -interface en0",
+                any("-host 192.168.5.1 -interface en0" in line for line in log), "\n".join(log[:8]))
+        t.check("target route falls back to via-gateway",
+                any("-host 223.5.5.5 192.168.5.1" in line and "-ifscope" not in line for line in log),
+                "\n".join(log[:8]))
+        route = e.route("host:223.5.5.5")
+        t.check("223.5.5.5 still resolves to en0", route is not None and route.get("iface") == "en0", str(route))
+        t.check("start still succeeds", "host routes survived TUN takeover" in r.stderr, r.stderr[-400:])
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_ifscope_hidden(t):
+    print("\n== -ifscope accepted but not selected: fall back to the gateway route")
+    e = Env("ifscope-hidden")
+    e.state["ifscope_hidden"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-500:])
+        log = e.route_log()
+        t.check("scoped route was attempted", any("-ifscope en0" in line for line in log))
+        t.check("gateway pinned with -interface en0",
+                any("-host 192.168.5.1 -interface en0" in line for line in log), "\n".join(log[:8]))
+        t.check("scoped route stayed hidden", e.load().get("hidden_routes", {}).get("host:223.5.5.5") is not None)
+        route = e.route("host:223.5.5.5")
+        t.check("223.5.5.5 still resolves to en0 via the gateway route",
+                route is not None and route.get("iface") == "en0" and route.get("gateway") == "192.168.5.1",
+                str(route))
+        t.check("verification message still printed", "host routes survived TUN takeover" in r.stderr)
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_dns_empty_restore(t):
+    print("\n== a service with no explicit DNS is restored to Empty")
+    e = Env("dns-empty")
+    e.state["service_dns"]["Wi-Fi"] = []
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("start rc=0", r.returncode == 0, r.stderr[-400:])
+        t.check("session DNS set", e.service_dns() == ["223.5.5.5", "119.29.29.29"], str(e.service_dns()))
+        body = open(e.dns_session_path()).read()
+        t.check("session records empty: 1", "empty: 1" in body, body)
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", stop.returncode == 0, stop.stderr[-300:])
+        t.check("DNS restored to Empty", e.service_dns() == [], str(e.service_dns()))
+        t.check("networksetup got Empty",
+                any("-setdnsservers Wi-Fi Empty" in line for line in e.networksetup_log()),
+                "\n".join(e.networksetup_log()))
+        t.check("stop log names Empty", "system DNS restored on Wi-Fi: Empty" in stop.stderr, stop.stderr[-300:])
+    finally:
+        e.cleanup()
+
+
+def scenario_stale_dns_session(t):
+    print("\n== a stale DNS session file is never applied")
+    e = Env("dns-stale")
+    e.state["service_dns"]["Wi-Fi"] = ["9.9.9.9"]
+    e.save()
+    with open(e.dns_session_path(), "w") as f:
+        f.write("protocol: 1\nsession: old\ncreated: 1000\nservice: Wi-Fi\niface: en0\ndns: 8.8.8.8\n")
+    try:
+        r = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", r.returncode == 0, r.stderr[-300:])
+        t.check("stale session renamed", os.path.exists(e.dns_session_path() + ".stale"))
+        t.check("stale session not applied", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("no -setdnsservers call", not any("-setdnsservers" in line for line in e.networksetup_log()),
+                "\n".join(e.networksetup_log()))
+        t.check("warning names the stale session", "ignored stale DNS session" in r.stderr, r.stderr[-400:])
+    finally:
+        e.cleanup()
+
+
+def scenario_leftover_session_at_start(t):
+    print("\n== a leftover DNS session is not applied by a new start")
+    e = Env("dns-leftover")
+    e.state["service_dns"]["Wi-Fi"] = ["9.9.9.9"]
+    e.save()
+    with open(e.dns_session_path(), "w") as f:
+        f.write("protocol: 1\nsession: old\ncreated: %d\nservice: Wi-Fi\niface: en0\ndns: 8.8.8.8\n" % int(time.time()))
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-400:])
+        t.check("leftover renamed to .stale", os.path.exists(e.dns_session_path() + ".stale"))
+        t.check("start warns about the leftover", "leftover DNS session" in r.stderr, r.stderr[-500:])
+        body = open(e.dns_session_path()).read()
+        t.check("new session records the real original (9.9.9.9)",
+                "dns: 9.9.9.9" in body and "dns: 8.8.8.8" not in body, body)
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", stop.returncode == 0, stop.stderr[-300:])
+        t.check("restored 9.9.9.9, not the leftover 8.8.8.8", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("networksetup never saw the leftover 8.8.8.8",
+                not any("-setdnsservers Wi-Fi 8.8.8.8" in line for line in e.networksetup_log()),
+                "\n".join(e.networksetup_log()))
+    finally:
+        e.cleanup()
+
+
+def scenario_tailscale_precheck(t):
+    print("\n== Tailscale DNS override is warned, never changed")
+    e = Env("tailscale-default")
+    e.state["dns_resolvers"] = [
+        {"nameservers": ["100.100.100.100", "fd7a:115c:a1e0::53"]},
+        {"nameservers": ["223.5.5.5"]},
+    ]
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("start rc=0 (warning, not a block)", r.returncode == 0, r.stderr[-500:])
+        t.check("warns that Tailscale DNS bypasses the TUN",
+                "Tailscale DNS 100.100.100.100 is still the default resolver" in r.stderr, r.stderr[-700:])
+        t.check("tells the owner to turn it off without touching it",
+                "0.2.5 does not change Tailscale" in r.stderr)
+        t.check("session DNS is still set", e.service_dns() == ["223.5.5.5", "119.29.29.29"])
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+    e2 = Env("tailscale-supplemental")
+    e2.state["dns_resolvers"] = [
+        {"nameservers": ["100.100.100.100"], "flags": ["Supplemental", "Request A records"],
+         "domain": "taild8267c.ts.net"},
+        {"nameservers": ["223.5.5.5"]},
+        {"nameservers": ["100.100.100.100"], "flags": ["Scoped", "Request A records"],
+         "if_index": "32 (utun7)"},
+    ]
+    e2.save()
+    try:
+        r = e2.run("start-mihomo.sh")
+        t.check("supplemental/scoped Tailscale does not warn",
+                "Tailscale DNS 100.100.100.100" not in r.stderr, r.stderr[-500:])
+    finally:
+        e2.run("stop-mihomo.sh")
+        e2.cleanup()
+
+
+def scenario_legacy_service_precheck(t):
+    print("\n== old ClaudeGuard service: warn, never kill")
+    e = Env("legacy")
+    e.state["legacy_process"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("start rc=0", r.returncode == 0, r.stderr[-400:])
+        t.check("warning names the old service and pid",
+                "old ClaudeGuard service is running (pids: 549" in r.stderr, r.stderr[-700:])
+        t.check("warning says it will not be killed", "0.2.5 does not kill it" in r.stderr)
+        t.check("mihomo still started (warning is not a block)", "started pid" in r.stdout)
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+    e2 = Env("legacy-launchd")
+    e2.state["legacy_launchd"] = True
+    e2.save()
+    try:
+        r = e2.run("start-mihomo.sh")
+        t.check("launchd label is detected", "launchd: com.claudeguard" in r.stderr, r.stderr[-600:])
+    finally:
+        e2.run("stop-mihomo.sh")
+        e2.cleanup()
+
+
 def main():
     t = Test()
     scenario_stop_destroy(t)
@@ -547,6 +902,13 @@ def main():
     scenario_destroy_unsupported(t)
     scenario_stale_tun_cleanup(t)
     scenario_tailscale_safe(t)
+    scenario_ifscope_fallback(t)
+    scenario_ifscope_hidden(t)
+    scenario_dns_empty_restore(t)
+    scenario_stale_dns_session(t)
+    scenario_leftover_session_at_start(t)
+    scenario_tailscale_precheck(t)
+    scenario_legacy_service_precheck(t)
     return 0 if t.summary() else 1
 
 
