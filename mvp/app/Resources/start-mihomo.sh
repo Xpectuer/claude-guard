@@ -108,58 +108,27 @@ route_iface() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}'
 }
 
-route_gateway() {
-  /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
-}
-
-# DNS/proxy only: verify that a /32 host route actually exists as an exact static host
-# entry on $PHYS_IF (never a parent subnet like 128.0.0.0/1 or 64.0.0.0/2, and
-# never a WASCLONED entry without STATIC). When installed with -ifscope, the
-# lookup MUST use `route -n get -ifscope "$PHYS_IF" "$ip"`.
-# Prints a short failure reason to stdout and returns 1 on mismatch.
+# An ordinary lookup can select an IFSCOPE route on macOS. Check the
+# selected interface for both on-link and via-gateway replies. A bare
+# unscoped WASCLONED cache entry still does not prove a durable route.
 host_route_check() {
-  hrc_ip="$1"
-  hrc_mode="$2" # "scoped" or "unscoped"
-  hrc_gw="${3:-}" # optional required next hop
-  if [ "$hrc_mode" = "scoped" ]; then
-    hrc_out="$(/sbin/route -n get -ifscope "$PHYS_IF" "$hrc_ip" 2>/dev/null || true)"
+  if [ "$2" = scoped ]; then
+    hrc_out="$(/sbin/route -n get -ifscope "$PHYS_IF" "$1" 2>/dev/null)" || return 1
   else
-    hrc_out="$(/sbin/route -n get "$hrc_ip" 2>/dev/null || true)"
+    hrc_out="$(/sbin/route -n get "$1" 2>/dev/null)" || return 1
   fi
-  if [ -z "$hrc_out" ]; then
-    printf 'lookup empty (%s)' "$hrc_mode"
-    return 1
-  fi
-  printf '%s\n' "$hrc_out" | /usr/bin/awk -v want_ip="$hrc_ip" -v want_if="$PHYS_IF" -v want_mode="$hrc_mode" -v want_gw="$hrc_gw" '
-    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
-    function has_flag(fl, tok,   s, n, arr, i) {
-      s = fl
-      sub(/^.*</, "", s)
-      sub(/>.*$/, "", s)
-      n = split(s, arr, ",")
-      for (i = 1; i <= n; i++) {
-        if (arr[i] == tok) return 1
-      }
-      return 0
-    }
-    /^[ \t]*destination:/ { sub(/^[ \t]*destination:/, ""); dest = trim($0) }
-    /^[ \t]*gateway:/     { sub(/^[ \t]*gateway:/, "");     gw = trim($0) }
-    /^[ \t]*interface:/   { sub(/^[ \t]*interface:/, "");   iface = trim($0) }
-    /^[ \t]*flags:/       { sub(/^[ \t]*flags:/, "");       flags = trim($0) }
+  printf '%s\n' "$hrc_out" | /usr/bin/awk -v want="$PHYS_IF" '
+    $1 == "interface:" { iface = $2 }
+    $1 == "flags:" { flags = $0 }
     END {
-      bad = ""
-      if (want_mode == "unscoped" && has_flag(flags, "IFSCOPE")) bad = "scoped only"
-      if (want_gw == "" && has_flag(flags, "GATEWAY")) bad = "not directly attached"
-      if (dest != want_ip) bad = bad (bad ? "; " : "") "destination=" (dest ? dest : "none") " (expected " want_ip ")"
-      if (iface != want_if) bad = bad (bad ? "; " : "") "interface=" (iface ? iface : "none") " (expected " want_if ")"
-      if (want_gw != "" && gw != want_gw) bad = bad (bad ? "; " : "") "gateway=" (gw ? gw : "none") " (expected " want_gw ")"
-      if (!has_flag(flags, "HOST")) bad = bad (bad ? "; " : "") "flags missing HOST (" (flags ? flags : "none") ")"
-      if (!has_flag(flags, "STATIC")) bad = bad (bad ? "; " : "") "flags missing STATIC (" (flags ? flags : "none") ")"
-      if (bad != "") {
-        print bad
+      if (iface != want) {
+        print "interface=" (iface ? iface : "none")
         exit 1
       }
-      exit 0
+      if (flags ~ /WASCLONED/ && flags !~ /IFSCOPE|STATIC/) {
+        print "unscoped WASCLONED flags missing STATIC"
+        exit 1
+      }
     }'
 }
 
@@ -747,7 +716,7 @@ install_host_route() {
      /sbin/route -n add -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1; then
     ADDED_SCOPED_HOSTS="$ADDED_SCOPED_HOSTS $route_ip"
   fi
-  if ! host_route_check "$route_ip" unscoped "$PHYS_GW" >/dev/null &&
+  if ! host_route_check "$route_ip" unscoped >/dev/null &&
      /sbin/route -n add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1; then
     ADDED_UNSCOPED_HOSTS="$ADDED_UNSCOPED_HOSTS $route_ip"
   fi
@@ -782,11 +751,7 @@ ensure_gateway_route() {
   say "gateway route: $PHYS_GW -> $PHYS_IF (after add)"
 }
 
-# Verify the DNS/proxy /32s the way the sockets actually look them up:
-#   - unscoped `route -n get` must select $PHYS_IF via $PHYS_GW (the Air's
-#     failing lookup);
-#   - the interface-bound lookup (-ifscope $PHYS_IF, used by mihomo's
-#     dns.interface-name / proxies[].interface-name) must also stay on $PHYS_IF.
+# Check ordinary sockets and mihomo sockets bound to the physical device.
 verify_host_routes() {
   stage="$1"
   gw_selected="$(route_iface "$PHYS_GW")"
@@ -795,9 +760,9 @@ verify_host_routes() {
   fi
   for ip in $HOST_ROUTE_IPS; do
     for mode in unscoped scoped; do
-      if ! check_err="$(host_route_check "$ip" "$mode" "$PHYS_GW")"; then
+      if ! check_err="$(host_route_check "$ip" "$mode")"; then
         picked="$(route_iface "$ip")"
-        abort_start "DNS/proxy host route for $ip uses ${picked:-none} $stage, expected $PHYS_IF via $PHYS_GW ($mode; $check_err)"
+        abort_start "DNS/proxy host route for $ip uses ${picked:-none} $stage, expected $PHYS_IF ($mode; ${check_err:-lookup failed})"
       fi
     done
   done
@@ -1056,7 +1021,7 @@ ensure_gateway_route
 for ip in $HOST_ROUTE_IPS; do
   install_host_route "$ip"
 done
-say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW} (ifscope $PHYS_IF)"
+say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF (physical gateway $PHYS_GW)"
 
 # "Installed" is not "selected" on macOS (0.2.2). Verify every DNS/proxy target
 # after the takeover; a TUN answer here means DNS will loop back into mihomo and

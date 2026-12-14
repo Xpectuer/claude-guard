@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.0/ClaudeGuardMVP.app"))
+app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP.app"))
 resources = app / "Contents/Resources"
 cli = resources / "cli"
 tool = cli / "claude-guard-mvp"
@@ -25,7 +25,20 @@ def check(*args, success=True):
     return result
 
 
-assert b"0.3.0" in run(tool, "--help")
+# Route tests exercise the shared script. Check that the installed CLI payload
+# contains exactly those functions, even when testing a previously built ZIP.
+source_start = (Path(__file__).resolve().parents[1] / "app/Resources/start-mihomo.sh").read_text()
+payload = (cli / "start-body").read_text()
+for function in ("host_route_check", "install_host_route", "ensure_gateway_route", "verify_host_routes"):
+    marker = "\n" + function + "() {"
+    start = source_start.index(marker)
+    end = source_start.index("\n}", start) + 2
+    assert source_start[start:end] in payload, f"stale CLI helper function: {function}"
+assert "scoped only" not in payload
+assert ". ./start-body" in (cli / "session.sh").read_text()
+print("packaged CLI route functions match 0.2.11 source")
+
+assert b"0.3.1" in run(tool, "--help")
 for command in ("status", "env", "preflight", "selftest"):
     check(command)
 check("logs", "--tail", "5")

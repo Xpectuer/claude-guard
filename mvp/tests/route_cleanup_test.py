@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stub-based tests for the 0.2.10 start/stop scripts.
+"""Stub-based tests for the 0.2.11 start/stop scripts.
 
 Nothing here touches the real routing table, the real interfaces or the real
 system proxy: the scripts are copied into a temp dir with their absolute tool
@@ -7,8 +7,8 @@ paths rewritten to stubs (`route`, `ifconfig`, `dscacheutil`, `dig`, `mihomo`)
 that keep a small JSON route/interface table.
 
 Coverage: the XNU `route change -host` longest-prefix disaster and the 0.2.9
-exact delete+add fix; on-link gateway reuse or explicit pinning; unscoped DNS/proxy
-/32s with a scoped fallback; every foreign /1 and /2 (0/1, 64/2, 128/1, 192/2);
+exact delete+add fix; on-link gateway reuse or explicit pinning; ordinary and bound DNS/proxy
+lookups including IFSCOPE; every foreign /1 and /2 (0/1, 64/2, 128/1, 192/2);
 key-prefix escape rollback; TUN fake-ip DNS vs upstream fallback; auto-route
 full/half/off; DNS session save/restore; old service/Tailscale preflight.
 
@@ -112,6 +112,8 @@ def lpm_find(dest, ifscope=None):
         unscoped_same_if = {k: v for k, v in routes.items() if not v.get("ifscope") and v.get("iface") == ifscope}
         return match_pool(unscoped_same_if)
 
+    if s.get("air_scope") and "scoped:" + dest in routes:
+        return ("host:" + dest, routes["scoped:" + dest])
     unscoped_pool = {k: v for k, v in routes.items() if not v.get("ifscope")}
     return match_pool(unscoped_pool)
 
@@ -132,6 +134,9 @@ if args and args[0] == "get":
     k, r = lpm_find(dest, ifscope=q_scope)
     if not r:
         sys.exit(1)
+    if s.get("air_scope") == "on-link" and r.get("ifscope"):
+        # Air returns an on-link (-interface en0) reply even for ordinary get.
+        r = dict(r, gateway=None)
     flags = default_flags(k, r)
     dlabel = dest_label(k)
     if s.get("scoped_gateway") == dest and k.startswith("host:"):
@@ -1006,6 +1011,33 @@ def scenario_ifscope_hidden(t):
         e.cleanup()
 
 
+def scenario_air_scoped_targets(t):
+    gw = "10.26.0.1"
+    for mode in ("on-link", "via"):
+        print("\n== Air: ordinary lookup selects IFSCOPE " + mode)
+        e = Env("air-" + mode, tun="utun13", proxy="140.235.96.213", gateway=gw)
+        e.state.update(auto_route="macos_8prefix", scoped_gateway=gw, air_scope=mode)
+        e.save()
+        try:
+            start = e.run("start-mihomo.sh")
+            t.check("passed immediate and delayed checks", start.returncode == 0, start.stderr[-700:])
+            targets = ("223.5.5.5", "119.29.29.29", "140.235.96.213")
+            for ip in targets:
+                for args in ([], ["-ifscope", "en0"]):
+                    out = subprocess.run([os.path.join(e.bin, "route"), "-n", "get", *args, ip],
+                                         env=dict(os.environ, MVP_TEST_STATE=e.dir),
+                                         capture_output=True, text=True).stdout
+                    t.check(ip + " " + mode + " " + str(args),
+                            "interface: en0" in out and "IFSCOPE" in out and
+                            ("gateway: " + gw in out if mode == "via" else "gateway:" not in out), out)
+                t.check("no redundant ordinary /32 for " + ip, e.route("host:" + ip) is None)
+            stop = e.run("stop-mihomo.sh")
+            t.check("stop succeeded", stop.returncode == 0, stop.stderr[-500:])
+            t.check("owned scoped routes removed", all(e.route("scoped:" + ip) is None for ip in targets))
+        finally:
+            e.cleanup()
+
+
 def scenario_on_link_gateway(t):
     gw = "10.26.0.1"
     for mode in ("subnet", "existing", "added"):
@@ -1780,6 +1812,7 @@ def main():
     scenario_tailscale_safe(t)
     scenario_ifscope_fallback(t)
     scenario_ifscope_hidden(t)
+    scenario_air_scoped_targets(t)
     scenario_on_link_gateway(t)
     scenario_scoped_gateway_reuse(t)
     scenario_dns_empty_restore(t)

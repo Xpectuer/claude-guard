@@ -1,9 +1,9 @@
-# 0.3.0 CLI 验收（macOS arm64）
+# 0.3.1 CLI 验收（macOS arm64）
 
-1. 在构建机运行 `cd mvp && ./build.sh && python3 tests/cli_test.py`。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚与输入篡改拒绝。路由回归另跑 `python3 tests/route_cleanup_test.py`。
+1. 在构建机运行 `cd mvp && ./build.sh && python3 tests/cli_test.py`。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚与输入篡改拒绝。路由回归另跑 `python3 tests/route_cleanup_test.py`，预期 340 项通过。CLI 测试还会比对包内 start-body 和已测源码的路由函数。
 2. Air 核对 ZIP 哈希和签名，按 README 设置 CLI 和 KEY_PATH。先跑 import-teamkey、preflight、selftest、check。检查旧服务、Tailscale DNS 和外来前缀告警，冲突由机主处理。
-3. 控制台管理员执行 install-helper。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，随后用普通用户运行 start，不应再次要求密码。
-4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。复查 status，1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。核对 logs 无密钥内容。
+3. **等待 Air 的 0.2.11 真机验收通过后**，再由控制台管理员从 0.3.1 执行 install-helper。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，随后用普通用户运行 start，不应再次要求密码。
+4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。复查 status，1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。普通查询带 IFSCOPE 也可通过，分别核对普通和绑定物理接口的查询，直连与经网关两种结果都应选中物理接口。核对 logs 无密钥内容。
 5. stop 后确认 PID 已退出、路由回到连接前、DNS 和代理恢复。检查外来路由仍在。卸载后确认两个入口和规则已移除，start 和 stop 返回需要授权的非零状态。
 
 ```sh
@@ -15,21 +15,21 @@ done
 stat -f '%Su %Sg %Sp' /etc/sudoers.d/claudeguard-mvp  # root wheel 440
 ```
 
-以下为 0.2.10 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
+以下为 0.2.11 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
 
-# 真机验收（5 步，macOS，0.2.10）
+# 真机验收（5 步，macOS，0.2.11）
 
-前置（**0.2.10 必做**，否则 start 会按设计 fail closed）：
+前置（**0.2.11 必做**，否则 start 会按设计 fail closed）：
 
 - 旧 ClaudeGuard 服务先停：`sudo launchctl bootout system/com.claudeguard.service`
   （plist 保留；测完 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
-- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.10 只检测，不代删）：
+- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.11 只检测，不代删）：
   `netstat -rn -f inet | awk '$1 ~ /[/][12]$/'`；若有，确认它不属于正在用的 VPN 后
   `sudo route delete -net 64.0.0.0/2`（或对应的 `0.0.0.0/1` / `128.0.0.0/1` / `192.0.0.0/2`），
-  或者重启。0.2.10 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
+  或者重启。0.2.11 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
   FlClash 退出、系统代理关闭。
 - 在 Air 先启动路由监测，再打开本次压缩包解出的 `ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
-- 本次 zip 的 SHA-256 应为 `3c1d5abe6686428aa2b61c0401949ef2d78e0a4102ab323e77f35ad246b96d3d`，版本 0.2.10，构建号 12。
+- 仅 0.2.11 GUI 原包的 SHA-256 应为 `7865ae854dcff58d0c72d533b8b265f927e0c92678e8e834e6ef19919607f391`，版本 0.2.11，构建号 13。
 - 需要管理员密码（连接、断开各弹一次）。
 
 ---
@@ -208,12 +208,10 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
   连接成功后立刻：
 
   ```sh
-  # 0.2.9：不带 ifscope 的查找也必须 en0，否则未绑定的 sockets 会进 TUN
-  route -n get 223.5.5.5        | grep -E 'gateway|interface'  # en0 via <物理网关>
-  route -n get 119.29.29.29     | grep -E 'gateway|interface'  # en0 via <物理网关>
-  route -n get 140.235.96.213   | grep -E 'gateway|interface'  # en0 via <物理网关>（代理服务器）
+  # 两种查询都应返回 interface: en0。允许 IFSCOPE、无 gateway 或经物理网关。
   for ip in 223.5.5.5 119.29.29.29 140.235.96.213; do  # 代理用实际服务器 IP
-    route -n get -ifscope en0 "$ip" | grep -E 'gateway|interface'
+    route -n get "$ip" | grep -E 'gateway|interface|flags'
+    route -n get -ifscope en0 "$ip" | grep -E 'gateway|interface|flags'
   done
   route -n get 10.26.0.1        | grep interface:              # 换成实际网关，只需 en0，允许 IFSCOPE 且无 STATIC
   networksetup -getdnsservers Wi-Fi                 # 0.2.9：优先 198.18.0.1 或 198.18.0.2（fake-ip），
@@ -228,7 +226,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
   `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`（或先 `WARN: auto-route did not take
   both halves after 10s` 再 `fallback route installed: ...`），之后是
   `gateway route: <网关> -> en0 (existing)` 或 `(after add)`、
-  `host routes: … -> en0 via <网关>`、
+  `host routes: … -> en0 (physical gateway <网关>)`、
   （0.2.9 正常情况下）`system DNS: Wi-Fi -> 198.18.0.1 (tun-fakeip; session saved, stop restores it)`
   （个别内核会选 `198.18.0.2`；以日志为准）、
   `system resolver: claude.ai -> 198.18.x.x (fake-ip; …)`；TUN DNS 不答时则是
@@ -250,7 +248,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 1. 系统代理是否还开着（回到第 1 步）。
 2. 是否已有别的 TUN（FlClash/ClashX）占着默认路由 —— 界面会提示。
 3. 检查 `last-connect-diagnostics.txt`。公网探针 `64.1.1.1` 应走新 utun，网关普通查询应走 en0。
-   DNS 与代理 IP 的普通和 `-ifscope en0` 查询都应经物理网关走 en0。
+   DNS 与代理 IP 的普通和 `-ifscope en0` 查询都应走 en0，允许直连或经物理网关。
 4. 免管理员核心链路是否仍通过。
 
 ### 3b. 连接失败后没网，怎么恢复（按顺序）
@@ -357,4 +355,7 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 |
 | 0.2.10 路由桩测 | 316 项通过，0 项失败。新增子网直连、复用 Air 邻居、新增后返回同样 flags 共 30 项通过 |
 | 0.2.10 解压包 | 签名、自检、核心链路通过。嗅探 11 项，trace 15 项，连接保护 9 项，代理会话 17 项通过，真实 IP + SNI/Host 均为 163.61.199.95 / SG |
-| 0.2.10 Air 真机 | 待机主在旧服务已 bootout、无外来 /1 或 /2、FlClash 已退出且系统代理关闭时验证 |
+| 0.2.10 Air 真机 | 16:13:20 两半路由已由 utun13 接管，223.5.5.5 普通查询返回 en0 和 IFSCOPE，脚本误判后立即回滚，未进入 60 秒窗口 |
+| 0.2.11 路由桩测 | 340 项通过，0 项失败。原有 316 项及新增 24 项覆盖 Air 直连和经网关的 IFSCOPE 查询、延迟复查、避免重复添加及断开清理 |
+| 0.2.11 解压包 | 签名、自检、核心链路通过。预检 19 项、嗅探 11 项、trace 15 项、连接保护 9 项、代理会话 17 项全过。117.131.35.214 加 claude.ai SNI/Host 返回 163.61.199.95 / SG |
+| 0.2.11 Air 真机 | 待机主连接后确认无 scoped only 误报，观察完整 60 秒窗口和 Claude trace SG，再断开核对 DNS、路由和代理恢复 |

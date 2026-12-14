@@ -344,3 +344,15 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 - 路由桩测并行复跑 38 个场景，316 项断言通过。CLI 测试同时覆盖真实 visudo 语法检查、安装/卸载拒绝时的 JSON、签名配置一致性和篡改拒绝。权限位在临时目录验证，真实 root 所有权和普通用户不可写性仍以 Air 验收为准。
 - 交付包 ClaudeGuardMVP-0.3.0.zip 的 SHA-256 为 `f8dfdba19fe9d532bcb8d33114bc367b2d18c797e8f28e31adc1e22ac105a722`。
 - 0.3.0 文档补包 `ClaudeGuardMVP-0.3.0-docs.zip` 的 SHA-256 为 `9cac538794884a8f013f2d1a1bb9b1cd59b8583e02d78ad9e29884b1a32c330a`。原始标签对应首包。补包把 README.md、VERIFY.md 放到签名范围内的 `Contents/Resources/docs/`，构建时从 ZIP 逐字节比对两份文档。解压后签名、CLI 帮助和 selftest 均通过。
+
+## 0.2.11 · 普通查询也可能返回 IFSCOPE
+
+Air 在 16:13:20 报 `expected en0 via 10.26.0.1 (unscoped; scoped only)`。当时 223.5.5.5 的实际出口已经是 en0。普通查询描述调用方式，结果里的 `IFSCOPE` 描述内核选中的路由，两者可以同时成立。
+
+添加时仍优先经物理网关安装 scoped 主机路由，普通查询未选中物理接口时再补普通主机路由。验证时分别模拟普通 socket 和绑定物理接口的 socket，检查两者的实际出口。回归测试要区分普通查询能选中 scoped 路由和仅绑定查询能选中它的情况。后者若补路由失败，普通流量仍走 TUN，必须回滚。清理仍按记录的路由归属和下一跳核对。
+
+## 0.3.1 CLI（2026-12-14）
+
+- 合并 0.2.11 的 407566c。构建号 14，`ClaudeGuardMVP-0.3.1.zip` 的 SHA-256 为 `6bf97d0474d9ab5fe406c0c7b5272d7b79911f63faa5b93a974b9315be9837df`。
+- 39 个路由场景共 340 项断言全过。另取解压包中的 start-body 和 stop-body，替换为临时目录、测试用户属主检查及模拟网络工具，复跑 Air 直连和经网关两种 IFSCOPE 场景，24 项均通过。CLI 测试比对四个路由函数与源码，防止旧 helper 混入。
+- ZIP 解压、文档比对、签名、CLI 自检、安装回滚桩测通过。用户态 check 返回 163.61.199.95，Claude trace SG 通过。尚未实际安装 helper，等待 Air 完成 0.2.11 真机验收。

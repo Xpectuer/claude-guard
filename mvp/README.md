@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.0`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.1`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -14,13 +14,17 @@ mvp/
 ├── app/Resources/start-mihomo.sh   # root 启动脚本（固定路径，无参数）
 ├── app/Resources/stop-mihomo.sh    # root 停止脚本（固定路径，无参数）
 ├── build.sh                        # swiftc 直出 .app + 签名 + zip
-├── tests/route_cleanup_test.py      # 桩测：gateway/unscoped /32、双查询校验、全部 /1,/2、DNS session、TUN 清理
+├── tests/route_cleanup_test.py      # 桩测：网关与 scoped /32、双查询校验、全部 /1,/2、DNS session、TUN 清理
 ├── README.md                       # 本文件
 ├── EXPERIENCE.md                   # 既有链路/探测经验与本轮实测结论
 └── VERIFY.md                       # 真机 5 步验收清单
 ```
 
-## 0.3.0 终端使用
+## 0.3.1 终端使用
+
+构建号 14，合并 0.2.11（`407566c`）。CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
+
+**Air 暂只做用户态验收。** 等机主完成 0.2.11 真机验证后再执行下面的 install-helper 及起停步骤。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.1 重新安装。
 
 解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
 
@@ -81,8 +85,8 @@ cd mvp
 产物：
 
 ```
-~/Downloads/ClaudeGuardMVP-0.3.0/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-0.3.0/ClaudeGuardMVP-0.3.0.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP.app
+~/Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP-0.3.1.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -150,7 +154,7 @@ ClaudeGuardMVP.app/Contents/
    由 mihomo 装 `0.0.0.0/1` + `128.0.0.0/1`，脚本轮询 `route -n get` 等两半都进 TUN 后，
    0.2.10 起先检查网关出口，必要时才补直连 `/32`，再装 DNS/代理 `/32` 并检查两种 scope，确保 `route -n get 223.5.5.5`（不带 ifscope）也是 en0；系统 DNS
    session 优先指到 TUN 的 `198.18.0.1`/`198.18.0.2`（fake-ip），探测失败则回退
-   223.5.5.5/119.29.29.29，见「0.2.10」「0.2.9」「0.2.7」「0.2.6」「0.2.5」「0.2.4」一节。
+   223.5.5.5/119.29.29.29，见「0.2.11」「0.2.10」「0.2.9」「0.2.7」「0.2.6」「0.2.5」「0.2.4」一节。
    0.2.7 起脚本在任何 DNS/进程变更之前先 `netstat` 检查外来路由；0.2.9 起覆盖
    **所有** `/1`、`/2`（含 64/2、192/2），命中就 fail closed（`exit 17`），绝不删别人的路由。
    启动成功时把本轮装过的 `0/1`、`128/1`、gateway /32、`/32` 写进 `routes-owned`，
@@ -189,6 +193,15 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+
+## 0.2.11（2026-12-14）允许普通查询选中 scoped 路由
+
+Air 上普通查询已选中 en0，0.2.10 却因返回值带 `IFSCOPE` 立即回滚。现在两个 DNS 和运行时代理地址都允许直连或经网关出站。普通查询选中物理接口时无需再补一条普通主机路由。绑定接口查询也须走该接口，切换 DNS 两秒后再核对两种查询。仍拒绝没有 `STATIC` 和 `IFSCOPE` 的临时 `WASCLONED` 条目。
+
+网关复用、两半路由、64/2、60 秒出口检查、Claude trace 和代理会话恢复沿用原逻辑。真机复测见 [VERIFY.md](VERIFY.md)。
+
+- 发布包 `ClaudeGuardMVP-0.2.11.zip`，构建号 13，SHA-256 为 `7865ae854dcff58d0c72d533b8b265f927e0c92678e8e834e6ef19919607f391`。
+- 路由桩测 340 项全过，含新增 24 项。解压包的真实 IP + SNI/Host 测试 11 项全过，出口为 `163.61.199.95 / SG`。
 
 ## 0.2.10（2026-12-14）复用物理接口上的直连网关
 
