@@ -1,6 +1,8 @@
 # 0.3.5 CLI 验收（macOS arm64）
 
-1. 在构建机运行 `cd mvp && ./build.sh && python3 tests/cli_test.py`。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚与输入篡改拒绝。路由回归另跑 `python3 tests/route_cleanup_test.py`，预期 352 项通过。CLI 测试还会比对包内 start-body 和已测源码的路由函数。
+> **维护线声明**：**2.x（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x（`mvp/cli`）。** 下方 0.2.13 章节仅作历史对照与现场口径参考。
+
+1. 在构建机运行 `OUT_DIR=/tmp/cg-mvp-verify ./build.sh`（避免覆盖已有交付包）并用 `MVP_APP=/tmp/cg-mvp-verify/ClaudeGuardMVP.app python3 tests/cli_test.py` 验收。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚、输入篡改拒绝、脱敏失败快照落盘（`cli-last-diagnostics.txt`）、过期/损坏 `cli-proxy.json` `.stale` 隔离（同时保留待恢复的有效备份）、监控就绪后绿灯前路由漂移拦截，以及 `dns-check` / `claude-trace` / 状态告警。路由回归跑 `python3 tests/route_cleanup_test.py`（352 项）及 `python3 tests/route_cleanup_test.py --cli-bodies "$MVP_APP/Contents/Resources/cli"`（对打包生成的 `start-body`/`stop-body` 全量复跑 352 项）。CLI 测试还会比对包内 `start-body`/`stop-body` 与源码函数并断言无 `route change -host`。
    使用解压后的 0.3.5 运行 `python3 tests/air_trace_test.py "$MVP_APP/Contents/MacOS/ClaudeGuardMVP" --live`，其中 MVP_APP 指向解压的 .app。该测试需要支持 QUIC 的 OpenSSL。核对真实 QUIC Initial 回包及 DomainSuffix(claude.ai) using PROXY。它不覆盖完整 HTTP/3 请求，CLI check 的 SG 结果也不能单独证明 QUIC 走向。
 2. Air 核对 ZIP 哈希和签名，按 README 设置 CLI 和 KEY_PATH。先跑 import-teamkey、preflight、selftest、check。检查旧服务、Tailscale DNS 和外来前缀告警，冲突由机主处理。
 3. 由机主在已解锁的控制台桌面运行 `"$CLI" install-helper --json </dev/null`。确认出现 macOS 管理员授权框，CLI 等待操作。可先取消一次验证 `stage=cancelled` 且安装状态不变，随后重新执行并授权。成功须有 `installed=true` 和 `verified=true`。系统若已缓存有效授权，可能直接执行。授权时不要在命令行输入密码。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，安装验收至此即可，不要求启动 TUN。获准验证起停后再以普通用户运行 start，不应再次要求密码。
@@ -18,7 +20,7 @@ stat -f '%Su %Sg %Sp' /etc/sudoers.d/claudeguard-mvp  # root wheel 440
 
 如需卸载，先 stop，再由机主执行 `"$CLI" uninstall-helper --json`，确认 `installed=false` 和 `verified=true`。如失败，保留 stage、code 和 error。console 表示登录用户发生变化，directories 或 access 表示目录或实际写权限校验失败，rule-syntax、rule-mode、sudoers、policy 分别表示候选规则、落盘规则、全局配置或生效授权检查失败。cleanup 表示需要管理员人工核对回滚结果。
 
-以下为 0.2.13 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
+以下为已冻结的 0.2.13（2.x 最终版）GUI 历史流程，不再出修复包，仅作对照参考。CLI 不自动执行这里的人工网络调整。
 
 # 真机验收（5 步，macOS，0.2.13）
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -30,19 +31,49 @@ def check(*args, success=True):
 # Route tests exercise the shared script. Check that the installed CLI payload
 # contains exactly those functions, even when testing a previously built ZIP.
 source_start = (Path(__file__).resolve().parents[1] / "app/Resources/start-mihomo.sh").read_text()
+source_stop = (Path(__file__).resolve().parents[1] / "app/Resources/stop-mihomo.sh").read_text()
 payload = (cli / "start-body").read_text()
+stop_payload = (cli / "stop-body").read_text()
 for function in ("host_route_check", "install_host_route", "ensure_gateway_route", "verify_host_routes",
-                 "verify_ipv6", "destroy_tun"):
+                 "verify_ipv6", "destroy_tun", "same_host", "rollback_host_routes",
+                 "short_prefix_entries", "preflight_foreign_halves", "verify_tun_prefixes",
+                 "tun_dns_ready", "write_routes_owned"):
     marker = "\n" + function + "() {"
     start = source_start.index(marker)
     end = source_start.index("\n}", start) + 2
-    assert source_start[start:end] in payload, f"stale CLI helper function: {function}"
+    expected_fn = "\n".join(line for line in source_start[start:end].splitlines() if not line.lstrip().startswith("chown "))
+    assert expected_fn in payload, f"stale CLI helper function: {function}"
+for function in ("same_host", "half_route_entry", "load_routes_owned", "restore_dns_session", "destroy_tun"):
+    marker = "\n" + function + "() {"
+    start = source_stop.index(marker)
+    end = source_stop.index("\n}", start) + 2
+    assert source_stop[start:end] in stop_payload, f"stale CLI stop helper function: {function}"
 assert "for prefix in ::/1 8000::/1" in payload and payload.count("\nverify_ipv6\n") == 2
-for body in (payload, (cli / "stop-body").read_text()):
+for body in (payload, stop_payload):
     assert 'for half6 in ::/1 8000::/1' in body and 'inet6 fdca:6a75:6172::1 -alias' in body
+    assert "route change -host" not in body and "route -n change -host" not in body
 assert "scoped only" not in payload
 assert ". ./start-body" in (cli / "session.sh").read_text()
 print("packaged CLI route functions match shared route source")
+
+cli_route_scenarios = ",".join([
+    "scenario_static_no_route_change_host",
+    "scenario_xnu_lpm_disaster_and_fix",
+    "scenario_foreign_mid_quarter",
+    "scenario_foreign_upper_half",
+    "scenario_stop_foreign_half",
+    "scenario_stop_reports_corrupted_64_2",
+    "scenario_air_scoped_targets",
+    "scenario_on_link_gateway",
+    "scenario_scoped_gateway_reuse",
+    "scenario_reject_wascloned_host_route",
+    "scenario_tun_dns_fakeip",
+    "scenario_tun_dns_fallback",
+    "scenario_ipv6",
+])
+route_test = Path(__file__).resolve().with_name("route_cleanup_test.py")
+run(sys.executable, route_test, "--cli-bodies", cli, "--workers", "6", "--scenario", cli_route_scenarios)
+print("packaged CLI start-body/stop-body passed 13 core 2.x route/DNS/IPv6 scenarios")
 
 assert b"0.3.5" in run(tool, "--help")
 for command in ("status", "env", "preflight", "selftest"):
@@ -50,7 +81,16 @@ for command in ("status", "env", "preflight", "selftest"):
     if command != "selftest":
         assert set(result["ipv6Reject"]) == {"2606:4700::1111", "2607:6bc0::10", "8000::1"}
         assert isinstance(result["ipv6Monitor"], bool)
-check("logs", "--tail", "5")
+        assert isinstance(result["dnsSession"], bool)
+        assert isinstance(result["routesOwned"], bool)
+        assert isinstance(result["tailscaleDnsOverride"], bool)
+dns_proc = subprocess.run([tool, "dns-check", "--json"], capture_output=True, timeout=30)
+dns_obj = json.loads(dns_proc.stdout)
+assert isinstance(dns_obj["ok"], bool) and "defaultResolvers" in dns_obj and "ipinfoResolved" in dns_obj
+check("claude-trace", "not-an-ip", success=False)
+check("sniffer-ip-test", "not-an-ip", success=False)
+logs_obj = check("logs", "--tail", "5")
+assert isinstance(logs_obj["diagnosticsSaved"], bool)
 check("logs", "--tail", "-1", success=False)
 check("import-teamkey", "/dev/null", success=False)
 for cmd in ("start", "stop"):
@@ -58,7 +98,7 @@ for cmd in ("start", "stop"):
     assert "chown " not in (cli / (cmd + "-body")).read_text()
     if not Path("/Library/Application Support/ClaudeGuardMVP/helper").exists():
         assert "install-helper" in check(cmd, success=False)["error"]
-print("CLI JSON, selftest, missing authorization and argument rejection passed")
+print("CLI JSON, selftest, dns-check, missing authorization and argument rejection passed")
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
@@ -142,13 +182,23 @@ with tempfile.TemporaryDirectory() as temp:
     network.write_text("""#!/bin/sh
 cd "$(dirname "$0")"
 case "$1" in
-  -listallnetworkservices) echo services; echo Wi-Fi ;;
+  -listallnetworkservices) echo services; echo Wi-Fi; echo Ethernet ;;
   -getwebproxy)
-    if test -f disabled; then echo 'Enabled: No'; else echo 'Enabled: Yes'; fi
-    echo 'Server: 127.0.0.1'
-    if test -f drift; then echo 'Port: 7891'; else echo 'Port: 7890'; fi ;;
+    if test "$2" = "Ethernet"; then
+      if test -f secondary_on; then echo 'Enabled: Yes'; else echo 'Enabled: No'; fi
+      echo 'Server: 127.0.0.1'
+      echo 'Port: 7890'
+    else
+      if test -f disabled; then echo 'Enabled: No'; else echo 'Enabled: Yes'; fi
+      echo 'Server: 127.0.0.1'
+      if test -f drift; then echo 'Port: 7891'; else echo 'Port: 7890'; fi
+    fi ;;
   -setwebproxystate)
-    if test "$3" = on; then rm -f disabled; else touch disabled; fi ;;
+    if test "$2" = "Ethernet"; then
+      if test "$3" = on; then touch secondary_on; else rm -f secondary_on; fi
+    else
+      if test "$3" = on; then rm -f disabled; else touch disabled; fi
+    fi ;;
   -get*) echo 'Enabled: No' ;;
   *) exit 1 ;;
 esac
@@ -179,6 +229,9 @@ exec "$3"
     start_stub.write_text("""#!/bin/bash
 set -eu
 cd "$(dirname "$0")/../session"
+if [[ -f ../fail_code ]]; then
+  exit "$(cat ../fail_code)"
+fi
 echo "$$-$(date +%s)" > session-id
 cat > routes-owned <<END
 session: $(cat session-id)
@@ -188,6 +241,7 @@ via: 10.26.0.1
 target: 223.5.5.5
 target: 119.29.29.29
 target: 140.235.96.213
+target: 198.51.100.7
 half: 64.0.0.0/2
 half: 128.0.0.0/1
 END
@@ -218,10 +272,19 @@ done
         return testRoutes
 ''').replace(
         'static func routeInterface(_ ip: String) -> String? {', '''static func routeInterface(_ ip: String) -> String? {
-        return AgentCLI.read("tun.name") != nil && ["1.1.1.1","64.1.1.1","128.1.1.1"].contains(ip) ? "utun13" : "en0"
+        if AgentCLI.read("tun.name") != nil {
+            if ip == "128.1.1.1" && AgentCLI.exists(AgentCLI.base.appendingPathComponent("drift_128")) && AgentCLI.exists(AgentCLI.monitorFile) {
+                return "en0"
+            }
+            if ip == "64.1.1.1" && AgentCLI.exists(AgentCLI.base.appendingPathComponent("drift_64")) && AgentCLI.exists(AgentCLI.monitorFile) {
+                return "en0"
+            }
+            if ["1.1.1.1","64.1.1.1","128.1.1.1"].contains(ip) { return "utun13" }
+        }
+        return "en0"
 ''').replace(
         'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? {',
-        'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? { return urlString.contains("claude.ai") ? "ip=163.61.199.95\\nloc=SG" : "163.61.199.95"\n'))
+        'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? { if AgentCLI.exists(AgentCLI.base.appendingPathComponent("trace_cn")) && urlString.contains("claude.ai") { return "ip=117.131.35.214\\nloc=CN" }; return urlString.contains("claude.ai") ? "ip=163.61.199.95\\nloc=SG" : "163.61.199.95"\n'))
     agent.write_text(agent.read_text().replace(
         'static var running: Int32? {', 'static var running: Int32? { return read("tun.name") == nil ? nil : 1234\n').replace(
         '"/usr/bin/false"', '"' + str(sudo) + '"').replace(
@@ -312,7 +375,83 @@ done
 
     foreign = base / "foreign"
     record = session_dir / "routes-owned"
+    diag_file = runtime / "cli-last-diagnostics.txt"
     original_gui = gui_pids()
+
+    # Gap D: secondary-service proxy detection, leftover dns-session warning, claude-trace JSON
+    (root / "disabled").touch()
+    (root / "secondary_on").touch()
+    (session_dir / "dns-session").write_text("service: Wi-Fi\n")
+    st_warn = command("status")
+    assert st_warn["systemProxy"] is True and st_warn["dnsSession"] is True
+    assert any("dns-session" in w for w in st_warn["warnings"]), st_warn["warnings"]
+    (root / "secondary_on").unlink()
+    (session_dir / "dns-session").unlink()
+    (root / "disabled").unlink()
+    tr_ok = command("claude-trace")
+    assert tr_ok["ip"] == "163.61.199.95" and tr_ok["loc"] == "SG" and tr_ok["verdict"] == "ok" and not tr_ok["leaked"]
+    (base / "trace_cn").touch()
+    tr_cn = command("claude-trace", success=False)
+    assert tr_cn["ip"] == "117.131.35.214" and tr_cn["loc"] == "CN" and tr_cn["verdict"] == "leaked" and tr_cn["leaked"]
+    (base / "trace_cn").unlink()
+
+    # Gap B: expired (>12h) and corrupt cli-proxy.json are quarantined to .stale without applying,
+    # unblocking stop/start while fresh backups with drift are still preserved (tested above).
+    (root / "disabled").touch()
+    for label, payload_text in [
+        ("expired", json.dumps({"created": -100000.0, "active": {"Wi-Fi": ["webproxy"]}})),
+        ("corrupt", "{not-valid-json"),
+    ]:
+        (runtime / "cli-proxy.json").write_text(payload_text)
+        st_q = command("stop")
+        assert st_q["proxyRestored"] is False and st_q.get("proxyBackupQuarantined") is True, (label, st_q)
+        assert not (runtime / "cli-proxy.json").exists() and (runtime / "cli-proxy.json.stale").exists(), label
+        assert (root / "disabled").exists(), f"{label} backup must never be applied"
+        assert any("已隔离过期或损坏的 CLI 代理备份" in w for w in st_q["warnings"]), st_q["warnings"]
+        (runtime / "cli-proxy.json.stale").unlink()
+        if (base / "called").exists():
+            (base / "called").unlink()
+    (root / "disabled").unlink()
+    print("Gap B stale/corrupt proxy backup quarantine and Gap D status/trace checks passed")
+
+    # Gap A + Gap D: helper start exit 17 maps stage + saves redacted 0600 diagnostics
+    (base / "fail_code").write_text("17")
+    if diag_file.exists():
+        diag_file.unlink()
+    e17 = command("start", success=False)
+    assert e17["code"] == 17 and e17["stage"] == "foreign-route" and e17["diagnosticsSaved"] is True, e17
+    assert diag_file.exists() and (diag_file.stat().st_mode & 0o777) == 0o600
+    diag_text = diag_file.read_text()
+    assert "helper start exit 17" in diag_text and "# proxies omitted" in diag_text
+    assert "public-key:" not in diag_text and "short-id:" not in diag_text
+    assert command("logs")["diagnosticsSaved"] is True
+    (base / "fail_code").unlink()
+    diag_file.unlink()
+
+    # Gap C: route drift (128/1 and 64/2) during launchMonitor wait must fail closed (never ok: true),
+    # save redacted diagnostics, stop the session, and retire the launchd monitor job.
+    for drift_flag in ("drift_128", "drift_64"):
+        (base / drift_flag).touch()
+        try:
+            drifted = command("start", success=False)
+            assert "漂移" in drifted.get("error", ""), drifted
+            assert not record.exists() and not (runtime / "cli-proxy.json").exists()
+            assert not (root / "disabled").exists()
+            assert diag_file.exists() and (diag_file.stat().st_mode & 0o777) == 0o600
+            assert "# proxies omitted" in diag_file.read_text()
+            diag_file.unlink()
+            if (base / "called").exists():
+                (base / "called").unlink()
+        finally:
+            (base / drift_flag).unlink()
+            sid = session_dir / "session-id"
+            if sid.exists():
+                job = f"gui/{os.getuid()}/com.claudeguard.mvp.ipv6.{sid.read_text().strip()}"
+                if subprocess.run(["/bin/launchctl", "print", job], capture_output=True).returncode == 0:
+                    run("/bin/launchctl", "bootout", job)
+                    raise AssertionError(f"monitor job survived {drift_flag} abort")
+    print("Gap A redacted diagnostics retention and Gap C pre-green route drift guard passed")
+
     foreign.touch()
     blocked = command("start", success=False)
     assert any("en0" in w for w in blocked["warnings"]) and not record.exists()
@@ -324,6 +463,9 @@ done
             assert started["ipv6Monitor"] and started["monitorChecks"] >= 2
             assert started["claudeTraceSG"] and started["exitIP"] == "163.61.199.95"
             assert started["tun"] == "utun13" and all(started["ipv6Reject"].values())
+            assert "10.26.0.1" in started["routes"] and "198.51.100.7" in started["routes"]
+            assert started["routesOwned"] is True
+            assert (runtime / "cli-proxy.json").stat().st_mode & 0o777 == 0o600
             time.sleep(2)
             status = command("status")
             no_foreign(status)
@@ -344,12 +486,17 @@ done
                 stopped = command("stop")
                 assert stopped["proxyRestored"] and not stopped["ipv6Monitor"]
             else:
+                if diag_file.exists():
+                    diag_file.unlink()
                 (base / "lost").touch()
                 for _ in range(100):
                     if not (runtime / "cli-proxy.json").exists():
                         break
                     time.sleep(0.1)
                 assert (base / "called").read_text().strip() == "stop"
+                assert diag_file.exists() and (diag_file.stat().st_mode & 0o777) == 0o600
+                assert "session/routes-owned" in diag_file.read_text()
+                diag_file.unlink()
             assert not record.exists() and not (root / "disabled").exists()
             assert not (runtime / "cli-proxy.json").exists()
             final = command("status")

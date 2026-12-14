@@ -859,8 +859,8 @@ enum SystemProxyControl {
 /// diagnostics: after the TUN takes over, those targets must still resolve via
 /// the physical interface, otherwise mihomo's own DNS dies (0.2.3 Air).
 enum RuntimeConfigProbe {
-    static func hostRouteTargets() -> [String] {
-        guard let text = try? String(contentsOf: Env.runtimeYAML, encoding: .utf8) else { return [] }
+    static func hostRouteTargets(at url: URL = Env.runtimeYAML) -> [String] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         var targets: [String] = []
         var inDNS = false
         var inProxies = false
@@ -1175,7 +1175,10 @@ enum TunProbe {
     /// What to record when a connect attempt times out: the interface each probe
     /// IP really uses, the DNS/proxy host-route targets (a TUN answer there is
     /// the 0.2.3 DNS loop), the resolvers in force, and the log tail.
-    static func diagnosticReport() -> String {
+    static func diagnosticReport(logURL: URL = Env.logFile,
+                                 dnsSessionURL: URL = Env.dnsSession,
+                                 runtimeURL: URL = Env.runtimeYAML,
+                                 foreign: [HalfRoute]? = nil) -> String {
         var lines: [String] = []
         lines.append("MVP TUN: \(tunInterface() ?? "未找到 inet 198.18.0.1 接口")")
         lines.append("default route: \(defaultInterface() ?? "?")")
@@ -1195,11 +1198,11 @@ enum TunProbe {
                 lines.append("explicit half route \(half.net): \(half.iface) (gateway \(half.gateway ?? "-"))")
             }
         }
-        let foreign = foreignHalfRoutes()
-        if !foreign.isEmpty {
-            lines.append("foreign half routes: \(foreign.map { "\($0.net) -> \($0.iface)" }.joined(separator: ", "))")
+        let foreignRoutes = foreign ?? foreignHalfRoutes()
+        if !foreignRoutes.isEmpty {
+            lines.append("foreign half routes: \(foreignRoutes.map { "\($0.net) -> \($0.iface)" }.joined(separator: ", "))")
         }
-        let targets = RuntimeConfigProbe.hostRouteTargets()
+        let targets = RuntimeConfigProbe.hostRouteTargets(at: runtimeURL)
         if !targets.isEmpty {
             lines.append("host-route targets (runtime.yaml): \(targets.joined(separator: ", "))")
             for ip in targets {
@@ -1221,8 +1224,8 @@ enum TunProbe {
         if let legacy = DNSProbe.legacyServiceWarning() {
             lines.append("legacy service: \(legacy)")
         }
-        lines.append("dns session: \(FileManager.default.fileExists(atPath: Env.dnsSession.path) ? "present (stop restores it)" : "none")")
-        let tail = logTail(12)
+        lines.append("dns session: \(FileManager.default.fileExists(atPath: dnsSessionURL.path) ? "present (stop restores it)" : "none")")
+        let tail = logTail(12, logURL: logURL)
         if !tail.isEmpty { lines.append("mihomo.log tail:\n\(tail)") }
         return lines.joined(separator: "\n")
     }
@@ -1232,23 +1235,29 @@ enum TunProbe {
                                   with: "[redacted]", options: .regularExpression)
     }
 
-    static func failureSnapshot(report: String = diagnosticReport()) -> String {
-        var sections = [report]
+    static func failureSnapshot(report: String? = nil,
+                                logURL: URL = Env.logFile,
+                                runtimeURL: URL = Env.runtimeYAML,
+                                dnsSessionURL: URL = Env.dnsSession,
+                                foreign: [HalfRoute]? = nil) -> String {
+        let baseReport = report ?? diagnosticReport(logURL: logURL, dnsSessionURL: dnsSessionURL,
+                                                    runtimeURL: runtimeURL, foreign: foreign)
+        var sections = [baseReport]
         for flag in ["--dns", "--proxy"] {
             sections.append("scutil \(flag)\n" + Shell.run("/usr/sbin/scutil", [flag]).output)
         }
-        if let yaml = try? String(contentsOf: Env.runtimeYAML, encoding: .utf8),
+        if let yaml = try? String(contentsOf: runtimeURL, encoding: .utf8),
            let start = yaml.range(of: "\nproxies:\n"),
            let end = yaml.range(of: "\ntun:\n"), start.upperBound < end.lowerBound {
             sections.append("runtime.yaml (proxy credentials omitted)\n"
                 + yaml[..<start.lowerBound] + "\n# proxies omitted" + yaml[end.lowerBound...])
         }
-        sections.append("mihomo.log (last 2000 lines)\n" + logTail(2000))
+        sections.append("mihomo.log (last 2000 lines)\n" + logTail(2000, logURL: logURL))
         return redact(sections.joined(separator: "\n\n"))
     }
 
-    static func logTail(_ lines: Int = 8) -> String {
-        guard let file = try? FileHandle(forReadingFrom: Env.logFile) else { return "" }
+    static func logTail(_ lines: Int = 8, logURL: URL = Env.logFile) -> String {
+        guard let file = try? FileHandle(forReadingFrom: logURL) else { return "" }
         defer { try? file.close() }
         guard let size = try? file.seekToEnd() else { return "" }
         let limit: UInt64 = lines > 100 ? 1048576 : 65536
@@ -2065,42 +2074,45 @@ enum SnifferRouteTest {
         text.split(separator: "\n").suffix(lines).joined(separator: "\n")
     }
 
-    static func run(teamkeyPath: String, trapIP: String) -> Int32 {
+    static func run(teamkeyPath: String, trapIP: String, quiet: Bool = false) -> Int32 {
+        func emit(_ line: String) {
+            if !quiet { print(line) }
+        }
         var passed = 0
         var failed = 0
         func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
             if ok {
                 passed += 1
-                print("  PASS  \(name)")
+                emit("  PASS  \(name)")
             } else {
                 failed += 1
                 let d = detail()
-                print("  FAIL  \(name)\(d.isEmpty ? "" : " — \(d)")")
+                emit("  FAIL  \(name)\(d.isEmpty ? "" : " — \(d)")")
             }
         }
 
         guard isIPv4(trapIP) else {
-            print("FAIL: trap IP 不是 IPv4：\(trapIP)")
+            emit("FAIL: trap IP 不是 IPv4：\(trapIP)")
             return 1
         }
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/curl") else {
-            print("FAIL: /usr/bin/curl 不存在，无法做 IP+SNI 测试")
+            emit("FAIL: /usr/bin/curl 不存在，无法做 IP+SNI 测试")
             return 1
         }
         let tk: TeamKey
         do {
             tk = try TeamKeyReader.load(path: URL(fileURLWithPath: teamkeyPath))
         } catch {
-            print("FAIL: teamkey — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
+            emit("FAIL: teamkey — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             return 1
         }
         let domains = tk.constraints.claudeDomains
         guard let domain = domains.first(where: { $0 == "claude.ai" }) ?? domains.first else {
-            print("FAIL: teamkey 里没有 Claude 域名")
+            emit("FAIL: teamkey 里没有 Claude 域名")
             return 1
         }
         guard let port = CorePathCheck.freePort() else {
-            print("FAIL: 找不到空闲本地端口")
+            emit("FAIL: 找不到空闲本地端口")
             return 1
         }
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -2110,7 +2122,7 @@ enum SnifferRouteTest {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
         } catch {
-            print("FAIL: 无法创建临时目录：\(error.localizedDescription)")
+            emit("FAIL: 无法创建临时目录：\(error.localizedDescription)")
             return 1
         }
         let cfgURL = dir.appendingPathComponent("sniffer.yaml")
@@ -2123,7 +2135,7 @@ enum SnifferRouteTest {
             try yaml.data(using: .utf8)?.write(to: cfgURL)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
         } catch {
-            print("FAIL: 无法生成 mixed 配置 — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
+            emit("FAIL: 无法生成 mixed 配置 — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             return 1
         }
         let cfg = Shell.run(Env.mihomoPath.path, ["-t", "-d", dir.path, "-f", cfgURL.path])
@@ -2143,7 +2155,7 @@ enum SnifferRouteTest {
         do {
             try proc.run()
         } catch {
-            print("FAIL: 无法启动 mihomo — \(error.localizedDescription)")
+            emit("FAIL: 无法启动 mihomo — \(error.localizedDescription)")
             return 1
         }
         cleanup.adopt(proc)
@@ -2156,11 +2168,11 @@ enum SnifferRouteTest {
         check("mihomo mixed 端口就绪", listening, "127.0.0.1:\(port)")
         guard listening else {
             if let text = try? String(contentsOf: logURL, encoding: .utf8) {
-                print(tail(text, lines: 10))
+                emit(tail(text, lines: 10))
             }
             return 1
         }
-        print("  trap IP: \(trapIP)  SNI/Host: \(domain)  mixed: 127.0.0.1:\(port)")
+        emit("  trap IP: \(trapIP)  SNI/Host: \(domain)  mixed: 127.0.0.1:\(port)")
 
         // 1) TLS: the client targets the literal IP, SNI stays the domain.
         let tlsTraceURL = dir.appendingPathComponent("curl-tls.trace")
@@ -2211,10 +2223,10 @@ enum SnifferRouteTest {
         check("mihomo 日志没有落到裸 IP 的 MATCH,DIRECT",
               !log.contains(directTLS) && !log.contains(directHTTP), "")
         for line in log.split(separator: "\n") where line.contains("match DomainSuffix") {
-            print("  log: \(line)")
+            emit("  log: \(line)")
         }
 
-        print("sniffer ip test: \(passed) passed, \(failed) failed")
+        emit("sniffer ip test: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1
     }
 }
