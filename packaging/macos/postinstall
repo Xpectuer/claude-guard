@@ -48,11 +48,14 @@ inspect_extended_acl_lines() {
     printf '%s\n' "${acl_out}" | sed -n '2,$p'
 }
 
+# Feed grep -Eq via here-string (<<<) rather than a pipe so early-match exit
+# cannot trigger SIGPIPE (rc=141) under pipefail and distort conditional checks
+# (not merely to silence linter warnings).
 check_no_allow_acl() {
     local target="$1"
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${target}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
+    if grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]' <<< "${acl_lines}"; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
         exit 1
     fi
@@ -62,7 +65,7 @@ check_no_extended_acl() {
     local target="$1"
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${target}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         echo "ERROR: security boundary violation: unexpected extended ACL entry on ${target}" >&2
         exit 1
     fi
@@ -100,12 +103,14 @@ verify_root_dir_component() {
             echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
             exit 1
         fi
-        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        # Use process substitution to preserve printf '%s' (no trailing newline)
+        # while avoiding grep -Eq early-exit SIGPIPE under pipefail (not merely for lint).
+        if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
             echo "ERROR: untrusted group gid=${gid} on group-writable directory ${dir_path}" >&2
             exit 1
         fi
     elif [ "${require_gid_when_ro}" -eq 1 ]; then
-        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
             echo "ERROR: untrusted group gid=${gid} on ${dir_path}" >&2
             exit 1
         fi
@@ -261,7 +266,7 @@ verify_static_root_service_binary() {
     [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${svc_bin}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         return 1
     fi
     return 0
@@ -283,7 +288,7 @@ verify_launchdaemon_bound_to_root() {
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || continue
         acl_lines="$(inspect_extended_acl_lines "${plist_candidate}")"
-        if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+        if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
             continue
         fi
         prog0="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "${plist_candidate}" 2>/dev/null || true)"
@@ -886,7 +891,7 @@ verify_existing_support_children_before_ownership() {
                 # Single-UID read ACL allowed only on 0400/0600 root:wheel token or 0440 without ACL.
                 local acl_lines acl_count=0
                 acl_lines="$(inspect_extended_acl_lines "${entry}")"
-                if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+                if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
                     [ "${gid}" -eq 0 ] || { scan_err="ERROR: bad token gid on ACL token ${entry}"; break; }
                     case "$(/usr/bin/stat -f '%Mp%OLp' "${entry}")" in
                         0400|0600) ;;
@@ -895,7 +900,7 @@ verify_existing_support_children_before_ownership() {
                     while IFS= read -r acl_line; do
                         [ -z "${acl_line}" ] && continue
                         acl_count=$((acl_count + 1))
-                        if [ "${acl_count}" -gt 1 ] || ! printf '%s\n' "${acl_line}" | grep -Eq '^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$'; then
+                        if [ "${acl_count}" -gt 1 ] || ! grep -Eq '^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$' <<< "${acl_line}"; then
                             scan_err="ERROR: unexpected ACL entry on token ${entry}: ${acl_line}"
                             break
                         fi

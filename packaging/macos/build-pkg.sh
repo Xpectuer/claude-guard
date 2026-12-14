@@ -202,7 +202,9 @@ if [ -n "${APP_BUNDLE}" ]; then
 fi
 
 if [ -n "${EXPECTED_PUBKEY_SHA256}" ]; then
-    if ! printf '%s' "${EXPECTED_PUBKEY_SHA256}" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+    # Use process substitution to preserve printf '%s' (no trailing newline)
+    # while avoiding grep -Eq early-exit SIGPIPE under pipefail (not merely for lint).
+    if ! grep -Eq '^[0-9a-fA-F]{64}$' < <(printf '%s' "${EXPECTED_PUBKEY_SHA256}"); then
         echo "ERROR: --expected-pubkey-sha256 must be a 64-character hex string" >&2
         exit 2
     fi

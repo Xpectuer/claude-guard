@@ -49,11 +49,14 @@ inspect_extended_acl_lines() {
     printf '%s\n' "${acl_out}" | sed -n '2,$p'
 }
 
+# Feed grep -Eq via here-string (<<<) rather than a pipe so early-match exit
+# cannot trigger SIGPIPE (rc=141) under pipefail and distort conditional checks
+# (not merely to silence linter warnings).
 check_no_allow_acl() {
     local target="$1"
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${target}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
+    if grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]' <<< "${acl_lines}"; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
         exit 1
     fi
@@ -63,7 +66,7 @@ check_no_extended_acl() {
     local target="$1"
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${target}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         echo "ERROR: security boundary violation: unexpected extended ACL entry on ${target}" >&2
         exit 1
     fi
@@ -101,12 +104,14 @@ verify_root_dir_component() {
             echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
             exit 1
         fi
-        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        # Use process substitution to preserve printf '%s' (no trailing newline)
+        # while avoiding grep -Eq early-exit SIGPIPE under pipefail (not merely for lint).
+        if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
             echo "ERROR: untrusted group gid=${gid} on group-writable directory ${dir_path}" >&2
             exit 1
         fi
     elif [ "${require_gid_when_ro}" -eq 1 ]; then
-        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
             echo "ERROR: untrusted group gid=${gid} at ${dir_path}" >&2
             exit 1
         fi
@@ -137,7 +142,7 @@ verify_root_file_if_exists() {
         echo "ERROR: untrusted file owner uid=${uid} at ${file_path}" >&2
         exit 1
     fi
-    if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+    if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
         echo "ERROR: untrusted file group gid=${gid} at ${file_path}" >&2
         exit 1
     fi
@@ -295,7 +300,7 @@ verify_static_root_service_binary() {
     [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${svc_bin}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         return 1
     fi
     return 0
@@ -317,7 +322,7 @@ verify_launchdaemon_bound_to_root() {
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || continue
         acl_lines="$(inspect_extended_acl_lines "${plist_candidate}")"
-        if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+        if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
             continue
         fi
         prog0="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "${plist_candidate}" 2>/dev/null || true)"
@@ -918,7 +923,7 @@ verify_handshake_token_file_if_exists() {
     fi
     local acl_lines acl_count=0
     acl_lines="$(inspect_extended_acl_lines "${file_path}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         # Single-UID ACL mode: ONLY 0400/0600 root:wheel with exactly one user/UUID read ACL entry.
         if [ "${gid}" -ne 0 ]; then
             echo "ERROR: security boundary violation: extended ACL combined with non-wheel gid (${gid}, mode=${mode_oct}) at ${file_path}" >&2
@@ -938,7 +943,7 @@ verify_handshake_token_file_if_exists() {
                 echo "ERROR: security boundary violation: unexpected extra ACL entries on ${file_path}" >&2
                 exit 1
             fi
-            if ! printf '%s\n' "${acl_line}" | grep -Eq '^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$'; then
+            if ! grep -Eq '^[[:space:]]+0:[[:space:]]+(user:[^[:space:]]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[[:space:]]+allow[[:space:]]+(read,readattr|readattr,read|read)$' <<< "${acl_line}"; then
                 echo "ERROR: security boundary violation: unexpected ACL entry on ${file_path}: ${acl_line}" >&2
                 exit 1
             fi
@@ -1325,7 +1330,7 @@ verify_existing_app_bundle() {
         local uid gid mode_oct mode_dec
         uid="$(/usr/bin/stat -f '%u' "${entry}")"
         gid="$(/usr/bin/stat -f '%g' "${entry}")"
-        if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq '^(0|80)$'; then
+        if [ "${uid}" -ne 0 ] || ! grep -Eq '^(0|80)$' < <(printf '%s' "${gid}"); then
             scan_err="ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}"
             break
         fi
