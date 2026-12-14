@@ -82,7 +82,7 @@ HOST_ROUTE_IPS=""
 ADDED_SCOPED_HOSTS=""
 ADDED_UNSCOPED_HOSTS=""
 ADDED_NET_ROUTES=""
-# 0.2.9: the gateway's own unscoped /32, the hop every DNS/proxy /32 needs.
+# Only claim a gateway /32 if our own add succeeded.
 GW_HOST_ADDED=0
 
 # One line to the caller (osascript output) and to mihomo.log, which is the only
@@ -112,7 +112,7 @@ route_gateway() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
 }
 
-# 0.2.9: verify that a /32 host route actually exists as an exact static host
+# DNS/proxy only: verify that a /32 host route actually exists as an exact static host
 # entry on $PHYS_IF (never a parent subnet like 128.0.0.0/1 or 64.0.0.0/2, and
 # never a WASCLONED entry without STATIC). When installed with -ifscope, the
 # lookup MUST use `route -n get -ifscope "$PHYS_IF" "$ip"`.
@@ -753,36 +753,33 @@ install_host_route() {
   fi
 }
 
-# 0.2.9: pin the physical gateway with an exact unscoped /32 on $PHYS_IF before
-# any DNS/proxy /32 is installed. Without it, `route -n get 10.26.0.1` follows
-# 0/1 into the TUN as soon as mihomo takes over, so the "via gateway" /32s have
-# no usable next hop. Never delete a foreign gateway route; fail closed instead.
+# On-link gateways can appear as IFSCOPE/WASCLONED even for an ordinary
+# lookup. Only the selected interface matters for this next hop.
 ensure_gateway_route() {
   is_ipv4 "$PHYS_GW" || abort_start "missing physical IPv4 gateway on $PHYS_IF"
+  gw_selected="$(route_iface "$PHYS_GW")"
+  if [ "$gw_selected" = "$PHYS_IF" ]; then
+    say "gateway route: $PHYS_GW -> $PHYS_IF (existing)"
+    return 0
+  fi
   gw_entry="$(host_route_entry "$PHYS_GW")"
   if [ -n "$gw_entry" ]; then
     gw_if="$(printf '%s\n' "$gw_entry" | /usr/bin/awk '{print $1}')"
     if [ "$gw_if" != "$PHYS_IF" ]; then
       abort_start "gateway $PHYS_GW has a /32 on ${gw_if:-unknown}, not $PHYS_IF; not deleting another route"
     fi
-    if host_route_check "$PHYS_GW" unscoped "" >/dev/null; then
-      say "gateway host route: $PHYS_GW already selected on $PHYS_IF"
-      return 0
-    fi
-    # A scoped /32 from an earlier session shows up in netstat but does not
-    # satisfy the unscoped lookup; add the unscoped entry alongside it.
-    say "gateway host route: $PHYS_GW exists but the unscoped lookup is $(route_iface "$PHYS_GW"); adding the unscoped /32"
+    say "gateway host route: $PHYS_GW exists but the unscoped lookup is ${gw_selected:-none}; adding the unscoped /32"
   fi
   gw_out="$(/sbin/route -n add -host "$PHYS_GW" -interface "$PHYS_IF" 2>&1)"
   gw_rc=$?
-  if [ "$gw_rc" -ne 0 ]; then
-    abort_start "cannot pin gateway $PHYS_GW to $PHYS_IF (exit $gw_rc): ${gw_out:-no output}"
+  if [ "$gw_rc" -eq 0 ]; then
+    GW_HOST_ADDED=1
   fi
-  GW_HOST_ADDED=1
-  if ! gw_err="$(host_route_check "$PHYS_GW" unscoped "")"; then
-    abort_start "gateway host route $PHYS_GW is not selected on $PHYS_IF ($gw_err)"
+  gw_selected="$(route_iface "$PHYS_GW")"
+  if [ "$gw_selected" != "$PHYS_IF" ]; then
+    abort_start "gateway $PHYS_GW uses ${gw_selected:-none}, expected $PHYS_IF (add exit $gw_rc: ${gw_out:-no output})"
   fi
-  say "gateway host route: $PHYS_GW -> $PHYS_IF (unscoped /32; keeps the DNS/proxy next hop on the physical NIC)"
+  say "gateway route: $PHYS_GW -> $PHYS_IF (after add)"
 }
 
 # Verify the DNS/proxy /32s the way the sockets actually look them up:
@@ -792,8 +789,9 @@ ensure_gateway_route() {
 #     dns.interface-name / proxies[].interface-name) must also stay on $PHYS_IF.
 verify_host_routes() {
   stage="$1"
-  if ! check_err="$(host_route_check "$PHYS_GW" unscoped "")"; then
-    abort_start "gateway $PHYS_GW left $PHYS_IF $stage ($check_err)"
+  gw_selected="$(route_iface "$PHYS_GW")"
+  if [ "$gw_selected" != "$PHYS_IF" ]; then
+    abort_start "gateway $PHYS_GW uses ${gw_selected:-none} $stage, expected $PHYS_IF"
   fi
   for ip in $HOST_ROUTE_IPS; do
     for mode in unscoped scoped; do
@@ -1052,7 +1050,7 @@ fi
 
 # The /32 host routes go in only after the takeover. 0.2.4 installed them
 # first; auto-route then rewrote the gateway hop and moved them into the TUN.
-# 0.2.9 pins the gateway itself first, then installs unscoped /32s via it, so
+# Reuse or pin the physical gateway first, then install DNS/proxy /32s so
 # both `route -n get 223.5.5.5` and the interface-bound lookup answer en0.
 ensure_gateway_route
 for ip in $HOST_ROUTE_IPS; do

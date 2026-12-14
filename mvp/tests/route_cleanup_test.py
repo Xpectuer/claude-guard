@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stub-based tests for the 0.2.9 start/stop scripts.
+"""Stub-based tests for the 0.2.10 start/stop scripts.
 
 Nothing here touches the real routing table, the real interfaces or the real
 system proxy: the scripts are copied into a temp dir with their absolute tool
@@ -7,7 +7,7 @@ paths rewritten to stubs (`route`, `ifconfig`, `dscacheutil`, `dig`, `mihomo`)
 that keep a small JSON route/interface table.
 
 Coverage: the XNU `route change -host` longest-prefix disaster and the 0.2.9
-exact delete+add fix; gateway pinning with an unscoped /32; unscoped DNS/proxy
+exact delete+add fix; on-link gateway reuse or explicit pinning; unscoped DNS/proxy
 /32s with a scoped fallback; every foreign /1 and /2 (0/1, 64/2, 128/1, 192/2);
 key-prefix escape rollback; TUN fake-ip DNS vs upstream fallback; auto-route
 full/half/off; DNS session save/restore; old service/Tailscale preflight.
@@ -134,6 +134,8 @@ if args and args[0] == "get":
         sys.exit(1)
     flags = default_flags(k, r)
     dlabel = dest_label(k)
+    if s.get("scoped_gateway") == dest and k.startswith("host:"):
+        flags = ["UP", "HOST", "DONE", "LLINFO", "WASCLONED", "IFSCOPE", "IFREF", "ROUTER"]
     if s.get("fake_wascloned_host") and k.startswith("host:"):
         flags = ["UP", "HOST", "DONE", "WASCLONED"]
         if r.get("ifscope"): flags.extend(["IFSCOPE", "IFREF"])
@@ -1004,6 +1006,35 @@ def scenario_ifscope_hidden(t):
         e.cleanup()
 
 
+def scenario_on_link_gateway(t):
+    gw = "10.26.0.1"
+    for mode in ("subnet", "existing", "added"):
+        print("\n== 0.2.10: gateway via en0 (%s)" % mode)
+        e = Env("gateway-" + mode, tun="utun13", proxy="140.235.96.213", gateway=gw)
+        e.state["auto_route"] = "macos_8prefix"
+        e.state["scoped_gateway"] = gw
+        key = "10.26.0.0/24" if mode == "subnet" else "host:" + gw
+        link = {"iface": "en0", "gateway": None}
+        if mode != "added":
+            e.state["routes"][key] = link
+        e.save()
+        try:
+            r = e.run("start-mihomo.sh")
+            t.check("gateway accepted through delayed verification", r.returncode == 0, r.stderr[-800:])
+            added = any("add -host " + gw in line for line in e.route_log())
+            t.check("only add when gateway would enter TUN", added == (mode == "added"))
+            for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+                for prefix in ("host:", "scoped:"):
+                    route = e.route(prefix + ip) or {}
+                    t.check(prefix + ip + " remains physical",
+                            route.get("iface") == "en0" and route.get("gateway") == gw, str(route))
+            stop = e.run("stop-mihomo.sh")
+            t.check("stop succeeded", stop.returncode == 0, stop.stderr[-500:])
+            t.check("stop only removes owned gateway", e.route(key) == (None if mode == "added" else link))
+        finally:
+            e.cleanup()
+
+
 def scenario_scoped_gateway_reuse(t):
     print("\n== 0.2.9: a scoped gateway /32 from an earlier session is upgraded to unscoped")
     e = Env("scoped-gw")
@@ -1749,6 +1780,7 @@ def main():
     scenario_tailscale_safe(t)
     scenario_ifscope_fallback(t)
     scenario_ifscope_hidden(t)
+    scenario_on_link_gateway(t)
     scenario_scoped_gateway_reuse(t)
     scenario_dns_empty_restore(t)
     scenario_stale_dns_session(t)

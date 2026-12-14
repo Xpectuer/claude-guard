@@ -1,16 +1,16 @@
-# 真机验收（5 步，macOS，0.2.9）
+# 真机验收（5 步，macOS，0.2.10）
 
-前置（**0.2.9 必做**，否则 start 会按设计 fail closed）：
+前置（**0.2.10 必做**，否则 start 会按设计 fail closed）：
 
 - 旧 ClaudeGuard 服务先停：`sudo launchctl bootout system/com.claudeguard.service`
   （plist 保留；测完 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
-- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.9 只检测，不代删）：
+- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.10 只检测，不代删）：
   `netstat -rn -f inet | awk '$1 ~ /[/][12]$/'`；若有，确认它不属于正在用的 VPN 后
   `sudo route delete -net 64.0.0.0/2`（或对应的 `0.0.0.0/1` / `128.0.0.0/1` / `192.0.0.0/2`），
-  或者重启。0.2.9 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
+  或者重启。0.2.10 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
   FlClash 退出、系统代理关闭。
-- 用 `~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
-- 本次 zip 的 SHA-256 应为 `8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa49f`，版本 0.2.9，构建号 11。
+- 在 Air 先启动路由监测，再打开本次压缩包解出的 `ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
+- 本次 zip 的 SHA-256 应为 `3c1d5abe6686428aa2b61c0401949ef2d78e0a4102ab323e77f35ad246b96d3d`，版本 0.2.10，构建号 12。
 - 需要管理员密码（连接、断开各弹一次）。
 
 ---
@@ -161,7 +161,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 
 ### 3. 连接
 
-操作：点「连接」→ 系统弹窗里输入管理员密码。
+点「连接」→ 系统弹窗里输入管理员密码。
 
 预期：
 - 状态先变「连接中…」，60 秒窗口内变成「已连接（出口 163.61.199.95）」，
@@ -180,7 +180,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
   # 0.2.9 主判据：必须 ip=163.61.199.95，loc=SG；CN/HK/其它都是泄漏
   ```
 
-  **连接后的 60 秒窗口里反复看**：`128.1.1.1` 必须一直是新 utun。0.2.6 的 Air 是启动日志
+  **连接后的 60 秒内持续观察**，`1.1.1.1`、`64.1.1.1` 和 `128.1.1.1` 必须一直选中新 utun。0.2.6 的 Air 是启动日志
   正确、之后被外来 `128.0/1 -> en0` 替换；0.2.7 一旦发现它离开 TUN 就立刻停 mihomo、
   恢复 DNS/代理并报「upper-half/Claude 泄漏」，不会显示已连接。
 
@@ -193,8 +193,10 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
   route -n get 223.5.5.5        | grep -E 'gateway|interface'  # en0 via <物理网关>
   route -n get 119.29.29.29     | grep -E 'gateway|interface'  # en0 via <物理网关>
   route -n get 140.235.96.213   | grep -E 'gateway|interface'  # en0 via <物理网关>（代理服务器）
-  route -n get -ifscope en0 223.5.5.5 | grep interface:        # mihomo 绑定 socket 也必须 en0
-  route -n get 10.26.0.1        | grep interface:              # 网关本身已被 /32 钉在 en0
+  for ip in 223.5.5.5 119.29.29.29 140.235.96.213; do  # 代理用实际服务器 IP
+    route -n get -ifscope en0 "$ip" | grep -E 'gateway|interface'
+  done
+  route -n get 10.26.0.1        | grep interface:              # 换成实际网关，只需 en0，允许 IFSCOPE 且无 STATIC
   networksetup -getdnsservers Wi-Fi                 # 0.2.9：优先 198.18.0.1 或 198.18.0.2（fake-ip），
                                                     # TUN DNS 不答时回退 223.5.5.5 / 119.29.29.29
   scutil --dns | head -20                          # 默认 resolver 不应是 100.100.100.100
@@ -206,7 +208,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
   `preflight lookups: 1.1.1.1 -> en0, 128.1.1.1 -> en0`（默认路由正常答案，不是错误）、
   `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`（或先 `WARN: auto-route did not take
   both halves after 10s` 再 `fallback route installed: ...`），之后是
-  `gateway host route: <网关> -> en0 (unscoped /32; …)`、
+  `gateway route: <网关> -> en0 (existing)` 或 `(after add)`、
   `host routes: … -> en0 via <网关>`、
   （0.2.9 正常情况下）`system DNS: Wi-Fi -> 198.18.0.1 (tun-fakeip; session saved, stop restores it)`
   （个别内核会选 `198.18.0.2`；以日志为准）、
@@ -228,9 +230,8 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 失败时按顺序排查：
 1. 系统代理是否还开着（回到第 1 步）。
 2. 是否已有别的 TUN（FlClash/ClashX）占着默认路由 —— 界面会提示。
-3. `last-connect-diagnostics.txt` 里 `route -n get 223.5.5.5` / `64.1.1.1` / 代理 IP 是不是 utun；
-   是则说明 host route 或 64/2 没保住，把整份发回。0.2.9 的 unscoped /32 + 网关 /32
-   必须在 TUN 接管后仍答 en0；带与不带 `-ifscope` 都必须通过。
+3. 检查 `last-connect-diagnostics.txt`。公网探针 `64.1.1.1` 应走新 utun，网关普通查询应走 en0。
+   DNS 与代理 IP 的普通和 `-ifscope en0` 查询都应经物理网关走 en0。
 4. 免管理员核心链路是否仍通过。
 
 ### 3b. 连接失败后没网，怎么恢复（按顺序）
@@ -332,6 +333,9 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 0.2.9 外来 64/2 与全部 /1,/2（桩） | 已执行：`route_cleanup_test.py` **286 passed, 0 failed**，含 64/2、192/2 外来 `exit 17`、0.2.9 的 8 前缀表、gateway /32、双查询校验、延迟漂移失败回滚、DNS fake-ip/回退 |
 | 0.2.9 真实 IP+SNI sniffer 证明 | 已执行：`--sniffer-ip-test` 11 项全过，117.131.35.214 + SNI/Host claude.ai → `DomainSuffix(claude.ai) using PROXY`，trace `ip=163.61.199.95 loc=SG` |
 | 0.2.9 DNS fake-ip 兜底（桩） | 已执行：TUN DNS 应答时 Wi-Fi DNS = 198.18.0.1 且 system resolver 拿到 fake-ip；不答时回退 223.5.5.5/119.29.29.29；stop 恢复原 DNS |
-| 0.2.9 真实 TUN + Air 复测 | **未执行**：仍需机主在 clean 环境按第 3 步复核 `route -n get 223.5.5.5`（不带 ifscope）为 en0 且 mihomo 不再 9 秒退出 |
+| 0.2.9 真实 TUN + Air 复测 | Air 启动失败，网关选中 en0，但 IFSCOPE 且无 STATIC 触发误判并回滚，未进入出口验证 |
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 |
+| 0.2.10 路由桩测 | 316 项通过，0 项失败。新增子网直连、复用 Air 邻居、新增后返回同样 flags 共 30 项通过 |
+| 0.2.10 解压包 | 签名、自检、核心链路通过。嗅探 11 项，trace 15 项，连接保护 9 项，代理会话 17 项通过，真实 IP + SNI/Host 均为 163.61.199.95 / SG |
+| 0.2.10 Air 真机 | 待机主在旧服务已 bootout、无外来 /1 或 /2、FlClash 已退出且系统代理关闭时验证 |

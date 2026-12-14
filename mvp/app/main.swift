@@ -3067,7 +3067,7 @@ enum CLI {
             // 0.2.6: mihomo's auto-route owns 0/1 + 128/1; start-mihomo.sh
             // waits for the lookup, then adds the /32 host routes with -ifscope.
             let autoRouteOn = yaml.range(of: "auto-route: true") != nil
-            print("tun auto-route: \(autoRouteOn ? "PASS (mihomo owns 0/1 + 128/1; script waits, pins the gateway, then adds unscoped host routes; -ifscope is the fallback)" : "FAIL (auto-route must be true)")")
+            print("tun auto-route: \(autoRouteOn ? "PASS (mihomo owns 0/1 + 128/1; script checks the gateway, then verifies ordinary and interface-bound DNS/proxy routes)" : "FAIL (auto-route must be true)")")
             if r.status != 0 || !sniffer || !rulesOK || !bound || !autoRouteOn { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")

@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.9`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.10`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -54,7 +54,7 @@ cd mvp
 
 ```
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.9.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.10.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -120,9 +120,9 @@ ClaudeGuardMVP.app/Contents/
    0.2.4 起给 DNS 上游和代理服务器装 /32 host route，并把接口名写进 `runtime.yaml` 的
    `dns.interface-name` / `proxies[].interface-name`；0.2.6 起 `tun.auto-route: true`
    由 mihomo 装 `0.0.0.0/1` + `128.0.0.0/1`，脚本轮询 `route -n get` 等两半都进 TUN 后，
-   0.2.9 起先把物理网关钉成 unscoped `/32`，再装 DNS/代理 `/32` 并检查两种 scope，确保 `route -n get 223.5.5.5`（不带 ifscope）也是 en0；系统 DNS
+   0.2.10 起先检查网关出口，必要时才补直连 `/32`，再装 DNS/代理 `/32` 并检查两种 scope，确保 `route -n get 223.5.5.5`（不带 ifscope）也是 en0；系统 DNS
    session 优先指到 TUN 的 `198.18.0.1`/`198.18.0.2`（fake-ip），探测失败则回退
-   223.5.5.5/119.29.29.29，见「0.2.9」「0.2.7」「0.2.6」「0.2.5」「0.2.4」一节。
+   223.5.5.5/119.29.29.29，见「0.2.10」「0.2.9」「0.2.7」「0.2.6」「0.2.5」「0.2.4」一节。
    0.2.7 起脚本在任何 DNS/进程变更之前先 `netstat` 检查外来路由；0.2.9 起覆盖
    **所有** `/1`、`/2`（含 64/2、192/2），命中就 fail closed（`exit 17`），绝不删别人的路由。
    启动成功时把本轮装过的 `0/1`、`128/1`、gateway /32、`/32` 写进 `routes-owned`，
@@ -162,9 +162,18 @@ ClaudeGuardMVP.app/Contents/
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
 
+## 0.2.10（2026-12-14）复用物理接口上的直连网关
+
+TUN 接管后，脚本用普通 `route -n get` 查询物理网关。若已选中原物理接口，就复用现有路径，包括子网、默认路由或带 `IFSCOPE` 且无 `STATIC` 的邻居条目。否则尝试补直连主机路由并重新检查接口。只登记本次成功添加的路由。
+
+两台 DNS 和运行时代理仍逐一验证普通查询与 `-ifscope` 查询，要求精确静态主机路由经物理网关出站。切换 DNS 后两秒再次检查。两半路由、64/2、60 秒出口检查和断开时的代理恢复保持原有逻辑。
+
+- 发布包 `ClaudeGuardMVP-0.2.10.zip`，构建号 12，SHA-256 为 `3c1d5abe6686428aa2b61c0401949ef2d78e0a4102ab323e77f35ad246b96d3d`。
+- 路由桩测 316 项全部通过，含三种网关场景新增的 30 项断言。本机真实 IP + SNI/Host 测试 11 项通过，出口为 `163.61.199.95 / SG`。Air 真机由机主按 [VERIFY.md](VERIFY.md) 验收。
+
 ## 0.2.9（2026-12-14）物理网关、Claude 域名识别与路由归属
 
-Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scoped 查询通过，但两秒后普通查询又进入 utun13。该包已隔离，本次交付仅使用 0.2.9。
+Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scoped 查询通过，但两秒后普通查询又进入 utun13。该包已隔离。
 
 - 启动前记录物理接口和 IPv4 网关，遇到外部 `/1` 或 `/2` 就停止。TUN 接管后先给网关添加直连主机路由，再为解析器和代理添加经该网关的 scoped 主机路由，按需补充 unscoped 路由。两种查询都要选中物理接口。DNS 设置完成后再等两秒复查，应用在出口探测前和变绿前复查普通查询。
 - 已有的正确路由直接复用。冲突时拒绝连接，避免 `route change -host` 误改覆盖目标的父网段。只登记成功新增的主机路由，回滚与断开时核对接口、scope 和下一跳，最后移除本次新增的网关路由。
