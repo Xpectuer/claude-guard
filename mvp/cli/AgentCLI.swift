@@ -9,7 +9,7 @@ enum AgentCLI {
     static let backup = Env.runtimeDir.appendingPathComponent("cli-proxy.json")
     static let auth = "需要先 install-helper 或授权"
     static let help = """
-    claude-guard-mvp 0.3.1  <command> [--json]
+    claude-guard-mvp 0.3.2  <command> [--json]
       install-helper | uninstall-helper   管理员授权
       start [--teamkey PATH] | stop | status
       check [--teamkey PATH] | selftest [--teamkey PATH]
@@ -66,7 +66,8 @@ enum AgentCLI {
         if exists(file) {
             let tail = Shell.run("/usr/bin/tail", ["-n", String(count), file.path])
             let markers = ["ERROR", "WARN", "level=error", "level=warning", "level=info",
-                           "DNS", "TUN", "gateway", "route", "PROXY", "DIRECT", "claude.ai"]
+                           "DNS", "TUN", "gateway", "route", "[TCP]", "[UDP]", "claude.ai",
+                           "DomainSuffix", "PROXY", "DIRECT"]
             events = tail.output.split(separator: "\n").map { line in
                 let found = markers.filter { line.contains($0) }
                 return found.isEmpty ? "[redacted]" : found.joined(separator: " ")
@@ -185,7 +186,8 @@ enum AgentCLI {
         let until = Date().addingTimeInterval(60)
         repeat {
             let ip = await Prober.firstIP(tk.constraints.probeURLs)
-            let trace = await ClaudeTrace.live(expectedIP: tk.constraints.expectedExitIP)
+            let trace = await ClaudeTrace.live(expectedIP: tk.constraints.expectedExitIP,
+                                               logURL: state.appendingPathComponent("mihomo.log"))
             guard running != nil, TunProbe.physicalRouteFailure(phys, recordURL: state.appendingPathComponent("routes-owned")) == nil
             else { stop("进程或物理路由校验失败") }
             switch ConnectVerifier.evaluate(tun: TunProbe.tunInterface(), lower: TunProbe.routeInterface("1.1.1.1"),

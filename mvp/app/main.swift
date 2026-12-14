@@ -252,7 +252,7 @@ enum ConfigBuilder {
             port: \(port)
             uuid: \(quote(uuid))
             network: tcp
-            udp: false
+            udp: true
             tls: true
             flow: \(quote(flow))
             servername: \(quote(sni))
@@ -275,6 +275,11 @@ enum ConfigBuilder {
         for extra in ["claude.ai", "ipinfo.io", "iplocation.net"] where seen.insert(extra).inserted {
             lines.append("  - DOMAIN-SUFFIX,\(extra),PROXY")
         }
+        // Air's trace IP is an egress observation, not a dedicated server.
+        // Restrict that fallback to unnamed web traffic. Never resolve an
+        // unrelated hostname to match a destination IP rule.
+        lines.append("  - IP-CIDR,160.79.104.0/23,PROXY,no-resolve")
+        lines.append("  - AND,((IP-CIDR,117.131.35.214/32,no-resolve),(DST-PORT,80/443),(NOT,((DOMAIN-REGEX,.+)))),PROXY")
         lines.append("  - MATCH,DIRECT")
         return lines.joined(separator: "\n")
     }
@@ -345,7 +350,7 @@ enum ConfigBuilder {
         # Claude Guard MVP — generated runtime config. Do not edit by hand.
         # Single fixed exit, no groups, no load balancing, no inbound proxy port.
         mode: rule
-        log-level: info
+        log-level: debug
         ipv6: false
         allow-lan: false
         unified-delay: true
@@ -1161,9 +1166,34 @@ enum TunProbe {
         return lines.joined(separator: "\n")
     }
 
+    static func redact(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"#,
+                                  with: "[redacted]", options: .regularExpression)
+    }
+
+    static func failureSnapshot(report: String = diagnosticReport()) -> String {
+        var sections = [report]
+        for flag in ["--dns", "--proxy"] {
+            sections.append("scutil \(flag)\n" + Shell.run("/usr/sbin/scutil", [flag]).output)
+        }
+        if let yaml = try? String(contentsOf: Env.runtimeYAML, encoding: .utf8),
+           let start = yaml.range(of: "\nproxies:\n"),
+           let end = yaml.range(of: "\ntun:\n"), start.upperBound < end.lowerBound {
+            sections.append("runtime.yaml (proxy credentials omitted)\n"
+                + yaml[..<start.lowerBound] + "\n# proxies omitted" + yaml[end.lowerBound...])
+        }
+        sections.append("mihomo.log (last 2000 lines)\n" + logTail(2000))
+        return redact(sections.joined(separator: "\n\n"))
+    }
+
     static func logTail(_ lines: Int = 8) -> String {
-        guard let raw = try? String(contentsOf: Env.logFile, encoding: .utf8) else { return "" }
-        return raw.split(separator: "\n").suffix(lines).joined(separator: "\n")
+        guard let file = try? FileHandle(forReadingFrom: Env.logFile) else { return "" }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd() else { return "" }
+        let limit: UInt64 = lines > 100 ? 1048576 : 65536
+        try? file.seek(toOffset: size - min(size, limit))
+        guard let data = try? file.read(upToCount: Int(limit)) else { return "" }
+        return redact(String(decoding: data, as: UTF8.self).split(separator: "\n").suffix(lines).joined(separator: "\n"))
     }
 }
 
@@ -1443,6 +1473,9 @@ enum ClaudeTrace {
             return .unavailable("Claude trace 无响应（域名解析或链路失败）")
         }
         let snap = parse(body)
+        if snap.loc?.uppercased() == "CN", snap.ip == nil {
+            return .leaked("upper-half/Claude 泄漏：Claude trace loc=CN（未返回 IP）")
+        }
         guard let ip = snap.ip else {
             return .unavailable("Claude trace 没有 ip= 字段")
         }
@@ -1468,9 +1501,20 @@ enum ClaudeTrace {
         return .ok
     }
 
-    static func live(expectedIP: String?,
+    static func live(expectedIP: String?, logURL: URL = Env.logFile,
                      timeout: TimeInterval = 8) async -> (snapshot: Snapshot?, verdict: Verdict) {
+        // Only attribute matches observed during this request window.
+        let reader = try? FileHandle(forReadingFrom: logURL)
+        defer { try? reader?.close() }
+        _ = try? reader?.seekToEnd()
         let body = await Prober.fetch(urlString, timeout: timeout)
+        if let data = try? reader?.read(upToCount: 524288) {
+            for line in String(decoding: data, as: UTF8.self).split(separator: "\n")
+                where line.contains(" match ") && (line.contains("claude.ai:443") ||
+                    line.contains("160.79.104.0/23") || line.contains("117.131.35.214:443")) {
+                NSLog("Claude trace window: %@", TunProbe.redact(String(line)))
+            }
+        }
         let verdict = evaluate(body, expectedIP: expectedIP)
         return (body.map(parse), verdict)
     }
@@ -1915,10 +1959,8 @@ enum CorePathCheck {
 
 // MARK: - No-root sniffer proof (0.2.9)
 
-/// The 0.2.7 Air failure was a *domain* gap on top of the route gap: `claude.ai`
-/// resolved to a CN address (117.131.35.214), the flow arrived at the rule
-/// engine as a bare IP, and no `DOMAIN-SUFFIX` rule could match. This test
-/// reproduces that exact shape without root: the loopback mixed port carries
+/// Use the Air's observed egress IP as a synthetic bare destination. The
+/// trace alone does not tell us which address DNS returned. The mixed port carries
 /// the same sniffer + rules block as the TUN config, the client is forced to
 /// send ATYP=IPv4 for the literal IP (`curl --socks5`, never
 /// `--socks5-hostname`), while TLS SNI / HTTP Host stay `claude.ai`. Only a
@@ -2200,7 +2242,7 @@ final class AppModel: ObservableObject {
         // 0.2.7/0.2.9: report — never delete — any foreign /1 or /2 entry
         // (0/1, 64/2, 128/1, 192/2 ...). A stale 128/1 -> en0 leaked Claude's
         // upper half on the Air; a 64/2 -> en0 leaked the lower-middle and
-        // swallowed claude.ai's poisoned 117.131.35.214 answer. connect() and
+        // would also cover the 117.131.35.214 test address. connect() and
         // start-mihomo.sh both refuse to run over one.
         for half in TunProbe.foreignHalfRoutes() {
             warnings.append("残留/外来 \(half.net) 路由 -> \(half.displayInterface)：会绕过 TUN 泄漏，连接会被拒绝；请先清理（sudo route delete -net \(half.net)）或重启")
@@ -2355,6 +2397,7 @@ final class AppModel: ObservableObject {
                     : "mihomo 未运行或已停止，无需清理"
                 phase = .failed("启动失败：\(detail)（\(cleanup)）")
                 logTail = out
+                saveDiagnostics(TunProbe.failureSnapshot())
             }
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
             endProxySession()
@@ -2413,7 +2456,7 @@ final class AppModel: ObservableObject {
         // over" and "the relay refused our identity" look identical from the
         // window.
         let diagnostics = TunProbe.diagnosticReport()
-        saveDiagnostics(diagnostics)
+        saveDiagnostics((leakReason ?? lastNote) + "\n" + TunProbe.failureSnapshot(report: diagnostics))
 
         // 0.2.4: never leave a routeless TUN behind. Stop through the same fixed
         // script (one more admin prompt) so mihomo exits and its utun is
@@ -2544,6 +2587,15 @@ final class AppModel: ObservableObject {
         switch trace.verdict {
         case .ok:
             parts.append("Claude trace ip=\(trace.snapshot?.ip ?? "?") loc=\(trace.snapshot?.loc ?? "?")")
+        case .leaked(let why) where TunProbe.ourProcessRunning():
+            saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
+            await disconnect()
+            if case .failed(let reason) = phase {
+                phase = .failed(why + "；" + reason)
+            } else {
+                phase = .failed(why + "；已断开")
+            }
+            return
         case .leaked(let why), .unavailable(let why):
             parts.append("⚠️ \(why)")
         }
@@ -3038,7 +3090,7 @@ enum CLI {
             let r = Shell.run(Env.mihomoPath.path, ["-t", "-d", Env.validateDir.path, "-f", tmp.path])
             print("mihomo -t: \(r.status == 0 ? "PASS" : "FAIL")")
             if r.status != 0 { print(r.output) }
-            let snifferFields = ["sniffer:", "force-dns-mapping: true", "parse-pure-ip: true",
+            let snifferFields = ["udp: true", "sniffer:", "force-dns-mapping: true", "parse-pure-ip: true",
                                  "override-destination: true", "TLS:", "HTTP:", "QUIC:",
                                  "ports: [443]", "ports: [80]"]
             let missingSniffer = snifferFields.filter { !yaml.contains($0) }
@@ -3388,6 +3440,7 @@ enum ClaudeTraceTest {
         } else {
             check("team exit + non-CN passes", false, "got \(ClaudeTrace.evaluate(okBody, expectedIP: "163.61.199.95"))")
         }
+        check("CN without IP is a leak", ClaudeTrace.evaluate("loc=CN", expectedIP: nil).isLeaked)
         let airVerdict = ClaudeTrace.evaluate(airBody, expectedIP: "163.61.199.95")
         if case .leaked(let why) = airVerdict {
             check("Air CN trace is a leak", why.contains("loc=CN") && why.contains("upper-half/Claude 泄漏"), why)

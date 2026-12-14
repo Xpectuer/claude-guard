@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP.app"))
+app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.2/ClaudeGuardMVP.app"))
 resources = app / "Contents/Resources"
 cli = resources / "cli"
 tool = cli / "claude-guard-mvp"
@@ -36,9 +36,9 @@ for function in ("host_route_check", "install_host_route", "ensure_gateway_route
     assert source_start[start:end] in payload, f"stale CLI helper function: {function}"
 assert "scoped only" not in payload
 assert ". ./start-body" in (cli / "session.sh").read_text()
-print("packaged CLI route functions match 0.2.11 source")
+print("packaged CLI route functions match shared route source")
 
-assert b"0.3.1" in run(tool, "--help")
+assert b"0.3.2" in run(tool, "--help")
 for command in ("status", "env", "preflight", "selftest"):
     check(command)
 check("logs", "--tail", "5")
@@ -109,9 +109,18 @@ with tempfile.TemporaryDirectory() as temp:
         "/Library/Application Support/ClaudeGuardMVP/helper/admin.pub", str(root / "admin.pub")))
     agent = root / "AgentCLI.swift"
     agent.write_text((source / "cli/AgentCLI.swift").read_text().replace(
-        '"/usr/bin/sudo"', '"/usr/bin/false"'))
+        '"/usr/bin/sudo"', '"/usr/bin/false"').replace(
+        "/Library/Application Support/ClaudeGuardMVP", str(base)))
     fake = root / "smoke"
     run("swiftc", "-parse-as-library", main, agent, "-o", fake)
+    log = base / "session/mihomo.log"
+    log.parent.mkdir()
+    log.write_text("[UDP] private-data --> claude.ai:443 match DomainSuffix(claude.ai) using PROXY\n"
+                   "[TCP] private-data --> claude.ai:443 match Match using DIRECT\n")
+    events = json.loads(run(fake, "--mvp-cli", "logs", "--tail", "2", "--json"))["mihomo.log"]
+    assert events == ["[UDP] claude.ai DomainSuffix PROXY", "[TCP] claude.ai DIRECT"]
+    log.unlink()
+    print("redacted CLI log preserves UDP/TCP and rule selection")
     for action in ("install-helper", "uninstall-helper"):
         assert not json.loads(run(fake, "--mvp-cli", action, "--json", success=False))["ok"]
     run("swiftc", "-parse-as-library", "-D", "VERIFY_ONLY", main, "-o", src / "verify-runtime")
@@ -132,8 +141,20 @@ with tempfile.TemporaryDirectory() as temp:
     shutil.copyfile(Path.home() / ".claude-guard-admin/dist/ClaudeGuard-jiaye.teamkey", key)
     config = data / "runtime.yaml"
     run(app / "Contents/MacOS/ClaudeGuardMVP", "--gen-tun-config", config, key)
+    yaml = config.read_text()
+    assert "    udp: true" in yaml and "    udp: false" not in yaml
+    assert "QUIC:" in yaml and "log-level: debug" in yaml
+    rules = ["DOMAIN-SUFFIX,claude.ai,PROXY", "IP-CIDR,160.79.104.0/23,PROXY,no-resolve",
+             "AND,((IP-CIDR,117.131.35.214/32,no-resolve),(DST-PORT,80/443),(NOT,((DOMAIN-REGEX,.+)))),PROXY",
+             "MATCH,DIRECT"]
+    offsets = [yaml.index(rule) for rule in rules]
+    assert offsets == sorted(offsets)
     start = ("/bin/bash", "-p", session, "start", str(os.getuid()))
     run(*start)
+    config.write_text(yaml.replace("    udp: true", "    udp: false"))
+    run(*start, success=False)
+    config.write_text(yaml)
+    print("UDP, rule order and signed verifier rejection of stale UDP-off runtime passed")
     with config.open("a") as f:
         f.write("\n# changed\n")
     run(*start, success=False)

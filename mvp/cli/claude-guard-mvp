@@ -4,7 +4,7 @@ umask 077
 here="$(cd "$(dirname "$0")" && pwd -P)"
 app="$here/../../MacOS/ClaudeGuardMVP"
 if [[ ! -x "$app" ]]; then
-  app="${MVP_APP:-$HOME/Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP.app}/Contents/MacOS/ClaudeGuardMVP"
+  app="${MVP_APP:-$HOME/Downloads/ClaudeGuardMVP-0.3.2/ClaudeGuardMVP.app}/Contents/MacOS/ClaudeGuardMVP"
 fi
 if [[ ! -x "$app" ]]; then
   echo '{"ok":false,"error":"请先运行 mvp/build.sh 或指定 MVP_APP"}'

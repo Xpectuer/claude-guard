@@ -1,9 +1,10 @@
-# 0.3.1 CLI 验收（macOS arm64）
+# 0.3.2 CLI 验收（macOS arm64）
 
 1. 在构建机运行 `cd mvp && ./build.sh && python3 tests/cli_test.py`。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚与输入篡改拒绝。路由回归另跑 `python3 tests/route_cleanup_test.py`，预期 340 项通过。CLI 测试还会比对包内 start-body 和已测源码的路由函数。
+   使用解压后的 0.3.2 运行 `python3 tests/air_trace_test.py "$MVP_APP/Contents/MacOS/ClaudeGuardMVP" --live`，其中 MVP_APP 指向解压的 .app。该测试需要支持 QUIC 的 OpenSSL。核对真实 QUIC Initial 回包及 DomainSuffix(claude.ai) using PROXY。它不覆盖完整 HTTP/3 请求，CLI check 的 SG 结果也不能单独证明 QUIC 走向。
 2. Air 核对 ZIP 哈希和签名，按 README 设置 CLI 和 KEY_PATH。先跑 import-teamkey、preflight、selftest、check。检查旧服务、Tailscale DNS 和外来前缀告警，冲突由机主处理。
-3. **等待 Air 的 0.2.11 真机验收通过后**，再由控制台管理员从 0.3.1 执行 install-helper。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，随后用普通用户运行 start，不应再次要求密码。
-4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。复查 status，1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。普通查询带 IFSCOPE 也可通过，分别核对普通和绑定物理接口的查询，直连与经网关两种结果都应选中物理接口。核对 logs 无密钥内容。
+3. **等待 Air 的 0.2.12 真机验收通过后**，再由控制台管理员从 0.3.2 执行 install-helper。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，随后用普通用户运行 start，不应再次要求密码。
+4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。复查 status，1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。普通查询带 IFSCOPE 也可通过，分别核对普通和绑定物理接口的查询，直连与经网关两种结果都应选中物理接口。用 `logs --tail 1000 --json` 查看脱敏日志。若出现 claude.ai 的 UDP 匹配行，应包含 PROXY，出现 DIRECT 视为失败。CLI 的日志在 `/Library/Application Support/ClaudeGuardMVP/session/mihomo.log`，与 GUI 日志分开。不要回传原始配置。
 5. stop 后确认 PID 已退出、路由回到连接前、DNS 和代理恢复。检查外来路由仍在。卸载后确认两个入口和规则已移除，start 和 stop 返回需要授权的非零状态。
 
 ```sh
@@ -15,21 +16,36 @@ done
 stat -f '%Su %Sg %Sp' /etc/sudoers.d/claudeguard-mvp  # root wheel 440
 ```
 
-以下为 0.2.11 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
+以下为 0.2.12 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
 
-# 真机验收（5 步，macOS，0.2.11）
+# 真机验收（5 步，macOS，0.2.12）
 
-前置（**0.2.11 必做**，否则 start 会按设计 fail closed）：
+### 0.2.12 验证记录
+
+M1 从 zip 解压后验证签名、`--selftest`、`mihomo -t` 和核心链路通过。路由桩测 340/340、预检 19/19、代理会话 17/17、trace 16/16、连接保护 9/9。以下测试使用本机已签发的默认凭据，不启动 TUN。在 `mvp/` 下执行，QUIC 测试需要支持 `s_client -quic` 的 OpenSSL，可用 `OPENSSL` 指定路径。
+
+```sh
+APP="$HOME/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP"
+"$APP" --sniffer-ip-test 117.131.35.214
+"$APP" --sniffer-ip-test 160.79.104.10
+python3 tests/air_trace_test.py "$APP" --live
+```
+
+两个地址的 TLS SNI 和 HTTP Host 各 11/11，均为 163.61.199.95 / SG。本机对照测试先复现禁用 UDP 导致的 DIRECT，再验证开启后的 QUIC、两个裸 IP 和两个无关目标。测试把公开地址的默认动作临时换成 REJECT，避免未命中时外发。`--live` 另经真实中转发送 QUIC Initial，检查回包和域名规则，未执行完整 HTTP/3 trace。
+
+**Air 仍待机主验收**。先保留旧证据，获准重测后再执行下方步骤。检查 `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 中实际出现的 TCP/UDP `claude.ai:443` 均走 PROXY。任何 DIRECT 或 CN 都视为失败。失败后在下一次启动覆盖日志前保存该文件及 `last-connect-diagnostics.txt`。后者含路由、scutil DNS/代理、去掉代理凭据段的 runtime.yaml 和最多 2000 行、1 MiB 日志。请检查网络隐私信息后再回传，不发送原始配置。
+
+前置（**0.2.12 必做**，否则 start 会按设计 fail closed）：
 
 - 旧 ClaudeGuard 服务先停：`sudo launchctl bootout system/com.claudeguard.service`
   （plist 保留；测完 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
-- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.11 只检测，不代删）：
+- 清掉 Air 上 0.2.6/0.2.7 留下的外来/stale 路由（0.2.12 只检测，不代删）：
   `netstat -rn -f inet | awk '$1 ~ /[/][12]$/'`；若有，确认它不属于正在用的 VPN 后
   `sudo route delete -net 64.0.0.0/2`（或对应的 `0.0.0.0/1` / `128.0.0.0/1` / `192.0.0.0/2`），
-  或者重启。0.2.11 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
+  或者重启。0.2.12 会把**任何**比 default 更具体、且不在 MVP TUN 上的 `/1`、`/2` 当作泄漏并 fail closed。
   FlClash 退出、系统代理关闭。
 - 在 Air 先启动路由监测，再打开本次压缩包解出的 `ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
-- 仅 0.2.11 GUI 原包的 SHA-256 应为 `7865ae854dcff58d0c72d533b8b265f927e0c92678e8e834e6ef19919607f391`，版本 0.2.11，构建号 13。
+- 仅 0.2.12 GUI 原包 的 SHA-256 应为 `6aa8185853512828b8a3894f564eef54f14a22d35e12718fd84452f56a64f7e3`，版本 0.2.12，构建号 15。
 - 需要管理员密码（连接、断开各弹一次）。
 
 ---

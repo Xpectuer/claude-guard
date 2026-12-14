@@ -356,3 +356,17 @@ Air 在 16:13:20 报 `expected en0 via 10.26.0.1 (unscoped; scoped only)`。当�
 - 合并 0.2.11 的 407566c。构建号 14，`ClaudeGuardMVP-0.3.1.zip` 的 SHA-256 为 `6bf97d0474d9ab5fe406c0c7b5272d7b79911f63faa5b93a974b9315be9837df`。
 - 39 个路由场景共 340 项断言全过。另取解压包中的 start-body 和 stop-body，替换为临时目录、测试用户属主检查及模拟网络工具，复跑 Air 直连和经网关两种 IFSCOPE 场景，24 项均通过。CLI 测试比对四个路由函数与源码，防止旧 helper 混入。
 - ZIP 解压、文档比对、签名、CLI 自检、安装回滚桩测通过。用户态 check 返回 163.61.199.95，Claude trace SG 通过。尚未实际安装 helper，等待 Air 完成 0.2.11 真机验收。
+
+## 0.2.12 · 已识别域名的 QUIC 仍可能直连
+
+Air 日志包内 app 版本为 0.3.1 build 14，仓库修复基线为 0.2.11。原始 mihomo.log 的 SHA-256 为 `231fe83b4391c9d325142e582bc324719d79b8dc17fa0bae92af554e76e1ef2e`。同一域名的 TCP 58839 命中 DomainSuffix，UDP 55176、50328 命中 Match using DIRECT。停机后 runtime.yaml 已删除，无法直接核实当时的全部配置。
+
+用同一内核和 OpenSSL QUIC Initial 做对照，`udp: false` 时先嗅探出 claude.ai，随后出现 `PROXY UDP is not supported`，再落入 DIRECT。设为 true 后命中 DomainSuffix 并收到真实中转的 QUIC 回包。这个实验解释了为什么增加嗅探规则仍可能泄漏。trace 的 ip 字段代表被观察到的出口，不能单凭它反推 DNS。中转按域名放行，裸 IP 命中代理也可能被拒绝。
+
+TUN 日志改为 debug。系统日志中的 `Claude trace window` 只表示探测期间出现的匹配行，并发请求可能共用该窗口。断开仍删除原始配置，失败快照另存不含 proxies 段的配置供复查。
+
+## 0.3.2 CLI（2026-12-14）
+
+- 合并 0.2.12 的 7f72f6e，构建号 16。交付包 `ClaudeGuardMVP-0.3.2.zip` 的 SHA-256 为 `018fbe1c28f982a4ddc29c7dea4c5ed2090e4bb30eb1ec8c1d4cdf4cbb396240`。
+- 解压后签名、文档、CLI 桩测通过。独立验签程序接受新配置并拒绝改回 UDP 关闭的配置。CLI 探针使用 session 日志，脱敏测试确认保留 TCP、UDP、DomainSuffix 和 PROXY/DIRECT，省略原文。路由 340/340、预检 19/19、代理会话 17/17、trace 16/16、连接保护 9/9、两组 SNI/Host 各 11/11。
+- 用户态 check 出口为 163.61.199.95，Claude trace SG 通过。QUIC 对照先复现 UDP 关闭时的 DIRECT，再用真实中转收到 1200 字节回包，日志命中 `DomainSuffix(claude.ai) using PROXY`。该测试仅检查 QUIC Initial 回包和分流，未完成 HTTP/3 trace。未执行真实安装，仍等 Air 0.2.12 验收。

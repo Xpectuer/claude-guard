@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.1`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.2`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -20,11 +20,13 @@ mvp/
 └── VERIFY.md                       # 真机 5 步验收清单
 ```
 
-## 0.3.1 终端使用
+## 0.3.2 终端使用
 
-构建号 14，合并 0.2.11（`407566c`）。CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
+构建号 16，合并 0.2.12（`7f72f6e`）。CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 UDP，让嗅探出 claude.ai 的 QUIC 流量命中 DomainSuffix 并走 PROXY。保留两条限制范围的 IP 兜底规则，详见下方 0.2.12 记录。
 
-**Air 暂只做用户态验收。** 等机主完成 0.2.11 真机验证后再执行下面的 install-helper 及起停步骤。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.1 重新安装。
+CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
+
+**Air 暂只做用户态验收。** 等机主完成 0.2.12 真机验证后再执行下面的 install-helper 及起停步骤。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.2 重新安装。
 
 解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
 
@@ -36,6 +38,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 "$CLI" preflight --json
 "$CLI" selftest --json
 "$CLI" check --json
+# Air 完成 0.2.12 验收后才执行以下命令
 "$CLI" install-helper --json
 "$CLI" start --json
 "$CLI" status --json
@@ -54,7 +57,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 ## 范围（MVP）
 
 做到：
-- 单个 TUN 入口，规则只放行 Claude 域名 + `ipinfo.io` + `iplocation.net`，其余 `MATCH,DIRECT`。
+- 单个 TUN 入口，代理规则覆盖 Claude 域名、`ipinfo.io`、`iplocation.net` 及两条 IP 兜底规则，其余 `MATCH,DIRECT`。
 - `.teamkey` 在本进程内验签 + 解密，明文只留在内存和 `chmod 600` 的运行时文件里。
 - 连接前自动用 `mihomo -t` 校验生成的配置；连接后 60 秒内同时校验 `probe_urls` 出口、`claude.ai/cdn-cgi/trace` 的 `ip`/`loc`，以及 `0/1` + `128/1` 是否一直在 MVP TUN 上，三者都过才显示「已连接」。
 - 系统代理、其它 TUN/utun、teamkey 缺失/非法都会在界面上直接警告；
@@ -66,7 +69,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 - 不做 FlClash/个人机场共存，不接管、不修改其它代理软件的配置，只检测并警告。
 - 不做个人订阅合并、策略组、测速、自动故障切换、多落地负载均衡（服务端只有一个新加坡固定出口）。
 - 不做 kill-switch 守护进程、launchd 常驻服务、IPC、`.pkg`/公证、自动更新。
-- 不做 IPv6 接管（`ipv6: false`），也不做 QUIC 拦截；见「已知限制」。
+- 不做 IPv6 接管（`ipv6: false`），按规则代理 IPv4 QUIC；见「已知限制」。
 
 ## 构建
 
@@ -85,8 +88,8 @@ cd mvp
 产物：
 
 ```
-~/Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-0.3.1/ClaudeGuardMVP-0.3.1.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-0.3.2/ClaudeGuardMVP.app
+~/Downloads/ClaudeGuardMVP-0.3.2/ClaudeGuardMVP-0.3.2.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -134,12 +137,12 @@ ClaudeGuardMVP.app/Contents/
 
 1. 读取 teamkey（Ed25519 验签 → AES-256-GCM 解密），明文只在内存。
 2. 生成 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml`（`chmod 600`），内容：
-   单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: false`）、
+   单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: true`）、
    `tun`（`gvisor` / `auto-route: true` / `auto-detect-interface` / `mtu 1500` /
    `dns-hijack any:53` / `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
    `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起 TLS SNI / HTTP Host，
    0.2.9 起加 QUIC 443，`override-destination: true`）、规则（每个 Claude 域 +
-   `ipinfo.io` + `iplocation.net` → `PROXY`，末尾 `MATCH,DIRECT`）。
+   `ipinfo.io` + `iplocation.net` → `PROXY`，再检查两条 IP 兜底规则，末尾 `MATCH,DIRECT`）。
    不监听任何 mixed/socks/http 端口，不写 PAC。
 3. 用 `mihomo -t` 校验配置；失败立刻报错并删掉 `runtime.yaml`。
 4. `osascript … with administrator privileges` 执行 bundle 内的 `start-mihomo.sh`
@@ -193,6 +196,13 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+
+## 0.2.12（2026-12-14）修复 Claude QUIC 直连
+
+- `ClaudeGuardMVP-0.2.12.zip`，构建号 15，SHA-256 为 `6aa8185853512828b8a3894f564eef54f14a22d35e12718fd84452f56a64f7e3`。
+- VLESS 开启 UDP，TLS、HTTP、QUIC 共享嗅探和域名规则。11 个 Claude 域优先匹配 PROXY。域名未命中时，[Anthropic 公布的入站段](https://platform.claude.com/docs/en/api/ip-addresses) `160.79.104.0/23` 走 PROXY。Air 的出口地址 `117.131.35.214/32` 只对没有域名的 80/443 流量兜底，这一小部分流量仍可能包含其他服务。两条规则均禁止主动解析。
+- 连接自检继续使用无代理的系统网络栈访问 `https://claude.ai/cdn-cgi/trace`，允许协商 HTTP/3。CN 或其他错误出口触发断开，手动检查已运行的 MVP 时同样处理。仅命中 PROXY 不足以判定成功，仍需团队 IP 和 SG。
+- 失败快照和 QUIC 复现步骤见 [VERIFY.md](VERIFY.md)。保留 0.2.11 的 DNS、代理 IFSCOPE 和外来路由检查。
 
 ## 0.2.11（2026-12-14）允许普通查询选中 scoped 路由
 
@@ -1025,7 +1035,7 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
 4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）。
    0.2.5 起只在连接期间把承载默认路由的网络服务改成这两个、并按 `dns-session` 恢复；
    Tailscale 的默认 resolver（100.100.100.100）不会被改动，只在 `--dns-check`/界面提示。
-5. 没有 IPv6 接管、没有 QUIC 拦截：`ipv6: false` 时 mihomo 不建 IPv6 路由，双栈网络下
+5. 仅处理 IPv4 QUIC，不接管 IPv6：`ipv6: false` 时 mihomo 不建 IPv6 路由，双栈网络下
    非 Claude 的 IPv6 流量走物理网卡直连（对 Claude 站点影响取决于站点是否启用 IPv6）。
 6. 连接后的 60 秒窗口内会持续校验路由两半和 Claude trace；窗口结束进入「已连接」后
    **没有后台巡检**：断开或隧道中途失效时界面不会自动变红，需要手动「检查出口」
