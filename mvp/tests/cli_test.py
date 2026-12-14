@@ -2,12 +2,13 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
 
-app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.3/ClaudeGuardMVP.app"))
+app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.4/ClaudeGuardMVP.app"))
 resources = app / "Contents/Resources"
 cli = resources / "cli"
 tool = cli / "claude-guard-mvp"
@@ -43,7 +44,7 @@ assert "scoped only" not in payload
 assert ". ./start-body" in (cli / "session.sh").read_text()
 print("packaged CLI route functions match shared route source")
 
-assert b"0.3.3" in run(tool, "--help")
+assert b"0.3.4" in run(tool, "--help")
 for command in ("status", "env", "preflight", "selftest"):
     result = check(command)
     if command != "selftest":
@@ -66,27 +67,43 @@ with tempfile.TemporaryDirectory() as temp:
     rules = root / "sudoers.d"
     dest = base / "helper"
     rule = rules / "claudeguard-mvp"
-    src = root / "cli"
+    src = root / "console user's CLI $test"
     shutil.copytree(cli, src)
     for file in ("mihomo", "admin.pub"):
         shutil.copyfile(resources / file, root / file)
     script = (cli / "install.sh").read_text()
     assert "install -o root -g wheel -m 755" in script
     assert "chmod 440" in script
+    source = Path(__file__).resolve().parents[1]
+    swift = (source / "cli/AgentCLI.swift").read_text()
+    apple = swift.split('static let authorizationScript = """', 1)[1].split('"""', 1)[0]
+    assert "do shell script shellCommand with administrator privileges" in apple
+    run("/usr/bin/osacompile", "-o", root / "auth.scpt", "-e", apple)
+    assert "SUDO_UID" not in script
+    uid = str(os.getuid())
+    owner = f"{uid}:{root.stat().st_gid}:"
+    assert "sudo -n -u" in script and "! -w" in script
+    probe = script[script.index('  sudo -n -u'):script.index('\nelse\n  [[ ! -e "$rule"')]
+    probe_body = probe.split("-p -c '", 1)[1].split("' check", 1)[0]
+    run("/bin/bash", "-p", "-c", probe_body, "check", "/bin/bash")
+    run("/bin/bash", "-p", "-c", probe_body, "check", root, success=False)
     script = (script.replace("/Library/Application Support/ClaudeGuardMVP", str(base))
               .replace("/etc/sudoers.d", str(rules))
               .replace("$EUID == 0", "$EUID != 0")
               .replace('$(stat -f %u "$1")" == 0', '$(stat -f %u "$1")" == "$EUID"')
-              .replace("$SUDO_UID", "$EUID")
+              .replace("0:0:", owner)
               .replace("-o root -g wheel", "")
-              .replace('chown root:wheel "$tmp"', ':')
+              .replace('chown root:wheel ', ': ')
               .replace("visudo -cf /etc/sudoers", 'test ! -f "$base/fail"')
-              .replace('sudo -l -U "$user"', 'cat "$rule"'))
-    assert "/etc/" not in script and "/Library/" not in script
+              .replace('sudo -n -l -U "$user"', 'cat "$rule"')
+              .replace(probe, '  test ! -f "$base/writable"'))
+    assert "/etc/" not in script and "/Library/" not in script and "sudo -n" not in script
     stub = src / "install.sh"
     stub.write_text(script)
-    install = ("/bin/bash", "-p", stub, "install-helper")
-    uninstall = (*install[:-1], "uninstall-helper")
+    install = ("/bin/bash", "-p", stub, "install-helper", uid)
+    uninstall = (*install[:-2], "uninstall-helper", uid)
+    assert subprocess.run([*install[:-1], "0"], capture_output=True).returncode == 41
+    assert not base.exists()
     run(*install)
     run("/usr/sbin/visudo", "-cf", rule)
     text = rule.read_text()
@@ -111,7 +128,6 @@ with tempfile.TemporaryDirectory() as temp:
 
     # Exercise the real Swift entry points with a private public-key path,
     # dummy sudo and inert start/stop bodies. Never invoke a real helper.
-    source = Path(__file__).resolve().parents[1]
     main = root / "main.swift"
     main.write_text((source / "app/main.swift").read_text().replace(
         "/Library/Application Support/ClaudeGuardMVP/helper/admin.pub", str(root / "admin.pub")))
@@ -160,6 +176,16 @@ esac
         }
         if cmd == "test-restore" { done(restore()) }
         var key = UserDefaults"""))
+    # Run the actual osascript bridge without requesting real privileges.
+    # Test both argv quoting and a cancelled authorization with stdin closed.
+    bridge = agent.read_text().replace(
+        'Env.resources.appendingPathComponent("cli/install.sh")',
+        'URL(fileURLWithPath: "' + str(stub) + '")').replace(
+        "do shell script shellCommand with administrator privileges",
+        'if (system attribute "MVP_TEST_CANCEL") is "yes" then error number -128\n'
+        '                do shell script shellCommand')
+    assert "with administrator privileges" not in bridge and str(stub) in bridge
+    agent.write_text(bridge)
     fake = root / "smoke"
     run("swiftc", "-parse-as-library", main, agent, "-o", fake)
     log = base / "session/mihomo.log"
@@ -197,15 +223,51 @@ esac
         record.unlink(missing_ok=True)
         (log.parent / "tun.name").unlink(missing_ok=True)
     print("redacted CLI log preserves UDP/TCP and rule selection")
-    for action in ("install-helper", "uninstall-helper"):
-        assert not json.loads(run(fake, "--mvp-cli", action, "--json", success=False))["ok"]
+    (base / "fail").unlink()
+    def administer(action, expected=None, cancel=False):
+        p = subprocess.run([fake, "--mvp-cli", action, "--json"], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=20,
+                           env=dict(os.environ, MVP_TEST_CANCEL="yes" if cancel else "no"))
+        obj = json.loads(p.stdout)
+        assert (p.returncode == 0) == obj["ok"] == (expected is None), obj
+        if expected:
+            assert (obj["stage"], obj["code"]) == expected, obj
+        else:
+            assert obj["verified"] and obj["installed"] == (action == "install-helper")
+    administer("install-helper", ("cancelled", -128), cancel=True)
+    assert not rule.exists() and not dest.exists()
+    stub.write_text(script.replace("step=40", "step=40\nsleep 0.5"))
+    started = time.monotonic()
+    administer("install-helper")
+    assert time.monotonic() - started >= 0.5
+    stub.write_text(script)
+    administer("uninstall-helper", ("cancelled", -128), cancel=True)
+    assert rule.exists() and dest.exists()
+    for flag, failure in [("writable", ("access", 51)), ("fail", ("sudoers", 52))]:
+        (base / flag).touch()
+        administer("install-helper", failure)
+        assert rule.read_text() == text and dest.exists()
+        (base / flag).unlink()
+    admin_bad_mode = script.replace('chmod 440 "$tmp"', 'chmod 640 "$tmp"')
+    stub.write_text(admin_bad_mode)
+    administer("install-helper", ("rule-mode", 50))
+    bad_helper = script.replace('  step=49', '  step=49\n  chmod 775 "$dest/start-helper"')
+    assert bad_helper != script
+    stub.write_text(bad_helper)
+    administer("install-helper", ("helper-mode", 49))
+    stub.write_text(script.replace('visudo -cf "$tmp"', 'false'))
+    administer("install-helper", ("rule-syntax", 47))
+    stub.write_text(script)
+    administer("uninstall-helper")
+    assert not rule.exists() and not dest.exists()
+    print("osascript no-TTY install/uninstall, cancellation, modes, access and visudo diagnostics passed")
     run("swiftc", "-parse-as-library", "-D", "VERIFY_ONLY", main, "-o", src / "verify-runtime")
     (src / "account").write_text(os.getlogin())
     (src / "start-body").write_text('test -s "$RUNTIME_DIR/runtime.yaml"\n')
     (src / "stop-body").write_text("exit 0\n")
     session = src / "session.sh"
     fixture = (session.read_text().replace("/Library/Application Support/ClaudeGuardMVP", str(base), 1)
-               .replace('RES="$base/helper"', 'RES="' + str(src) + '"')
+               .replace('RES="$base/helper"', 'RES=' + shlex.quote(str(src)))
                .replace('home=$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | cut -d\' \' -f2-)', 'home="' + str(root) + '"')
                .replace('sudo -n -u "$CONSOLE_USER" -- ', '')
                .replace('$(stat -f %u "$RUNTIME_DIR")" == 0', '$(stat -f %u "$RUNTIME_DIR")" == "$EUID"'))

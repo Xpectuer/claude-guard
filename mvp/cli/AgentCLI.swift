@@ -9,7 +9,7 @@ enum AgentCLI {
     static let backup = Env.runtimeDir.appendingPathComponent("cli-proxy.json")
     static let auth = "需要先 install-helper 或授权"
     static let help = """
-    claude-guard-mvp 0.3.3  <command> [--json]
+    claude-guard-mvp 0.3.4  <command> [--json]
       install-helper | uninstall-helper   管理员授权
       start [--teamkey PATH] | stop | status
       check [--teamkey PATH] | selftest [--teamkey PATH]
@@ -138,6 +138,61 @@ enum AgentCLI {
                 "tun.name": read("tun.name") as Any, "proxyBackup": exists(backup),
                 "guiProxyBackup": SystemProxyControl.validity().reason]
     }
+    // osascript runs in the caller's desktop session. Pass paths as arguments,
+    // never as AppleScript source. Only a numeric failure crosses this boundary.
+    static let authorizationScript = """
+    on run argv
+        set installerPath to item 1 of argv
+        set actionName to item 2 of argv
+        set callerUID to item 3 of argv
+        set shellCommand to "/bin/bash -p " & quoted form of installerPath & " " & quoted form of actionName & " " & quoted form of callerUID
+        try
+            with timeout of 3600 seconds
+                do shell script shellCommand with administrator privileges
+            end timeout
+            return "CGMVP OK"
+        on error errorText number errorNumber
+            return "CGMVP " & (errorNumber as text)
+        end try
+    end run
+    """
+
+    static func administer(_ action: String) -> Never {
+        let script = Env.resources.appendingPathComponent("cli/install.sh")
+        let result = Shell.run("/usr/bin/osascript", ["-e", authorizationScript, script.path, action, String(getuid())])
+        let reply = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status == 0 && reply == "CGMVP OK" {
+            done(true, ["installed": action == "install-helper", "verified": true])
+        }
+        guard result.status == 0, reply.hasPrefix("CGMVP "), let number = Int(reply.dropFirst(6)) else {
+            done(false, ["stage": "osascript", "code": result.status,
+                         "error": "无法运行管理员授权脚本，请从当前登录桌面启动 CLI 并检查 /usr/bin/osascript"])
+        }
+        let reason: (String, String)
+        switch number {
+        case -128, -60006: reason = ("cancelled", "已取消管理员授权，未执行安装或卸载")
+        case -1712: reason = ("timeout", "管理员授权或执行超时，请先检查 helper 状态")
+        case -60005, -60007: reason = ("authorization", "系统拒绝授权或无法交互，请在已解锁的控制台桌面重试")
+        case 40: reason = ("installer", "安装脚本未获得 root 权限或参数错误")
+        case 41: reason = ("console", "调用用户与当前控制台用户不一致，请在登录桌面重试")
+        case 42: reason = ("directories", "请检查 ClaudeGuardMVP 和 /etc/sudoers.d 的属主、权限、ACL 及符号链接")
+        case 43: reason = ("lock", "helper 正忙或无法建立锁，请检查 ClaudeGuardMVP/lock")
+        case 44: reason = ("session", "仍有运行会话或恢复记录，请先执行 stop")
+        case 45: reason = ("copy", "无法复制 helper，请检查 app 资源是否完整及目标磁盘权限")
+        case 46: reason = ("rule-write", "无法写入 sudoers 临时规则或设置权限")
+        case 47: reason = ("rule-syntax", "visudo 拒绝了候选规则，未替换现有规则")
+        case 48: reason = ("publish", "无法替换或移除 helper 和 sudoers 规则")
+        case 49: reason = ("helper-mode", "helper 目录或文件的 root:wheel 属主、权限校验失败")
+        case 50: reason = ("rule-mode", "sudoers 规则的 root:wheel 0440 或 visudo 校验失败")
+        case 51: reason = ("access", "控制台用户不可写校验失败，请检查 ACL、目录权限及 sudo 执行权限")
+        case 52: reason = ("sudoers", "系统 sudoers 校验失败，请管理员运行 visudo -cf /etc/sudoers")
+        case 53: reason = ("policy", "未找到两个 helper 的免密授权，请检查 sudo -l 和 sudoers.d 包含设置")
+        case 54: reason = ("cleanup", "回滚或清理未完成，请管理员检查安装目录、锁和 sudoers 规则")
+        default: reason = ("authorization", "授权或脚本启动失败，请检查控制台会话和 app 的读取权限")
+        }
+        done(false, ["stage": reason.0, "code": number, "error": reason.1])
+    }
+
     static func run(_ args: [String]) -> Never {
         var argv = args.filter { $0 != "--json" }
         let cmd = argv.isEmpty ? "--help" : argv.removeFirst()
@@ -163,10 +218,7 @@ enum AgentCLI {
             print(help)
             exit(0)
         case "install-helper", "uninstall-helper":
-            let r = Shell.run("/usr/bin/sudo", ["-k", "--", "/bin/bash", "-p", Env.resources.appendingPathComponent("cli/install.sh").path, cmd])
-            if r.status == 18 { fail("请先 stop 再安装或卸载") }
-            guard r.status == 0 else { fail("需要控制台管理员授权，请检查 sudo、目录权限和 visudo 校验") }
-            done(true, ["installed": cmd == "install-helper"])
+            administer(cmd)
         case "env", "status", "preflight": done(true, status())
         case "logs": done(true, logs(n))
         case "selftest":

@@ -1,9 +1,9 @@
-# 0.3.3 CLI 验收（macOS arm64）
+# 0.3.4 CLI 验收（macOS arm64）
 
 1. 在构建机运行 `cd mvp && ./build.sh && python3 tests/cli_test.py`。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚与输入篡改拒绝。路由回归另跑 `python3 tests/route_cleanup_test.py`，预期 352 项通过。CLI 测试还会比对包内 start-body 和已测源码的路由函数。
-   使用解压后的 0.3.3 运行 `python3 tests/air_trace_test.py "$MVP_APP/Contents/MacOS/ClaudeGuardMVP" --live`，其中 MVP_APP 指向解压的 .app。该测试需要支持 QUIC 的 OpenSSL。核对真实 QUIC Initial 回包及 DomainSuffix(claude.ai) using PROXY。它不覆盖完整 HTTP/3 请求，CLI check 的 SG 结果也不能单独证明 QUIC 走向。
+   使用解压后的 0.3.4 运行 `python3 tests/air_trace_test.py "$MVP_APP/Contents/MacOS/ClaudeGuardMVP" --live`，其中 MVP_APP 指向解压的 .app。该测试需要支持 QUIC 的 OpenSSL。核对真实 QUIC Initial 回包及 DomainSuffix(claude.ai) using PROXY。它不覆盖完整 HTTP/3 请求，CLI check 的 SG 结果也不能单独证明 QUIC 走向。
 2. Air 核对 ZIP 哈希和签名，按 README 设置 CLI 和 KEY_PATH。先跑 import-teamkey、preflight、selftest、check。检查旧服务、Tailscale DNS 和外来前缀告警，冲突由机主处理。
-3. **等待 Air 的 0.2.13 真机验收通过后**，再由控制台管理员从 0.3.3 执行 install-helper。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，随后用普通用户运行 start，不应再次要求密码。
+3. 由机主在已解锁的控制台桌面运行 `"$CLI" install-helper --json </dev/null`。确认出现 macOS 管理员授权框，CLI 等待操作。可先取消一次验证 `stage=cancelled` 且安装状态不变，随后重新执行并授权。成功须有 `installed=true` 和 `verified=true`。系统若已缓存有效授权，可能直接执行。授权时不要在命令行输入密码。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，安装验收至此即可，不要求启动 TUN。获准验证起停后再以普通用户运行 start，不应再次要求密码。
 4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。每隔 5 秒复查 status，持续至少 60 秒。`ipv6Monitor` 应为 true，`ipv6Reject` 中三个目标均应为 true，另按下方步骤确认内核实际路由。1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。普通查询带 IFSCOPE 也可通过，分别核对普通和绑定物理接口的查询，直连与经网关两种结果都应选中物理接口。用 `logs --tail 1000 --json` 查看脱敏日志。若出现 claude.ai 的 UDP 匹配行，应包含 PROXY，出现 DIRECT 视为失败。CLI 的日志在 `/Library/Application Support/ClaudeGuardMVP/session/mihomo.log`，与 GUI 日志分开。不要回传原始配置。
 5. stop 后确认 `proxyRestored` 为 true，检查连接前启用的代理地址、端口和各开关均已恢复，确认本轮 IPv6 拒绝路由消失、复核进程在下一周期退出、PID 已退出、路由回到连接前、DNS 和代理恢复。检查外来路由仍在。卸载后确认两个入口和规则已移除，start 和 stop 返回需要授权的非零状态。
 
@@ -15,6 +15,8 @@ for file in "$H" "$H/start-helper" "$H/stop-helper" "$H/mihomo"; do
 done
 stat -f '%Su %Sg %Sp' /etc/sudoers.d/claudeguard-mvp  # root wheel 440
 ```
+
+如需卸载，先 stop，再由机主执行 `"$CLI" uninstall-helper --json`，确认 `installed=false` 和 `verified=true`。如失败，保留 stage、code 和 error。console 表示登录用户发生变化，directories 或 access 表示目录或实际写权限校验失败，rule-syntax、rule-mode、sudoers、policy 分别表示候选规则、落盘规则、全局配置或生效授权检查失败。cleanup 表示需要管理员人工核对回滚结果。
 
 以下为 0.2.13 GUI 历史流程。CLI 不自动执行这里的人工网络调整。
 

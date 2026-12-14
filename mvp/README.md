@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.3`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.4`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -20,15 +20,17 @@ mvp/
 └── VERIFY.md                       # 真机 5 步验收清单
 ```
 
-## 0.3.3 终端使用
+## 0.3.4 终端使用
 
-构建号 17，合并 0.2.13（`f31e8b3`）。连接时在本轮 utun 上安装 `::/1` 和 `8000::/1` 两条 IPv6 拒绝路由。IPv6-only 站点可能不可用。连接成功后，CLI 留下一个普通用户进程，每 5 秒复查三个 IPv6 探针的接口和 REJECT 标志。失效时会尝试调用固定的 stop-helper 并恢复系统代理。手动 stop 后复核进程随会话结束。若进程被强制终止，复核不会自动重启，请执行 status 检查 `ipv6Monitor` 和 `ipv6Reject`，异常时执行 stop。
+构建号 18，保留 0.2.13 的 IPv6 防护。安装和卸载通过 macOS 系统授权框请求管理员权限，无需终端 TTY。请在已解锁的登录桌面运行，等待授权完成，密码只在系统授权框输入。若系统已有有效授权，可能直接继续。取消或失败时，CLI 返回非零状态，JSON 中的 `stage` 和 `code` 标明失败阶段与错误码。请勿在 CLI 参数或日志中提供密码。
+
+连接时在本轮 utun 上安装 `::/1` 和 `8000::/1` 两条 IPv6 拒绝路由。IPv6-only 站点可能不可用。连接成功后，CLI 留下一个普通用户进程，每 5 秒复查三个 IPv6 探针的接口和 REJECT 标志。失效时会尝试调用固定的 stop-helper 并恢复系统代理。手动 stop 后复核进程随会话结束。若进程被强制终止，复核不会自动重启，请执行 status 检查 `ipv6Monitor` 和 `ipv6Reject`，异常时执行 stop。
 
 CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 UDP，让嗅探出 claude.ai 的 QUIC 流量命中 DomainSuffix 并走 PROXY。保留两条限制范围的 IP 兜底规则，详见下方 0.2.12 记录。
 
 CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
 
-**Air 暂只做用户态验收。** 等机主完成 0.2.13 真机验证后再执行下面的 install-helper 及起停步骤。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.3 重新安装。
+**Air 由机主操作管理员授权。** 验收安装时无需启动 TUN。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.4 重新安装。
 
 解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
 
@@ -40,7 +42,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 "$CLI" preflight --json
 "$CLI" selftest --json
 "$CLI" check --json
-# Air 完成 0.2.13 验收后才执行以下命令
+# 机主授权安装，确认通过后再单独验收起停
 "$CLI" install-helper --json
 "$CLI" start --json
 "$CLI" status --json
@@ -90,8 +92,8 @@ cd mvp
 产物：
 
 ```
-~/Downloads/ClaudeGuardMVP-0.3.3/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-0.3.3/ClaudeGuardMVP-0.3.3.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-0.3.4/ClaudeGuardMVP.app
+~/Downloads/ClaudeGuardMVP-0.3.4/ClaudeGuardMVP-0.3.4.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
