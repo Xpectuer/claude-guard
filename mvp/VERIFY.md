@@ -20,7 +20,8 @@
 操作：点「关闭系统代理」。
 
 预期：警告消失；此时 `scutil --proxy` 里 `HTTPEnable/HTTPSEnable/SOCKSEnable` 都变成 0。
-（想还原就点「恢复系统代理」，会按点击前的快照恢复。）
+（想还原就点「恢复系统代理」。0.2.4 起快照绑定本轮 session，恢复后文件删除；
+没有 session 的旧备份在启动时会被改名为 `system-proxy-backup.json.stale`，不会被应用。）
 
 ### 2. 确认 teamkey
 
@@ -79,6 +80,19 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
   ```
 
   100.64/10（Tailscale）和局域网仍然走原接口，这是预期：MVP 只接管公网 IPv4。
+- **0.2.4 的关键新验收：DNS/代理 IP 不能被 TUN 抓走**。连接成功后立刻：
+
+  ```sh
+  route -n get 223.5.5.5        | grep interface:   # 必须是 en0（不是 utun）
+  route -n get 119.29.29.29     | grep interface:   # 必须是 en0
+  route -n get 140.235.96.213   | grep interface:   # 必须是 en0（当前代理服务器 IP）
+  dig ipinfo.io +short                             # 必须有应答；空/超时说明 DNS 仍在回环
+  curl -sS https://ipinfo.io/ip                    # 不应是 Could not resolve host
+  ```
+
+  `mihomo.log` 里应有 `physical default: en0 via <网关>`、`host routes: … -> en0`、
+  `host routes survived TUN takeover: … -> en0`、`routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN`，
+  且**不应**再有 `Auto detect interface … get same name with tun` / `dns resolve failed`。
 - `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 里应有
   `routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN (route -n get verified)`，且**不应**有
   `Sniffer is closed`；`netstat` 表里有路由但 `route -n get` 不选它属于失败（0.2.2 的 bug）。
@@ -88,7 +102,22 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 失败时按顺序排查：
 1. 系统代理是否还开着（回到第 1 步）。
 2. 是否已有别的 TUN（FlClash/ClashX）占着默认路由 —— 界面会提示。
-3. 服务器侧 UUID/白名单是否已恢复（见前置）。
+3. `last-connect-diagnostics.txt` 里 `route -n get 223.5.5.5` / 代理 IP 是不是 utun；
+   是则说明 host route 没保住，把整份发回。
+4. 服务器侧 UUID/白名单是否已恢复（见前置）。
+
+### 3b. 连接失败后没网，怎么恢复（按顺序）
+
+1. 打开 app 点「断开」，输管理员密码。
+2. 还不行，在 Terminal 跑
+   `~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`。
+3. 再不行，关掉 Wi-Fi，等 5 秒再打开。
+4. `scutil --proxy`：如果 HTTP/HTTPS/SOCKS 还是 `127.0.0.1:7890` 且 FlClash 没开，
+   就在 app 里点「关闭系统代理」，或者把 FlClash 打开。
+5. 最后才重启。
+
+stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `down`；
+删不掉不影响上网，等重启回收。不要手改 0/1、128/1 路由，也不要删 Tailscale 路由。
 
 ### 4. 浏览器看出口
 
@@ -108,6 +137,11 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 - 状态回到「未连接」。
 - 新增的 `utun` 消失；`route -n get 1.1.1.1`、`route -n get 128.1.1.1` 回到 `en0`（或原物理网卡），
   `netstat -rn -f inet | grep -E '^(0/1|128)'` 不再有指向 MVP TUN 的条目。
+- 0.2.4：`tun.name` 被删除；若日志出现
+  `WARN: TUN utunN survived destroy (SIOCIFDESTROY), left down; reboot reclaims it`，
+  utun 可能还在但已 down，不影响上网，重启回收，stop 仍应 rc=0。
+- 系统代理回到「连接前」的状态：先点过「关闭系统代理」再连接，断开后应恢复；
+  连接前本来就全关，断开后仍全关；`system-proxy-backup.json` 已删除。
 - 窗口里应有 `stopped (console user …), no MVP route left`；
   `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 被删除，
   `mihomo.pid` 不存在，`engine/` 被清掉。
@@ -132,6 +166,11 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 | 0.2.3 路由接管逻辑（桩测，不动真路由） | 已执行：22 项全过（0/1 缺失、128/1 scoped、装路由失败退出 16、停止不删别的 VPN 路由） |
 | 0.2.3 sniffer 生效 | 已执行：`mihomo -t` PASS，日志 `Sniffer is loaded and working`（无 `Sniffer is closed`），出口 `163.61.199.95` |
 | 0.2.3 错误态「断开」可点 | 已执行：假进程 + 无 pid 文件 → 被扫描到，`--snapshot-ui` 里红字状态且「断开」可点 |
-| 0.2.3 真实 TUN 路由接管后的上网 | **未执行**：需 root + 会改本机路由，留给机主在 Air 上验（本文件第 3 步） |
+| 0.2.3 真实 TUN 路由接管后的上网 | Air 已执行：路由/sniffer 生效，但 DNS 被 TUN 回环（见 0.2.4） |
+| 0.2.4 host route / 接口绑定（桩） | 已执行：`tests/route_cleanup_test.py` 53 项全过（顺序、解析、exit 16、TUN destroy/down、Tailscale 安全） |
+| 0.2.4 旧系统代理备份不应用 | 已执行：`--proxy-backup-test` 16 项全过；真路径无 session 文件被改名 `.stale`，`scutil --proxy` 不变 |
+| 0.2.4 `--selftest` / `--core-path-check` | 已执行：`mihomo -t` PASS、interface binding PASS；出口 `163.61.199.95` |
+| 0.2.4 接口绑定实测（user 模式 mixed，无 TUN） | 已执行：bound DNS + proxy `interface-name: en0` 起 mixed，`curl https://ipinfo.io/ip` → `163.61.199.95` |
+| 0.2.4 真实 TUN + DNS 恢复 | **未执行**：需 Air 机主输密码，按本文件第 3 步验 |
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |

@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Claude Guard MVP</string>
 	<key>CFBundleExecutable</key>
 	<string>ClaudeGuardMVP</string>
 	<key>CFBundleIdentifier</key>
@@ -12,25 +14,23 @@
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>Claude Guard MVP</string>
-	<key>CFBundleDisplayName</key>
-	<string>Claude Guard MVP</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.3</string>
+	<string>0.2.4</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
-	<key>LSMinimumSystemVersion</key>
-	<string>13.0</string>
+	<string>6</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Internal MVP. macOS only. Not for distribution.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
-	<key>NSHumanReadableCopyright</key>
-	<string>Internal MVP. macOS only. Not for distribution.</string>
 </dict>
 </plist>

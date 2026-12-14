@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Stub-based tests for the 0.2.4 start/stop scripts.
+
+Nothing here touches the real routing table, the real interfaces or the real
+system proxy: the scripts are copied into a temp dir with their absolute tool
+paths rewritten to stubs (`route`, `ifconfig`, `dscacheutil`, `dig`, `mihomo`)
+that keep a small JSON route/interface table.
+
+Run: python3 mvp/tests/route_cleanup_test.py
+Exit 0 only when every scenario passes.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MVP = os.path.dirname(HERE)
+START = os.path.join(MVP, "app", "Resources", "start-mihomo.sh")
+STOP = os.path.join(MVP, "app", "Resources", "stop-mihomo.sh")
+
+ROUTE_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
+def load():
+    with open(state_path) as f: return json.load(f)
+def save(s):
+    with open(state_path, "w") as f: json.dump(s, f)
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "route.log"), "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+s = load(); args = sys.argv[1:]
+def find(dest):
+    routes = s["routes"]
+    if dest == "default": return routes.get("default")
+    if ("host:" + dest) in routes: return routes["host:" + dest]
+    try:
+        o = [int(x) for x in dest.split(".")]
+        val = (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
+    except Exception:
+        val = None
+    best, bestlen = None, -1
+    for k, v in routes.items():
+        if k.startswith("host:") or k == "default": continue
+        net, _, plen = k.partition("/")
+        try:
+            o = [int(x) for x in net.split(".")]
+            nval = (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
+            plen = int(plen)
+        except Exception:
+            continue
+        mask = (0xFFFFFFFF << (32 - plen)) & 0xFFFFFFFF if plen else 0
+        if val is not None and (val & mask) == (nval & mask) and plen > bestlen:
+            best, bestlen = v, plen
+    return best or routes.get("default")
+if args[:2] == ["-n", "get"]:
+    r = find(args[2])
+    if not r: sys.exit(1)
+    print("   route to: %s" % args[2])
+    if r.get("gateway"): print("  gateway: %s" % r["gateway"])
+    print("  interface: %s" % r["iface"])
+    sys.exit(0)
+op = args[0]
+if op not in ("change", "add", "delete"): sys.exit(2)
+if "-host" in args:
+    key = "host:" + args[args.index("-host") + 1]
+    if op == "delete":
+        s["routes"].pop(key, None); save(s); sys.exit(0)
+    if op == "change" and key not in s["routes"]: sys.exit(1)
+    if op == "add" and key in s["routes"]: sys.exit(1)
+    if s.get("drop_host_routes"): sys.exit(0)  # pretend, do not install
+    if "-interface" in args:
+        iface = args[args.index("-interface") + 1]; gw = None
+    else:
+        gw = args[args.index("-host") + 2]
+        iface = s["gateways"].get(gw, "unknown")
+    s["routes"][key] = {"iface": iface, "gateway": gw}
+    save(s); sys.exit(0)
+if "-net" in args:
+    key = args[args.index("-net") + 1]
+    if op == "delete":
+        s["routes"].pop(key, None); save(s); sys.exit(0)
+    if op == "change" and key not in s["routes"]: sys.exit(1)
+    if op == "add" and key in s["routes"]: sys.exit(1)
+    iface = args[args.index("-interface") + 1] if "-interface" in args else "unknown"
+    s["routes"][key] = {"iface": iface, "gateway": None}
+    if s.get("drop_host_on_tun_takeover"):
+        for k in list(s["routes"]):
+            if k.startswith("host:"): del s["routes"][k]
+    save(s); sys.exit(0)
+sys.exit(2)
+"""
+
+IFCONFIG_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
+def load():
+    with open(state_path) as f: return json.load(f)
+def save(s):
+    with open(state_path, "w") as f: json.dump(s, f)
+def render(name, i):
+    flags = "UP,POINTOPOINT,RUNNING,MULTICAST" if i.get("up", True) else "POINTOPOINT,MULTICAST"
+    print("%s: flags=8051<%s> mtu 1500" % (name, flags))
+    if i.get("inet"):
+        print("\tinet %s netmask 0xffffffff" % i["inet"])
+s = load(); args = sys.argv[1:]
+if not args: sys.exit(2)
+if args[0] == "-a":
+    for name, i in s["interfaces"].items(): render(name, i)
+    sys.exit(0)
+name = args[0]
+if name not in s["interfaces"]:
+    sys.stderr.write("ifconfig: interface %s does not exist\n" % name); sys.exit(1)
+if len(args) == 1:
+    render(name, s["interfaces"][name]); sys.exit(0)
+cmd = args[1]
+if cmd == "down":
+    s["interfaces"][name]["up"] = False; save(s); sys.exit(0)
+if cmd == "destroy":
+    if not s.get("destroy_supported", True):
+        sys.stderr.write("ifconfig: SIOCIFDESTROY: Invalid argument\n"); sys.exit(1)
+    del s["interfaces"][name]
+    for k in list(s["routes"]):
+        if s["routes"][k].get("iface") == name:
+            del s["routes"][k]
+    fb = s.get("fallback_default")
+    if fb and "default" not in s["routes"]:
+        s["routes"]["default"] = fb
+    save(s); sys.exit(0)
+sys.exit(2)
+"""
+
+DSCACHEUTIL_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
+with open(state_path) as f: s = json.load(f)
+args = sys.argv[1:]
+name = args[args.index("-a") + 2] if "-a" in args and args.index("-a") + 2 < len(args) else ""
+ips = s.get("dns", {}).get(name, [])
+if not ips: sys.exit(1)
+for ip in ips: print("ip_address: %s" % ip)
+sys.exit(0)
+"""
+
+DIG_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
+with open(state_path) as f: s = json.load(f)
+name = sys.argv[-1]
+for ip in s.get("dns", {}).get(name, []): print(ip)
+sys.exit(0)
+"""
+
+MIHOMO_STUB = r"""#!/usr/bin/env python3
+import json, os, signal, sys, time
+state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
+def load():
+    with open(state_path) as f: return json.load(f)
+def save(s):
+    with open(state_path, "w") as f: json.dump(s, f)
+if "-t" in sys.argv: sys.exit(0)
+s = load()
+tun = s.get("tun_on_start")
+if tun:
+    s["interfaces"][tun] = {"inet": "198.18.0.1", "up": True}
+    save(s)
+def on_term(signum, frame):
+    s = load()
+    tun = s.get("tun_on_start")
+    if tun and not s.get("leave_tun_on_exit"):
+        s["interfaces"].pop(tun, None)
+        for k in list(s["routes"]):
+            if s["routes"][k].get("iface") == tun:
+                del s["routes"][k]
+        save(s)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+while True: time.sleep(0.2)
+"""
+
+CONFIG = """# Claude Guard MVP test runtime config
+mode: rule
+dns:
+  enable: true
+  interface-name: "en0"
+  auto-detect-interface: false
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - 223.5.5.5
+proxies:
+  - name: PROXY
+    type: vless
+    server: "{proxy}"
+    port: 443
+tun:
+  enable: true
+rules:
+  - MATCH,DIRECT
+"""
+
+
+_UNSET = object()
+
+
+class Env:
+    def __init__(self, name, tun="utun11", proxy="140.235.96.213", default_iface="en0",
+                 gateway="192.168.5.1", tun_on_start=_UNSET):
+        self.name = name
+        self.dir = tempfile.mkdtemp(prefix="cg-mvp-test-")
+        self.runtime = os.path.join(self.dir, "runtime")
+        self.res = os.path.join(self.dir, "res")
+        self.bin = os.path.join(self.dir, "bin")
+        self.state_path = os.path.join(self.dir, "state.json")
+        self.log_path = os.path.join(self.dir, "route.log")
+        for d in (self.runtime, self.res, self.bin):
+            os.makedirs(d)
+
+        stubs = {
+            "route": ROUTE_STUB,
+            "ifconfig": IFCONFIG_STUB,
+            "dscacheutil": DSCACHEUTIL_STUB,
+            "dig": DIG_STUB,
+        }
+        for name_, body in stubs.items():
+            self._write(os.path.join(self.bin, name_), body)
+        self._write(os.path.join(self.res, "mihomo"), MIHOMO_STUB)
+
+        self.state = {
+            "interfaces": {
+                "en0": {"inet": "192.168.5.9", "up": True},
+                "lo0": {"inet": "127.0.0.1", "up": True},
+            },
+            "routes": {"default": {"iface": default_iface, "gateway": gateway}},
+            "gateways": {gateway: default_iface},
+            "dns": {},
+            "destroy_supported": True,
+            "tun_on_start": tun if tun_on_start is _UNSET else tun_on_start,
+            "leave_tun_on_exit": False,
+            "fallback_default": {"iface": default_iface, "gateway": gateway} if default_iface == "en0" else None,
+        }
+        self.save()
+        self._prepare_script(START, "start-mihomo.sh")
+        self._prepare_script(STOP, "stop-mihomo.sh")
+        self.write_config(proxy)
+
+    def _write(self, path, body):
+        with open(path, "w") as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+
+    def _prepare_script(self, src, name):
+        with open(src) as f:
+            text = f.read()
+        text = text.replace(
+            'RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"',
+            'RUNTIME_DIR="%s"' % self.runtime,
+        )
+        for tool in ("/sbin/route", "/sbin/ifconfig", "/usr/bin/dscacheutil", "/usr/bin/dig"):
+            text = text.replace(tool, os.path.basename(tool))
+        self._write(os.path.join(self.res, name), text)
+
+    def write_config(self, proxy):
+        with open(os.path.join(self.runtime, "runtime.yaml"), "w") as f:
+            f.write(CONFIG.format(proxy=proxy))
+
+    def save(self):
+        with open(self.state_path, "w") as f:
+            json.dump(self.state, f)
+
+    def load(self):
+        with open(self.state_path) as f:
+            self.state = json.load(f)
+        return self.state
+
+    def route_log(self):
+        if not os.path.exists(self.log_path):
+            return []
+        with open(self.log_path) as f:
+            return f.read().splitlines()
+
+    def run(self, script, timeout=60):
+        env = dict(os.environ)
+        env["MVP_TEST_STATE"] = self.dir
+        env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
+        return subprocess.run(
+            ["/bin/sh", os.path.join(self.res, script)],
+            capture_output=True, text=True, env=env, timeout=timeout,
+        )
+
+    def iface(self, name):
+        return self.load()["interfaces"].get(name)
+
+    def route(self, key):
+        return self.load()["routes"].get(key)
+
+    def kill_mihomo(self):
+        pidf = os.path.join(self.runtime, "mihomo.pid")
+        if not os.path.exists(pidf):
+            return
+        with open(pidf) as f:
+            raw = f.read().strip()
+        if raw.isdigit():
+            try:
+                os.kill(int(raw), 9)
+            except OSError:
+                pass
+
+    def cleanup(self):
+        self.kill_mihomo()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class Test:
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, name, ok, detail=""):
+        if ok:
+            self.passed += 1
+            print("  PASS  %s" % name)
+        else:
+            self.failed += 1
+            print("  FAIL  %s%s" % (name, (" — %s" % detail) if detail else ""))
+
+    def summary(self):
+        print("summary: %d passed, %d failed" % (self.passed, self.failed))
+        return self.failed == 0
+
+
+def scenario_happy(t, e, proxy="140.235.96.213"):
+    print("\n== happy path: host routes before 0/1, lookups survive the takeover")
+    r = e.run("start-mihomo.sh")
+    e.load()
+    t.check("start rc=0", r.returncode == 0, "rc=%s out=%s" % (r.returncode, r.stderr[-500:]))
+    for ip in ("223.5.5.5", "119.29.29.29", proxy):
+        route = e.route("host:" + ip)
+        t.check("host route %s -> en0" % ip, route is not None and route.get("iface") == "en0", str(route))
+    for key, probe in (("0.0.0.0/1", "1.1.1.1"), ("128.0.0.0/1", "128.1.1.1")):
+        route = e.route(key)
+        t.check("%s -> utun11" % key, route is not None and route.get("iface") == "utun11", str(route))
+    log = e.route_log()
+    host_lines = [i for i, line in enumerate(log) if "-host" in line]
+    net_lines = [i for i, line in enumerate(log) if "-net 0.0.0.0/1" in line or "-net 128.0.0.0/1" in line]
+    t.check("host routes installed before 0/1", host_lines and net_lines and max(host_lines[:3]) < min(net_lines),
+            "host=%s net=%s" % (host_lines, net_lines))
+    t.check("tun.name records utun11", os.path.exists(os.path.join(e.runtime, "tun.name"))
+            and open(os.path.join(e.runtime, "tun.name")).read().strip() == "utun11")
+    t.check("output says host routes survived", "host routes survived TUN takeover" in r.stderr)
+    return r
+
+
+def scenario_stop_destroy(t):
+    print("\n== stop destroys the recorded TUN")
+    e = Env("happy")
+    try:
+        start = scenario_happy(t, e)
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", stop.returncode == 0, "rc=%s out=%s" % (stop.returncode, stop.stderr[-300:]))
+        t.check("utun11 gone", e.iface("utun11") is None)
+        t.check("tun.name removed", not os.path.exists(os.path.join(e.runtime, "tun.name")))
+        t.check("0/1 routes gone", e.route("0.0.0.0/1") is None and e.route("128.0.0.0/1") is None)
+        t.check("runtime.yaml removed", not os.path.exists(os.path.join(e.runtime, "runtime.yaml")))
+        t.check("start reported pid", "started pid" in start.stdout)
+    finally:
+        e.cleanup()
+
+
+def scenario_domain_proxy(t):
+    print("\n== proxy server given as a name is resolved before the TUN")
+    e = Env("domain", proxy="relay.example.test")
+    e.state["dns"]["relay.example.test"] = ["203.0.113.7"]
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-400:])
+        route = e.route("host:203.0.113.7")
+        t.check("resolved proxy IP has an en0 host route", route is not None and route.get("iface") == "en0", str(route))
+        t.check("log records the resolution", "resolved to 203.0.113.7" in r.stderr)
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_unresolvable_proxy(t):
+    print("\n== unresolvable proxy name refuses to start")
+    e = Env("noresolve", proxy="missing.example.test")
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("start rc=16", r.returncode == 16, "rc=%s" % r.returncode)
+        t.check("error names the proxy", "cannot resolve proxy server missing.example.test" in r.stderr, r.stderr[-300:])
+        t.check("no TUN left behind", e.iface("utun11") is None)
+    finally:
+        e.cleanup()
+
+
+def scenario_no_physical_default(t):
+    print("\n== default route on a tunnel: exit 16 before mihomo starts")
+    e = Env("tun-default", default_iface="utun11", gateway=None, tun_on_start="utun11")
+    e.state["interfaces"]["utun11"] = {"inet": "198.18.0.1", "up": True}
+    e.state["gateways"] = {}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("start rc=16", r.returncode == 16, "rc=%s" % r.returncode)
+        t.check("error says tunnel, not physical", "not a physical interface" in r.stderr, r.stderr[-300:])
+        t.check("no pid file", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+    finally:
+        e.cleanup()
+
+
+def scenario_host_route_lost(t):
+    print("\n== host route lost after the /1 takeover: abort 16 and destroy the TUN")
+    e = Env("host-lost")
+    e.state["drop_host_on_tun_takeover"] = True
+    e.state["leave_tun_on_exit"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=16", r.returncode == 16, "rc=%s" % r.returncode)
+        t.check("error names the DNS target", "DNS/proxy host route for 223.5.5.5" in r.stderr, r.stderr[-500:])
+        t.check("abort destroyed utun11", e.iface("utun11") is None)
+        t.check("abort removed tun.name", not os.path.exists(os.path.join(e.runtime, "tun.name")))
+        t.check("abort removed pid", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+    finally:
+        e.cleanup()
+
+
+def scenario_no_tun(t):
+    print("\n== no TUN at all: exit 16, no pid left")
+    e = Env("no-tun", tun_on_start=None)
+    try:
+        r = e.run("start-mihomo.sh")
+        t.check("start rc=16", r.returncode == 16, "rc=%s" % r.returncode)
+        t.check("error names the TUN wait", "MVP TUN interface" in r.stderr, r.stderr[-300:])
+        t.check("pid removed", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+    finally:
+        e.cleanup()
+
+
+def scenario_foreign_mvp_range_tun(t):
+    print("\n== a 198.18.0.1 utun that existed before launch is never destroyed")
+    e = Env("foreign-tun", tun_on_start=None)
+    e.state["interfaces"]["utun9"] = {"inet": "198.18.0.1", "up": True}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=16", r.returncode == 16, "rc=%s" % r.returncode)
+        t.check("error says it pre-existed", "existed before this launch" in r.stderr, r.stderr[-400:])
+        t.check("foreign utun9 still present", e.iface("utun9") is not None)
+        t.check("foreign utun9 still up", e.iface("utun9").get("up") is True)
+        t.check("pid removed", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+    finally:
+        e.cleanup()
+
+
+def scenario_destroy_unsupported(t):
+    print("\n== Air: destroy returns SIOCIFDESTROY, stop still succeeds via down")
+    e = Env("destroy-einval")
+    e.state["leave_tun_on_exit"] = True
+    e.save()
+    try:
+        start = e.run("start-mihomo.sh")
+        t.check("start rc=0", start.returncode == 0, start.stderr[-300:])
+        e.load()
+        e.state["destroy_supported"] = False
+        e.save()
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0 despite destroy failure", stop.returncode == 0,
+                "rc=%s out=%s" % (stop.returncode, stop.stderr[-400:]))
+        t.check("WARN mentions SIOCIFDESTROY/down", "SIOCIFDESTROY" in stop.stderr and "left down" in stop.stderr,
+                stop.stderr[-400:])
+        tun = e.iface("utun11")
+        t.check("utun11 is down (not destroyed)", tun is not None and tun.get("up") is False, str(tun))
+        t.check("tun.name removed", not os.path.exists(os.path.join(e.runtime, "tun.name")))
+        t.check("MVP 0/1 routes removed", e.route("0.0.0.0/1") is None and e.route("128.0.0.0/1") is None)
+        t.check("pid removed", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+    finally:
+        e.cleanup()
+
+
+def scenario_stale_tun_cleanup(t):
+    print("\n== leftover tun.name + default on utun11 is destroyed before PHYS detection")
+    e = Env("stale", default_iface="utun11", gateway=None, tun_on_start="utun11")
+    e.state["interfaces"]["utun11"] = {"inet": "198.18.0.1", "up": True}
+    e.state["gateways"] = {"192.168.5.1": "en0"}
+    e.state["fallback_default"] = {"iface": "en0", "gateway": "192.168.5.1"}
+    e.save()
+    with open(os.path.join(e.runtime, "tun.name"), "w") as f:
+        f.write("utun11\n")
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=0 after stale cleanup", r.returncode == 0, r.stderr[-500:])
+        t.check("stale utun was destroyed then recreated as the new TUN",
+                "leftover tun.name: utun11" in r.stderr and e.iface("utun11") is not None)
+        t.check("new default lookup uses the new TUN", "routes: 0.0.0.0/1 + 128.0.0.0/1 -> utun11" in r.stdout)
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_tailscale_safe(t):
+    print("\n== Tailscale utun10 (100.x) is never destroyed or rerouted")
+    e = Env("tailscale", tun_on_start=None)
+    e.state["interfaces"]["utun10"] = {"inet": "100.83.234.1", "up": True}
+    e.state["routes"]["100.64.0.0/10"] = {"iface": "utun10", "gateway": None}
+    e.state["routes"]["0.0.0.0/1"] = {"iface": "utun10", "gateway": None}
+    e.save()
+    with open(os.path.join(e.runtime, "tun.name"), "w") as f:
+        f.write("utun10\n")
+    try:
+        r = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", r.returncode == 0, r.stderr[-300:])
+        t.check("utun10 still present", e.iface("utun10") is not None)
+        t.check("utun10 still up", e.iface("utun10").get("up") is True)
+        t.check("100.64/10 route untouched", e.route("100.64.0.0/10") is not None)
+        t.check("foreign 0/1 route untouched", e.route("0.0.0.0/1") is not None)
+        t.check("tun.name removed", not os.path.exists(os.path.join(e.runtime, "tun.name")))
+    finally:
+        e.cleanup()
+
+
+def main():
+    t = Test()
+    scenario_stop_destroy(t)
+    scenario_domain_proxy(t)
+    scenario_unresolvable_proxy(t)
+    scenario_no_physical_default(t)
+    scenario_host_route_lost(t)
+    scenario_no_tun(t)
+    scenario_foreign_mvp_range_tun(t)
+    scenario_destroy_unsupported(t)
+    scenario_stale_tun_cleanup(t)
+    scenario_tailscale_safe(t)
+    return 0 if t.summary() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

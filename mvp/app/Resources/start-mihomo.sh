@@ -33,6 +33,26 @@ CFG="$RUNTIME_DIR/runtime.yaml"
 ENGINE="$RUNTIME_DIR/engine"
 PIDF="$RUNTIME_DIR/mihomo.pid"
 LOG="$RUNTIME_DIR/mihomo.log"
+TUN_NAME_FILE="$RUNTIME_DIR/tun.name"
+
+# DNS upstreams and the proxy server must not be pulled into the TUN. The
+# default physical interface is read from the kernel at run time (the Air's
+# gateway moved from 10.26.0.1 to 10.26.20.1 between two boots — never hardcode).
+PHYS_IF=""
+PHYS_GW=""
+TUN=""
+PRE_TUN=""
+OWN_TUN=0
+HOST_ROUTE_IPS=""
+
+# One line to the caller (osascript output) and to mihomo.log, which is the only
+# artifact left on the owner's machine after the window is closed.
+say() {
+  printf '%s\n' "$*" >&2
+  if [ -f "$LOG" ]; then
+    printf '[start %s] %s\n' "$(/bin/date '+%H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
+  fi
+}
 
 # Interface that owns the MVP TUN address (fake-ip range 198.18.0.1/16).
 tun_iface() {
@@ -46,6 +66,115 @@ tun_iface() {
 # lookup (scoped routes installed by the core do exactly that).
 route_iface() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}'
+}
+
+route_gateway() {
+  /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
+}
+
+is_ipv4() {
+  case "${1:-}" in
+    ''|*[!0-9.]*) return 1 ;;
+  esac
+  printf '%s\n' "$1" | /usr/bin/awk -F. '
+    NF != 4 { exit 1 }
+    { for (i = 1; i <= 4; i++) { if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1 } }
+    { exit 0 }'
+}
+
+# Resolve a proxy server given as a name. The TUN does not exist yet, so this
+# uses the system resolver; a failure is fatal because a proxy without a host
+# route would be pulled into the TUN and loop back into mihomo.
+resolve_v4_all() {
+  name="$1"
+  out="$(/usr/bin/dscacheutil -q host -a name "$name" 2>/dev/null | /usr/bin/awk '/ip_address:/{print $2}')"
+  if [ -z "$out" ] && [ -x /usr/bin/dig ]; then
+    out="$(/usr/bin/dig +short +time=2 +tries=1 A "$name" 2>/dev/null || true)"
+  fi
+  for ip in $out; do
+    is_ipv4 "$ip" && printf '%s\n' "$ip"
+  done
+}
+
+# DNS upstreams from runtime.yaml (nameserver / default-nameserver /
+# proxy-server-nameserver / fallback). Block lists only — the app writes them.
+config_dns_ips() {
+  /usr/bin/awk '
+    function clean(s) {
+      sub(/[ \t]+#.*$/, "", s)
+      gsub(/^[ \t]+|[ \t]+$/, "", s)
+      sub(/^"/, "", s); sub(/"$/, "", s)
+      return s
+    }
+    /^[[:space:]]*#/ { next }
+    /^dns:[[:space:]]*$/ { in_dns = 1; next }
+    /^[^[:space:]]/ { in_dns = 0; list = 0 }
+    in_dns && /^[[:space:]]+(default-nameserver|nameserver|proxy-server-nameserver|fallback):[[:space:]]*$/ {
+      list = 1
+      next
+    }
+    in_dns && list && /^[[:space:]]+-[[:space:]]+/ {
+      v = $0
+      sub(/^[[:space:]]+-[[:space:]]+/, "", v)
+      print clean(v)
+      next
+    }
+    in_dns && list { list = 0 }
+  ' "$CFG"
+}
+
+# Proxy servers from runtime.yaml (`proxies[].server`), IP or name.
+config_proxy_servers() {
+  /usr/bin/awk '
+    function clean(s) {
+      sub(/[ \t]+#.*$/, "", s)
+      gsub(/^[ \t]+|[ \t]+$/, "", s)
+      sub(/^"/, "", s); sub(/"$/, "", s)
+      return s
+    }
+    /^[[:space:]]*#/ { next }
+    /^proxies:[[:space:]]*$/ { in_p = 1; next }
+    /^[^[:space:]]/ { in_p = 0 }
+    in_p && /^[[:space:]]+server:[[:space:]]*/ {
+      v = $0
+      sub(/^[[:space:]]+server:[[:space:]]*/, "", v)
+      print clean(v)
+    }
+  ' "$CFG"
+}
+
+owns_mvp_v4() {
+  /sbin/ifconfig "$1" 2>/dev/null | /usr/bin/awk '
+    $1 == "inet" && $2 ~ /^198[.]18[.]0[.]1(:|$)/ { found = 1 }
+    END { exit found ? 0 : 1 }'
+}
+
+# Destroy exactly one interface, and only when it still owns 198.18.0.1.
+# 0.2.3 left utun11 alive after mihomo exited; that interface is the one thing
+# that may keep a route (or a default) pointing into a dead tunnel.
+#
+# The Air taught us that `ifconfig utunN destroy` can answer
+#   ifconfig: SIOCIFDESTROY: Invalid argument
+# even after `down`. A failed destroy must not fail the start/stop path: the
+# interface is dropped at the next boot, and until then `down` keeps traffic off
+# it. Never touch an interface without the MVP address (Tailscale is 100.x).
+destroy_tun() {
+  gone="$1"
+  [ -n "$gone" ] || return 0
+  if ! /sbin/ifconfig "$gone" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! owns_mvp_v4 "$gone"; then
+    say "not destroying $gone: no MVP address 198.18.0.1"
+    return 0
+  fi
+  /sbin/ifconfig "$gone" down >/dev/null 2>&1 || true
+  /bin/sleep 0.2
+  if /sbin/ifconfig "$gone" destroy >/dev/null 2>&1 || ! owns_mvp_v4 "$gone"; then
+    say "TUN $gone destroyed"
+  else
+    say "WARN: TUN $gone survived destroy (SIOCIFDESTROY), left down; reboot reclaims it"
+  fi
 }
 
 if [ ! -x "$MIHOMO" ]; then
@@ -86,6 +215,21 @@ if [ -f "$PIDF" ]; then
   rm -f "$PIDF"
 fi
 
+# A leftover TUN recorded by a previous 0.2.4 run is the only interface we can
+# prove is ours. It may still own the default route; destroy it before reading
+# the physical default, otherwise PHYS_IF would be the dead tunnel.
+if [ -f "$TUN_NAME_FILE" ]; then
+  STALE_TUN="$(/bin/cat "$TUN_NAME_FILE" 2>/dev/null || true)"
+  case "${STALE_TUN:-}" in
+    utun[0-9]*)
+      say "leftover tun.name: $STALE_TUN (no mihomo for our config)"
+      destroy_tun "$STALE_TUN"
+      /bin/sleep 1
+      ;;
+  esac
+  rm -f "$TUN_NAME_FILE"
+fi
+
 if ! "$MIHOMO" -t -d "$ENGINE" -f "$CFG" >/dev/null 2>&1; then
   echo "ERROR: mihomo config validation failed" >&2
   exit 14
@@ -97,6 +241,85 @@ fi
 chown "$CONSOLE_USER" "$LOG" 2>/dev/null || true
 chmod 600 "$LOG" 2>/dev/null || true
 
+# ---- 0.2.4: DNS upstreams and the proxy server stay on the physical NIC -----
+# On the Air, once 0/1 + 128/1 pointed at the TUN, mihomo auto-detected the
+# outbound interface for 223.5.5.5/119.29.29.29, found the TUN, refused it
+# ("get same name with tun" -> "return '<invalid>' to avoid lookback"), and all
+# DNS died before any domain rule could match. Pin the physical interface in the
+# config (dns.interface-name / proxies[].interface-name) *and* install /32 host
+# routes, so even unbound dialers keep going out of en0.
+DEFAULT_ROUTE="$(/sbin/route -n get default 2>/dev/null || true)"
+PHYS_IF="$(printf '%s\n' "$DEFAULT_ROUTE" | /usr/bin/awk '/interface:/{print $2; exit}')"
+PHYS_GW="$(printf '%s\n' "$DEFAULT_ROUTE" | /usr/bin/awk '/gateway:/{print $2; exit}')"
+if [ -z "$PHYS_IF" ]; then
+  echo "ERROR: no physical default interface" >&2
+  exit 16
+fi
+case "$PHYS_IF" in
+  utun*|lo*|gif*|stf*)
+    echo "ERROR: default route uses $PHYS_IF, which is a tunnel, not a physical interface" >&2
+    exit 16
+    ;;
+esac
+say "physical default: $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
+
+add_target() {
+  case " $HOST_ROUTE_IPS " in
+    *" $1 "*) ;;
+    *) HOST_ROUTE_IPS="${HOST_ROUTE_IPS:+$HOST_ROUTE_IPS }$1" ;;
+  esac
+}
+
+# Always cover the two resolvers the generated config uses, even if the YAML
+# parser ever misses them; plus whatever runtime.yaml declares.
+for ip in 223.5.5.5 119.29.29.29 $(config_dns_ips); do
+  is_ipv4 "$ip" && add_target "$ip"
+done
+
+PROXY_TARGETS=""
+for server in $(config_proxy_servers); do
+  if is_ipv4 "$server"; then
+    ip_list="$server"
+  else
+    ip_list="$(resolve_v4_all "$server")"
+    if [ -z "$ip_list" ]; then
+      echo "ERROR: cannot resolve proxy server $server before TUN; refusing to start" >&2
+      exit 16
+    fi
+    say "proxy server $server resolved to $(printf '%s' "$ip_list" | /usr/bin/tr '\n' ' ')"
+  fi
+  for ip in $ip_list; do
+    is_ipv4 "$ip" || continue
+    add_target "$ip"
+    case " $PROXY_TARGETS " in
+      *" $ip "*) ;;
+      *) PROXY_TARGETS="${PROXY_TARGETS:+$PROXY_TARGETS }$ip" ;;
+    esac
+  done
+done
+[ -n "$PROXY_TARGETS" ] || say "WARN: no proxy server found in runtime.yaml; no proxy host route added"
+
+install_host_route() {
+  route_ip="$1"
+  if [ -n "$PHYS_GW" ]; then
+    /sbin/route change -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1 || \
+      /sbin/route add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1 || true
+  else
+    /sbin/route change -host "$route_ip" -interface "$PHYS_IF" >/dev/null 2>&1 || \
+      /sbin/route add -host "$route_ip" -interface "$PHYS_IF" >/dev/null 2>&1 || true
+  fi
+  picked="$(route_iface "$route_ip")"
+  if [ "$picked" != "$PHYS_IF" ]; then
+    echo "ERROR: host route for $route_ip uses ${picked:-none}, expected $PHYS_IF" >&2
+    exit 16
+  fi
+}
+
+for ip in $HOST_ROUTE_IPS; do
+  install_host_route "$ip"
+done
+say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
+
 # Start mihomo detached, without nohup (0.2.2).
 #
 # Under `osascript … do shell script` — and even more so with administrator
@@ -106,6 +329,10 @@ chmod 600 "$LOG" 2>/dev/null || true
 # is the 0.2.1 Air failure: mihomo never started and mihomo.log held only
 #   nohup: can't detach from console: Inappropriate ioctl for device
 #
+# Snapshot the interfaces before the launch: anything with 198.18.0.1 that is
+# already here belongs to another client and must never be destroyed by us.
+PRE_TUN="$(tun_iface)"
+
 # A background child of a non-interactive shell gets no SIGHUP when the shell
 # exits and is re-parented to launchd; `</dev/null` keeps it off any console or
 # tty. macOS ships no /usr/bin/setsid (checked with `command -v setsid`), and a
@@ -121,6 +348,13 @@ if ! kill -0 "$NEWPID" 2>/dev/null; then
   echo "ERROR: mihomo exited during startup" >&2
   tail -n 20 "$LOG" >&2 2>/dev/null || true
   rm -f "$PIDF"
+  STALE_TUN="$(tun_iface)"
+  if [ -n "$STALE_TUN" ] && [ "$STALE_TUN" != "$PRE_TUN" ]; then
+    destroy_tun "$STALE_TUN"
+  elif [ -n "$STALE_TUN" ]; then
+    say "not destroying $STALE_TUN: it existed before this launch"
+  fi
+  rm -f "$TUN_NAME_FILE"
   exit 20
 fi
 
@@ -128,7 +362,7 @@ fi
 # half-taken-over machine is worse than not connecting at all.
 abort_start() {
   why="$1"
-  echo "ERROR: $why" >&2
+  say "ERROR: $why"
   kill -TERM "$NEWPID" 2>/dev/null || true
   i=0
   while [ "$i" -lt 20 ]; do
@@ -138,6 +372,17 @@ abort_start() {
   done
   kill -KILL "$NEWPID" 2>/dev/null || true
   rm -f "$PIDF"
+  # 0.2.4: a failed start must not leave its own utun behind (0.2.3 did, and the
+  # routeless interface stayed as the default route).
+  if [ "$OWN_TUN" = "1" ] && [ -n "$TUN" ]; then
+    destroy_tun "$TUN"
+  else
+    FAILED_TUN="$(tun_iface)"
+    if [ -n "$FAILED_TUN" ] && [ "$FAILED_TUN" != "$PRE_TUN" ]; then
+      destroy_tun "$FAILED_TUN"
+    fi
+  fi
+  rm -f "$TUN_NAME_FILE"
   tail -n 20 "$LOG" >&2 2>/dev/null || true
   exit 16
 }
@@ -148,7 +393,6 @@ abort_start() {
 # en0: the route existed but was never selected, and 0.0.0.0/1 was missing
 # entirely. So install both halves of IPv4 ourselves and verify with the only
 # authority that matters — the routing table lookup, not netstat.
-TUN=""
 i=0
 while [ "$i" -lt 25 ]; do
   TUN="$(tun_iface)"
@@ -159,6 +403,17 @@ done
 if [ -z "$TUN" ]; then
   abort_start "MVP TUN interface (inet 198.18.0.1) not found after 5s"
 fi
+if [ -n "$PRE_TUN" ] && [ "$TUN" = "$PRE_TUN" ]; then
+  abort_start "TUN $TUN existed before this launch; refusing to treat it as ours"
+fi
+OWN_TUN=1
+
+# Record ownership so a later stop (or the next start) can prove this interface
+# is ours instead of guessing from the address alone.
+printf '%s\n' "$TUN" > "$TUN_NAME_FILE" 2>/dev/null || true
+chown "$CONSOLE_USER" "$TUN_NAME_FILE" 2>/dev/null || true
+chmod 644 "$TUN_NAME_FILE" 2>/dev/null || true
+say "TUN $TUN up, recorded in tun.name"
 
 ensure_route() {
   net="$1"
@@ -180,6 +435,17 @@ ensure_route() {
 
 ensure_route 0.0.0.0/1 1.1.1.1
 ensure_route 128.0.0.0/1 128.1.1.1
+
+# The /32 host routes are more specific than 0/1 + 128/1, but "installed" is not
+# "selected" on macOS (0.2.2). Verify every DNS/proxy target again after the
+# takeover; a TUN answer here means DNS will loop back into mihomo and die.
+for ip in $HOST_ROUTE_IPS; do
+  picked="$(route_iface "$ip")"
+  if [ "$picked" != "$PHYS_IF" ]; then
+    abort_start "DNS/proxy host route for $ip uses ${picked:-none} after TUN takeover, expected $PHYS_IF"
+  fi
+done
+say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
 
 echo "routes: 0.0.0.0/1 + 128.0.0.0/1 -> $TUN (route -n get verified)"
 echo "started pid $NEWPID"

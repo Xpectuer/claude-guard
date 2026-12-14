@@ -21,6 +21,7 @@ enum Env {
         .appendingPathComponent("Library/Application Support/ClaudeGuardMVP", isDirectory: true)
     static var runtimeYAML: URL { runtimeDir.appendingPathComponent("runtime.yaml") }
     static var pidFile: URL { runtimeDir.appendingPathComponent("mihomo.pid") }
+    static var tunNameFile: URL { runtimeDir.appendingPathComponent("tun.name") }
     static var logFile: URL { runtimeDir.appendingPathComponent("mihomo.log") }
     /// Snapshot of routing/DNS/log state taken when a connect attempt fails.
     static var diagnosticFile: URL { runtimeDir.appendingPathComponent("last-connect-diagnostics.txt") }
@@ -205,7 +206,21 @@ enum ConfigBuilder {
 
     private static func quote(_ value: String) -> String { "\"\(value)\"" }
 
-    static func proxyBlock(_ tk: TeamKey) throws -> String {
+    /// A macOS network interface name (`en0`, `en1`, `anpi0`, `bridge0`).
+    /// `utun` is rejected: the default route on a tunnel means another VPN owns
+    /// the machine, and binding our DNS/proxy to it would loop back into it.
+    static func validInterface(_ name: String?) -> String? {
+        guard let name, name.range(of: "^[a-z][a-z0-9]{1,15}$", options: .regularExpression) != nil,
+              !name.hasPrefix("utun") else { return nil }
+        return name
+    }
+
+    /// `interface` is the physical default interface detected *before* the TUN
+    /// starts. Binding the VLESS outbound to it is the second half of the 0.2.4
+    /// DNS fix: mihomo otherwise auto-detects the TUN for 223.5.5.5 and refuses
+    /// to dial ("get same name with tun" -> "return '<invalid>' to avoid
+    /// lookback"), so no domain rule can ever match.
+    static func proxyBlock(_ tk: TeamKey, interface: String?) throws -> String {
         let server = try check(tk.relay.server, "[0-9A-Za-z.:-]{3,64}", "relay.server")
         let uuid = try check(tk.relay.uuid, "[0-9a-fA-F-]{36}", "relay.uuid")
         let sni = try check(tk.relay.sni, "[0-9A-Za-z.-]{1,253}", "relay.sni")
@@ -215,6 +230,7 @@ enum ConfigBuilder {
         guard port > 0, port <= 65535 else { throw ConfigError.invalidField("relay.port") }
         let flow = tk.relay.flow ?? "xtls-rprx-vision"
         let fp = tk.relay.fingerprint ?? "chrome"
+        let bind = interface.map { "\n    interface-name: \(quote($0))" } ?? ""
 
         return """
           - name: PROXY
@@ -227,7 +243,7 @@ enum ConfigBuilder {
             tls: true
             flow: \(quote(flow))
             servername: \(quote(sni))
-            client-fingerprint: \(quote(fp))
+            client-fingerprint: \(quote(fp))\(bind)
             reality-opts:
               public-key: \(quote(pk))
               short-id: \(quote(sid))
@@ -250,21 +266,33 @@ enum ConfigBuilder {
         return lines.joined(separator: "\n")
     }
 
-    private static let dnsBlock = """
-    dns:
-      enable: true
-      ipv6: false
-      enhanced-mode: fake-ip
-      fake-ip-range: 198.18.0.1/16
-      default-nameserver:
-        - 223.5.5.5
-        - 119.29.29.29
-      nameserver:
-        - 223.5.5.5
-        - 119.29.29.29
-      proxy-server-nameserver:
-        - 223.5.5.5
-    """
+    /// `interface` pins the resolver sockets to the physical NIC
+    /// (`interface-name`) and disables mihomo's TUN auto-detection for DNS
+    /// (`auto-detect-interface: false`), both supported by mihomo 1.19.34.
+    private static func dnsBlock(interface: String?) -> String {
+        var lines = [
+            "dns:",
+            "  enable: true",
+            "  ipv6: false",
+            "  enhanced-mode: fake-ip",
+            "  fake-ip-range: 198.18.0.1/16",
+        ]
+        if let interface {
+            lines.append("  interface-name: \"\(interface)\"")
+            lines.append("  auto-detect-interface: false")
+        }
+        lines += [
+            "  default-nameserver:",
+            "    - 223.5.5.5",
+            "    - 119.29.29.29",
+            "  nameserver:",
+            "    - 223.5.5.5",
+            "    - 119.29.29.29",
+            "  proxy-server-nameserver:",
+            "    - 223.5.5.5",
+        ]
+        return lines.joined(separator: "\n")
+    }
 
     /// Sniffer (0.2.3). With Tailscale's resolvers in force the system resolves
     /// real addresses instead of fake-ip answers, so a connection arrives at the
@@ -287,8 +315,10 @@ enum ConfigBuilder {
     """
 
     /// runtime.yaml for the real TUN run.
-    static func tunConfig(_ tk: TeamKey) throws -> String {
-        let proxy = try proxyBlock(tk)
+    static func tunConfig(_ tk: TeamKey, physInterface: String) throws -> String {
+        let iface = validInterface(physInterface)
+        guard let iface else { throw ConfigError.invalidField("physical interface") }
+        let proxy = try proxyBlock(tk, interface: iface)
         let rules = try rulesBlock(tk)
         return """
         # Claude Guard MVP — generated runtime config. Do not edit by hand.
@@ -299,7 +329,7 @@ enum ConfigBuilder {
         allow-lan: false
         unified-delay: true
 
-        \(dnsBlock)
+        \(dnsBlock(interface: iface))
 
         \(snifferBlock)
 
@@ -323,7 +353,9 @@ enum ConfigBuilder {
 
     /// Local mixed-port config used only for the no-root core-path proof.
     static func mixedConfig(_ tk: TeamKey, port: Int) throws -> String {
-        let proxy = try proxyBlock(tk)
+        // No TUN is created in this mode, so no interface pinning is needed (and
+        // the quick check must work without guessing an interface name).
+        let proxy = try proxyBlock(tk, interface: nil)
         let rules = try rulesBlock(tk)
         return """
         # Claude Guard MVP — user-mode core path verification config (no TUN, no root).
@@ -334,7 +366,7 @@ enum ConfigBuilder {
         mixed-port: \(port)
         bind-address: 127.0.0.1
 
-        \(dnsBlock)
+        \(dnsBlock(interface: nil))
 
         proxies:
         \(proxy)
@@ -433,6 +465,12 @@ struct SystemProxyState {
 }
 
 /// Per-service proxy snapshot, enough to restore what we switched off.
+///
+/// 0.2.4: a backup only ever describes **one connect session**. `session` and
+/// `createdAt` were added after the Air applied the 12-13 file (which had no
+/// session) on stop and silently turned HTTP/HTTPS/SOCKS 127.0.0.1:7890 back
+/// on. A file without a session, with an unparseable/old timestamp, or from a
+/// different session is never applied.
 struct ProxyBackup: Codable {
     struct Entry: Codable {
         var enabled: Bool
@@ -446,12 +484,67 @@ struct ProxyBackup: Codable {
         var pacURL: String?
         var autoDiscoveryOn: Bool
     }
+    var session: String?
+    var createdAt: String?
     var services: [String: Service]
+
+    /// Older than this and it is a leftover, not something to re-apply.
+    static let maxAge: TimeInterval = 12 * 60 * 60
+
+    enum Validity: Equatable {
+        case missing
+        case stale(String)
+        case usable
+
+        var isUsable: Bool { if case .usable = self { return true }; return false }
+        var reason: String {
+            switch self {
+            case .missing: return "没有系统代理备份"
+            case .usable: return "ok"
+            case .stale(let why): return why
+            }
+        }
+    }
+
+    /// Pure decision (no I/O, no networksetup). `expectedSession` is the session
+    /// the caller is ending; a file written by another session is refused even
+    /// when it is fresh.
+    func validity(now: Date = Date(), expectedSession: String? = nil) -> Validity {
+        guard let session, !session.isEmpty else {
+            return .stale("备份没有 session（0.2.3 或更早）")
+        }
+        guard let createdAt, let created = SessionClock.parse(createdAt) else {
+            return .stale("备份没有可解析的时间戳")
+        }
+        let age = now.timeIntervalSince(created)
+        if age > ProxyBackup.maxAge { return .stale("备份已过期（约 \(Int(age / 3600)) 小时前）") }
+        if age < -300 { return .stale("备份时间戳在未来") }
+        if let expectedSession, expectedSession != session { return .stale("session 不匹配") }
+        return .usable
+    }
+}
+
+enum SessionClock {
+    static func stamp(_ date: Date = Date()) -> String {
+        ISO8601DateFormatter().string(from: date)
+    }
+
+    static func parse(_ text: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        if let d = f.date(from: text) { return d }
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: text)
+    }
 }
 
 enum SystemProxyControl {
+    /// Test hook: `--proxy-backup-test` points this at a stub in a temp dir.
+    static var networksetup = "/usr/sbin/networksetup"
+
+    static func newSession() -> String { UUID().uuidString.lowercased() }
+
     static func services() -> [String] {
-        let out = Shell.run("/usr/sbin/networksetup", ["-listallnetworkservices"]).output
+        let out = Shell.run(networksetup, ["-listallnetworkservices"]).output
         return out.split(separator: "\n").dropFirst().compactMap { line in
             let name = line.trimmingCharacters(in: .whitespaces)
             if name.isEmpty || name.hasPrefix("*") { return nil }
@@ -473,12 +566,12 @@ enum SystemProxyControl {
     }
 
     static func snapshot() -> ProxyBackup {
-        var services: [String: ProxyBackup.Service] = [:]
-        for name in services_list() {
-            let http = parse(Shell.run("/usr/sbin/networksetup", ["-getwebproxy", name]).output)
-            let https = parse(Shell.run("/usr/sbin/networksetup", ["-getsecurewebproxy", name]).output)
-            let socks = parse(Shell.run("/usr/sbin/networksetup", ["-getsocksfirewallproxy", name]).output)
-            let pacOut = Shell.run("/usr/sbin/networksetup", ["-getautoproxyurl", name]).output
+        var table: [String: ProxyBackup.Service] = [:]
+        for name in services() {
+            let http = parse(Shell.run(networksetup, ["-getwebproxy", name]).output)
+            let https = parse(Shell.run(networksetup, ["-getsecurewebproxy", name]).output)
+            let socks = parse(Shell.run(networksetup, ["-getsocksfirewallproxy", name]).output)
+            let pacOut = Shell.run(networksetup, ["-getautoproxyurl", name]).output
             var pacURL: String?
             var autoDiscovery = false
             for line in pacOut.split(separator: "\n") {
@@ -489,68 +582,183 @@ enum SystemProxyControl {
                 }
                 if t.hasPrefix("Enabled: "), t.hasSuffix("Yes") { autoDiscovery = true }
             }
-            services[name] = ProxyBackup.Service(http: http, https: https, socks: socks,
-                                                 pacURL: pacURL, autoDiscoveryOn: autoDiscovery)
+            table[name] = ProxyBackup.Service(http: http, https: https, socks: socks,
+                                              pacURL: pacURL, autoDiscoveryOn: autoDiscovery)
         }
-        return ProxyBackup(services: services)
+        return ProxyBackup(session: nil, createdAt: nil, services: table)
     }
 
-    private static func services_list() -> [String] { services() }
-
-    private static func writeBackup(_ backup: ProxyBackup) throws {
+    static func write(_ backup: ProxyBackup, to url: URL) throws {
         let data = try JSONEncoder().encode(backup)
-        try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
-        try data.write(to: Env.proxyBackup, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Env.proxyBackup.path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    static func backupExists() -> Bool {
-        FileManager.default.fileExists(atPath: Env.proxyBackup.path)
+    static func load(at url: URL = Env.proxyBackup) -> ProxyBackup? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(ProxyBackup.self, from: data)
     }
 
-    /// Save current per-service state, then switch HTTP/HTTPS/SOCKS/PAC/autodiscovery off.
-    static func disable() -> String? {
-        let state = SystemProxyControl.snapshot()
-        do { try writeBackup(state) } catch { return "无法保存系统代理备份：\(error.localizedDescription)" }
+    static func validity(at url: URL = Env.proxyBackup, expectedSession: String? = nil,
+                         now: Date = Date()) -> ProxyBackup.Validity {
+        guard let backup = load(at: url) else {
+            return FileManager.default.fileExists(atPath: url.path)
+                ? .stale("无法解析系统代理备份") : .missing
+        }
+        return backup.validity(now: now, expectedSession: expectedSession)
+    }
 
-        for name in state.services.keys.sorted() {
-            _ = Shell.run("/usr/sbin/networksetup", ["-setwebproxystate", name, "off"])
-            _ = Shell.run("/usr/sbin/networksetup", ["-setsecurewebproxystate", name, "off"])
-            _ = Shell.run("/usr/sbin/networksetup", ["-setsocksfirewallproxystate", name, "off"])
-            _ = Shell.run("/usr/sbin/networksetup", ["-setproxyautodiscovery", name, "off"])
-            if state.services[name]?.pacURL != nil {
-                _ = Shell.run("/usr/sbin/networksetup", ["-setproxyautoconfigurl", name, ""])
+    static func session(at url: URL = Env.proxyBackup) -> String? {
+        guard validity(at: url).isUsable else { return nil }
+        return load(at: url)?.session
+    }
+
+    static func hasUsableBackup() -> Bool { validity().isUsable }
+
+    private static func applyOff(_ backup: ProxyBackup) {
+        for name in backup.services.keys.sorted() {
+            _ = Shell.run(networksetup, ["-setwebproxystate", name, "off"])
+            _ = Shell.run(networksetup, ["-setsecurewebproxystate", name, "off"])
+            _ = Shell.run(networksetup, ["-setsocksfirewallproxystate", name, "off"])
+            _ = Shell.run(networksetup, ["-setproxyautodiscovery", name, "off"])
+            if backup.services[name]?.pacURL != nil {
+                _ = Shell.run(networksetup, ["-setproxyautoconfigurl", name, ""])
             }
         }
-        let now = SystemProxyState.current()
-        return now.isEnabled ? "系统代理仍处于开启状态，请手动关闭" : nil
     }
 
-    /// Restore the snapshot saved by disable().
-    static func restore() -> String? {
-        guard let data = try? Data(contentsOf: Env.proxyBackup),
-              let backup = try? JSONDecoder().decode(ProxyBackup.self, from: data) else {
-            return "没有可恢复的系统代理备份"
+    /// Snapshot then switch HTTP/HTTPS/SOCKS/PAC/autodiscovery off.
+    ///
+    /// `reusing` keeps an already usable session snapshot: the app closes the
+    /// system proxy from a button *before* connecting, and connect-time must not
+    /// overwrite that pre-off state with an "everything off" snapshot. When
+    /// there is no usable snapshot, the current state is written even if every
+    /// service is already off — so the restore path never falls back to a file
+    /// from another day.
+    static func disable(reusing session: String? = nil,
+                        to url: URL = Env.proxyBackup) -> (session: String?, error: String?) {
+        if let session, validity(at: url, expectedSession: session).isUsable,
+           let kept = load(at: url) {
+            applyOff(kept)
+            let now = SystemProxyState.current()
+            return (session, now.isEnabled ? "系统代理仍处于开启状态，请手动关闭" : nil)
         }
+
+        let fresh = session ?? newSession()
+        var backup = snapshot()
+        backup.session = fresh
+        backup.createdAt = SessionClock.stamp()
+        do {
+            try write(backup, to: url)
+        } catch {
+            return (nil, "无法保存系统代理备份：\(error.localizedDescription)")
+        }
+        applyOff(backup)
+        let now = SystemProxyState.current()
+        return (fresh, now.isEnabled ? "系统代理仍处于开启状态，请手动关闭" : nil)
+    }
+
+    private static func apply(_ backup: ProxyBackup) {
         for (name, svc) in backup.services {
             func apply(_ setProxy: String, _ setState: String, _ entry: ProxyBackup.Entry) {
                 if entry.enabled, !entry.server.isEmpty, entry.port > 0 {
-                    _ = Shell.run("/usr/sbin/networksetup", [setProxy, name, entry.server, "\(entry.port)"])
-                    _ = Shell.run("/usr/sbin/networksetup", [setState, name, "on"])
+                    _ = Shell.run(networksetup, [setProxy, name, entry.server, "\(entry.port)"])
+                    _ = Shell.run(networksetup, [setState, name, "on"])
                 } else {
-                    _ = Shell.run("/usr/sbin/networksetup", [setState, name, "off"])
+                    _ = Shell.run(networksetup, [setState, name, "off"])
                 }
             }
             apply("-setwebproxy", "-setwebproxystate", svc.http)
             apply("-setsecurewebproxy", "-setsecurewebproxystate", svc.https)
             apply("-setsocksfirewallproxy", "-setsocksfirewallproxystate", svc.socks)
             if let url = svc.pacURL {
-                _ = Shell.run("/usr/sbin/networksetup", ["-setproxyautoconfigurl", name, url])
+                _ = Shell.run(networksetup, ["-setproxyautoconfigurl", name, url])
             }
-            _ = Shell.run("/usr/sbin/networksetup", ["-setproxyautodiscovery", name,
-                                                     svc.autoDiscoveryOn ? "on" : "off"])
+            _ = Shell.run(networksetup, ["-setproxyautodiscovery", name,
+                                         svc.autoDiscoveryOn ? "on" : "off"])
         }
+    }
+
+    /// Restore a snapshot only when it belongs to `expectedSession` (or to a
+    /// still-usable session when the CLI asks without one). Deletes the file
+    /// after applying it.
+    static func restore(expectedSession: String? = nil,
+                        at url: URL = Env.proxyBackup) -> String? {
+        switch validity(at: url, expectedSession: expectedSession) {
+        case .missing: return "没有可恢复的系统代理备份"
+        case .stale(let why): return "不恢复系统代理：\(why)"
+        case .usable: break
+        }
+        guard let backup = load(at: url) else { return "系统代理备份无法读取" }
+        apply(backup)
+        try? FileManager.default.removeItem(at: url)
         return nil
+    }
+
+    /// Rename a legacy/expired snapshot out of the way. Never applies it.
+    static func quarantineStale(at url: URL = Env.proxyBackup) -> (usable: Bool, note: String?) {
+        switch validity(at: url) {
+        case .missing:
+            return (false, nil)
+        case .usable:
+            return (true, nil)
+        case .stale(let why):
+            let stale = url.appendingPathExtension("stale")
+            try? FileManager.default.removeItem(at: stale)
+            do {
+                try FileManager.default.moveItem(at: url, to: stale)
+                return (false, "已隔离旧系统代理备份（\(why)），不会恢复它")
+            } catch {
+                return (false, "忽略不可用的系统代理备份（\(why)）")
+            }
+        }
+    }
+}
+
+/// Reads the DNS/proxy targets out of the generated runtime.yaml. Used only for
+/// diagnostics: after the TUN takes over, those targets must still resolve via
+/// the physical interface, otherwise mihomo's own DNS dies (0.2.3 Air).
+enum RuntimeConfigProbe {
+    static func hostRouteTargets() -> [String] {
+        guard let text = try? String(contentsOf: Env.runtimeYAML, encoding: .utf8) else { return [] }
+        var targets: [String] = []
+        var inDNS = false
+        var inProxies = false
+        var inList = false
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") { continue }
+            if !line.hasPrefix(" ") && !line.isEmpty {
+                inDNS = trimmed == "dns:"
+                inProxies = trimmed == "proxies:"
+                inList = false
+                continue
+            }
+            if inDNS {
+                if trimmed.range(of: "^(default-nameserver|nameserver|proxy-server-nameserver|fallback):$",
+                                 options: .regularExpression) != nil {
+                    inList = true
+                    continue
+                }
+                if inList, trimmed.hasPrefix("- ") {
+                    let v = String(trimmed.dropFirst(2))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                    if !v.isEmpty, !targets.contains(v) { targets.append(v) }
+                    continue
+                }
+                inList = false
+            }
+            if inProxies, trimmed.hasPrefix("server:") {
+                let v = String(trimmed.dropFirst("server:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                if !v.isEmpty, !targets.contains(v) { targets.append(v) }
+            }
+        }
+        return targets
     }
 }
 
@@ -569,6 +777,9 @@ enum TunProbe {
     static func conflictingTun() -> String? {
         guard let iface = defaultInterface(), iface.hasPrefix("utun") else { return nil }
         if ourProcessRunning() { return nil }
+        if iface == tunInterface() {
+            return "默认路由被残留的 MVP TUN \(iface) 接管，请点「断开」清理"
+        }
         return "默认路由已被 \(iface) 接管（其他 TUN/VPN 正在运行）"
     }
 
@@ -633,6 +844,26 @@ enum TunProbe {
         return nil
     }
 
+    /// A leftover MVP TUN that still matters: either it is up, or the routing
+    /// table still selects it. A down interface whose routes are gone is only
+    /// reclaimable at reboot (Air: `ifconfig utunN destroy` -> SIOCIFDESTROY
+    /// EINVAL) and must not keep the app in a warn/retry loop forever.
+    static func residualTun() -> String? {
+        guard let tun = tunInterface() else { return nil }
+        if tunIsUp(tun) { return tun }
+        if routeInterface("1.1.1.1") == tun || routeInterface("128.1.1.1") == tun { return tun }
+        return nil
+    }
+
+    static func tunIsUp(_ name: String) -> Bool {
+        let out = Shell.run("/sbin/ifconfig", [name]).output
+        guard let flagsLine = out.split(separator: "\n").first(where: { $0.contains("flags=") }),
+              let open = flagsLine.firstIndex(of: "<"),
+              let close = flagsLine.firstIndex(of: ">"), open < close else { return false }
+        return flagsLine[flagsLine.index(after: open)..<close]
+            .split(separator: ",").contains("UP")
+    }
+
     /// The interface the routing table actually picks for this destination. It
     /// is the only authoritative check: 0.2.2 had a 128.0.0.0/1 entry visible in
     /// `netstat -rn` that no lookup ever selected.
@@ -671,7 +902,8 @@ enum TunProbe {
     }
 
     /// What to record when a connect attempt times out: the interface each probe
-    /// IP really uses, the resolvers in force, and the tail of mihomo.log.
+    /// IP really uses, the DNS/proxy host-route targets (a TUN answer there is
+    /// the 0.2.3 DNS loop), the resolvers in force, and the log tail.
     static func diagnosticReport() -> String {
         var lines: [String] = []
         lines.append("MVP TUN: \(tunInterface() ?? "未找到 inet 198.18.0.1 接口")")
@@ -680,6 +912,15 @@ enum TunProbe {
             let iface = routeInterface(ip) ?? "none"
             let gateway = routeGateway(ip) ?? "-"
             lines.append("route -n get \(ip): \(iface) (gateway \(gateway))")
+        }
+        let targets = RuntimeConfigProbe.hostRouteTargets()
+        if !targets.isEmpty {
+            lines.append("host-route targets (runtime.yaml): \(targets.joined(separator: ", "))")
+            for ip in targets {
+                let iface = routeInterface(ip) ?? "none"
+                let gateway = routeGateway(ip) ?? "-"
+                lines.append("route -n get \(ip): \(iface) (gateway \(gateway))")
+            }
         }
         lines.append("dns: \(dnsSummary())")
         let tail = logTail(12)
@@ -1104,7 +1345,8 @@ final class AppModel: ObservableObject {
     @Published var logTail: String = ""
 
     private var teamKey: TeamKey?
-    private var proxyRestored = false
+    /// Session id of the system-proxy snapshot tied to this connect attempt.
+    private var proxySession: String?
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: "teamKeyPath"), !saved.isEmpty {
@@ -1114,12 +1356,28 @@ final class AppModel: ObservableObject {
 
     func refreshEnvironment(loadKey: Bool = true) {
         systemProxy = SystemProxyState.current()
-        hasProxyBackup = SystemProxyControl.backupExists()
+        // 0.2.4: a 0.2.3 (or older) file has no session and is never applied.
+        // Rename it out of the way once; a usable snapshot is adopted so its
+        // restore button still works after an app relaunch.
+        let quarantine = SystemProxyControl.quarantineStale(at: Env.proxyBackup)
+        hasProxyBackup = quarantine.usable
+        if quarantine.usable {
+            proxySession = SystemProxyControl.session(at: Env.proxyBackup)
+        } else if case .missing = SystemProxyControl.validity(at: Env.proxyBackup) {
+            proxySession = nil
+        }
+        if let note = quarantine.note {
+            logTail = logTail.isEmpty ? note : "\(note)\n\(logTail)"
+        }
         tunConflict = TunProbe.conflictingTun()
         // Only speak for an idle app: a .failed phase already carries the real
         // diagnosis (and its log tail), and .connected must not be downgraded.
-        if case .idle = phase, TunProbe.ourProcessRunning() {
-            phase = .failed("检测到 mihomo 仍在运行，请点「断开」清理")
+        if case .idle = phase {
+            if TunProbe.ourProcessRunning() {
+                phase = .failed("检测到 mihomo 仍在运行，请点「断开」清理")
+            } else if let tun = TunProbe.residualTun() {
+                phase = .failed("检测到 MVP TUN \(tun) 残留，请点「断开」清理")
+            }
         }
         if loadKey { loadTeamKey() }
     }
@@ -1159,15 +1417,42 @@ final class AppModel: ObservableObject {
             phase = .failed(conflict)
             return
         }
+        // Read the physical default interface before the TUN exists. The start
+        // script reads it again for its /32 host routes; a default route on a
+        // tunnel means another VPN owns the machine.
+        guard let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) else {
+            phase = .failed("找不到物理默认接口（默认路由可能在 VPN/TUN 上），请先点「断开」或断开其它 VPN")
+            return
+        }
         phase = .connecting
         logTail = ""
 
+        // 0.2.4: every attempt gets a session snapshot of the system proxy, even
+        // when everything is already off. A usable snapshot from the manual
+        // 「关闭系统代理」 step is kept because it holds the pre-off state.
+        let begun = SystemProxyControl.disable(reusing: proxySession)
+        guard let session = begun.session else {
+            phase = .failed(begun.error ?? "无法保存系统代理备份")
+            return
+        }
+        proxySession = session
+        hasProxyBackup = true
+        systemProxy = SystemProxyState.current()
+        if let why = begun.error {
+            // The proxy is still on: do not take over routing on top of it.
+            phase = .failed(why)
+            refreshEnvironment(loadKey: false)
+            return
+        }
+
         do {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
-            let yaml = try ConfigBuilder.tunConfig(tk)
+            let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
             try writeRuntime(yaml)
         } catch {
             phase = .failed("生成配置失败：\((error as? LocalizedError)?.errorDescription ?? "\(error)")")
+            endProxySession()
+            refreshEnvironment(loadKey: false)
             return
         }
 
@@ -1177,6 +1462,8 @@ final class AppModel: ObservableObject {
             phase = .failed("配置校验失败（mihomo -t）")
             logTail = validation.output
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
+            endProxySession()
+            refreshEnvironment(loadKey: false)
             return
         }
 
@@ -1190,6 +1477,8 @@ final class AppModel: ObservableObject {
                 logTail = out
             }
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
+            endProxySession()
+            refreshEnvironment(loadKey: false)
             return
         }
 
@@ -1209,13 +1498,44 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
 
-        phase = .failed("25 秒内未确认出口 IP（mihomo 仍在运行，可点「断开」清理）")
-        // 0.2.3: keep the evidence. Without it, "route did not take over" and
-        // "the relay refused our identity" look identical from the window.
+        // Keep the evidence before stopping. Without it, "route did not take
+        // over" and "the relay refused our identity" look identical from the
+        // window.
         let diagnostics = TunProbe.diagnosticReport()
-        logTail = diagnostics
         saveDiagnostics(diagnostics)
+
+        // 0.2.4: never leave a routeless TUN behind. Stop through the same fixed
+        // script (one more admin prompt) so mihomo exits and its utun is
+        // destroyed or at least brought down; only a successful stop restores
+        // this session's system proxy.
+        let stopped = Shell.runAsAdmin(script: Env.stopScript)
+        try? FileManager.default.removeItem(at: Env.runtimeYAML)
+        let stopOut = stopped.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = stopped.status == 0 && !TunProbe.ourProcessRunning()
+        if clean {
+            endProxySession()
+            phase = .failed("25 秒内未确认出口 IP；已自动断开（TUN 清理结果见日志）")
+        } else {
+            phase = .failed("25 秒内未确认出口 IP；自动断开失败，请点「断开」重试")
+        }
+        logTail = stopOut.isEmpty ? diagnostics : diagnostics + "\n" + stopOut
         refreshEnvironment(loadKey: false)
+    }
+
+    /// Restore only this session's snapshot. A 0.2.3 file (no session), an
+    /// expired one, or another session's file is refused by SystemProxyControl.
+    private func endProxySession() {
+        guard let session = proxySession else {
+            hasProxyBackup = SystemProxyControl.hasUsableBackup()
+            return
+        }
+        if let err = SystemProxyControl.restore(expectedSession: session) {
+            logTail = logTail.isEmpty ? err : "\(logTail)\n\(err)"
+            hasProxyBackup = SystemProxyControl.hasUsableBackup()
+            return
+        }
+        proxySession = nil
+        hasProxyBackup = false
     }
 
     /// Written 600 next to runtime.yaml so a failed attempt can be diagnosed
@@ -1239,14 +1559,16 @@ final class AppModel: ObservableObject {
         // 0.2.3: a failed connect is not "not connected". mihomo runs as root,
         // so a normal-user kill(pid, 0) answers EPERM — TunProbe treats that as
         // alive, and the button stays usable in the error state.
-        guard TunProbe.ourProcessRunning() else {
-            // Nothing is alive: clean leftovers without an admin prompt.
-            let leftover = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
-            try? FileManager.default.removeItem(at: Env.runtimeYAML)
-            try? FileManager.default.removeItem(at: Env.pidFile)
+        // 0.2.4: a TUN left by an earlier run (with no live mihomo) still needs
+        // the root stop script; otherwise its routes stay forever (0.2.3 Air).
+        let leftoverTun = TunProbe.residualTun()
+        let leftoverFiles = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
+            || FileManager.default.fileExists(atPath: Env.pidFile.path)
+        guard TunProbe.ourProcessRunning() || leftoverTun != nil || leftoverFiles else {
             phase = .idle
             probeResult = nil
-            logTail = leftover ? "没有运行中的 mihomo；已清理残留的 runtime.yaml" : ""
+            logTail = ""
+            endProxySession()
             refreshEnvironment(loadKey: false)
             return
         }
@@ -1256,27 +1578,32 @@ final class AppModel: ObservableObject {
         if result.status != 0 {
             phase = .failed("断开失败，请查看日志")
             logTail = result.output + "\n" + TunProbe.diagnosticReport()
+            refreshEnvironment(loadKey: false)
             return
         }
         if TunProbe.ourProcessRunning() {
             phase = .failed("进程仍在运行，请重试断开")
+            refreshEnvironment(loadKey: false)
             return
         }
         phase = .idle
         probeResult = nil
         logTail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        endProxySession()
         refreshEnvironment(loadKey: false)
     }
 
     /// Best-effort synchronous cleanup used when the app terminates.
     func cleanupBeforeQuit() -> Bool {
-        guard TunProbe.ourProcessRunning() else {
+        guard TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil else {
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
             return true
         }
         let result = Shell.runAsAdmin(script: Env.stopScript)
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
-        return result.status == 0 && !TunProbe.ourProcessRunning()
+        let ok = result.status == 0 && !TunProbe.ourProcessRunning()
+        if ok { endProxySession() }
+        return ok
     }
 
     // MARK: actions
@@ -1334,18 +1661,25 @@ final class AppModel: ObservableObject {
     }
 
     func disableSystemProxy() {
-        if let err = SystemProxyControl.disable() {
+        let r = SystemProxyControl.disable(reusing: proxySession)
+        proxySession = r.session
+        if let err = r.error {
             phase = .failed(err)
         }
         refreshEnvironment(loadKey: false)
     }
 
+    /// Only a live, session-scoped snapshot may be restored (the UI hides the
+    /// button otherwise).
     func restoreSystemProxy() {
-        if let err = SystemProxyControl.restore() {
+        guard hasProxyBackup else { return }
+        if let err = SystemProxyControl.restore(expectedSession: proxySession) {
             phase = .failed(err)
+            refreshEnvironment(loadKey: false)
             return
         }
-        try? FileManager.default.removeItem(at: Env.proxyBackup)
+        proxySession = nil
+        hasProxyBackup = false
         refreshEnvironment(loadKey: false)
     }
 }
@@ -1463,7 +1797,7 @@ struct ContentView: View {
                     }
                 } else if model.hasProxyBackup {
                     HStack(spacing: 6) {
-                        Text("已保存系统代理备份")
+                        Text("已保存本轮系统代理备份")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         Button("恢复系统代理") { model.restoreSystemProxy() }
@@ -1505,6 +1839,13 @@ enum CLI {
         switch args[1] {
         case "--selftest":
             selftest(teamkeyPath: args.count > 2 ? args[2] : Env.defaultTeamKey.path)
+        case "--gen-tun-config":
+            guard args.count > 2 else {
+                print("usage: --gen-tun-config <out.yaml> [teamkey]")
+                exit(2)
+            }
+            genTunConfig(out: args[2],
+                         teamkeyPath: args.count > 3 ? args[3] : Env.defaultTeamKey.path)
         case "--gen-test-config":
             guard args.count > 3, let port = Int(args[3]) else {
                 print("usage: --gen-test-config <out.yaml> <port> [teamkey]")
@@ -1517,33 +1858,49 @@ enum CLI {
         case "--core-path-check":
             corePathCheck(teamkeyPath: args.count > 2 ? args[2] : Env.defaultTeamKey.path)
         case "--proxy-off":
-            if let err = SystemProxyControl.disable() {
+            let off = SystemProxyControl.disable()
+            guard let session = off.session else {
+                print("FAIL: \(off.error ?? "unknown error")")
+                exit(1)
+            }
+            print("system proxy disabled (session \(session.prefix(8))…, backup \(Env.proxyBackup.path))")
+            print("now: \(SystemProxyState.current().isEnabled ? SystemProxyState.current().summary : "off")")
+            if let err = off.error {
                 print("FAIL: \(err)")
                 exit(1)
             }
-            print("system proxy disabled (previous state saved to \(Env.proxyBackup.path))")
-            print("now: \(SystemProxyState.current().isEnabled ? SystemProxyState.current().summary : "off")")
             exit(0)
         case "--proxy-restore":
             if let err = SystemProxyControl.restore() {
                 print("FAIL: \(err)")
                 exit(1)
             }
-            print("system proxy restored from backup")
-            try? FileManager.default.removeItem(at: Env.proxyBackup)
+            print("system proxy restored from a session backup (file deleted)")
             print("now: \(SystemProxyState.current().isEnabled ? SystemProxyState.current().summary : "off")")
             exit(0)
         case "--proxy-status":
             let st = SystemProxyState.current()
             print(st.isEnabled ? "on: \(st.summary)" : "off")
-            print("backup present: \(SystemProxyControl.backupExists())")
+            let validity = SystemProxyControl.validity()
+            if validity.isUsable, let session = SystemProxyControl.session() {
+                print("backup: usable (session \(session.prefix(8))…)")
+            } else {
+                print("backup: \(validity.reason)")
+            }
             exit(0)
+        case "--proxy-backup-test":
+            exit(ProxyBackupSessionTest.run())
         case "--env":
             let st = SystemProxyState.current()
             print("system proxy: \(st.isEnabled ? st.summary : "off")")
             print("default route interface: \(TunProbe.defaultInterface() ?? "?")")
             print("MVP TUN: \(TunProbe.tunInterface() ?? "none")")
             for ip in ["1.1.1.1", "128.1.1.1"] {
+                print("route \(ip): \(TunProbe.routeInterface(ip) ?? "?") (gateway \(TunProbe.routeGateway(ip) ?? "-"))")
+            }
+            let targets = RuntimeConfigProbe.hostRouteTargets()
+            print("host-route targets: \(targets.isEmpty ? "none (no runtime.yaml)" : targets.joined(separator: ", "))")
+            for ip in targets {
                 print("route \(ip): \(TunProbe.routeInterface(ip) ?? "?") (gateway \(TunProbe.routeGateway(ip) ?? "-"))")
             }
             print("dns: \(TunProbe.dnsSummary())")
@@ -1679,8 +2036,9 @@ enum CLI {
             print("relay: \(mask(tk.relay.server)):\(tk.relay.port)  sni=\(tk.relay.sni)  flow=\(tk.relay.flow ?? "-")")
             print("expected_exit_ip: \(tk.constraints.expectedExitIP)")
             print("probe_urls: \(tk.constraints.probeURLs.count)  claude_domains: \(tk.constraints.claudeDomains.count)")
-            let yaml = try ConfigBuilder.tunConfig(tk)
-            print("tun config: generated \(yaml.count) bytes, \(yaml.split(separator: "\n").count) lines")
+            let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) ?? "en0"
+            let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
+            print("tun config: generated \(yaml.count) bytes, \(yaml.split(separator: "\n").count) lines (physical interface \(phys))")
             let tmp = Env.runtimeDir.appendingPathComponent("selftest-runtime.yaml")
             try FileManager.default.createDirectory(at: Env.validateDir, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: tmp)
@@ -1693,9 +2051,28 @@ enum CLI {
                 && yaml.contains("override-destination: true")
             print("sniffer: \(sniffer ? "PASS (TLS 443 / HTTP 80, override-destination)" : "FAIL (missing from tun config)")")
             try? FileManager.default.removeItem(at: tmp)
-            if r.status != 0 || !sniffer { exit(1) }
+            let bound = yaml.contains("interface-name: \"\(phys)\"")
+                && yaml.contains("auto-detect-interface: false")
+            print("dns/proxy interface binding: \(bound ? "PASS (\(phys))" : "FAIL (missing interface-name/auto-detect-interface)")")
+            if r.status != 0 || !sniffer || !bound { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
+            exit(1)
+        }
+    }
+
+    /// Write the exact TUN config the app would use (600), for inspection and
+    /// for feeding the shell script's host-route parser on a real machine.
+    private static func genTunConfig(out: String, teamkeyPath: String) {
+        do {
+            let tk = try TeamKeyReader.load(path: URL(fileURLWithPath: teamkeyPath))
+            let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) ?? "en0"
+            let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
+            try yaml.data(using: .utf8)?.write(to: URL(fileURLWithPath: out))
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: out)
+            print("wrote tun config (mode 600) for physical interface \(phys)")
+        } catch {
+            print("FAIL: \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             exit(1)
         }
     }
@@ -1735,6 +2112,136 @@ enum CLI {
     }
 }
 
+/// Built-in test for the 0.2.4 session-scoped system-proxy backup. No real
+/// network service is touched: every networksetup call goes to a shell stub that
+/// only records its arguments.
+enum ProxyBackupSessionTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("claude-guard-proxy-test-\(getpid())", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            print("FAIL: cannot create \(dir.path)")
+            return 1
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let callLog = dir.appendingPathComponent("networksetup.calls")
+        let stub = dir.appendingPathComponent("networksetup")
+        let script = """
+        #!/bin/sh
+        printf '%s\n' "$*" >> "\(callLog.path)"
+        case "$1" in
+          -listallnetworkservices) printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n' ;;
+          -getwebproxy|-getsecurewebproxy|-getsocksfirewallproxy) printf 'Enabled: No\nServer: \nPort: 0\n' ;;
+          -getautoproxyurl) printf 'URL: (null)\nEnabled: No\n' ;;
+        esac
+        exit 0
+        """
+        do {
+            try script.data(using: .utf8)?.write(to: stub)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        } catch {
+            print("FAIL: cannot create networksetup stub")
+            return 1
+        }
+        SystemProxyControl.networksetup = stub.path
+
+        func calls() -> String {
+            (try? String(contentsOf: callLog, encoding: .utf8)) ?? ""
+        }
+        func resetCalls() { try? FileManager.default.removeItem(at: callLog) }
+
+        let entryOff = ProxyBackup.Entry(enabled: false, server: "", port: 0)
+        let entryOn = ProxyBackup.Entry(enabled: true, server: "127.0.0.1", port: 7890)
+        func service(https: ProxyBackup.Entry) -> ProxyBackup.Service {
+            ProxyBackup.Service(http: https, https: https, socks: entryOff,
+                                pacURL: nil, autoDiscoveryOn: false)
+        }
+        func writeBackup(_ url: URL, session: String?, createdAt: String?) {
+            let b = ProxyBackup(session: session, createdAt: createdAt,
+                                services: ["Wi-Fi": service(https: entryOn)])
+            try? SystemProxyControl.write(b, to: url)
+        }
+        let fresh = SessionClock.stamp()
+
+        // 1) 0.2.3 file (no session): never applied, even by the CLI.
+        let legacy = dir.appendingPathComponent("legacy.json")
+        writeBackup(legacy, session: nil, createdAt: nil)
+        resetCalls()
+        let legacyErr = SystemProxyControl.restore(expectedSession: nil, at: legacy)
+        check("legacy backup without session is refused", legacyErr != nil, legacyErr ?? "applied!")
+        check("legacy backup made no networksetup call", calls().isEmpty)
+        check("legacy backup file is left for inspection",
+              FileManager.default.fileExists(atPath: legacy.path))
+
+        // 2) Old timestamp (the 12-13 file).
+        let old = dir.appendingPathComponent("old.json")
+        writeBackup(old, session: "s-old", createdAt: "2026-12-13T00:00:00Z")
+        resetCalls()
+        let oldErr = SystemProxyControl.restore(expectedSession: nil, at: old)
+        check("expired session backup is refused", oldErr != nil, oldErr ?? "applied!")
+        check("expired backup made no networksetup call", calls().isEmpty)
+
+        // 3) Fresh but another session: refused.
+        let cur = dir.appendingPathComponent("cur.json")
+        writeBackup(cur, session: "s-current", createdAt: fresh)
+        resetCalls()
+        let mismatch = SystemProxyControl.restore(expectedSession: "s-other", at: cur)
+        check("other session's backup is refused", mismatch != nil, mismatch ?? "applied!")
+        check("session mismatch made no networksetup call", calls().isEmpty)
+
+        // 4) Current session: applied, then the file is deleted.
+        resetCalls()
+        let okErr = SystemProxyControl.restore(expectedSession: "s-current", at: cur)
+        let applied = calls()
+        check("current session restores", okErr == nil, okErr ?? "")
+        check("restore applies HTTPS proxy on 127.0.0.1:7890",
+              applied.contains("-setsecurewebproxy Wi-Fi 127.0.0.1 7890")
+              && applied.contains("-setsecurewebproxystate Wi-Fi on"), applied)
+        check("restore deletes the backup file",
+              !FileManager.default.fileExists(atPath: cur.path))
+
+        // 5) An all-off snapshot is still written, with a session.
+        let allOff = dir.appendingPathComponent("alloff.json")
+        let off = SystemProxyControl.disable(to: allOff)
+        let decoded = SystemProxyControl.load(at: allOff)
+        check("disable() writes a snapshot even when the proxy is off", off.session != nil,
+              off.error ?? "")
+        check("snapshot carries a session and timestamp",
+              decoded?.session != nil && decoded?.createdAt != nil)
+        check("all-off snapshot is usable", SystemProxyControl.validity(at: allOff).isUsable)
+
+        // 6) Quarantine renames a legacy file; it is never applied.
+        let staleFile = dir.appendingPathComponent("stale.json")
+        writeBackup(staleFile, session: nil, createdAt: nil)
+        resetCalls()
+        let q = SystemProxyControl.quarantineStale(at: staleFile)
+        check("stale backup is quarantined", !q.usable && q.note != nil)
+        check("quarantined file renamed to .stale",
+              !FileManager.default.fileExists(atPath: staleFile.path)
+              && FileManager.default.fileExists(atPath: staleFile.path + ".stale"))
+        check("quarantine made no networksetup call", calls().isEmpty)
+
+        print("proxy backup session: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
 // MARK: - App lifecycle
 
 @MainActor
@@ -1761,7 +2268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if TunProbe.ourProcessRunning() {
+        if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil {
             let alert = NSAlert()
             alert.messageText = "TUN 可能仍在运行"
             alert.informativeText = "退出前会尝试断开专线（需要管理员授权）。若失败，请重新打开应用点击「断开」。"

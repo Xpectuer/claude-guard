@@ -5,8 +5,8 @@
 #   osascript -e 'do shell script "<bundle>/Contents/Resources/stop-mihomo.sh" with administrator privileges'
 #
 # Fixed paths only, no arguments. Kills only the mihomo process that runs our
-# own runtime.yaml, then removes runtime.yaml so nothing can be restarted by
-# accident.
+# own runtime.yaml, removes the TUN interface recorded at start, then removes
+# runtime.yaml so nothing can be restarted by accident.
 #
 # Same rule as start-mihomo.sh: the runtime directory comes from the GUI console
 # user at run time, never from the build machine's $HOME.
@@ -29,6 +29,15 @@ RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"
 CFG="$RUNTIME_DIR/runtime.yaml"
 ENGINE="$RUNTIME_DIR/engine"
 PIDF="$RUNTIME_DIR/mihomo.pid"
+LOG="$RUNTIME_DIR/mihomo.log"
+TUN_NAME_FILE="$RUNTIME_DIR/tun.name"
+
+say() {
+  printf '%s\n' "$*" >&2
+  if [ -f "$LOG" ]; then
+    printf '[stop %s] %s\n' "$(/bin/date '+%H:%M:%S')" "$*" >>"$LOG" 2>/dev/null || true
+  fi
+}
 
 # Interface that owns the MVP TUN address (fake-ip range 198.18.0.1/16).
 tun_iface() {
@@ -37,12 +46,45 @@ tun_iface() {
     $1 == "inet" && $2 ~ /^198[.]18[.]0[.]1(:|$)/ { print iface; exit }'
 }
 
+owns_mvp_v4() {
+  /sbin/ifconfig "$1" 2>/dev/null | /usr/bin/awk '
+    $1 == "inet" && $2 ~ /^198[.]18[.]0[.]1(:|$)/ { found = 1 }
+    END { exit found ? 0 : 1 }'
+}
+
 route_iface() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}'
 }
 
 route_gateway() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
+}
+
+# Destroy exactly the interface we recorded, and only while it owns
+# 198.18.0.1. Tailscale (utun10, 100.x) and every other VPN are out of scope.
+#
+# On the Air `ifconfig utun11 destroy` returns
+#   ifconfig: SIOCIFDESTROY: Invalid argument
+# even after `down`. That must not turn a successful stop into a failure: the
+# interface is only reclaimable at reboot, `down` already keeps traffic off it,
+# and the route cleanup below still runs.
+destroy_tun() {
+  gone="$1"
+  [ -n "$gone" ] || return 0
+  if ! /sbin/ifconfig "$gone" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! owns_mvp_v4 "$gone"; then
+    say "not destroying $gone: no MVP address 198.18.0.1"
+    return 0
+  fi
+  /sbin/ifconfig "$gone" down >/dev/null 2>&1 || true
+  /bin/sleep 0.2
+  if /sbin/ifconfig "$gone" destroy >/dev/null 2>&1 || ! owns_mvp_v4 "$gone"; then
+    say "TUN $gone destroyed"
+  else
+    say "WARN: TUN $gone survived destroy (SIOCIFDESTROY), left down; reboot reclaims it (networking is unaffected)"
+  fi
 }
 
 kill_wait() {
@@ -82,19 +124,36 @@ for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "$CFG" | grep -v grep | a
   kill_wait "$p" || true
 done
 
-# ---- 0.2.3: undo the IPv4 takeover without touching anyone else's routes ----
-# Killing mihomo destroys utun, and macOS drops that interface's routes with it.
-# So normally there is nothing to delete; only a route that still provably
-# belongs to the MVP tunnel — the interface is alive and owns 198.18.0.1, or its
-# gateway is 198.18.0.1 — may be removed. en0's default, Tailscale's 100.64/10
-# and every other VPN's routes are left alone, even if 0.0.0.0/1 happened to be
-# taken over from them at start.
+# ---- 0.2.4: remove the MVP TUN, prove it is ours --------------------------
+# Killing mihomo normally destroys utun and macOS drops its routes with it.
+# 0.2.3 left utun11 alive after mihomo was gone, so stop now owns the cleanup:
+# a recorded tun.name is authoritative; without it, only an interface carrying
+# 198.18.0.1 may be considered at all.
 i=0
 while [ "$i" -lt 15 ] && [ -n "$(tun_iface)" ]; do
   sleep 0.2
   i=$((i + 1))
 done
 
+TUN=""
+if [ -f "$TUN_NAME_FILE" ]; then
+  TUN="$(/bin/cat "$TUN_NAME_FILE" 2>/dev/null || true)"
+fi
+if [ -z "$TUN" ]; then
+  TUN="$(tun_iface)"
+fi
+case "${TUN:-}" in
+  utun[0-9]*) destroy_tun "$TUN" ;;
+  '') ;;
+  *) say "not destroying ${TUN}: not a utun interface" ;;
+esac
+rm -f "$TUN_NAME_FILE"
+
+# ---- 0.2.3: undo the IPv4 takeover without touching anyone else's routes ----
+# Only a route that still provably belongs to the MVP tunnel — the interface is
+# alive and owns 198.18.0.1, or its gateway is 198.18.0.1 — may be removed. en0's
+# default, Tailscale's 100.64/10 and every other VPN's routes are left alone,
+# even if 0.0.0.0/1 happened to be taken over from them at start.
 route_is_mvp() {
   probe="$1"
   [ "$(route_gateway "$probe")" = "198.18.0.1" ] && return 0
@@ -103,9 +162,7 @@ route_is_mvp() {
     utun*) ;;
     *) return 1 ;;
   esac
-  /sbin/ifconfig "$iface" 2>/dev/null | /usr/bin/awk '
-    $1 == "inet" && $2 ~ /^198[.]18[.]0[.]1(:|$)/ { found = 1 }
-    END { exit found ? 0 : 1 }'
+  owns_mvp_v4 "$iface"
 }
 
 ROUTE_PROBLEM=""

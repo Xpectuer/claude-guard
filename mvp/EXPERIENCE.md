@@ -120,6 +120,55 @@ DMIT 香港中转(sing-box 1.12+，每人独立 UUID，白名单路由 → out-w
    `EPERM`（进程在，没权限），0.2.2 把它当“没了”，于是错误态把「断开」禁用。要么把 `EPERM`
    算活着，要么去扫进程命令行（pid 文件是 root 写的，也不能假定总能读）。
 
+## 4c. Air 0.2.3 实测：路由/sniffer 修好了，DNS 仍被 TUN 回环（2026-12-14 11:36–11:42）
+
+`route -n get 1.1.1.1` / `128.1.1.1` / default 都选中 utun11，日志
+`Sniffer is loaded and working`、`sniffer_closed=0`，但所有域名都解析失败
+（`curl` 报 `Could not resolve host`，`dig ipinfo.io` 空）。mihomo.log 关键行：
+
+```
+Auto detect interface for 223.5.5.5 get same name with tun
+Auto detect interface for 223.5.5.5 failed, return '<invalid>' to avoid lookback
+dns resolve failed: all DNS requests failed, first error: dial udp ... interface not found
+```
+
+根因与修法（4 条可复用经验）：
+
+1. **TUN 成为默认路由后，"给 DNS 上游自动选出口"会选到 TUN，然后被防回环逻辑拒绝**。
+   mihomo 发现同一名字是 tun，返回 `'<invalid>'`，DNS 报文根本出不去；域名规则和 PROXY
+   没有机会匹配，app 自检自然失败。修法不是改系统 DNS（会碰 Tailscale），而是双保险：
+   `dns.interface-name` / `dns.auto-detect-interface: false` + 给 DNS 上游装 /32 host route。
+2. **代理服务器自己也会被 TUN 抓走**。只给 DNS 装 host route 不够：VLESS 出站要连
+   `140.235.96.213:443`，它同样需要 /32 走物理接口，并且 `proxies[].interface-name`
+   要绑定物理网卡。mihomo v1.19.34 的 `dns.interface-name`、`dns.auto-detect-interface`、
+   proxy `interface-name` 都过 `mihomo -t`（本机已验证），可以放心加。
+3. **host route 要在 0/1、128/1 之前装，装完还要复查**。`route -n get` 才是唯一可信的验收；
+   /32 比 /1 更具体，但 macOS 上"表里有"不等于"查找会选"（0.2.2 的教训）。
+4. **物理网关不能写死**。Air 的默认网关从 `10.26.0.1` 变成 `10.26.20.1`，
+   必须每次从 `route -n get default` 读 interface + gateway。
+
+同一轮还暴露了两个尾巴：
+
+- stop/失败时应用了 **12-13 的 `system-proxy-backup.json`**（没有 session 字段），
+  把系统代理 HTTP/HTTPS/SOCKS `127.0.0.1:7890` 重新打开。修法：备份带 session + createdAt，
+  只恢复本轮，旧文件启动时改名 `.stale`，永远不再应用。
+- mihomo 退出后 **utun11 残留**。修法：start 写 `tun.name`，stop / 失败路径按名字
+  destroy（只认 `198.18.0.1`），Air 上 `destroy` 报 `SIOCIFDESTROY` 时 fallback 到
+  `down` 并继续，删不掉等重启回收。
+
+## 4d. 连接失败后没网，怎么恢复（给机主的顺序）
+
+1. 打开 app 点「断开」，输管理员密码。
+2. 还不行，在 Terminal 跑
+   `~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`。
+3. 再不行，关掉 Wi-Fi，等 5 秒再打开。
+4. `scutil --proxy`：如果 HTTP/HTTPS/SOCKS 还是 `127.0.0.1:7890` 且 FlClash 没开，
+   就在 app 里点「关闭系统代理」，或者把 FlClash 打开。
+5. 最后才重启。
+
+stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本会 fallback 到 `down`；
+删不掉不影响上网，等重启回收。不要手改 0/1、128/1 路由，也不要删 Tailscale 路由。
+
 ## 5. 旧代码里哪些路径故意没有复用
 
 | 旧实现 | 为什么不复用 |
@@ -141,10 +190,11 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
    `ipinfo.io` + `iplocation.net`；必要时重新签发 teamkey（`teamkey-gen`）。
 2. 机主先清掉 Air 上 0.2.2 的残留：`ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`，
    确认无 `ClaudeGuardMVP/runtime.yaml` 进程、`route -n get 1.1.1.1` 回 en0。
-3. 打开 0.2.3 app → 「连接」→ 输管理员密码。验收不看 `netstat`，看
+3. 打开 0.2.4 app → 「连接」→ 输管理员密码。验收不看 `netstat`，看
    `route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 是否为新 utun，
-   以及日志里有没有 `routes: … (route -n get verified)`。
+   **同时**看 `route -n get 223.5.5.5` / `140.235.96.213` 是否仍是 en0，以及 `dig ipinfo.io` 有没有应答。
 4. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核。
-5. 「断开」后再看两条 /1 路由是否消失、utun 是否消失、`runtime.yaml` 是否被删。
+5. 「断开」后再看两条 /1 路由是否消失、utun 是否消失（destroy 报 SIOCIFDESTROY 时 down 也算）、
+   `tun.name`/`runtime.yaml` 是否被删、系统代理是否回到本轮之前的状态。
 6. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
    再用 `--diagnostics` / `--env` / `--selftest` 收集状态。
