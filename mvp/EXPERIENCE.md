@@ -176,7 +176,8 @@ dns resolve failed: all DNS requests failed, first error: dial udp ... interface
    **唯一可信的验收是 `route -n get`，不是 `netstat`。**
 2. **`tun.auto-route: true` 会和脚本抢路由**。mihomo 在 TUN 起来后会重装 0/1 + 128/1，
    把先装的 /32 再改道一次；0.2.4 的“先装 /32、再起 TUN”顺序因此失效。0.2.5 改成
-   `auto-route: false`，TUN 起来后由脚本统一装 /32（ifscope）+ 0/1 + 128/1，并复查。
+   `auto-route: false`，由脚本自己装；但这段在 Air 上没生效也没报错（见 4f）。0.2.6
+   改回 `auto-route: true`，脚本轮询 `route -n get` 等两半都进 TUN 后，再装 /32。
 3. **系统 resolver 不是 host route 能修的**。Tailscale 开“Override local DNS”时，
    `scutil --dns` 的默认 resolver 是 100.100.100.100；`100.64/10` 比默认路由更精确，
    DNS 报文根本不进 mihomo 的 TUN，`dns-hijack` 看不到。只给 mihomo 的 DNS 上游加 /32
@@ -207,6 +208,35 @@ dns resolve failed: all DNS requests failed, first error: dial udp ... interface
 stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本会 fallback 到 `down`；
 删不掉不影响上网，等重启回收。不要手改 0/1、128/1 路由，也不要删 Tailscale 路由。
 
+## 4f. Air 0.2.5 实测：auto-route 关掉后 0/1 没装上，且没有报错（2026-12-14 13:38–13:39）
+
+时间线（mihomo.log + 机主 `route -n get`）：
+
+- 13:38:13 mihomo 启动，TUN `utun13` up，sniffer loaded。
+- 13:38:17 系统 DNS session 保存并设为 223.5.5.5 / 119.29.29.29；
+  223.5.5.5 / 119.29.29.29 / 140.235.96.213 的 /32 都装成 `-ifscope en0`，日志
+  `survived TUN takeover`。
+- **`0.0.0.0/1` + `128.0.0.0/1` 从未装上**：13:39:06/14/26 的 `route -n get 1.1.1.1` /
+  `128.1.1.1` 都返回 en0；mihomo.log 在 host routes 之后既没有 0/1+128/1 成功行，
+  也没有 ERROR 行。
+- app 25 秒出口检查失败（116.237.168.77），自动断开；13:39:25 mihomo shutdown，
+  DNS 恢复，utun13 消失。不是 watcher 抢跑：启动 20 秒后 1.1.1.1 / 128.1.1.1 仍是 en0。
+
+可复用经验：
+
+1. **不要让脚本维护“核心本来就会装”的路由**。0.2.5 把 `tun.auto-route` 关掉、自己装
+   0/1 + 128/1，Air 上没生效也没报错；host routes 和 DNS session 却全对，说明问题
+   就在这段私有路径。0.2.6 把 auto-route 交还 mihomo，脚本只做两件事：轮询
+   `route -n get` 等它真的生效，再把 /32 用 `-ifscope` 钉在物理 NIC 上。
+2. **“命令执行了”不等于“命令成功”，更不等于“查找选中”**。0.2.5 的失败无 ERROR，
+   0.2.2 的失败是“netstat 有路由但 `route -n get` 不选”。唯一可信的验收始终是
+   `route -n get`；超时后的 fallback 必须把命令 stdout/stderr 打进日志，仍失败就
+   `exit 16`，不能静默继续。
+3. **preflight 的“存在文件”不是“服务在跑”**。机主在 Air 上 `launchctl bootout` 后，
+   `/Library/LaunchDaemons/com.claudeguard.service.plist` 仍然留着；任何只看文件
+   是否存在的检测都会误报。0.2.6 明确用 `launchctl print system/<label>` + pgrep，
+   并在 `--preflight-test` 里固定“plist 在但未加载 = 不警告”。
+
 ## 5. 旧代码里哪些路径故意没有复用
 
 | 旧实现 | 为什么不复用 |
@@ -228,9 +258,9 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
    `ipinfo.io` + `iplocation.net`；必要时重新签发 teamkey（`teamkey-gen`）。
 2. 机主先清掉 Air 上 0.2.2 的残留：`ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`，
    确认无 `ClaudeGuardMVP/runtime.yaml` 进程、`route -n get 1.1.1.1` 回 en0。
-3. 打开 0.2.5 app → 先跑 `--dns-check`（Tailscale 默认 resolver / 系统 DNS 是否正常），
-   再「连接」→ 输管理员密码。验收不看 `netstat`，看
-   `route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 是否为新 utun，
+3. 打开 0.2.6 app → 先跑 `--preflight-test`（10 项，含 plist-only）和 `--dns-check`
+   （系统 DNS / Tailscale 默认 resolver 是否正常），再「连接」→ 输管理员密码。
+   验收不看 `netstat`，看 `route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 是否为新 utun，
    **同时**看 `route -n get 223.5.5.5` / `140.235.96.213` 是否仍是 en0，以及 `dig ipinfo.io`、
    `curl --noproxy '*'` 有没有应答。
 4. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核。

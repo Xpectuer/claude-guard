@@ -63,7 +63,7 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 
 注意：这条只证明「客户端参数 + 中转 + 落地」这一段；**它不证明 TUN 能起**，真实 TUN 仍需第 3 步。
 
-### 2c. 连接前预检：系统 DNS / Tailscale / 旧 ClaudeGuard 服务（0.2.5）
+### 2c. 连接前预检：系统 DNS / Tailscale / 旧 ClaudeGuard 服务（0.2.5 起，0.2.6 修 plist 误报）
 
 Air 的 0.2.4 失败是两层：host route 被 TUN 改道，以及系统 resolver 还是 Tailscale 的
 `100.100.100.100`（SERVFAIL）。连接前先确认：
@@ -88,9 +88,14 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
 ```
 
 - 若 `tailscale DNS override: YES`：**不要**在 app 里硬连。按提示临时关闭 Tailscale DNS
-  （`tailscale set --accept-dns=false`），或把 Wi-Fi DNS 设为 223.5.5.5；0.2.5 不会改 Tailscale。
+  （`tailscale set --accept-dns=false`），或把 Wi-Fi DNS 设为 223.5.5.5；0.2.6 不会改 Tailscale。
 - 若 `legacy service:` 提示旧 `claude-guard-service` 在跑（Air 上是 pid 549）：先停旧服务，
-  或在干净环境测；0.2.5 只提示，不自动 kill。
+  或在干净环境测；0.2.6 只提示，不自动 kill。
+  0.2.6 的判据是 `launchctl print system/com.claudeguard.service` + `pgrep -f claude-guard-service`，
+  **不再看 plist 文件**。Air 复测可先 `sudo launchctl bootout system/com.claudeguard.service`
+  （plist 保留），此时 `legacy service: none`，不应再有误报；测完用
+  `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复。
+  本机可用 `$APP --preflight-test` 先确认 10 项里包含 “plist present but booted out: no legacy warning”。
 - 若 `resolve ipinfo.io: FAIL`：先 `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`，
   修好系统 DNS 再点连接。
 
@@ -102,7 +107,8 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
 - 状态先变「连接中…」，25 秒内变成「已连接（出口 163.61.199.95）」。
 - 同一时间 `ifconfig | grep utun` 会多一个 utun 接口，`inet` 是 `198.18.0.1`。
 - **默认路由不必变**（0.2.3 起只装 `0.0.0.0/1` + `128.0.0.0/1`，两条合起来覆盖全部 IPv4，
-  比 default 更精确；0.2.5 起 `tun.auto-route: false`，这两条也由脚本装），但查找必须选中它：
+  比 default 更精确；0.2.6 起 `tun.auto-route: true` 由 mihomo 装这两条，脚本轮询
+  `route -n get` 等**两半都选中新 utun** 后，才装 /32 host route），查找必须选中它：
 
   ```sh
   netstat -rn -f inet | grep -E '^(0/1|128)'      # 两条都应出现，Netif 都是新 utun
@@ -111,7 +117,7 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   ```
 
   100.64/10（Tailscale）和局域网仍然走原接口，这是预期：MVP 只接管公网 IPv4。
-- **0.2.4/0.2.5 的关键新验收：DNS/代理 IP 不能被 TUN 抓走，系统 DNS 不能还走 Tailscale**。
+- **0.2.4–0.2.6 的关键新验收：DNS/代理 IP 不能被 TUN 抓走，系统 DNS 不能还走 Tailscale**。
   连接成功后立刻：
 
   ```sh
@@ -125,6 +131,8 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   ```
 
   `mihomo.log` 里应有 `physical default: en0 via <网关>`、
+  `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`（或先 `WARN: auto-route did not take
+  both halves after 10s` 再 `fallback route installed: ...`），之后是
   `host routes: … -> en0 via <网关> (ifscope en0)`、
   `host routes survived TUN takeover: … -> en0`、
   `system DNS: Wi-Fi -> 223.5.5.5 119.29.29.29 (session saved, stop restores it)`、
@@ -223,6 +231,10 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 0.2.5 失败文案解析 | 已执行：`--failure-message-test` 5 项全过（取脚本 ERROR 行，不显示通用文案） |
 | 0.2.5 resolver 解析 | 已执行：`--preflight-test` 7 项全过（Air 默认 TS / supplemental / scoped / domain / 空输入） |
 | 0.2.5 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、interface binding PASS；出口 `163.61.199.95` |
-| 0.2.5 真实 TUN + 系统 DNS + Air 预检 | **未执行**：需 Air 机主输密码并先停旧服务/关 Tailscale DNS，按本文件第 2c、3、5 步验 |
+| 0.2.5 真实 TUN + 系统 DNS + Air 预检 | Air 已执行：DNS session 与 `-ifscope` host route 成功，但 0/1 + 128/1 没装上且无 ERROR（见 0.2.6） |
+| 0.2.6 auto-route 等待 / fallback（桩） | 已执行：`route_cleanup_test.py` **143 项全过**（full/half/off、10 s 轮询、`route add -net -interface` fallback、静默失败 exit 16、命令输出 ERROR） |
+| 0.2.6 plist-only preflight（内置） | 已执行：`--preflight-test` **10 项全过**，含 “plist present but booted out: no legacy warning” |
+| 0.2.6 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、binding PASS；出口 `163.61.199.95` |
+| 0.2.6 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务（保留 plist），按第 2c、3、5 步验 |
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |

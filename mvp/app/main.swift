@@ -342,10 +342,12 @@ enum ConfigBuilder {
         tun:
           enable: true
           stack: gvisor
-          # 0.2.5: auto-route stays off. mihomo re-installed 0/1 + 128/1 *after*
-          # our /32 host routes and silently moved them into utunN; start-mihomo.sh
-          # now owns all three routes and adds -ifscope to the host routes.
-          auto-route: false
+          # 0.2.6: mihomo owns 0/1 + 128/1 again. 0.2.5 made the script install
+          # them and on the Air neither half appeared, silently. start-mihomo.sh
+          # now waits for the actual lookup to point at the TUN and only then
+          # adds the -ifscope /32 routes (installing them first lets auto-route
+          # move them into the tunnel, the 0.2.4 failure).
+          auto-route: true
           auto-detect-interface: true
           mtu: 1500
           dns-hijack:
@@ -1107,17 +1109,34 @@ enum DNSProbe {
     /// The old product's root daemon may still own routes/DNS. Detect it for a
     /// warning; never kill it (that needs its own admin approval, and the owner
     /// may still be using it on that machine).
-    static func legacyServiceWarning() -> String? {
-        let pids = Shell.pgrep("claude-guard-service")
+    ///
+    /// 0.2.6: never infer from
+    /// `/Library/LaunchDaemons/com.claudeguard.service.plist`. After
+    /// `launchctl bootout` the plist stays on disk while nothing is loaded —
+    /// exactly the Air retest setup — so the file alone must not warn. Ask
+    /// launchd's system domain and the process table instead.
+    ///
+    /// Pure so `--preflight-test` can prove the booted-out shape (pids empty,
+    /// launchd not loaded, plist still present) stays quiet.
+    static func legacyServiceWarning(pids: [Int32], launchdLoaded: Bool, plistExists: Bool) -> String? {
+        // `plistExists` is deliberately not used as evidence; it is a parameter
+        // only so the test can state the booted-out case explicitly.
         if !pids.isEmpty {
             let list = pids.map(String.init).joined(separator: ",")
             return "旧 ClaudeGuard 服务在跑（pid \(list)），可能与 TUN/路由/DNS 冲突；请先停旧服务或在干净环境测试"
         }
-        let list = Shell.run("/bin/launchctl", ["list"]).output
-        if list.contains("com.claudeguard") {
-            return "launchd 里仍有 com.claudeguard，可能与 TUN/路由/DNS 冲突；请先停旧服务"
+        if launchdLoaded {
+            return "launchd system domain 里仍加载了 com.claudeguard.service，可能与 TUN/路由/DNS 冲突；请先停旧服务"
         }
         return nil
+    }
+
+    static func legacyServiceWarning() -> String? {
+        let loaded = Shell.run("/bin/launchctl", ["print", "system/com.claudeguard.service"]).status == 0
+        return legacyServiceWarning(
+            pids: Shell.pgrep("claude-guard-service"),
+            launchdLoaded: loaded,
+            plistExists: FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.claudeguard.service.plist"))
     }
 }
 
@@ -2311,11 +2330,11 @@ enum CLI {
             let bound = yaml.contains("interface-name: \"\(phys)\"")
                 && yaml.contains("auto-detect-interface: false")
             print("dns/proxy interface binding: \(bound ? "PASS (\(phys))" : "FAIL (missing interface-name/auto-detect-interface)")")
-            // 0.2.5: auto-route off; start-mihomo.sh installs 0/1 + 128/1 and
-            // the -ifscope /32 routes itself.
-            let autoRouteOff = yaml.range(of: "auto-route: false") != nil
-            print("tun auto-route: \(autoRouteOff ? "PASS (script owns 0/1 + 128/1 + /32 host routes)" : "FAIL (auto-route must be false)")")
-            if r.status != 0 || !sniffer || !bound || !autoRouteOff { exit(1) }
+            // 0.2.6: mihomo's auto-route owns 0/1 + 128/1; start-mihomo.sh
+            // waits for the lookup, then adds the /32 host routes with -ifscope.
+            let autoRouteOn = yaml.range(of: "auto-route: true") != nil
+            print("tun auto-route: \(autoRouteOn ? "PASS (mihomo owns 0/1 + 128/1; script waits, then adds -ifscope host routes)" : "FAIL (auto-route must be true)")")
+            if r.status != 0 || !sniffer || !bound || !autoRouteOn { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             exit(1)
@@ -2372,9 +2391,9 @@ enum CLI {
         exit(result.passed ? 0 : (CorePathCheck.interrupted ? 130 : 1))
     }
 
-    /// 0.2.5 preflight the owner can run before clicking 「连接」: is the system
-    /// resolver actually answering, is Tailscale DNS bypassing the TUN, and is
-    /// the old ClaudeGuard service still around? Read-only.
+    /// 0.2.5/0.2.6 preflight the owner can run before clicking 「连接」: is the
+    /// system resolver actually answering, is Tailscale DNS bypassing the TUN,
+    /// and is the old ClaudeGuard service still loaded? Read-only.
     /// Exit 0 = resolvable and no Tailscale default-resolver override.
     static func dnsCheck() -> Int32 {
         let iface = TunProbe.defaultInterface()
@@ -2394,7 +2413,7 @@ enum CLI {
         if override {
             print("tailscale DNS override: YES — 100.100.100.100 是默认 resolver，会绕过 TUN")
             print("  fix: 临时关闭 Tailscale DNS（tailscale set --accept-dns=false），或把 \(service ?? "Wi-Fi") 的 DNS 设为 223.5.5.5/119.29.29.29")
-            print("  0.2.5 不会修改 Tailscale 配置，只提示")
+            print("  0.2.6 不会修改 Tailscale 配置，只提示")
         } else if DNSProbe.tailscalePresent() {
             print("tailscale DNS override: NO（Tailscale 只提供 ts.net supplemental resolver，未接管默认解析）")
         } else {
@@ -2689,6 +2708,15 @@ enum PreflightTest {
               !DNSProbe.tailscaleOverrides(DNSProbe.parseResolvers(domainScoped)))
         check("empty scutil output never claims an override",
               !DNSProbe.tailscaleOverrides(DNSProbe.parseResolvers("")))
+
+        // 0.2.6: a booted-out LaunchDaemon keeps its plist. Only launchd's own
+        // system-domain state and a live process may produce a warning.
+        check("plist present but booted out: no legacy warning",
+              DNSProbe.legacyServiceWarning(pids: [], launchdLoaded: false, plistExists: true) == nil)
+        check("launchd still lists the label: warns without a pid",
+              DNSProbe.legacyServiceWarning(pids: [], launchdLoaded: true, plistExists: true) != nil)
+        check("live process without launchd: warns",
+              DNSProbe.legacyServiceWarning(pids: [549], launchdLoaded: false, plistExists: false) != nil)
 
         print("preflight parsers: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

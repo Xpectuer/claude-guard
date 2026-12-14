@@ -234,12 +234,21 @@ warn_dns_environment() {
 
 # The old product's daemon manages the same routes/DNS. Detect, never kill:
 # stopping it is the owner's call (and needs its own admin approval).
+#
+# 0.2.6: do not infer anything from
+# /Library/LaunchDaemons/com.claudeguard.service.plist. After `launchctl
+# bootout` the plist stays on disk while nothing is loaded, which is exactly the
+# Air retest setup; the plist alone is not evidence. Ask launchd's system
+# domain (`launchctl print system/<label>`) and the process table instead.
 warn_legacy_service() {
   legacy_pids="$(/usr/bin/pgrep -f 'claude-guard-service' 2>/dev/null | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
-  legacy_label="$(/bin/launchctl list 2>/dev/null | /usr/bin/grep -F 'com.claudeguard' || true)"
-  if [ -n "$legacy_pids" ] || [ -n "$legacy_label" ]; then
-    say "WARN: old ClaudeGuard service is running (pids: ${legacy_pids:-none}${legacy_label:+; launchd: com.claudeguard}); it may also manage routes/DNS and conflict with the TUN"
-    say "      stop the old service first or test on a clean machine; 0.2.5 does not kill it"
+  legacy_loaded=""
+  if /bin/launchctl print system/com.claudeguard.service >/dev/null 2>&1; then
+    legacy_loaded="com.claudeguard.service"
+  fi
+  if [ -n "$legacy_pids" ] || [ -n "$legacy_loaded" ]; then
+    say "WARN: old ClaudeGuard service is still loaded/running (pids: ${legacy_pids:-none}${legacy_loaded:+; launchd: $legacy_loaded}); it may also manage routes/DNS and conflict with the TUN"
+    say "      stop the old service first (launchctl bootout system/com.claudeguard.service) or test on a clean machine; 0.2.6 does not kill it"
   fi
 }
 
@@ -488,10 +497,11 @@ install_host_route() {
   return 0
 }
 
-# The /32 routes are installed after the TUN exists (auto-route is off, so
-# nothing else rewrites them), then verified with the lookup that matters. If a
-# route was lost, re-install it once before failing: the Air's 0.2.4 failure was
-# a host route that had silently changed interface.
+# The /32 routes are installed after mihomo's auto-route has taken 0/1 + 128/1
+# (with auto-route, anything installed first is rewritten at takeover), then
+# verified with the lookup that matters. If a route was lost, re-install it once
+# before failing: the Air's 0.2.4 failure was a host route that had silently
+# changed interface.
 verify_host_routes() {
   stage="$1"
   for ip in $HOST_ROUTE_IPS; do
@@ -577,12 +587,12 @@ abort_start() {
   exit 16
 }
 
-# ---- 0.2.3: take over IPv4 routing, and prove the lookup -------------------
-# mihomo's auto-route left the Air with `netstat -rn` showing 128.0.0.0/1 via
-# utun11 while `route -n get 1.1.1.1` and `route -n get 128.1.1.1` both answered
-# en0: the route existed but was never selected, and 0.0.0.0/1 was missing
-# entirely. So install both halves of IPv4 ourselves and verify with the only
-# authority that matters — the routing table lookup, not netstat.
+# ---- 0.2.6: wait for IPv4 takeover, and prove the lookup --------------------
+# 0.2.2's netstat could show 128.0.0.0/1 via utun11 while `route -n get 1.1.1.1`
+# and `route -n get 128.1.1.1` both answered en0: the route existed but was
+# never selected, and 0.0.0.0/1 was missing entirely. mihomo's auto-route owns
+# both halves in 0.2.6, so wait for the lookups (not the log or netstat) and
+# keep a loud, verified `route add` fallback for a core that does not deliver.
 i=0
 while [ "$i" -lt 25 ]; do
   TUN="$(tun_iface)"
@@ -636,42 +646,81 @@ fi
 warn_dns_environment
 
 
-# ---- 0.2.5: install the /32 host routes after the TUN, with -ifscope -------
-# tun.auto-route is false in runtime.yaml; this script owns every route. The
-# /32 routes go in first (they are more specific), then the two /1 halves.
+# ---- 0.2.6: mihomo's auto-route owns 0/1 + 128/1 again ---------------------
+# 0.2.5 set tun.auto-route: false and installed both halves here. On the Air
+# neither half appeared, the script printed no ERROR, and the app's exit probe
+# failed 25 s later; the /32 host routes and the DNS session were fine. 0.2.3 /
+# 0.2.4 proved mihomo's auto-route does install both halves, so it owns them.
+#
+# The log is not evidence. Poll the routing lookup itself (`route -n get`), the
+# only authority for what traffic actually selects, and require both halves
+# before touching the /32 routes.
+auto_route_ready() {
+  [ "$(route_iface 1.1.1.1)" = "$TUN" ] && [ "$(route_iface 128.1.1.1)" = "$TUN" ]
+}
+
+say "waiting for auto-route: 0.0.0.0/1 + 128.0.0.0/1 -> $TUN (max 10s)"
+i=0
+while [ "$i" -lt 40 ]; do
+  auto_route_ready && break
+  sleep 0.25
+  i=$((i + 1))
+done
+
+if auto_route_ready; then
+  say "auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> $TUN"
+else
+  got_a="$(route_iface 1.1.1.1)"
+  got_b="$(route_iface 128.1.1.1)"
+  say "WARN: auto-route did not take both halves after 10s (1.1.1.1 -> ${got_a:-none}, 128.1.1.1 -> ${got_b:-none}); installing them with route add"
+  for pair in "0.0.0.0/1:1.1.1.1" "128.0.0.0/1:128.1.1.1"; do
+    net="${pair%%:*}"
+    probe="${pair##*:}"
+    [ "$(route_iface "$probe")" = "$TUN" ] && continue
+    out="$(/sbin/route add -net "$net" -interface "$TUN" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      # "File exists" means an entry is present but the lookup does not select
+      # it (a scoped route from the core). Drop and re-add: a plain interface
+      # route is what unbound sockets actually follow.
+      say "route add -net $net -interface $TUN failed (exit $rc): ${out:-no output}; deleting and retrying"
+      dout="$(/sbin/route delete -net "$net" 2>&1)"
+      drc=$?
+      say "route delete -net $net (exit $drc): ${dout:-no output}"
+      out="$(/sbin/route add -net "$net" -interface "$TUN" 2>&1)"
+      rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+      say "ERROR: route add -net $net -interface $TUN failed (exit $rc): ${out:-no output}"
+    else
+      say "fallback route installed: $net -> $TUN"
+    fi
+  done
+  if ! auto_route_ready; then
+    got_a="$(route_iface 1.1.1.1)"
+    got_b="$(route_iface 128.1.1.1)"
+    abort_start "IPv4 takeover failed after the auto-route fallback: 1.1.1.1 -> ${got_a:-none}, 128.1.1.1 -> ${got_b:-none}, expected $TUN"
+  fi
+  say "fallback routes verified: 0.0.0.0/1 + 128.0.0.0/1 -> $TUN"
+fi
+
+# The /32 host routes go in only after the takeover. 0.2.4 installed them
+# first; auto-route then rewrote the gateway hop and moved them into the TUN.
+# -ifscope keeps them on the physical NIC even while 0/1 points into the tunnel.
 for ip in $HOST_ROUTE_IPS; do
   install_host_route "$ip"
 done
 say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW} (ifscope $PHYS_IF)"
 
-ensure_route() {
-  net="$1"
-  probe="$2"
-  # `change` keeps an existing entry's flags, so it may "succeed" on a scoped
-  # route that still loses the lookup. Fall back to delete + add, which yields
-  # a plain interface route that unbound sockets actually follow.
-  /sbin/route change -net "$net" -interface "$TUN" >/dev/null 2>&1 || \
-    /sbin/route add -net "$net" -interface "$TUN" >/dev/null 2>&1 || true
-  if [ "$(route_iface "$probe")" != "$TUN" ]; then
-    /sbin/route delete -net "$net" >/dev/null 2>&1 || true
-    /sbin/route add -net "$net" -interface "$TUN" >/dev/null 2>&1 || true
-  fi
-  picked="$(route_iface "$probe")"
-  if [ "$picked" != "$TUN" ]; then
-    abort_start "route lookup for $probe uses ${picked:-none}, expected $TUN ($net)"
-  fi
-}
-
-ensure_route 0.0.0.0/1 1.1.1.1
-ensure_route 128.0.0.0/1 128.1.1.1
-
-# The /32 host routes are more specific than 0/1 + 128/1, but "installed" is not
-# "selected" on macOS (0.2.2). Verify every DNS/proxy target again after the
-# takeover; a TUN answer here means DNS will loop back into mihomo and die.
-# 0.2.5 re-installs a lost route once (with -ifscope) before failing, and the
+# "Installed" is not "selected" on macOS (0.2.2). Verify every DNS/proxy target
+# after the takeover; a TUN answer here means DNS will loop back into mihomo and
+# die. A lost route is re-installed once (with -ifscope) before failing, and the
 # error names the target and the interface actually selected.
 verify_host_routes "after TUN takeover"
 say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
+# The takeover may have failed a mihomo DNS dial before the /32 routes existed;
+# start (and abort_start) already flush, this clears anything from that window.
+flush_dns
 
 # From here on the machine is fully taken over: everything below is read-only
 # reporting. A failure after this point would leave DNS on the session value,

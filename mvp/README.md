@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.5`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.6`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -54,7 +54,7 @@ cd mvp
 
 ```
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.4.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.6.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -103,7 +103,7 @@ ClaudeGuardMVP.app/Contents/
 1. 读取 teamkey（Ed25519 验签 → AES-256-GCM 解密），明文只在内存。
 2. 生成 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml`（`chmod 600`），内容：
    单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: false`）、
-   `tun`（`gvisor` / `auto-route: false` / `auto-detect-interface` / `mtu 1500` /
+   `tun`（`gvisor` / `auto-route: true` / `auto-detect-interface` / `mtu 1500` /
    `dns-hijack any:53` / `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
    `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起：TLS SNI / HTTP Host，
    `override-destination: true`）、规则（每个 Claude 域 +
@@ -118,9 +118,10 @@ ClaudeGuardMVP.app/Contents/
    见「0.2.2」一节。0.2.3 起脚本还会显式装 `0.0.0.0/1` + `128.0.0.0/1` 路由并用
    `route -n get` 验收，装不上就直接失败退出（不留下半接管状态），见「0.2.3」一节。
    0.2.4 起给 DNS 上游和代理服务器装 /32 host route，并把接口名写进 `runtime.yaml` 的
-   `dns.interface-name` / `proxies[].interface-name`；0.2.5 起 `tun.auto-route: false`，
-   由脚本在 TUN 起来后统一装 /32（`-ifscope <物理接口>`）和 `0.0.0.0/1` + `128.0.0.0/1`，
-   再用系统 DNS session 把解析器临时指到 223.5.5.5/119.29.29.29，见「0.2.5」「0.2.4」一节。
+   `dns.interface-name` / `proxies[].interface-name`；0.2.6 起 `tun.auto-route: true`
+   由 mihomo 装 `0.0.0.0/1` + `128.0.0.0/1`，脚本轮询 `route -n get` 等两半都进 TUN 后，
+   再装 /32（`-ifscope <物理接口>`），并用系统 DNS session 把解析器临时指到
+   223.5.5.5/119.29.29.29，见「0.2.6」「0.2.5」「0.2.4」一节。
 5. 每 2 秒请求一次 teamkey 的 `probe_urls`（URLSession，`connectionProxyDictionary = [:]`，
    完全绕开系统代理和代理环境变量），最多约 25 秒；等于 `expected_exit_ip` 才显示已连接。
    25 秒不对就把 `route -n get` 的接口、`scutil --dns` 摘要、`mihomo.log` 尾部写进
@@ -149,7 +150,96 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+## 0.2.6（2026-12-14）：auto-route 交还 mihomo + 等查找生效再装 host route + preflight 不再误报 plist
+
+### Air 上 0.2.5 的现场（机主 13:38–13:39）
+
+- 13:38:13 mihomo 启动，TUN `utun13` up，sniffer loaded。
+- 13:38:17 系统 DNS session 保存并设为 223.5.5.5 / 119.29.29.29；
+  223.5.5.5 / 119.29.29.29 / 140.235.96.213 的 host route 都装了 `-ifscope en0`，
+  日志有 `survived TUN takeover`。
+- **`0.0.0.0/1` + `128.0.0.0/1` 从未装上**：13:39:06/14/26 的 `route -n get 1.1.1.1` 和
+  `128.1.1.1` 都返回 en0；mihomo.log 在 host routes 之后既没有 0/1+128/1 成功行，也没有 ERROR 行。
+- app 的 25 秒出口检查失败（116.237.168.77），自动断开；13:39:25 mihomo shutdown，
+  DNS 恢复，utun13 消失。不是 watcher 抢跑（启动 20 秒后查找仍是 en0）。
+
+### 根因
+
+0.2.5 把 `tun.auto-route` 设为 false，让 `start-mihomo.sh` 自己装两半。Air 上这一段
+既没生效也没报错，而 host routes（TUN 后加、带 `-ifscope`）和 DNS session 都正常，
+说明问题集中在脚本的 0/1 + 128/1 安装路径（顺序/变量/静默失败/命令没执行）。
+不再维护两套路由逻辑：mihomo 的 auto-route 在 0.2.3/0.2.4 上证明能装，交还给它，
+脚本只负责“等查找真的选中 TUN”和“把 /32 钉在物理 NIC 上”。
+
+### 1) 路由交还 mihomo，脚本等“查找生效”后再装 /32
+
+- `runtime.yaml` 改回 `tun.auto-route: true`。
+- 启动后轮询 `route -n get 1.1.1.1` / `128.1.1.1`（每 0.25 s，最多 10 s），两半都指向
+  新 TUN 才算成功；**不看日志、不看 `netstat`**（0.2.2 的“表里有、查找不选”）。
+- 成功后才装 /32 host route（0.2.5 已验证的 `-ifscope <物理接口>` + gateway-pin fallback），
+  再逐个 `route -n get` 验收。顺序必须是 auto-route 之后，否则会被 auto-route 改道（0.2.4）。
+- 10 秒后仍缺一半：`route add -net <net> -interface <tun>` 补；若报 “File exists” 先
+  `route delete` 再 add；命令输出（stdout+stderr）写进 `mihomo.log` 和 app 的失败文案；
+  仍不生效就 `exit 16`，照旧 kill mihomo、destroy 自己的 TUN、恢复 DNS。
+- 删掉 0.2.5 的 `ensure_route` 和“脚本先装 0/1、auto-route false”路径，避免两套逻辑。
+
+### 2) preflight 不再把“plist 还在”当成旧服务在跑
+
+- start 脚本和 app 都改用 `launchctl print system/com.claudeguard.service` +
+  `pgrep -f claude-guard-service`；`/Library/LaunchDaemons/com.claudeguard.service.plist`
+  存在与否不再作为判据。
+- `launchctl bootout` 后 plist 保留、服务未加载，不再警告；`--preflight-test` 新增
+  “plist 存在但未加载 = 不警告”，以及“launchd 已加载 / 只有进程”仍警告。
+
+### 3) 保留 0.2.5 已好的部分
+
+系统 DNS session 保存/设置/恢复、start/stop/abort flush DNS、`-ifscope` + gateway-pin、
+真实 ERROR 文案、TUN destroy/down fallback、25 秒诊断，均未改。
+
+### 本机验证（普通用户，未提权，未动真实路由/系统代理/DNS）
+
+| 检查 | 方法 | 结果 |
+| --- | --- | --- |
+| start/stop 语法 | `sh -n start-mihomo.sh stop-mihomo.sh` | 通过 |
+| 0.2.6 桩测 | `python3 tests/route_cleanup_test.py` | **143 项全过**：auto-route full/half/off、10 s 等待、fallback add、静默失败 exit 16、命令输出 ERROR、booted-out plist 不警告，以及原有 `-ifscope` / DNS session / TUN 清理场景 |
+| `mihomo -t` | 生成的 runtime.yaml | PASS（77 行，`auto-route: true`） |
+| 配置/绑定/`mihomo -t` | `--selftest` | PASS：`tun auto-route: PASS (mihomo owns 0/1 + 128/1; script waits, then adds -ifscope host routes)`、`mihomo -t: PASS`、interface binding PASS |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95` |
+| preflight 解析/旧服务 | `--preflight-test` | **10 项全过**（7 个 resolver + 3 个旧服务状态，含 plist-only 不警告） |
+| 失败文案解析 | `--failure-message-test` | 5 项全过 |
+| 签名 / bundle 无构建机路径 | `codesign --verify` / `build.sh` 内 grep | valid on disk；0 命中 |
+| 真实 root 起停 TUN / Air | — | **未在本机执行**（需密码且会改本机路由/DNS）；按下面入口由机主在 Air 上验 |
+
+交付物：
+
+```
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app          # 0.2.6 (CFBundleVersion 8)
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.6.zip    # 不覆盖 0.2.5
+zip sha256         4e235078da2a800ab4f7c24388c188baff5ebc2ac09c97f26361724d16122f69
+主二进制 sha256     87b2b454107233d769a6ff29395cde517d8d53ce6d80ae059526ad8bcda13e20
+```
+
+### Air 复测入口（0.2.6）
+
+0. 停旧服务：`sudo launchctl bootout system/com.claudeguard.service`（**plist 保留**，测完用
+   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
+   0.2.6 不应再因为 plist 还在而警告。
+1. Taildrop 收到 `ClaudeGuardMVP-0.2.6.zip`（**不要再传 teamkey**），sha256 应为
+   `4e235078…16122f69`，`CFBundleShortVersionString` 为 `0.2.6`。不覆盖 Air 上的 0.2.5 zip。
+2. 系统 DNS 正常即可（0.2.5 的 `--dns-check` 已显示 Tailscale 只是 supplemental，不用关）。
+3. `$APP --preflight-test` 应 10/10；`$APP --dns-check` 的 `legacy service:` 应为 none。
+4. 点「连接」输密码。先验 `route -n get 1.1.1.1` / `128.1.1.1` 是新 utun；再验
+   `route -n get 223.5.5.5` / `119.29.29.29` / `140.235.96.213` 是 en0，`dig ipinfo.io`、
+   `curl --noproxy '*' -sS https://ipinfo.io/ip` 正常，出口 `163.61.199.95`。
+   mihomo.log 应有 `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`，或
+   `WARN: auto-route did not take both halves after 10s` 后跟 `fallback route installed`。
+5. 「断开」后 DNS/route/TUN 恢复；把 mihomo.log 里上面那几行和 `last-connect-diagnostics.txt`
+   （若失败）发回。
+
 ## 0.2.5（2026-12-14）：host route 绑接口 + 系统 DNS 按 session 接管 + 旧服务/Tailscale 预检
+
+> 0.2.6 已撤回本节的路由方案：`tun.auto-route` 交还 mihomo，脚本只等查找生效后再装
+> `-ifscope` /32；原因见上一节。这里保留 0.2.5 当时的设计与 Air 证据。
 
 ### Air 上 0.2.4 的现场（机主 13:11）
 

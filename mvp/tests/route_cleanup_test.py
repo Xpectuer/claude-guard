@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Stub-based tests for the 0.2.4 start/stop scripts.
+"""Stub-based tests for the 0.2.6 start/stop scripts.
 
 Nothing here touches the real routing table, the real interfaces or the real
 system proxy: the scripts are copied into a temp dir with their absolute tool
 paths rewritten to stubs (`route`, `ifconfig`, `dscacheutil`, `dig`, `mihomo`)
 that keep a small JSON route/interface table.
+
+0.2.6 scenarios drive the core's auto-route behaviour (full / half / off) and
+prove the script waits for the lookup, falls back with an explicit command
+output, and only then installs the `-ifscope` /32 routes.
 
 Run: python3 mvp/tests/route_cleanup_test.py
 Exit 0 only when every scenario passes.
@@ -93,6 +97,13 @@ if "-net" in args:
     key = args[args.index("-net") + 1]
     if op == "delete":
         s["routes"].pop(key, None); save(s); sys.exit(0)
+    if s.get("reject_net_routes"):
+        sys.stderr.write("route: writing to routing socket: Network is down\n")
+        sys.exit(1)
+    if s.get("drop_net_routes"):
+        # Accept silently, install nothing: the Air's 0.2.5 0/1 path failed
+        # without a command error, so the script must verify, not trust rc.
+        sys.exit(0)
     if op == "change" and key not in s["routes"]: sys.exit(1)
     if op == "add" and key in s["routes"]: sys.exit(1)
     iface = args[args.index("-interface") + 1] if "-interface" in args else "unknown"
@@ -170,13 +181,24 @@ sys.exit(0)
 LAUNCHCTL_STUB = r"""#!/usr/bin/env python3
 import json, os, sys
 with open(os.path.join(os.environ["MVP_TEST_STATE"], "state.json")) as f: s = json.load(f)
-if sys.argv[1:] != ["list"]:
-    sys.exit(2)
-print("PID\tStatus\tLabel")
-print("-\t0\tcom.apple.example")
-if s.get("legacy_launchd"):
-    print("-\t0\tcom.claudeguard.service")
-sys.exit(0)
+args = sys.argv[1:]
+# 0.2.6: the script/preflight ask launchd's system domain. A booted-out
+# service keeps its plist but is not loaded, so `print` must fail.
+if args == ["print", "system/com.claudeguard.service"]:
+    if s.get("legacy_launchd"):
+        print("com.claudeguard.service = {")
+        print("\tactive count = 1")
+        print("}")
+        sys.exit(0)
+    sys.stderr.write("Could not find service \"com.claudeguard.service\" in domain for system\n")
+    sys.exit(113)
+if args == ["list"]:
+    print("PID\tStatus\tLabel")
+    print("-\t0\tcom.apple.example")
+    if s.get("legacy_launchd"):
+        print("-\t0\tcom.claudeguard.service")
+    sys.exit(0)
+sys.exit(2)
 """
 
 PGREP_STUB = r"""#!/usr/bin/env python3
@@ -259,11 +281,27 @@ def load():
     with open(state_path) as f: return json.load(f)
 def save(s):
     with open(state_path, "w") as f: json.dump(s, f)
+def note(line):
+    with open(os.path.join(os.environ["MVP_TEST_STATE"], "route.log"), "a") as f:
+        f.write(line + "\n")
 if "-t" in sys.argv: sys.exit(0)
 s = load()
 tun = s.get("tun_on_start")
 if tun:
     s["interfaces"][tun] = {"inet": "198.18.0.1", "up": True}
+    # 0.2.6: tun.auto-route is true, so the core installs both halves. Modes:
+    #   full -> both (the Air 0.2.3/0.2.4 behaviour), half -> only 128/1,
+    #   off  -> neither (the 0.2.5 silent failure the script must catch).
+    mode = s.get("auto_route", "full")
+    halves = ["0.0.0.0/1", "128.0.0.0/1"]
+    if mode == "half": halves = ["128.0.0.0/1"]
+    if mode == "off": halves = []
+    for key in halves:
+        s["routes"][key] = {"iface": tun, "gateway": None}
+        note("auto-route add -net %s -interface %s" % (key, tun))
+    if s.get("drop_host_on_tun_takeover"):
+        for k in list(s["routes"]):
+            if k.startswith("host:"): del s["routes"][k]
     save(s)
 def on_term(signum, frame):
     s = load()
@@ -356,8 +394,14 @@ class Env:
             "legacy_process": False,
             "legacy_pid": 549,
             "legacy_launchd": False,
+            # 0.2.6: a booted-out service leaves this plist behind; the script
+            # must not warn on the file alone.
+            "legacy_plist": True,
             "reject_ifscope": False,
             "ifscope_hidden": False,
+            # 0.2.6: how the core's auto-route behaves on start.
+            "auto_route": "full",
+            "drop_net_routes": False,
         }
         self.save()
         self._prepare_script(START, "start-mihomo.sh")
@@ -472,7 +516,7 @@ class Test:
 
 
 def scenario_happy(t, e, proxy="140.235.96.213"):
-    print("\n== happy path: host routes before 0/1, lookups survive the takeover")
+    print("\n== happy path: auto-route takes 0/1, then host routes keep en0")
     r = e.run("start-mihomo.sh")
     e.load()
     t.check("start rc=0", r.returncode == 0, "rc=%s out=%s" % (r.returncode, r.stderr[-500:]))
@@ -483,15 +527,19 @@ def scenario_happy(t, e, proxy="140.235.96.213"):
         route = e.route(key)
         t.check("%s -> utun11" % key, route is not None and route.get("iface") == "utun11", str(route))
     log = e.route_log()
+    auto_lines = [i for i, line in enumerate(log) if line.startswith("auto-route add -net")]
     host_lines = [i for i, line in enumerate(log) if "-host" in line]
-    net_lines = [i for i, line in enumerate(log) if "-net 0.0.0.0/1" in line or "-net 128.0.0.0/1" in line]
-    t.check("host routes installed before 0/1", host_lines and net_lines and max(host_lines[:3]) < min(net_lines),
-            "host=%s net=%s" % (host_lines, net_lines))
+    t.check("core auto-route installed both halves", len(auto_lines) == 2, "\n".join(log))
+    t.check("host routes installed after auto-route",
+            host_lines and auto_lines and min(host_lines) > max(auto_lines),
+            "auto=%s host=%s" % (auto_lines, host_lines))
     t.check("host routes carry -ifscope en0",
             any("-host 223.5.5.5 192.168.5.1 -ifscope en0" in line for line in log),
             "\n".join(log[i] for i in host_lines[:6]))
     t.check("tun.name records utun11", os.path.exists(os.path.join(e.runtime, "tun.name"))
             and open(os.path.join(e.runtime, "tun.name")).read().strip() == "utun11")
+    t.check("output says auto-route took both halves", "auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utun11" in r.stderr,
+            r.stderr[-600:])
     t.check("output says host routes survived", "host routes survived TUN takeover" in r.stderr)
     # 0.2.5 system DNS session.
     session = e.dns_session_path()
@@ -577,8 +625,8 @@ def scenario_no_physical_default(t):
 def scenario_host_route_lost(t):
     print("\n== host route lost after the /1 takeover: re-install fails, abort 16, destroy the TUN")
     e = Env("host-lost")
-    # auto-route is off, but a host route that cannot be (re)installed must still
-    # fail the start rather than leave DNS going into the tunnel.
+    # 0.2.6: auto-route took 0/1, but a /32 that cannot be (re)installed must
+    # still fail the start rather than leave DNS going into the tunnel.
     e.state["drop_host_on_tun_takeover"] = True
     e.state["drop_host_routes"] = True
     e.state["leave_tun_on_exit"] = True
@@ -864,7 +912,7 @@ def scenario_tailscale_precheck(t):
 
 
 def scenario_legacy_service_precheck(t):
-    print("\n== old ClaudeGuard service: warn, never kill")
+    print("\n== old ClaudeGuard service: warn only when launchd/pid says so, never kill")
     e = Env("legacy")
     e.state["legacy_process"] = True
     e.save()
@@ -872,8 +920,8 @@ def scenario_legacy_service_precheck(t):
         r = e.run("start-mihomo.sh")
         t.check("start rc=0", r.returncode == 0, r.stderr[-400:])
         t.check("warning names the old service and pid",
-                "old ClaudeGuard service is running (pids: 549" in r.stderr, r.stderr[-700:])
-        t.check("warning says it will not be killed", "0.2.5 does not kill it" in r.stderr)
+                "old ClaudeGuard service is still loaded/running (pids: 549" in r.stderr, r.stderr[-700:])
+        t.check("warning says it will not be killed", "0.2.6 does not kill it" in r.stderr)
         t.check("mihomo still started (warning is not a block)", "started pid" in r.stdout)
     finally:
         e.run("stop-mihomo.sh")
@@ -884,10 +932,128 @@ def scenario_legacy_service_precheck(t):
     e2.save()
     try:
         r = e2.run("start-mihomo.sh")
-        t.check("launchd label is detected", "launchd: com.claudeguard" in r.stderr, r.stderr[-600:])
+        t.check("system-domain launchd label is detected",
+                "launchd: com.claudeguard.service" in r.stderr, r.stderr[-600:])
     finally:
         e2.run("stop-mihomo.sh")
         e2.cleanup()
+
+    # The Air retest shape: `launchctl bootout` removed the service but left
+    # /Library/LaunchDaemons/com.claudeguard.service.plist on disk. The file is
+    # not evidence; only launchd's system domain and a pid may warn.
+    e3 = Env("legacy-plist-only")
+    e3.state["legacy_plist"] = True
+    e3.save()
+    try:
+        r = e3.run("start-mihomo.sh")
+        t.check("booted-out service with a leftover plist does not warn",
+                "old ClaudeGuard service" not in r.stderr, r.stderr[-600:])
+        t.check("start still succeeds", r.returncode == 0, r.stderr[-600:])
+    finally:
+        e3.run("stop-mihomo.sh")
+        e3.cleanup()
+
+
+def scenario_auto_route_missing(t):
+    print("\n== core installs no 0/1: wait, fall back with route add, start succeeds")
+    e = Env("auto-route-off")
+    e.state["auto_route"] = "off"
+    e.save()
+    try:
+        started = time.time()
+        r = e.run("start-mihomo.sh", timeout=90)
+        elapsed = time.time() - started
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-700:])
+        t.check("script polled the full 10s auto-route window", elapsed >= 9.5, "%.1fs" % elapsed)
+        t.check("warning says auto-route did not take both halves",
+                "auto-route did not take both halves after 10s" in r.stderr, r.stderr[-900:])
+        for key in ("0.0.0.0/1", "128.0.0.0/1"):
+            route = e.route(key)
+            t.check("%s installed by the fallback" % key,
+                    route is not None and route.get("iface") == "utun11", str(route))
+        log = e.route_log()
+        t.check("fallback used route add -net -interface utun11",
+                any(line.startswith("add -net 0.0.0.0/1 -interface utun11") for line in log),
+                "\n".join(log[-8:]))
+        t.check("script logged the installed fallback",
+                "fallback route installed: 0.0.0.0/1 -> utun11" in r.stderr, r.stderr[-900:])
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            route = e.route("host:" + ip)
+            t.check("host route %s still en0" % ip, route is not None and route.get("iface") == "en0", str(route))
+        t.check("host routes survived the fallback", "host routes survived TUN takeover" in r.stderr)
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_auto_route_half(t):
+    print("\n== core installs only 128/1: fallback adds the missing 0/1 only")
+    e = Env("auto-route-half")
+    e.state["auto_route"] = "half"
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh", timeout=90)
+        e.load()
+        t.check("start rc=0", r.returncode == 0, r.stderr[-700:])
+        for key in ("0.0.0.0/1", "128.0.0.0/1"):
+            t.check("%s -> utun11" % key,
+                    (e.route(key) or {}).get("iface") == "utun11", str(e.route(key)))
+        log = e.route_log()
+        t.check("only the missing half was added by the fallback",
+                any(line.startswith("add -net 0.0.0.0/1") for line in log)
+                and not any(line.startswith("add -net 128.0.0.0/1") for line in log),
+                "\n".join(log[-8:]))
+        t.check("warning names the half still on en0",
+                "1.1.1.1 -> en0, 128.1.1.1 -> utun11" in r.stderr, r.stderr[-900:])
+    finally:
+        e.run("stop-mihomo.sh")
+        e.cleanup()
+
+
+def scenario_auto_route_silent_failure(t):
+    print("\n== auto-route missing and route add silently does nothing: exit 16")
+    e = Env("auto-route-silent")
+    e.state["auto_route"] = "off"
+    e.state["drop_net_routes"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh", timeout=90)
+        e.load()
+        t.check("start rc=16", r.returncode == 16, "rc=%s out=%s" % (r.returncode, r.stderr[-900:]))
+        t.check("ERROR names both probes and the expected TUN",
+                "IPv4 takeover failed after the auto-route fallback: 1.1.1.1 -> en0, 128.1.1.1 -> en0, expected utun11" in r.stderr,
+                r.stderr[-1000:])
+        t.check("fallback command line is in the log",
+                "fallback route installed: 0.0.0.0/1 -> utun11" in r.stderr, r.stderr[-1000:])
+        t.check("TUN destroyed", e.iface("utun11") is None)
+        t.check("pid removed", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("DNS restored after the abort", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("DNS session removed", not os.path.exists(e.dns_session_path()))
+    finally:
+        e.cleanup()
+
+
+def scenario_auto_route_command_error(t):
+    print("\n== auto-route missing and route add fails: ERROR prints the command output, exit 16")
+    e = Env("auto-route-error")
+    e.state["auto_route"] = "off"
+    e.state["reject_net_routes"] = True
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh", timeout=90)
+        e.load()
+        t.check("start rc=16", r.returncode == 16, "rc=%s out=%s" % (r.returncode, r.stderr[-900:]))
+        t.check("ERROR carries route's own output",
+                "ERROR: route add -net 0.0.0.0/1 -interface utun11 failed (exit 1): route: writing to routing socket: Network is down" in r.stderr,
+                r.stderr[-1200:])
+        t.check("the failed add was followed by delete + retry",
+                "deleting and retrying" in r.stderr and "route delete -net 0.0.0.0/1" in r.stderr,
+                r.stderr[-1200:])
+        t.check("TUN destroyed", e.iface("utun11") is None)
+        t.check("DNS restored", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+    finally:
+        e.cleanup()
 
 
 def main():
@@ -909,6 +1075,10 @@ def main():
     scenario_leftover_session_at_start(t)
     scenario_tailscale_precheck(t)
     scenario_legacy_service_precheck(t)
+    scenario_auto_route_missing(t)
+    scenario_auto_route_half(t)
+    scenario_auto_route_silent_failure(t)
+    scenario_auto_route_command_error(t)
     return 0 if t.summary() else 1
 
 
