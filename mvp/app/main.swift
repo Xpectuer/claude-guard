@@ -86,6 +86,7 @@ struct TeamKey: Decodable {
     let schemaVersion: Int?
     let memberName: String?
     let dnsProfile: String?
+    let expiresAt: String?
     let relay: Relay
     let constraints: Constraints
 
@@ -93,6 +94,7 @@ struct TeamKey: Decodable {
         case schemaVersion = "schema_version"
         case memberName = "member_name"
         case dnsProfile = "dns_profile"
+        case expiresAt = "expires_at"
         case relay, constraints
     }
 }
@@ -956,6 +958,20 @@ enum TunProbe {
     /// True when our own mihomo is alive — even though it is root-owned.
     static func ourProcessRunning() -> Bool { !runningPIDs().isEmpty }
 
+    /// Read-only check for an isolated CLI session (`/Library/Application Support/ClaudeGuardMVP/session`).
+    /// The GUI must never label a CLI session as GUI-connected or run GUI stop on it.
+    static func cliSessionRunning() -> Bool {
+        let cliRuntime = "/Library/Application Support/ClaudeGuardMVP/session/runtime.yaml"
+        let out = Shell.run("/bin/ps", ["-axo", "pid=,command="]).output
+        for line in out.split(separator: "\n") {
+            let text = String(line).trimmingCharacters(in: .whitespaces)
+            guard let space = text.firstIndex(of: " "),
+                  let pid = Int32(text[text.startIndex..<space]), pid > 1 else { continue }
+            if String(text[space...]).contains(cliRuntime) { return true }
+        }
+        return false
+    }
+
     static func pidFromFile() -> Int32? {
         guard let raw = try? String(contentsOf: Env.pidFile, encoding: .utf8) else { return nil }
         return Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -985,6 +1001,7 @@ enum TunProbe {
     /// reclaimable at reboot (Air: `ifconfig utunN destroy` -> SIOCIFDESTROY
     /// EINVAL) and must not keep the app in a warn/retry loop forever.
     static func residualTun() -> String? {
+        if cliSessionRunning() && !ourProcessRunning() { return nil }
         guard let tun = tunInterface() else { return nil }
         if tunIsUp(tun) { return tun }
         if routeInterface("1.1.1.1") == tun || routeInterface("128.1.1.1") == tun { return tun }
@@ -2202,31 +2219,555 @@ enum SnifferRouteTest {
     }
 }
 
+// MARK: - TeamKey expiry, redaction, and UI presentation model (3.x UX)
+
+enum TeamKeyStatus: Equatable {
+    case loading
+    case missing
+    case invalid
+    case validUnknownExpiry
+    case validUntil(String) // YYYY-MM-DD in original timezone
+    case expired
+
+    var isUsable: Bool {
+        switch self {
+        case .validUnknownExpiry, .validUntil: return true
+        default: return false
+        }
+    }
+}
+
+enum TeamKeyExpiry {
+    /// Only an ISO-8601 timestamp with an explicit timezone (`Z` or `±HH:MM`)
+    /// from the Ed25519-signed & AES-256-GCM-authenticated payload is trusted.
+    /// Never infer expiry from file mtime, proxy backup 12h TTL, or network errors.
+    static func evaluate(_ raw: String?, now: Date = Date()) -> TeamKeyStatus {
+        guard let raw else { return .validUnknownExpiry }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .validUnknownExpiry }
+        let pattern = #"^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let dateRange = Range(match.range(at: 1), in: trimmed),
+              let instant = parseISO8601(trimmed) else {
+            return .validUnknownExpiry
+        }
+        if instant <= now {
+            return .expired
+        }
+        return .validUntil(String(trimmed[dateRange]))
+    }
+
+    private static func parseISO8601(_ text: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: text) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: text)
+    }
+}
+
+enum Redactor {
+    static func maskMember(_ name: String?) -> String {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return "未命名"
+        }
+        let chars = Array(name)
+        if chars.count <= 2 { return "***" }
+        return "\(chars.first!)***\(chars.last!)"
+    }
+
+    static func maskIP(_ ip: String?) -> String {
+        guard let ip = ip?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty else {
+            return "未知"
+        }
+        let v4 = ip.split(separator: ".", omittingEmptySubsequences: false)
+        if v4.count == 4 {
+            return "\(v4[0]).***.***.\(v4[3])"
+        }
+        if ip.contains(":") {
+            let v6 = ip.split(separator: ":", omittingEmptySubsequences: true)
+            if v6.count >= 2 { return "\(v6.first!):***:\(v6.last!)" }
+            return "***"
+        }
+        return "***"
+    }
+
+    static func sanitizeDiagnostic(_ text: String) -> String {
+        var out = TunProbe.redact(text)
+        let pathPatterns = [
+            #"(?:/[A-Za-z0-9._~-]+){2,}"#,
+            #"~/[^\s，。；（）()]+"#
+        ]
+        for pattern in pathPatterns {
+            out = out.replacingOccurrences(of: pattern, with: "[已脱敏]", options: .regularExpression)
+        }
+        if let regex = try? NSRegularExpression(pattern: #"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"#) {
+            let ns = out as NSString
+            let matches = regex.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let first = ns.substring(with: m.range(at: 1))
+                let last = ns.substring(with: m.range(at: 4))
+                out = (out as NSString).replacingCharacters(in: m.range, with: "\(first).***.***.\(last)")
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+struct DiagnosticFailureSummary: Equatable {
+    let stage: String
+    let reason: String
+}
+
+struct MainWindowPresentation: Equatable {
+    enum HeroIcon: Equatable {
+        case idle
+        case busy
+        case connected
+        case warning
+    }
+
+    enum CTAStyle: Equatable {
+        case prominent
+        case secondary
+        case disabled
+    }
+
+    enum CTAAction: Equatable {
+        case none
+        case connect
+        case disconnect
+        case importTeamKey
+        case disableSystemProxy
+        case restoreSystemProxy
+    }
+
+    let icon: HeroIcon
+    let title: String
+    let hint: String?
+    let exitText: String
+    let keyPrimaryText: String
+    let keySecondaryText: String?
+    let keyIsAlert: Bool
+    let showInlineReplaceKey: Bool
+    let ctaTitle: String
+    let ctaStyle: CTAStyle
+    let ctaAction: CTAAction
+    let ctaDisabled: Bool
+    let showSecondaryRestoreProxy: Bool
+
+    var announcementText: String {
+        if let hint, !hint.isEmpty {
+            return "\(title)。\(hint)"
+        }
+        return "\(title)，出口\(exitText)"
+    }
+
+    static func keyDisplay(for status: TeamKeyStatus) -> (primary: String, secondary: String?, isAlert: Bool) {
+        switch status {
+        case .loading:
+            return ("正在确认", nil, false)
+        case .missing:
+            return ("未导入", nil, false)
+        case .invalid:
+            return ("无法验证", nil, true)
+        case .validUnknownExpiry:
+            return ("可用", "· 有效期未知", false)
+        case .validUntil(let dateLabel):
+            return ("可用", "· 至 \(dateLabel)", false)
+        case .expired:
+            return ("已过期", nil, true)
+        }
+    }
+
+    static func resolve(
+        phase: AppModel.Phase,
+        teamKeyStatus: TeamKeyStatus,
+        proxyAnyServiceEnabled: Bool,
+        hasProxyBackup: Bool,
+        proxyRestoreFailed: Bool,
+        cliSessionActive: Bool,
+        hasForeignHalfRoute: Bool,
+        hasConflictingTun: Bool,
+        hasLegacyServiceWarning: Bool,
+        hasTailscaleDNSWarning: Bool,
+        transientNotice: String?
+    ) -> MainWindowPresentation {
+        let keyDisp = keyDisplay(for: teamKeyStatus)
+
+        // Priority 1: Current cleanup / disconnect failure & residual state.
+        // Never allow key expiry/invalidity to obscure disconnect/cleanup.
+        switch phase {
+        case .disconnectFailed:
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "断开失败",
+                hint: "上次连接可能仍在运行。请再次断开。",
+                exitText: "无法确认",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "重试断开",
+                ctaStyle: .prominent,
+                ctaAction: .disconnect,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: false
+            )
+        case .needsDisconnect:
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "需要断开",
+                hint: "上次连接可能仍在运行。请先断开。",
+                exitText: "无法确认",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "断开连接",
+                ctaStyle: .prominent,
+                ctaAction: .disconnect,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: false
+            )
+
+        // Priority 2: In-progress operations.
+        case .checkingStatus:
+            return MainWindowPresentation(
+                icon: .busy,
+                title: "正在确认…",
+                hint: nil,
+                exitText: "正在确认",
+                keyPrimaryText: "正在确认",
+                keySecondaryText: nil,
+                keyIsAlert: false,
+                showInlineReplaceKey: false,
+                ctaTitle: "正在确认…",
+                ctaStyle: .disabled,
+                ctaAction: .none,
+                ctaDisabled: true,
+                showSecondaryRestoreProxy: false
+            )
+        case .connecting(let stage):
+            return MainWindowPresentation(
+                icon: .busy,
+                title: "连接中…",
+                hint: nil,
+                exitText: stage == .waitingAuthorization ? "等待授权" : "正在验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "连接中…",
+                ctaStyle: .disabled,
+                ctaAction: .none,
+                ctaDisabled: true,
+                showSecondaryRestoreProxy: false
+            )
+        case .rollingBack:
+            return MainWindowPresentation(
+                icon: .busy,
+                title: "正在断开…",
+                hint: "无法确认出口，正在断开。",
+                exitText: "无法确认",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "断开中…",
+                ctaStyle: .disabled,
+                ctaAction: .none,
+                ctaDisabled: true,
+                showSecondaryRestoreProxy: false
+            )
+        case .disconnecting:
+            return MainWindowPresentation(
+                icon: .busy,
+                title: "断开中…",
+                hint: nil,
+                exitText: "正在断开",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "断开中…",
+                ctaStyle: .disabled,
+                ctaAction: .none,
+                ctaDisabled: true,
+                showSecondaryRestoreProxy: false
+            )
+
+        // Priority 3: Verified connected session.
+        // Key status changes during an active session must NOT steal Disconnect.
+        case .connected(_, let region):
+            let exitLabel = region.map { "\($0) · 已验证" } ?? "已验证"
+            return MainWindowPresentation(
+                icon: .connected,
+                title: "已连接",
+                hint: transientNotice,
+                exitText: exitLabel,
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: true,
+                ctaTitle: "断开连接",
+                ctaStyle: .secondary,
+                ctaAction: .disconnect,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: false
+            )
+
+        case .idle, .connectFailed:
+            break
+        }
+
+        // Priority 4: Blocking reasons (when idle or after rolled-back connect failure).
+        if cliSessionActive {
+            return MainWindowPresentation(
+                icon: .idle,
+                title: "未连接",
+                hint: "连接由终端启动，请在终端断开。",
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: teamKeyStatus.isUsable,
+                ctaTitle: "连接",
+                ctaStyle: .disabled,
+                ctaAction: .none,
+                ctaDisabled: true,
+                showSecondaryRestoreProxy: false
+            )
+        }
+
+        if proxyRestoreFailed && hasProxyBackup {
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "未连接",
+                hint: "连接已断开，系统代理未恢复。请重试恢复。",
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: teamKeyStatus.isUsable,
+                ctaTitle: "恢复系统代理",
+                ctaStyle: .prominent,
+                ctaAction: .restoreSystemProxy,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: false
+            )
+        }
+
+        switch teamKeyStatus {
+        case .missing:
+            return MainWindowPresentation(
+                icon: .idle,
+                title: "未连接",
+                hint: "请选择团队发给你的密钥文件。",
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "导入 .teamkey…",
+                ctaStyle: .prominent,
+                ctaAction: .importTeamKey,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: hasProxyBackup
+            )
+        case .invalid:
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "未连接",
+                hint: "无法验证这个文件，请重新选择团队提供的密钥。",
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "导入 .teamkey…",
+                ctaStyle: .prominent,
+                ctaAction: .importTeamKey,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: hasProxyBackup
+            )
+        case .expired:
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "未连接",
+                hint: "团队密钥已过期，请向管理员获取新文件。",
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: false,
+                ctaTitle: "更换密钥…",
+                ctaStyle: .prominent,
+                ctaAction: .importTeamKey,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: hasProxyBackup
+            )
+        case .loading, .validUnknownExpiry, .validUntil:
+            break
+        }
+
+        if proxyAnyServiceEnabled {
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "未连接",
+                hint: "系统代理已开启。请先关闭，断开时会尝试恢复。",
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: teamKeyStatus.isUsable,
+                ctaTitle: "关闭系统代理",
+                ctaStyle: .prominent,
+                ctaAction: .disableSystemProxy,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: hasProxyBackup
+            )
+        }
+
+        if case .connectFailed(let kind) = phase {
+            let hintText: String
+            switch kind {
+            case .timeout:
+                hintText = "未能确认出口，已断开。请检查网络后重试。"
+            case .exitMismatch:
+                hintText = "出口与预期不符，已断开。请重试。"
+            case .startFailed:
+                hintText = "未能确认出口，已断开。请检查网络后重试。"
+            }
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "连接失败",
+                hint: hintText,
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: teamKeyStatus.isUsable,
+                ctaTitle: "重试连接",
+                ctaStyle: .prominent,
+                ctaAction: .connect,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: hasProxyBackup
+            )
+        }
+
+        if hasConflictingTun || hasForeignHalfRoute {
+            let conflictHint = hasConflictingTun
+                ? "请先断开其他 VPN，再连接。"
+                : "检测到冲突路由，请先断开其他 VPN 或清理后再连接。"
+            return MainWindowPresentation(
+                icon: .warning,
+                title: "未连接",
+                hint: conflictHint,
+                exitText: "尚未验证",
+                keyPrimaryText: keyDisp.primary,
+                keySecondaryText: keyDisp.secondary,
+                keyIsAlert: keyDisp.isAlert,
+                showInlineReplaceKey: teamKeyStatus.isUsable,
+                ctaTitle: "连接",
+                ctaStyle: .prominent,
+                ctaAction: .connect,
+                ctaDisabled: false,
+                showSecondaryRestoreProxy: hasProxyBackup
+            )
+        }
+
+        // Priority 5: General advisories or clean ready state.
+        let advisory: String?
+        if proxyRestoreFailed {
+            advisory = "请在系统设置中检查网络代理。"
+        } else if let notice = transientNotice, !notice.isEmpty {
+            advisory = notice
+        } else if hasLegacyServiceWarning {
+            advisory = "旧版服务可能影响连接，请先退出旧版。"
+        } else if hasTailscaleDNSWarning {
+            advisory = "系统 DNS 可能绕过连接，请先检查网络设置。"
+        } else {
+            advisory = nil
+        }
+
+        return MainWindowPresentation(
+            icon: proxyRestoreFailed ? .warning : .idle,
+            title: "未连接",
+            hint: advisory,
+            exitText: "尚未验证",
+            keyPrimaryText: keyDisp.primary,
+            keySecondaryText: keyDisp.secondary,
+            keyIsAlert: keyDisp.isAlert,
+            showInlineReplaceKey: teamKeyStatus.isUsable,
+            ctaTitle: "连接",
+            ctaStyle: .prominent,
+            ctaAction: .connect,
+            ctaDisabled: false,
+            showSecondaryRestoreProxy: hasProxyBackup
+        )
+    }
+}
+
 // MARK: - App model
 
 @MainActor
 final class AppModel: ObservableObject {
+    enum ConnectStage: Equatable {
+        case waitingAuthorization
+        case verifying
+    }
+
+    enum ConnectFailureKind: Equatable {
+        case timeout
+        case exitMismatch
+        case startFailed
+    }
+
     enum Phase: Equatable {
+        case checkingStatus
         case idle
-        case connecting
-        case connected(ip: String)
-        case failed(String)
+        case connecting(ConnectStage)
+        case connected(ip: String, region: String?)
+        case rollingBack
+        case disconnecting
+        case connectFailed(ConnectFailureKind)
+        case needsDisconnect
+        case disconnectFailed
 
         var text: String {
             switch self {
+            case .checkingStatus: return "正在确认…"
             case .idle: return "未连接"
             case .connecting: return "连接中…"
-            case .connected(let ip): return "已连接（出口 \(ip)）"
-            case .failed(let msg): return "错误：\(msg)"
+            case .connected: return "已连接"
+            case .rollingBack: return "正在断开…"
+            case .disconnecting: return "断开中…"
+            case .connectFailed: return "连接失败"
+            case .needsDisconnect: return "需要断开"
+            case .disconnectFailed: return "断开失败"
             }
         }
 
         var isConnected: Bool { if case .connected = self { return true }; return false }
-        var isBusy: Bool { if case .connecting = self { return true }; return false }
+        var isBusy: Bool {
+            switch self {
+            case .checkingStatus, .connecting, .rollingBack, .disconnecting: return true
+            default: return false
+            }
+        }
+        var isRecovery: Bool {
+            switch self {
+            case .needsDisconnect, .disconnectFailed: return true
+            default: return false
+            }
+        }
     }
 
-    @Published var phase: Phase = .idle
+    @Published var phase: Phase = .checkingStatus
     @Published var teamKeyPath: String = Env.defaultTeamKey.path
+    @Published var teamKeyStatus: TeamKeyStatus = .loading
     @Published var teamKeySummary: String?
     @Published var teamKeyError: String?
     @Published var systemProxy: SystemProxyState = SystemProxyState()
@@ -2235,10 +2776,27 @@ final class AppModel: ObservableObject {
     @Published var tunConflict: String?
     @Published var preflightWarnings: [String] = []
     @Published var hasProxyBackup = false
+    @Published var proxyRestoreFailed = false
+    @Published var cliSessionActive = false
+    @Published var hasForeignHalfRoute = false
+    @Published var hasLegacyServiceWarning = false
+    @Published var hasTailscaleDNSWarning = false
+    @Published var transientNotice: String?
+
+    // Diagnostics panel state (redacted / masked; never shown on main window).
+    @Published var lastDiagnosticFailure: DiagnosticFailureSummary?
+    @Published var diagnosticPreflightSummary: String?
+    @Published var maskedMemberName: String?
+    @Published var claudeDomainCount: Int = 0
+    @Published var maskedExpectedExitIP: String?
     @Published var probeResult: String?
+    @Published var exitCheckBusy = false
     @Published var quickCheckBusy = false
     @Published var quickCheckResult: String?
     @Published var logTail: String = ""
+
+    /// Disabled only for deterministic simulated UI snapshot rendering.
+    var autoRefreshOnAppear = true
 
     private var teamKey: TeamKey?
     /// Session id of the system-proxy snapshot tied to this connect attempt.
@@ -2247,6 +2805,9 @@ final class AppModel: ObservableObject {
     /// any proxy change. A file adopted from disk at launch must never become
     /// the connect-time backup (the Air reused an old 7890 file).
     private var proxySnapshotFromThisRun = false
+    /// Monotonic token so stale async callbacks can never flip the window back to `.connected`.
+    private var sessionGeneration: UInt64 = 0
+    private var isRefreshing = false
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: "teamKeyPath"), !saved.isEmpty {
@@ -2254,17 +2815,86 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func refreshEnvironment(loadKey: Bool = true) {
-        systemProxy = SystemProxyState.current()
-        proxyAnyServiceEnabled = SystemProxyControl.anyEnabled()
-        // 0.2.4: a 0.2.3 (or older) file has no session and is never applied.
-        // Rename it out of the way once; a usable snapshot is adopted so its
-        // restore button still works after an app relaunch.
+    var presentation: MainWindowPresentation {
+        MainWindowPresentation.resolve(
+            phase: phase,
+            teamKeyStatus: teamKeyStatus,
+            proxyAnyServiceEnabled: proxyAnyServiceEnabled,
+            hasProxyBackup: hasProxyBackup,
+            proxyRestoreFailed: proxyRestoreFailed,
+            cliSessionActive: cliSessionActive,
+            hasForeignHalfRoute: hasForeignHalfRoute,
+            hasConflictingTun: tunConflict != nil,
+            hasLegacyServiceWarning: hasLegacyServiceWarning,
+            hasTailscaleDNSWarning: hasTailscaleDNSWarning,
+            transientNotice: transientNotice
+        )
+    }
+
+    static func regionDisplayName(from loc: String?) -> String? {
+        guard let code = loc?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !code.isEmpty else { return nil }
+        switch code {
+        case "SG": return "新加坡"
+        default: return nil
+        }
+    }
+
+    static func isAuthorizationCancelled(_ output: String) -> Bool {
+        output.contains("-128") || output.localizedCaseInsensitiveContains("canceled")
+    }
+
+    private struct EnvSnapshot {
+        let systemProxy: SystemProxyState
+        let proxyAnyServiceEnabled: Bool
+        let quarantineUsable: Bool
+        let quarantineNote: String?
+        let diskSession: String?
+        let cliSessionActive: Bool
+        let tunConflict: String?
+        let legacyWarning: String?
+        let foreignHalves: [TunProbe.HalfRoute]
+        let tailscaleOverride: Bool
+        let ourRunning: Bool
+        let residualTun: String?
+        let pendingDnsSession: Bool
+    }
+
+    private nonisolated static func collectEnvironment() -> EnvSnapshot {
+        let sysProxy = SystemProxyState.current()
+        let anyEnabled = SystemProxyControl.anyEnabled()
         let quarantine = SystemProxyControl.quarantineStale(at: Env.proxyBackup)
-        if quarantine.usable, let diskSession = SystemProxyControl.session(at: Env.proxyBackup) {
+        let diskSession = quarantine.usable ? SystemProxyControl.session(at: Env.proxyBackup) : nil
+        let cliActive = TunProbe.cliSessionRunning()
+        let ourRunning = TunProbe.ourProcessRunning()
+        let conflict = cliActive ? nil : TunProbe.conflictingTun()
+        let legacy = DNSProbe.legacyServiceWarning()
+        let foreign = cliActive ? [] : TunProbe.foreignHalfRoutes()
+        let tsOverride = DNSProbe.tailscaleOverridesDefault()
+        let residual = cliActive ? nil : TunProbe.residualTun()
+        let pendingDns = !ourRunning && FileManager.default.fileExists(atPath: Env.dnsSession.path)
+        return EnvSnapshot(
+            systemProxy: sysProxy,
+            proxyAnyServiceEnabled: anyEnabled,
+            quarantineUsable: quarantine.usable,
+            quarantineNote: quarantine.note,
+            diskSession: diskSession,
+            cliSessionActive: cliActive,
+            tunConflict: conflict,
+            legacyWarning: legacy,
+            foreignHalves: foreign,
+            tailscaleOverride: tsOverride,
+            ourRunning: ourRunning,
+            residualTun: residual,
+            pendingDnsSession: pendingDns
+        )
+    }
+
+    private func applyEnvironment(_ snap: EnvSnapshot, loadKey: Bool) {
+        systemProxy = snap.systemProxy
+        proxyAnyServiceEnabled = snap.proxyAnyServiceEnabled
+        if snap.quarantineUsable, let diskSession = snap.diskSession {
             hasProxyBackup = true
-            // A disk file is adopted for its restore button only. Connect must
-            // never reuse it; this run's own snapshot keeps its flag.
             if !(proxySnapshotFromThisRun && proxySession == diskSession) {
                 proxySession = diskSession
                 proxySnapshotFromThisRun = false
@@ -2273,106 +2903,186 @@ final class AppModel: ObservableObject {
             hasProxyBackup = false
             if !proxySnapshotFromThisRun { proxySession = nil }
         }
-        if let note = quarantine.note {
+        if let note = snap.quarantineNote {
             logTail = logTail.isEmpty ? note : "\(note)\n\(logTail)"
         }
-        tunConflict = TunProbe.conflictingTun()
-        // 0.2.5 preflight: the old daemon may own routes/DNS, and Tailscale DNS
-        // can make every lookup bypass the TUN. Both are warnings, not blocks:
-        // the Air owner decides when to stop the old service / turn off
-        // Tailscale DNS (the app never changes either).
+        cliSessionActive = snap.cliSessionActive
+        tunConflict = snap.tunConflict
+        hasLegacyServiceWarning = snap.legacyWarning != nil
+        hasForeignHalfRoute = !snap.foreignHalves.isEmpty
+        hasTailscaleDNSWarning = snap.tailscaleOverride
+
         var warnings: [String] = []
-        if let legacy = DNSProbe.legacyServiceWarning() { warnings.append(legacy) }
-        // 0.2.7/0.2.9: report — never delete — any foreign /1 or /2 entry
-        // (0/1, 64/2, 128/1, 192/2 ...). A stale 128/1 -> en0 leaked Claude's
-        // upper half on the Air; a 64/2 -> en0 leaked the lower-middle and
-        // would also cover the 117.131.35.214 test address. connect() and
-        // start-mihomo.sh both refuse to run over one.
-        for half in TunProbe.foreignHalfRoutes() {
+        var diagReasons: [String] = []
+        if let legacy = snap.legacyWarning {
+            warnings.append(legacy)
+            diagReasons.append("检测到旧版 ClaudeGuard 服务仍在运行")
+        }
+        for half in snap.foreignHalves {
             warnings.append("残留/外来 \(half.net) 路由 -> \(half.displayInterface)：会绕过 TUN 泄漏，连接会被拒绝；请先清理（sudo route delete -net \(half.net)）或重启")
         }
-        if DNSProbe.tailscaleOverridesDefault() {
-            warnings.append("检测到 Tailscale DNS（100.100.100.100 是默认 resolver）会绕过 TUN；请临时关闭 Tailscale DNS 或把 Wi-Fi DNS 设为 223.5.5.5，可用 --dns-check 自检")
+        if !snap.foreignHalves.isEmpty {
+            diagReasons.append("检测到冲突的公网路由前缀")
         }
-        // A session file with no live mihomo means a start/stop did not finish its
-        // DNS restore (networksetup failure, killed script): stop retries it.
-        if !TunProbe.ourProcessRunning(), FileManager.default.fileExists(atPath: Env.dnsSession.path) {
+        if snap.tailscaleOverride {
+            warnings.append("检测到 Tailscale DNS（100.100.100.100 是默认 resolver）会绕过 TUN；请临时关闭 Tailscale DNS 或把 Wi-Fi DNS 设为 223.5.5.5，可用 --dns-check 自检")
+            diagReasons.append("检测到默认 DNS 可能绕过隧道")
+        }
+        if snap.pendingDnsSession {
             warnings.append("检测到未恢复的系统 DNS 会话（dns-session）；请点「断开」恢复原有 DNS")
+            diagReasons.append("存在未恢复的本轮 DNS 记录")
+        }
+        if snap.tunConflict != nil {
+            diagReasons.append("默认路由当前由其他 VPN 隧道占用")
         }
         preflightWarnings = warnings
-        // Only speak for an idle app: a .failed phase already carries the real
-        // diagnosis (and its log tail), and .connected must not be downgraded.
-        if case .idle = phase {
-            if TunProbe.ourProcessRunning() {
-                phase = .failed("检测到 mihomo 仍在运行，请点「断开」清理")
-            } else if let tun = TunProbe.residualTun() {
-                phase = .failed("检测到 MVP TUN \(tun) 残留，请点「断开」清理")
-            }
+        diagnosticPreflightSummary = diagReasons.isEmpty ? nil : diagReasons.joined(separator: "；")
+
+        let hasResidual = !snap.cliSessionActive && (snap.ourRunning || snap.residualTun != nil || snap.pendingDnsSession)
+        switch phase {
+        case .checkingStatus:
+            phase = hasResidual ? .needsDisconnect : .idle
+        case .idle:
+            if hasResidual { phase = .needsDisconnect }
+        case .needsDisconnect, .disconnectFailed:
+            if !hasResidual { phase = .idle }
+        case .connected, .connecting, .rollingBack, .disconnecting, .connectFailed:
+            break
         }
         if loadKey { loadTeamKey() }
     }
 
-    func loadTeamKey() {
+    func refreshEnvironment(loadKey: Bool = true) {
+        let snap = Self.collectEnvironment()
+        applyEnvironment(snap, loadKey: loadKey)
+    }
+
+    func refreshEnvironmentAsync(loadKey: Bool = true) async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        let snap = await Task.detached(priority: .userInitiated) {
+            Self.collectEnvironment()
+        }.value
+        applyEnvironment(snap, loadKey: loadKey)
+    }
+
+    func loadTeamKey(now: Date = Date()) {
         let url = URL(fileURLWithPath: teamKeyPath)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            teamKey = nil
+            teamKeySummary = nil
+            teamKeyError = TeamKeyError.fileMissing(url.path).errorDescription
+            teamKeyStatus = .missing
+            maskedMemberName = nil
+            claudeDomainCount = 0
+            maskedExpectedExitIP = nil
+            return
+        }
         do {
             let tk = try TeamKeyReader.load(path: url)
+            let expiryStatus = TeamKeyExpiry.evaluate(tk.expiresAt, now: now)
+            teamKeyStatus = expiryStatus
+            maskedMemberName = Redactor.maskMember(tk.memberName)
+            claudeDomainCount = tk.constraints.claudeDomains.count
+            maskedExpectedExitIP = Redactor.maskIP(tk.constraints.expectedExitIP)
+            UserDefaults.standard.set(teamKeyPath, forKey: "teamKeyPath")
+            if expiryStatus == .expired {
+                teamKey = nil
+                teamKeySummary = nil
+                teamKeyError = "团队密钥已过期"
+                return
+            }
             teamKey = tk
             teamKeyError = nil
             let name = tk.memberName ?? "member"
             let count = tk.constraints.claudeDomains.count
             teamKeySummary = "\(name) · 出口 \(tk.constraints.expectedExitIP) · \(count) 个 Claude 域"
-            UserDefaults.standard.set(teamKeyPath, forKey: "teamKeyPath")
         } catch {
             teamKey = nil
             teamKeySummary = nil
             teamKeyError = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            teamKeyStatus = .invalid
+            maskedMemberName = nil
+            claudeDomainCount = 0
+            maskedExpectedExitIP = nil
         }
     }
 
     // MARK: connect / disconnect
 
+    func performPrimaryAction() {
+        switch presentation.ctaAction {
+        case .none:
+            break
+        case .connect:
+            Task { await connect() }
+        case .disconnect:
+            Task { await disconnect() }
+        case .importTeamKey:
+            importTeamKey()
+        case .disableSystemProxy:
+            disableSystemProxy()
+        case .restoreSystemProxy:
+            restoreSystemProxy()
+        }
+    }
+
     func connect() async {
-        guard !phase.isBusy else { return }
+        guard !phase.isBusy, !phase.isConnected, !cliSessionActive else { return }
+        transientNotice = nil
+        proxyRestoreFailed = false
         probeResult = nil
         if teamKey == nil { loadTeamKey() }
-        guard let tk = teamKey else {
-            phase = .failed("teamkey 不可用")
+        guard let tk = teamKey, teamKeyStatus.isUsable else {
+            refreshEnvironment(loadKey: false)
             return
         }
-        // 0.2.7/0.2.9: a stale/foreign /1 or /2 route is the Air leak. Fail
-        // before asking for an admin password; start-mihomo.sh repeats the same
-        // generic check and refuses to delete somebody else's route.
+        if TunProbe.cliSessionRunning() {
+            cliSessionActive = true
+            refreshEnvironment(loadKey: false)
+            return
+        }
         if let foreign = TunProbe.foreignHalfRoutes().first {
-            phase = .failed(TunProbe.foreignPrefixMessage(foreign))
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "连接前预检",
+                reason: Redactor.sanitizeDiagnostic(TunProbe.foreignPrefixMessage(foreign))
+            )
+            refreshEnvironment(loadKey: false)
             return
         }
-        if let conflict = tunConflict {
-            phase = .failed(conflict)
+        if let conflict = TunProbe.conflictingTun() {
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "连接前预检",
+                reason: Redactor.sanitizeDiagnostic(conflict)
+            )
+            refreshEnvironment(loadKey: false)
             return
         }
-        // Read the physical default interface before the TUN exists. The start
-        // script reads it again for its /32 host routes; a default route on a
-        // tunnel means another VPN owns the machine.
         guard let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) else {
-            phase = .failed("找不到物理默认接口（默认路由可能在 VPN/TUN 上），请先点「断开」或断开其它 VPN")
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "连接前预检",
+                reason: "找不到可用物理默认接口，默认路由可能由其他 VPN 占用"
+            )
+            tunConflict = "默认路由可能由其他 VPN 占用"
+            refreshEnvironment(loadKey: false)
             return
         }
-        phase = .connecting
-        logTail = preflightWarnings.isEmpty
-            ? ""
-            : preflightWarnings.map { "⚠️ \($0)" }.joined(separator: "\n")
 
-        // 0.2.7: snapshot the live proxy state **before** any change. Reuse
-        // only a snapshot this run wrote before the owner closed the proxy by
-        // hand; a file adopted at launch is never a connect backup.
+        // Check system proxy BEFORE any modification or admin prompt.
+        // Never silently disable an enabled system proxy.
         var session: String?
+        var createdFreshAllOffSnapshot = false
         if let existing = proxySession, proxySnapshotFromThisRun,
            SystemProxyControl.validity(expectedSession: existing).isUsable {
             session = existing
         } else {
             let begun = SystemProxyControl.beginSession()
             if let err = begun.error {
-                phase = .failed(err)
+                lastDiagnosticFailure = DiagnosticFailureSummary(
+                    stage: "保存代理快照",
+                    reason: Redactor.sanitizeDiagnostic(err)
+                )
                 refreshEnvironment(loadKey: false)
                 return
             }
@@ -2380,165 +3090,225 @@ final class AppModel: ObservableObject {
             proxySession = session
             proxySnapshotFromThisRun = true
             hasProxyBackup = true
+            createdFreshAllOffSnapshot = !SystemProxyControl.isEnabled(begun.backup)
         }
         guard let session else {
-            phase = .failed("无法保存系统代理备份")
+            lastDiagnosticFailure = DiagnosticFailureSummary(stage: "保存代理快照", reason: "无法保存系统代理备份")
+            refreshEnvironment(loadKey: false)
             return
         }
 
-        // A proxy that is already on is the owner's decision, never a silent
-        // switch. The snapshot above holds the pre-close state, so pressing
-        // 「关闭系统代理」 now can apply off without losing the 7890 restore.
         if SystemProxyControl.anyEnabled() {
-            let snapshot = SystemProxyControl.load()
-            let summary = snapshot.map { SystemProxyControl.enabledSummary($0) } ?? ""
-            let shown = summary.isEmpty ? SystemProxyState.current().summary : summary
-            phase = .failed("系统代理会绕过 TUN（\(shown)）；请先点「关闭系统代理」再连接")
             systemProxy = SystemProxyState.current()
+            proxyAnyServiceEnabled = true
+            lastDiagnosticFailure = DiagnosticFailureSummary(stage: "连接前预检", reason: "系统代理已开启，需先关闭后再连接")
             refreshEnvironment(loadKey: false)
             return
         }
-        if let why = SystemProxyControl.applySessionOff(session: session) {
-            phase = .failed(why)
-            refreshEnvironment(loadKey: false)
-            return
-        }
-        systemProxy = SystemProxyState.current()
+
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        phase = .connecting(.waitingAuthorization)
+        logTail = preflightWarnings.isEmpty
+            ? ""
+            : preflightWarnings.map { "⚠️ \($0)" }.joined(separator: "\n")
 
         do {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
             let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
             try writeRuntime(yaml)
         } catch {
-            phase = .failed("生成配置失败：\((error as? LocalizedError)?.errorDescription ?? "\(error)")")
-            endProxySession()
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "生成配置",
+                reason: Redactor.sanitizeDiagnostic((error as? LocalizedError)?.errorDescription ?? "\(error)")
+            )
+            cleanupUnusedAllOffSnapshotOrRestore(createdFreshAllOffSnapshot: createdFreshAllOffSnapshot)
+            phase = .connectFailed(.startFailed)
             refreshEnvironment(loadKey: false)
             return
         }
 
-        let validation = Shell.run(Env.mihomoPath.path,
-                                   ["-t", "-d", Env.validateDir.path, "-f", Env.runtimeYAML.path])
+        let validation = await Task.detached(priority: .userInitiated) {
+            Shell.run(Env.mihomoPath.path, ["-t", "-d", Env.validateDir.path, "-f", Env.runtimeYAML.path])
+        }.value
+        guard gen == sessionGeneration else { return }
         if validation.status != 0 {
-            phase = .failed("配置校验失败（mihomo -t）")
+            lastDiagnosticFailure = DiagnosticFailureSummary(stage: "配置校验", reason: "mihomo 配置校验未通过")
             logTail = validation.output
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
-            endProxySession()
+            cleanupUnusedAllOffSnapshotOrRestore(createdFreshAllOffSnapshot: createdFreshAllOffSnapshot)
+            phase = .connectFailed(.startFailed)
             refreshEnvironment(loadKey: false)
             return
         }
 
-        let started = Shell.runAsAdmin(script: Env.startScript)
+        let started = await Task.detached(priority: .userInitiated) {
+            Shell.runAsAdmin(script: Env.startScript)
+        }.value
+        guard gen == sessionGeneration else { return }
         if started.status != 0 {
             let out = started.output
-            if out.contains("-128") || out.localizedCaseInsensitiveContains("canceled") {
-                phase = .failed("已取消管理员授权")
-            } else {
-                // 0.2.5: show the script's own ERROR line (e.g. "DNS/proxy host
-                // route for 223.5.5.5 uses utun13 …"), not a generic message.
-                let detail = ScriptFailure.detail(from: out)
-                let cleanup = TunProbe.ourProcessRunning()
-                    ? "mihomo 仍在运行，请点「断开」清理"
-                    : "mihomo 未运行或已停止，无需清理"
-                phase = .failed("启动失败：\(detail)（\(cleanup)）")
-                logTail = out
-                saveDiagnostics(TunProbe.failureSnapshot())
-            }
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
-            endProxySession()
+            if Self.isAuthorizationCancelled(out) {
+                // Unauthorized: do NOT alter system proxy settings.
+                if createdFreshAllOffSnapshot {
+                    discardUnusedAllOffSnapshot(session: session)
+                }
+                let residual = TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil
+                phase = residual ? .disconnectFailed : .idle
+                if !residual { transientNotice = "已取消授权。" }
+                refreshEnvironment(loadKey: false)
+                return
+            }
+            let detail = ScriptFailure.detail(from: out)
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "启动隧道",
+                reason: Redactor.sanitizeDiagnostic(detail)
+            )
+            logTail = out
+            saveDiagnostics(TunProbe.failureSnapshot())
+            let clean = !TunProbe.ourProcessRunning() && TunProbe.residualTun() == nil
+            if clean {
+                let proxyErr = endProxySession()
+                if proxyErr != nil {
+                    proxyRestoreFailed = true
+                    phase = .idle
+                } else {
+                    phase = .connectFailed(.startFailed)
+                }
+            } else {
+                phase = .disconnectFailed
+            }
             refreshEnvironment(loadKey: false)
             return
         }
 
-        // 0.2.7: hold the green light for a full 60 s window. The start script
-        // proves both halves at t0; the Air showed 128/1 replaced afterwards.
-        // While waiting, check the routing lookup (not netstat), the lower-half
-        // ipinfo probe and the upper-half Claude trace. Any provable leak stops
-        // the tunnel immediately and never shows 「已连接」.
+        // Admin authorization succeeded and helper returned; now verify exit & routes.
+        phase = .connecting(.verifying)
+
         let probes = tk.constraints.probeURLs
         let expected = tk.constraints.expectedExitIP
         let deadline = Date().addingTimeInterval(60)
         var leakReason: String?
         var lastNote = "等待出口探测"
         while Date() < deadline {
+            guard gen == sessionGeneration else { return }
             if let why = TunProbe.physicalRouteFailure(phys) { leakReason = why; break }
             let tun = TunProbe.tunInterface()
             let lower = TunProbe.routeInterface("1.1.1.1")
             let mid = TunProbe.routeInterface("64.1.1.1")
             let upper = TunProbe.routeInterface("128.1.1.1")
             let exitIP = await Prober.firstIP(probes)
+            guard gen == sessionGeneration else { return }
             let trace = await ClaudeTrace.live(expectedIP: expected)
+            guard gen == sessionGeneration else { return }
             let outcome = ConnectVerifier.evaluate(tun: tun, lower: lower, mid: mid, upper: upper,
                                                    exitIP: exitIP, expectedIP: expected,
                                                    trace: trace.verdict)
             switch outcome {
             case .connected:
-                // The probes take time; re-read the lookup before turning
-                // green so a leak during the probe window cannot slip by.
                 if let why = TunProbe.physicalRouteFailure(phys) { leakReason = why; break }
                 let nowTun = TunProbe.tunInterface()
+                guard gen == sessionGeneration else { return }
                 if let nowTun,
                    TunProbe.routeInterface("1.1.1.1") == nowTun,
                    TunProbe.routeInterface("64.1.1.1") == nowTun,
                    TunProbe.routeInterface("128.1.1.1") == nowTun {
-                    phase = .connected(ip: exitIP ?? expected)
-                    probeResult = "出口 \(exitIP ?? expected)（符合预期）；Claude trace ip=\(trace.snapshot?.ip ?? "?") loc=\(trace.snapshot?.loc ?? "?")"
+                    let verifiedIP = exitIP ?? expected
+                    let region = Self.regionDisplayName(from: trace.snapshot?.loc)
+                    phase = .connected(ip: verifiedIP, region: region)
+                    lastDiagnosticFailure = nil
+                    probeResult = "实测与预期一致（\(Redactor.maskIP(verifiedIP))）· 出口核验通过"
                     refreshEnvironment(loadKey: false)
                     return
                 }
-                leakReason = "探针期间 0/1、64/2 或 128/1 离开了 MVP TUN"
+                leakReason = "探针期间公网路由离开隧道"
             case .leaked(let why):
                 leakReason = why
             case .waiting(let why):
                 lastNote = why
-                probeResult = why
             }
             if leakReason != nil { break }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
 
-        // Keep the evidence before stopping. Without it, "route did not take
-        // over" and "the relay refused our identity" look identical from the
-        // window.
+        guard gen == sessionGeneration else { return }
+
+        // Save evidence before rollback.
         let diagnostics = TunProbe.diagnosticReport()
         saveDiagnostics((leakReason ?? lastNote) + "\n" + TunProbe.failureSnapshot(report: diagnostics))
 
-        // 0.2.4: never leave a routeless TUN behind. Stop through the same fixed
-        // script (one more admin prompt) so mihomo exits and its utun is
-        // destroyed or at least brought down; only a successful stop restores
-        // this session's system proxy.
-        let stopped = Shell.runAsAdmin(script: Env.stopScript)
+        // Immediately withdraw any connected/verifying state and enter rollingBack.
+        phase = .rollingBack
+        let stopped = await Task.detached(priority: .userInitiated) {
+            Shell.runAsAdmin(script: Env.stopScript)
+        }.value
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
+        guard gen == sessionGeneration else { return }
+
         let stopOut = stopped.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clean = stopped.status == 0 && !TunProbe.ourProcessRunning()
-        if clean { endProxySession() }
-        let head = leakReason.map { "检测到泄漏：\($0)" }
-            ?? "60 秒内未确认出口（\(lastNote)）"
-        phase = .failed(clean
-            ? "\(head)；已自动断开，未显示「已连接」"
-            : "\(head)；自动断开失败，请点「断开」重试")
+        let clean = stopped.status == 0 && !TunProbe.ourProcessRunning() && TunProbe.residualTun() == nil
         logTail = stopOut.isEmpty ? diagnostics : diagnostics + "\n" + stopOut
+        lastDiagnosticFailure = DiagnosticFailureSummary(
+            stage: leakReason != nil ? "出口核验" : "连接超时",
+            reason: Redactor.sanitizeDiagnostic(leakReason ?? lastNote)
+        )
+
+        if clean {
+            let proxyErr = endProxySession()
+            if proxyErr != nil {
+                proxyRestoreFailed = true
+                lastDiagnosticFailure = DiagnosticFailureSummary(
+                    stage: "恢复系统代理",
+                    reason: Redactor.sanitizeDiagnostic(proxyErr!)
+                )
+                phase = .idle
+            } else {
+                phase = .connectFailed(leakReason != nil ? .exitMismatch : .timeout)
+            }
+        } else {
+            // Never claim 「已断开」 unless cleanup is confirmed complete.
+            phase = .disconnectFailed
+        }
         refreshEnvironment(loadKey: false)
     }
 
-    /// Restore only this session's snapshot. A 0.2.3 file (no session), an
-    /// expired one, or another session's file is refused by SystemProxyControl.
-    private func endProxySession() {
+    private func discardUnusedAllOffSnapshot(session: String) {
+        if proxySession == session, SystemProxyControl.validity(expectedSession: session).isUsable {
+            try? FileManager.default.removeItem(at: Env.proxyBackup)
+            proxySession = nil
+            proxySnapshotFromThisRun = false
+            hasProxyBackup = SystemProxyControl.hasUsableBackup()
+        }
+    }
+
+    private func cleanupUnusedAllOffSnapshotOrRestore(createdFreshAllOffSnapshot: Bool) {
+        if createdFreshAllOffSnapshot, let s = proxySession {
+            discardUnusedAllOffSnapshot(session: s)
+        } else {
+            _ = endProxySession()
+        }
+    }
+
+    /// Restore only this session's snapshot. Returns error string if restore failed.
+    @discardableResult
+    private func endProxySession() -> String? {
         guard let session = proxySession else {
             hasProxyBackup = SystemProxyControl.hasUsableBackup()
-            return
+            return nil
         }
         if let err = SystemProxyControl.restore(expectedSession: session) {
             logTail = logTail.isEmpty ? err : "\(logTail)\n\(err)"
             hasProxyBackup = SystemProxyControl.hasUsableBackup()
-            return
+            return err
         }
         proxySession = nil
         proxySnapshotFromThisRun = false
         hasProxyBackup = false
+        proxyRestoreFailed = false
+        return nil
     }
 
-    /// Written 600 next to runtime.yaml so a failed attempt can be diagnosed
-    /// after the window (and the log tail) is gone.
     private func saveDiagnostics(_ text: String) {
         try? FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
         let stamp = ISO8601DateFormatter().string(from: Date())
@@ -2554,12 +3324,12 @@ final class AppModel: ObservableObject {
                                               ofItemAtPath: Env.runtimeYAML.path)
     }
 
-    func disconnect() async {
-        // 0.2.3: a failed connect is not "not connected". mihomo runs as root,
-        // so a normal-user kill(pid, 0) answers EPERM — TunProbe treats that as
-        // alive, and the button stays usable in the error state.
-        // 0.2.4: a TUN left by an earlier run (with no live mihomo) still needs
-        // the root stop script; otherwise its routes stay forever (0.2.3 Air).
+    func disconnect(rollbackReason: String? = nil) async {
+        guard !phase.isBusy else { return }
+        let previousPhase = phase
+        sessionGeneration &+= 1
+        transientNotice = nil
+
         let leftoverTun = TunProbe.residualTun()
         let leftoverFiles = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
             || FileManager.default.fileExists(atPath: Env.pidFile.path)
@@ -2569,34 +3339,75 @@ final class AppModel: ObservableObject {
             phase = .idle
             probeResult = nil
             logTail = ""
-            endProxySession()
+            if let err = endProxySession() {
+                proxyRestoreFailed = true
+                lastDiagnosticFailure = DiagnosticFailureSummary(
+                    stage: "恢复系统代理",
+                    reason: Redactor.sanitizeDiagnostic(err)
+                )
+            }
             refreshEnvironment(loadKey: false)
             return
         }
 
-        let result = Shell.runAsAdmin(script: Env.stopScript)
+        phase = rollbackReason != nil ? .rollingBack : .disconnecting
+        let result = await Task.detached(priority: .userInitiated) {
+            Shell.runAsAdmin(script: Env.stopScript)
+        }.value
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
-        if result.status != 0 {
-            phase = .failed("断开失败，请查看日志")
+
+        if result.status != 0 && Self.isAuthorizationCancelled(result.output) {
+            if rollbackReason == nil && previousPhase.isConnected && TunProbe.ourProcessRunning() {
+                phase = previousPhase
+                transientNotice = "已取消授权。"
+            } else if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil {
+                phase = .disconnectFailed
+            } else {
+                phase = .idle
+                transientNotice = "已取消授权。"
+            }
+            refreshEnvironment(loadKey: false)
+            return
+        }
+
+        let stillRunning = TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil
+        if result.status != 0 || stillRunning {
+            phase = .disconnectFailed
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "断开连接",
+                reason: stillRunning ? "断开后仍检测到运行中的进程或残留网络接口" : Redactor.sanitizeDiagnostic(ScriptFailure.detail(from: result.output))
+            )
             logTail = result.output + "\n" + TunProbe.diagnosticReport()
             refreshEnvironment(loadKey: false)
             return
         }
-        if TunProbe.ourProcessRunning() {
-            phase = .failed("进程仍在运行，请重试断开")
-            refreshEnvironment(loadKey: false)
-            return
-        }
-        phase = .idle
+
+        // Cleanup confirmed complete! Clear last verified exit result.
         probeResult = nil
         logTail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        endProxySession()
+        if let err = endProxySession() {
+            proxyRestoreFailed = true
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "恢复系统代理",
+                reason: Redactor.sanitizeDiagnostic(err)
+            )
+            phase = .idle
+        } else if let why = rollbackReason {
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "会话保护",
+                reason: Redactor.sanitizeDiagnostic(why)
+            )
+            phase = .connectFailed(.exitMismatch)
+        } else {
+            phase = .idle
+        }
         refreshEnvironment(loadKey: false)
     }
 
     func restoreProxyBeforeQuit() -> Bool {
         guard proxySnapshotFromThisRun else { return true }
-        endProxySession()
+        let err = endProxySession()
+        if err != nil { proxyRestoreFailed = true }
         return proxySession == nil
     }
 
@@ -2610,69 +3421,83 @@ final class AppModel: ObservableObject {
         }
         let result = Shell.runAsAdmin(script: Env.stopScript)
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
-        let ok = result.status == 0 && !TunProbe.ourProcessRunning()
-        if ok { endProxySession() }
+        let ok = result.status == 0 && !TunProbe.ourProcessRunning() && TunProbe.residualTun() == nil
+        if ok {
+            _ = endProxySession()
+            if proxySession != nil { proxyRestoreFailed = true }
+        } else {
+            phase = .disconnectFailed
+        }
         return ok && proxySession == nil
     }
 
-    // MARK: actions
+    // MARK: actions & diagnostics
 
     func verifyIPv6Session() async -> Bool {
         guard phase.isConnected else { return true }
+        let gen = sessionGeneration
         let failure = await Task.detached { TunProbe.ipv6Failure() }.value
-        guard !Task.isCancelled, phase.isConnected else { return false }
+        guard !Task.isCancelled, gen == sessionGeneration, phase.isConnected else { return false }
         if let why = failure {
             saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
-            await disconnect()
-            if case .idle = phase { phase = .failed(why + "；已断开") }
+            await disconnect(rollbackReason: why)
             return false
         }
         return true
     }
 
+    /// Manual exit check invoked ONLY from Diagnostics panel.
+    /// Never turns the main window into `.connected`.
     func checkExit() async {
-        guard await verifyIPv6Session() else { return }
+        guard !phase.isBusy, !exitCheckBusy else { return }
+        exitCheckBusy = true
+        defer { exitCheckBusy = false }
+        let gen = sessionGeneration
+        if phase.isConnected {
+            guard await verifyIPv6Session() else { return }
+        }
         var urls = teamKey?.constraints.probeURLs ?? []
         if urls.isEmpty { urls = ["https://ipinfo.io/ip"] }
         let expected = teamKey?.constraints.expectedExitIP
         guard let ip = await Prober.firstIP(urls) else {
+            guard gen == sessionGeneration else { return }
             probeResult = "探测失败（无网络或隧道未就绪）"
             return
         }
+        guard gen == sessionGeneration else { return }
+        let maskedActual = Redactor.maskIP(ip)
         var parts: [String] = []
         if let expected {
-            parts.append(ip == expected ? "出口 \(ip)（符合预期）" : "出口 \(ip)（预期 \(expected)）")
+            if ip == expected {
+                parts.append("实测与预期一致（\(maskedActual)）")
+            } else {
+                parts.append("实测与预期不符（实测 \(maskedActual)，预期 \(Redactor.maskIP(expected))）")
+            }
         } else {
-            parts.append("出口 \(ip)")
+            parts.append("实测出口 \(maskedActual)")
         }
-        // 0.2.7: the lower-half IP alone is not evidence. Name the upper-half
-        // Claude trace result next to it, including a CN/leaked verdict.
         let trace = await ClaudeTrace.live(expectedIP: expected)
+        guard gen == sessionGeneration else { return }
         switch trace.verdict {
         case .ok:
-            parts.append("Claude trace ip=\(trace.snapshot?.ip ?? "?") loc=\(trace.snapshot?.loc ?? "?")")
+            parts.append("Claude 复核通过")
         case .leaked(let why) where TunProbe.ourProcessRunning():
             saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
-            await disconnect()
-            if case .failed(let reason) = phase {
-                phase = .failed(why + "；" + reason)
-            } else {
-                phase = .failed(why + "；已断开")
-            }
+            await disconnect(rollbackReason: why)
             return
         case .leaked(let why), .unavailable(let why):
-            parts.append("⚠️ \(why)")
+            parts.append(Redactor.sanitizeDiagnostic(why))
         }
-        probeResult = parts.joined(separator: "；")
+        probeResult = parts.joined(separator: " · ")
     }
 
-    /// No-admin core-path check: bundled mihomo in user mode on a loopback mixed
-    /// port, probe through it, never touches the system proxy or TUN.
+    /// No-admin core-path check invoked ONLY from Diagnostics panel.
+    /// Never turns the main window into `.connected`.
     func quickCheck() async {
         guard !quickCheckBusy, !phase.isBusy, !phase.isConnected else { return }
         if teamKey == nil { loadTeamKey() }
-        guard teamKey != nil else {
-            quickCheckResult = "自检失败：teamkey 不可用"
+        guard teamKey != nil, teamKeyStatus.isUsable else {
+            quickCheckResult = "自检失败：团队密钥不可用"
             return
         }
         let path = teamKeyPath
@@ -2682,7 +3507,7 @@ final class AppModel: ObservableObject {
             CorePathCheck.run(teamkeyPath: path) { _ in }
         }.value
         quickCheckBusy = false
-        quickCheckResult = result.summary
+        quickCheckResult = Redactor.sanitizeDiagnostic(result.summary)
     }
 
     func openIPLocation() {
@@ -2699,179 +3524,388 @@ final class AppModel: ObservableObject {
         panel.directoryURL = Env.defaultTeamKey.deletingLastPathComponent()
         if panel.runModal() == .OK, let url = panel.url {
             teamKeyPath = url.path
+            transientNotice = nil
             loadTeamKey()
         }
     }
 
     func disableSystemProxy() {
-        // Reuse only this run's pre-close snapshot; a disk file is ignored and
-        // a fresh snapshot of the live state is written before switching off.
+        transientNotice = nil
+        proxyRestoreFailed = false
         let r = SystemProxyControl.disable(reusing: proxySnapshotFromThisRun ? proxySession : nil)
         proxySession = r.session
         if r.session != nil { proxySnapshotFromThisRun = true }
         if let err = r.error {
-            phase = .failed(err)
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "关闭系统代理",
+                reason: Redactor.sanitizeDiagnostic(err)
+            )
         }
         refreshEnvironment(loadKey: false)
     }
 
-    /// Only a live, session-scoped snapshot may be restored (the UI hides the
-    /// button otherwise).
     func restoreSystemProxy() {
-        guard hasProxyBackup else { return }
+        guard hasProxyBackup else {
+            proxyRestoreFailed = true
+            refreshEnvironment(loadKey: false)
+            return
+        }
+        transientNotice = nil
         if let err = SystemProxyControl.restore(expectedSession: proxySession) {
-            phase = .failed(err)
+            proxyRestoreFailed = true
+            lastDiagnosticFailure = DiagnosticFailureSummary(
+                stage: "恢复系统代理",
+                reason: Redactor.sanitizeDiagnostic(err)
+            )
             refreshEnvironment(loadKey: false)
             return
         }
         proxySession = nil
         proxySnapshotFromThisRun = false
         hasProxyBackup = false
+        proxyRestoreFailed = false
         refreshEnvironment(loadKey: false)
     }
 }
 
-// MARK: - UI
+// MARK: - Native Theme & UI (380×360 pt single window, Light & Dark)
+
+enum WindowTheme {
+    private static func dynamicColor(light: (CGFloat, CGFloat, CGFloat, CGFloat),
+                                     dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: c.3)
+        }
+    }
+
+    // Spec palette: Window #FAFAFA / #232427, Group #FFFFFF / #303135,
+    // Primary #202227 / #F5F6F8, Secondary #5B616B / #B5BAC3
+    static let windowBgNSColor = dynamicColor(light: (250, 250, 250, 1), dark: (35, 36, 39, 1))
+    static let windowBg = Color(nsColor: windowBgNSColor)
+    static let panelBg = Color(nsColor: dynamicColor(light: (255, 255, 255, 1), dark: (48, 49, 53, 1)))
+    static let primaryText = Color(nsColor: dynamicColor(light: (32, 34, 39, 1), dark: (245, 246, 248, 1)))
+    static let secondaryText = Color(nsColor: dynamicColor(light: (91, 97, 107, 1), dark: (181, 186, 195, 1)))
+    static let secondaryTextHighContrast = Color(nsColor: dynamicColor(light: (54, 58, 66, 1), dark: (218, 222, 229, 1)))
+
+    // Semantic accents: Idle #67727F/#BBC2CE, Blue #075FC8/#80B9FF,
+    // Green #087659/#58DBB0, Warn #A94416/#FFAB79, Prominent #0865D5
+    static let idleTint = Color(nsColor: dynamicColor(light: (103, 114, 127, 1), dark: (187, 194, 206, 1)))
+    static let blue = Color(nsColor: dynamicColor(light: (7, 95, 200, 1), dark: (128, 185, 255, 1)))
+    static let green = Color(nsColor: dynamicColor(light: (8, 118, 89, 1), dark: (88, 219, 176, 1)))
+    static let warn = Color(nsColor: dynamicColor(light: (169, 68, 22, 1), dark: (255, 171, 121, 1)))
+    static let prominentFill = Color(nsColor: dynamicColor(light: (8, 101, 213, 1), dark: (8, 101, 213, 1)))
+    static let prominentFillPressed = Color(nsColor: dynamicColor(light: (6, 84, 180, 1), dark: (18, 118, 232, 1)))
+    static let disabledFill = Color(nsColor: dynamicColor(light: (0, 0, 0, 0.09), dark: (255, 255, 255, 0.12)))
+
+    static func subText(highContrast: Bool) -> Color {
+        highContrast ? secondaryTextHighContrast : secondaryText
+    }
+
+    static func border(highContrast: Bool) -> Color {
+        if highContrast {
+            return Color(nsColor: dynamicColor(light: (0, 0, 0, 0.36), dark: (255, 255, 255, 0.42)))
+        }
+        return Color(nsColor: .separatorColor)
+    }
+
+    static func tintColor(for icon: MainWindowPresentation.HeroIcon) -> Color {
+        switch icon {
+        case .idle: return idleTint
+        case .busy: return blue
+        case .connected: return green
+        case .warning: return warn
+        }
+    }
+}
+
+private struct SpinningArcView: View {
+    let color: Color
+    let reduceMotion: Bool
+    @State private var angle: Double = 0
+
+    var body: some View {
+        Circle()
+            .trim(from: 0.0, to: 0.72)
+            .stroke(color, style: StrokeStyle(lineWidth: 2.35, lineCap: .round))
+            .frame(width: 28, height: 28)
+            .rotationEffect(.degrees(reduceMotion ? -90 : angle))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                    angle = 360
+                }
+            }
+    }
+}
+
+private struct HeroStatusIconView: View {
+    let icon: MainWindowPresentation.HeroIcon
+    let highContrast: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let tint = WindowTheme.tintColor(for: icon)
+        ZStack {
+            Circle()
+                .fill(tint.opacity(highContrast ? 0.14 : 0.08))
+            Circle()
+                .strokeBorder(tint.opacity(highContrast ? 0.30 : 0.09), lineWidth: 1)
+            glyph(tint: tint)
+        }
+        .frame(width: 64, height: 64)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func glyph(tint: Color) -> some View {
+        switch icon {
+        case .idle:
+            ZStack {
+                Image(systemName: "shield")
+                    .font(.system(size: 30, weight: .regular))
+                Image(systemName: "minus")
+                    .font(.system(size: 11, weight: .bold))
+            }
+            .foregroundStyle(tint)
+        case .busy:
+            SpinningArcView(color: tint, reduceMotion: reduceMotion)
+        case .connected:
+            Image(systemName: "checkmark.shield.fill")
+                .font(.system(size: 30, weight: .regular))
+                .foregroundStyle(tint)
+        case .warning:
+            Image(systemName: "exclamationmark.shield")
+                .font(.system(size: 30, weight: .regular))
+                .foregroundStyle(tint)
+        }
+    }
+}
+
+private struct PrimaryCTAButtonStyle: ButtonStyle {
+    let variant: MainWindowPresentation.CTAStyle
+    let highContrast: Bool
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && variant != .disabled
+        configuration.label
+            .font(.system(size: 14, weight: .medium))
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+            .foregroundStyle(foregroundColor)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(backgroundColor(pressed: pressed))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: highContrast ? 1.25 : 1)
+            )
+            .shadow(color: variant == .disabled ? .clear : Color.black.opacity(0.06), radius: 1, x: 0, y: 1)
+            .opacity(pressed ? 0.92 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: pressed)
+    }
+
+    private var foregroundColor: Color {
+        switch variant {
+        case .prominent: return .white
+        case .secondary: return WindowTheme.primaryText
+        case .disabled: return WindowTheme.subText(highContrast: highContrast)
+        }
+    }
+
+    private func backgroundColor(pressed: Bool) -> Color {
+        switch variant {
+        case .prominent:
+            return pressed ? WindowTheme.prominentFillPressed : WindowTheme.prominentFill
+        case .secondary:
+            return pressed ? WindowTheme.panelBg.opacity(0.85) : WindowTheme.panelBg
+        case .disabled:
+            return WindowTheme.disabledFill
+        }
+    }
+
+    private var borderColor: Color {
+        switch variant {
+        case .prominent:
+            return highContrast ? Color.white.opacity(0.45) : Color.black.opacity(0.08)
+        case .secondary:
+            return WindowTheme.border(highContrast: highContrast)
+        case .disabled:
+            return highContrast ? WindowTheme.border(highContrast: true) : .clear
+        }
+    }
+}
+
+private struct InlineLinkButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .regular))
+            .foregroundStyle(WindowTheme.blue)
+            .opacity(configuration.isPressed ? 0.65 : 1.0)
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var envReduceMotion
+    @Environment(\.displayScale) private var displayScale
 
-    private var dotColor: Color {
-        switch model.phase {
-        case .idle: return .secondary
-        case .connecting: return .orange
-        case .connected: return .green
-        case .failed: return .red
-        }
+    var overrideHighContrast: Bool = false
+    var overrideReduceMotion: Bool = false
+    var onIntrinsicHeightChange: ((CGFloat) -> Void)? = nil
+
+    @State private var lastAnnounced: String = ""
+
+    private var highContrast: Bool {
+        overrideHighContrast || colorSchemeContrast == .increased
     }
 
-    private var proxyWarning: String? {
-        guard model.proxyAnyServiceEnabled else { return nil }
-        let summary = model.systemProxy.isEnabled ? "（\(model.systemProxy.summary)）" : ""
-        return "检测到系统代理已开启\(summary)，会绕过 TUN"
+    private var reduceMotion: Bool {
+        overrideReduceMotion || envReduceMotion
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Circle().fill(dotColor).frame(width: 9, height: 9)
-                Text(model.phase.text)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
+        let p = model.presentation
+        VStack(spacing: 0) {
+            // Hero section: 23 pt below ~44 pt titlebar, 64 pt icon, 12 pt gap, 28 pt title, optional hint, 24 pt bottom.
+            VStack(spacing: 12) {
+                HeroStatusIconView(icon: p.icon, highContrast: highContrast, reduceMotion: reduceMotion)
 
-            Divider()
+                Text(p.title)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(WindowTheme.primaryText)
+                    .frame(minHeight: 28)
+                    .multilineTextAlignment(.center)
+                    .accessibilityAddTraits(.isHeader)
 
-            HStack(spacing: 6) {
-                Button(model.phase.isConnected ? "已连接" : "连接") {
-                    Task { await model.connect() }
-                }
-                .disabled(model.phase.isConnected || model.phase.isBusy)
-
-                Button("断开") {
-                    Task { await model.disconnect() }
-                }
-                // Only a running connect attempt blocks it: a red "25 秒内未确认
-                // 出口 IP" still means mihomo may be up, and the owner must be
-                // able to clean that up (0.2.2 disabled it exactly there).
-                .disabled(model.phase.isBusy)
-
-                Button("检查出口") {
-                    Task { await model.checkExit() }
-                }
-                .disabled(model.phase.isBusy)
-
-                Button("快速自检（免管理员）") {
-                    Task { await model.quickCheck() }
-                }
-                .disabled(model.quickCheckBusy || model.phase.isBusy || model.phase.isConnected)
-            }
-
-            if let check = model.quickCheckResult {
-                Text(check)
-                    .font(.system(size: 10))
-                    .foregroundStyle(check.hasPrefix("自检通过") ? Color.secondary : Color.red)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            HStack(spacing: 6) {
-                Button("打开 iplocation.net") { model.openIPLocation() }
-                if let probe = model.probeResult {
-                    Text(probe)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                if let hint = p.hint {
+                    Text(hint)
+                        .font(.system(size: 13, weight: .regular))
+                        .lineSpacing(3)
+                        .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 285)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 24)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: p.icon)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: p.title)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: p.hint)
 
-            Divider()
-
-            HStack(spacing: 4) {
-                Text("teamkey:")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                Text(model.teamKeyPath)
-                    .font(.system(size: 10, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-                Button("导入 .teamkey…") { model.importTeamKey() }
-                    .controlSize(.small)
-            }
-
-            if let summary = model.teamKeySummary, model.teamKeyError == nil {
-                Text("✓ \(summary)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                if let err = model.teamKeyError {
-                    warningRow("⚠️ \(err)")
+            // Grouped info card: 2 rows (出口 / 团队密钥), 10 pt radius, 14 pt horizontal padding.
+            VStack(spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("出口")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                    Spacer(minLength: 8)
+                    Text(p.exitText)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(WindowTheme.primaryText)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                if let proxyWarning {
-                    warningRow("⚠️ \(proxyWarning)")
-                    HStack(spacing: 6) {
-                        Button("关闭系统代理") { model.disableSystemProxy() }
-                            .controlSize(.small)
-                        if model.hasProxyBackup {
-                            Button("恢复系统代理") { model.restoreSystemProxy() }
-                                .controlSize(.small)
+                .padding(.vertical, 7)
+                .frame(minHeight: 42)
+                .accessibilityElement(children: .combine)
+
+                Rectangle()
+                    .fill(WindowTheme.border(highContrast: highContrast))
+                    .frame(height: 1 / max(displayScale, 1))
+
+                HStack(alignment: .center, spacing: 8) {
+                    Text("团队密钥")
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                    Spacer(minLength: 8)
+                    keyValueText(p)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if p.showInlineReplaceKey {
+                        Button("更换…") {
+                            model.importTeamKey()
                         }
-                    }
-                } else if model.hasProxyBackup {
-                    HStack(spacing: 6) {
-                        Text("已保存本轮系统代理备份")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                        Button("恢复系统代理") { model.restoreSystemProxy() }
-                            .controlSize(.small)
+                        .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
+                        .accessibilityLabel("更换团队密钥")
                     }
                 }
-                if let conflict = model.tunConflict {
-                    warningRow("⚠️ \(conflict)")
-                }
-                ForEach(model.preflightWarnings, id: \.self) { warning in
-                    warningRow("⚠️ \(warning)")
-                }
-                if !model.logTail.isEmpty {
-                    Text(model.logTail)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(4)
-                }
+                .padding(.vertical, 7)
+                .frame(minHeight: 43)
             }
+            .padding(.horizontal, 14)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(WindowTheme.panelBg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(WindowTheme.border(highContrast: highContrast), lineWidth: highContrast ? 1.25 : 1)
+            )
 
-            Spacer(minLength: 0)
+            // Single primary action at bottom (332×36, 20 pt top margin).
+            // Deliberately no `.keyboardShortcut(.defaultAction)` so Return never cascades from Connect into Disconnect.
+            Button(p.ctaTitle) {
+                model.performPrimaryAction()
+            }
+            .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast, reduceMotion: reduceMotion))
+            .disabled(p.ctaDisabled)
+            .padding(.top, 20)
+
+            // Conditional secondary recovery link only when a valid session proxy backup exists.
+            if p.showSecondaryRestoreProxy {
+                Button("恢复系统代理") {
+                    model.restoreSystemProxy()
+                }
+                .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
+                .padding(.top, 6)
+            }
         }
-        .padding(12)
-        .frame(width: 380, height: 300, alignment: .topLeading)
-        .onAppear { model.refreshEnvironment() }
+        .padding(.top, 39)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 24)
+        .frame(width: 380, alignment: .top)
+        .frame(minHeight: 332, alignment: .top)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(WindowTheme.windowBg)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { onIntrinsicHeightChange?(geo.size.height) }
+                    .onChange(of: geo.size.height) { newHeight in
+                        onIntrinsicHeightChange?(newHeight)
+                    }
+            }
+        )
+        .onAppear {
+            if model.autoRefreshOnAppear {
+                Task { await model.refreshEnvironmentAsync() }
+            }
+        }
+        .onChange(of: p.announcementText) { text in
+            guard text != lastAnnounced else { return }
+            lastAnnounced = text
+            if let window = NSApp.keyWindow {
+                NSAccessibility.post(
+                    element: window,
+                    notification: .announcementRequested,
+                    userInfo: [
+                        .announcement: text,
+                        .priority: NSAccessibilityPriorityLevel.medium.rawValue
+                    ]
+                )
+            }
+        }
         .task(id: model.phase.isConnected) {
             while model.phase.isConnected {
                 do { try await Task.sleep(nanoseconds: 5_000_000_000) }
@@ -2881,11 +3915,190 @@ struct ContentView: View {
         }
     }
 
-    private func warningRow(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10))
-            .foregroundStyle(.red)
-            .fixedSize(horizontal: false, vertical: true)
+    private func keyValueText(_ p: MainWindowPresentation) -> Text {
+        let base = Text(p.keyPrimaryText)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundColor(p.keyIsAlert ? WindowTheme.warn : WindowTheme.primaryText)
+        if let suffix = p.keySecondaryText {
+            return base + Text(" \(suffix)")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundColor(WindowTheme.subText(highContrast: highContrast))
+        }
+        return base
+    }
+}
+
+// MARK: - Help -> Diagnostics Panel (closed by default, strictly 4 items, Esc to close)
+
+struct DiagnosticsPanelView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
+
+    private var highContrast: Bool { colorSchemeContrast == .increased }
+
+    private var hasRecentDiagnosticResult: Bool {
+        model.lastDiagnosticFailure != nil
+            || model.diagnosticPreflightSummary != nil
+            || model.probeResult != nil
+            || model.quickCheckResult != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Group 1 (Item 1): 最近结果
+            VStack(alignment: .leading, spacing: 8) {
+                Text("最近结果")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if !hasRecentDiagnosticResult {
+                        Text("暂无诊断结果")
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                    } else {
+                        if let failure = model.lastDiagnosticFailure {
+                            Text("最近阶段：\(failure.stage)")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(WindowTheme.warn)
+                            Text(failure.reason)
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(WindowTheme.primaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let preflight = model.diagnosticPreflightSummary {
+                            Text("预检摘要：\(preflight)")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let probe = model.probeResult {
+                            Text("出口复核：\(probe)")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(WindowTheme.primaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let qc = model.quickCheckResult {
+                            Text("快速自检：\(qc)")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(WindowTheme.primaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if let member = model.maskedMemberName, let expected = model.maskedExpectedExitIP {
+                        Rectangle()
+                            .fill(WindowTheme.border(highContrast: highContrast))
+                            .frame(height: 1 / max(displayScale, 1))
+                        Text("配置核对：\(member) · \(model.claudeDomainCount) 个域 · 预期 \(expected)")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(WindowTheme.panelBg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(WindowTheme.border(highContrast: highContrast), lineWidth: highContrast ? 1.25 : 1)
+                )
+            }
+
+            // Group 2 (Items 2, 3, 4): 手动检查
+            VStack(alignment: .leading, spacing: 8) {
+                Text("手动检查")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+
+                VStack(spacing: 0) {
+                    // Item 2: 检查出口
+                    HStack(spacing: 8) {
+                        Button("检查出口") {
+                            Task { await model.checkExit() }
+                        }
+                        .disabled(model.phase.isBusy || model.exitCheckBusy)
+                        Spacer(minLength: 8)
+                        if model.exitCheckBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 12)
+
+                    Rectangle()
+                        .fill(WindowTheme.border(highContrast: highContrast))
+                        .frame(height: 1 / max(displayScale, 1))
+
+                    // Item 3: 快速自检（免管理员）
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Button("快速自检（免管理员）") {
+                                Task { await model.quickCheck() }
+                            }
+                            .disabled(model.quickCheckBusy || model.phase.isBusy || model.phase.isConnected)
+                            Spacer(minLength: 8)
+                            if model.quickCheckBusy {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                        Text("自检通过不代表已连接")
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
+                    }
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 12)
+
+                    Rectangle()
+                        .fill(WindowTheme.border(highContrast: highContrast))
+                        .frame(height: 1 / max(displayScale, 1))
+
+                    // Item 4: 打开 iplocation.net ↗
+                    HStack(spacing: 8) {
+                        Button("打开 iplocation.net ↗") {
+                            model.openIPLocation()
+                        }
+                        .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(WindowTheme.panelBg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(WindowTheme.border(highContrast: highContrast), lineWidth: highContrast ? 1.25 : 1)
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 360, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(WindowTheme.windowBg)
+    }
+}
+
+final class EscapeClosingPanel: NSPanel {
+    override func cancelOperation(_ sender: Any?) {
+        close()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Escape
+            close()
+            return
+        }
+        super.keyDown(with: event)
     }
 }
 
@@ -2971,6 +4184,8 @@ enum CLI {
             exit(ScriptFailureTest.run())
         case "--preflight-test":
             exit(PreflightTest.run())
+        case "--ui-state-test":
+            exit(UIStateMachineTest.run())
         case "--dns-check":
             exit(dnsCheck())
         case "--env":
@@ -3017,11 +4232,24 @@ enum CLI {
             RunLoop.main.run()
         case "--snapshot-ui":
             guard args.count > 2 else {
-                print("usage: --snapshot-ui <out.png> [--with-quick-check]")
+                print("usage: --snapshot-ui <out.png> [--with-quick-check] [--appearance light|dark] [--state <name>] [--high-contrast] [--reduce-motion]")
                 exit(2)
             }
             let withCheck = args.contains("--with-quick-check")
-            Task { @MainActor in await snapshotUI(out: args[2], quickCheck: withCheck) }
+            let appearanceName = flagValue("--appearance", in: args) ?? "light"
+            let stateName = flagValue("--state", in: args)
+            let highContrast = args.contains("--high-contrast")
+            let reduceMotion = args.contains("--reduce-motion")
+            Task { @MainActor in
+                await snapshotUI(
+                    out: args[2],
+                    quickCheck: withCheck,
+                    dark: appearanceName == "dark",
+                    simulatedState: stateName,
+                    highContrast: highContrast,
+                    reduceMotion: reduceMotion
+                )
+            }
             RunLoop.main.run()
         default:
             return false
@@ -3029,40 +4257,114 @@ enum CLI {
         return true
     }
 
-    /// Snapshot the real NSWindow content view (including native controls) from
-    /// inside the process. Works without Screen Recording permission because the
-    /// app draws its own view hierarchy.
+    private static func flagValue(_ flag: String, in args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    /// Snapshot the real NSWindow (including native titlebar & SwiftUI controls)
+    /// from inside the process. Works without Screen Recording permission.
+    ///
+    /// When `simulatedState` is nil, captures the real local machine environment.
+    /// When `simulatedState` is provided, configures the real `AppModel` + real
+    /// `ContentView`/`DiagnosticsPanelView` into that explicit state without
+    /// modifying any real network, proxy, route, or teamkey state.
     @MainActor
-    private static func snapshotUI(out: String, quickCheck: Bool = false) async {
+    private static func snapshotUI(
+        out: String,
+        quickCheck: Bool = false,
+        dark: Bool = false,
+        simulatedState: String? = nil,
+        highContrast: Bool = false,
+        reduceMotion: Bool = false
+    ) async {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let model = AppModel()
-        model.refreshEnvironment()
-        if quickCheck {
-            // Drive the real UI action (not a shortcut) so the PNG proves the
-            // button path end to end: detached check + published result label.
-            await model.quickCheck()
-            print("quick check: \(model.quickCheckResult ?? "-")")
+        let isSimulated = simulatedState != nil
+        if let state = simulatedState {
+            model.autoRefreshOnAppear = false
+            applySimulatedState(state, to: model)
+        } else {
+            model.autoRefreshOnAppear = false
+            model.refreshEnvironment()
+            if quickCheck {
+                await model.quickCheck()
+                print("quick check: \(model.quickCheckResult ?? "-")")
+            }
         }
-        let host = NSHostingView(rootView: ContentView().environmentObject(model))
-        host.frame = NSRect(x: 0, y: 0, width: 380, height: 300)
-        let win = NSWindow(contentRect: host.frame,
-                           styleMask: [.titled], backing: .buffered, defer: false)
-        win.title = "Claude Guard MVP"
-        // Force the light appearance: this box runs dark mode, and cached text
-        // (white) on a transparent bitmap is unreadable in the PNG.
-        win.appearance = NSAppearance(named: .aqua)
-        host.appearance = NSAppearance(named: .aqua)
-        win.contentView = host
+
+        let nsAppearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let isDiagnosticsPanel = simulatedState == "diagnostics"
+
+        let win: NSWindow
+        let host: NSView
+        if isDiagnosticsPanel {
+            let diagHost = NSHostingView(
+                rootView: DiagnosticsPanelView()
+                    .environmentObject(model)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+            )
+            diagHost.appearance = nsAppearance
+            let fitting = diagHost.fittingSize
+            let size = NSSize(width: 360, height: max(220, ceil(fitting.height)))
+            diagHost.frame = NSRect(origin: .zero, size: size)
+            let panel = EscapeClosingPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.titled, .closable, .utilityWindow],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = "诊断"
+            panel.titlebarAppearsTransparent = true
+            panel.appearance = nsAppearance
+            panel.backgroundColor = WindowTheme.windowBgNSColor
+            panel.contentView = diagHost
+            win = panel
+            host = diagHost
+        } else {
+            let rootView = ContentView(
+                overrideHighContrast: highContrast,
+                overrideReduceMotion: reduceMotion
+            )
+            .environmentObject(model)
+            .environment(\.colorScheme, dark ? .dark : .light)
+
+            let mainHost = NSHostingView(rootView: rootView)
+            mainHost.appearance = nsAppearance
+            let fitting = mainHost.fittingSize
+            let size = NSSize(width: 380, height: max(332, ceil(fitting.height)))
+            mainHost.frame = NSRect(origin: .zero, size: size)
+            let mainWin = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            mainWin.title = "Claude Guard MVP"
+            mainWin.titlebarAppearsTransparent = true
+            mainWin.titleVisibility = .visible
+            mainWin.appearance = nsAppearance
+            mainWin.backgroundColor = WindowTheme.windowBgNSColor
+            mainWin.contentView = mainHost
+            win = mainWin
+            host = mainHost
+        }
+
+        win.center()
         win.makeKeyAndOrderFront(nil)
         app.activate(ignoringOtherApps: true)
-        RunLoop.main.run(until: Date().addingTimeInterval(2.0))
+        try? await Task.sleep(nanoseconds: 800_000_000)
         host.layoutSubtreeIfNeeded()
-        // 2x backing store so button titles stay legible in the PNG.
+
+        // Prefer capturing the window's theme frame so the native macOS titlebar
+        // and window chrome appear faithfully in the PNG.
+        let captureView = win.contentView?.superview ?? host
+        captureView.layoutSubtreeIfNeeded()
         let scale: CGFloat = 2
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
-                                         pixelsWide: Int(host.bounds.width * scale),
-                                         pixelsHigh: Int(host.bounds.height * scale),
+                                         pixelsWide: Int(ceil(captureView.bounds.width * scale)),
+                                         pixelsHigh: Int(ceil(captureView.bounds.height * scale)),
                                          bitsPerSample: 8, samplesPerPixel: 4,
                                          hasAlpha: true, isPlanar: false,
                                          colorSpaceName: .deviceRGB,
@@ -3070,8 +4372,8 @@ enum CLI {
             print("snapshot failed: no bitmap rep")
             exit(4)
         }
-        rep.size = host.bounds.size
-        host.cacheDisplay(in: host.bounds, to: rep)
+        rep.size = captureView.bounds.size
+        captureView.cacheDisplay(in: captureView.bounds, to: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else {
             print("snapshot failed: no png data")
             exit(4)
@@ -3080,13 +4382,77 @@ enum CLI {
             print("snapshot failed: \(error.localizedDescription)")
             exit(4)
         }
+        let p = model.presentation
         print("wrote \(out)")
-        print("phase: \(model.phase.text)")
-        print("teamkey: \(model.teamKeySummary ?? model.teamKeyError ?? "-")")
-        print("system proxy: \(model.systemProxy.isEnabled ? model.systemProxy.summary : "off")")
-        print("tun conflict: \(model.tunConflict ?? "none")")
+        print("mode: \(isSimulated ? "SIMULATED (\(simulatedState!))" : "LIVE MACHINE ENV")")
+        print("appearance: \(dark ? "dark" : "light")  highContrast: \(highContrast)  reduceMotion: \(reduceMotion)")
+        print("window size: \(Int(captureView.bounds.width))x\(Int(captureView.bounds.height)) pt")
+        print("title: \(p.title)  cta: \(p.ctaTitle)  exit: \(p.exitText)")
+        print("teamkey: \(p.keyPrimaryText)\(p.keySecondaryText.map { " \($0)" } ?? "")")
+        if let hint = p.hint { print("hint: \(hint)") }
         if let qc = model.quickCheckResult { print("quick check: \(qc)") }
         exit(0)
+    }
+
+    @MainActor
+    private static func applySimulatedState(_ state: String, to model: AppModel) {
+        model.phase = .idle
+        model.teamKeyStatus = .validUnknownExpiry
+        model.proxyAnyServiceEnabled = false
+        model.hasProxyBackup = false
+        model.proxyRestoreFailed = false
+        model.cliSessionActive = false
+        model.hasForeignHalfRoute = false
+        model.tunConflict = nil
+        model.hasLegacyServiceWarning = false
+        model.hasTailscaleDNSWarning = false
+        model.transientNotice = nil
+        model.maskedMemberName = "m***r"
+        model.claudeDomainCount = 11
+        model.maskedExpectedExitIP = "163.***.***.95"
+
+        switch state {
+        case "idle":
+            model.phase = .idle
+        case "connected":
+            model.phase = .connected(ip: "163.61.199.95", region: "新加坡")
+        case "connecting":
+            model.phase = .connecting(.verifying)
+        case "connecting-auth":
+            model.phase = .connecting(.waitingAuthorization)
+        case "disconnect-failed":
+            model.phase = .disconnectFailed
+        case "needs-disconnect":
+            model.phase = .needsDisconnect
+        case "rolling-back":
+            model.phase = .rollingBack
+        case "connect-failed-timeout":
+            model.phase = .connectFailed(.timeout)
+        case "missing-key":
+            model.teamKeyStatus = .missing
+        case "invalid-key":
+            model.teamKeyStatus = .invalid
+        case "expired-key":
+            model.teamKeyStatus = .expired
+        case "proxy-blocked":
+            model.proxyAnyServiceEnabled = true
+            model.hasProxyBackup = true
+        case "proxy-restore-failed":
+            model.proxyRestoreFailed = true
+            model.hasProxyBackup = true
+        case "long-warning":
+            model.phase = .connected(ip: "163.61.199.95", region: "新加坡")
+            model.transientNotice = "已取消授权。若需断开当前连接，请再次点击下方按钮并在系统弹窗中确认管理员密码。"
+        case "diagnostics":
+            model.phase = .idle
+            model.lastDiagnosticFailure = nil
+            model.diagnosticPreflightSummary = nil
+            model.probeResult = nil
+            model.quickCheckResult = nil
+        default:
+            print("unknown --state: \(state)")
+            exit(2)
+        }
     }
 
     /// Offscreen render of the real SwiftUI window content, used for UI evidence
@@ -3094,8 +4460,9 @@ enum CLI {
     @MainActor
     private static func renderUI(out: String) {
         let model = AppModel()
+        model.autoRefreshOnAppear = false
         model.refreshEnvironment()
-        let view = ContentView().environmentObject(model).frame(width: 380, height: 300)
+        let view = ContentView().environmentObject(model)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2
         guard let cg = renderer.cgImage else {
@@ -3112,9 +4479,10 @@ enum CLI {
             print("cannot finalize \(out)")
             exit(4)
         }
+        let p = model.presentation
         print("wrote \(out)")
-        print("phase: \(model.phase.text)")
-        print("teamkey: \(model.teamKeySummary ?? model.teamKeyError ?? "-")")
+        print("title: \(p.title)  cta: \(p.ctaTitle)  exit: \(p.exitText)")
+        print("teamkey: \(p.keyPrimaryText)\(p.keySecondaryText.map { " \($0)" } ?? "")")
         print("system proxy: \(model.systemProxy.isEnabled ? model.systemProxy.summary : "off")")
         print("tun conflict: \(model.tunConflict ?? "none")")
         print("proxy backup present: \(model.hasProxyBackup)")
@@ -4038,64 +5406,328 @@ enum PreflightTest {
     }
 }
 
+/// Built-in tests for the 3.x UX state machine, priority order, verbatim copy,
+/// TeamKey expiration boundaries, and Diagnostics redaction.
+enum UIStateMachineTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+
+        func resolve(
+            phase: AppModel.Phase = .idle,
+            key: TeamKeyStatus = .validUnknownExpiry,
+            proxyOn: Bool = false,
+            backup: Bool = false,
+            proxyRestoreFailed: Bool = false,
+            cli: Bool = false,
+            foreign: Bool = false,
+            conflict: Bool = false,
+            legacy: Bool = false,
+            tsDNS: Bool = false,
+            notice: String? = nil
+        ) -> MainWindowPresentation {
+            MainWindowPresentation.resolve(
+                phase: phase,
+                teamKeyStatus: key,
+                proxyAnyServiceEnabled: proxyOn,
+                hasProxyBackup: backup,
+                proxyRestoreFailed: proxyRestoreFailed,
+                cliSessionActive: cli,
+                hasForeignHalfRoute: foreign,
+                hasConflictingTun: conflict,
+                hasLegacyServiceWarning: legacy,
+                hasTailscaleDNSWarning: tsDNS,
+                transientNotice: notice
+            )
+        }
+
+        // 1) Startup loading: never flashes idle or green.
+        let boot = resolve(phase: .checkingStatus, key: .loading)
+        check("startup loading shows 正在确认… and disabled CTA",
+              boot.icon == .busy && boot.title == "正在确认…" && boot.ctaDisabled && boot.exitText == "正在确认")
+
+        // 2) Clean Idle & Connected match spec verbatim and keep 1 CTA + 2 rows.
+        let idle = resolve(phase: .idle, key: .validUnknownExpiry)
+        check("clean idle copy matches spec",
+              idle.icon == .idle && idle.title == "未连接" && idle.hint == nil
+              && idle.exitText == "尚未验证" && idle.keyPrimaryText == "可用"
+              && idle.keySecondaryText == "· 有效期未知" && idle.showInlineReplaceKey
+              && idle.ctaTitle == "连接" && idle.ctaStyle == .prominent && !idle.showSecondaryRestoreProxy)
+
+        let connSG = resolve(phase: .connected(ip: "163.61.199.95", region: "新加坡"), key: .validUnknownExpiry)
+        check("connected SG copy matches spec and omits raw IP",
+              connSG.icon == .connected && connSG.title == "已连接" && connSG.hint == nil
+              && connSG.exitText == "新加坡 · 已验证" && !connSG.exitText.contains("163.61")
+              && connSG.showInlineReplaceKey && connSG.ctaTitle == "断开连接" && connSG.ctaStyle == .secondary)
+
+        let connNoRegion = resolve(phase: .connected(ip: "163.61.199.95", region: nil), key: .validUnknownExpiry)
+        check("connected without trusted region shows 已验证",
+              connNoRegion.exitText == "已验证")
+
+        // 3) TeamKey states: missing, invalid, unknown expiry, validUntil timezone boundary, expired.
+        let missing = resolve(key: .missing)
+        check("missing key elevates CTA to 导入 .teamkey… without duplicate inline link",
+              missing.title == "未连接" && missing.hint == "请选择团队发给你的密钥文件。"
+              && missing.keyPrimaryText == "未导入" && !missing.showInlineReplaceKey
+              && missing.ctaTitle == "导入 .teamkey…" && missing.ctaAction == .importTeamKey)
+
+        let invalid = resolve(key: .invalid)
+        check("invalid key shows 无法验证 and 导入 .teamkey…",
+              invalid.hint == "无法验证这个文件，请重新选择团队提供的密钥。"
+              && invalid.keyPrimaryText == "无法验证" && !invalid.showInlineReplaceKey
+              && invalid.ctaTitle == "导入 .teamkey…")
+
+        let unknownText = "\(idle.keyPrimaryText) \(idle.keySecondaryText ?? "")"
+        check("unknown expiry never claims 未过期",
+              unknownText.contains("有效期未知") && !unknownText.contains("未过期"))
+
+        let expired = resolve(key: .expired)
+        check("expired key shows 已过期 and 更换密钥…",
+              expired.hint == "团队密钥已过期，请向管理员获取新文件。"
+              && expired.keyPrimaryText == "已过期" && !expired.showInlineReplaceKey
+              && expired.ctaTitle == "更换密钥…")
+
+        let f = ISO8601DateFormatter()
+        let beforeBoundary = f.date(from: "2026-12-14T15:59:58Z")! // 23:59:58+08:00
+        let atBoundary = f.date(from: "2026-12-14T16:00:00Z")!     // 00:00:00+08:00 next day
+        check("timezone expiry 1s before deadline is valid with original TZ date",
+              TeamKeyExpiry.evaluate("2026-12-14T23:59:59+08:00", now: beforeBoundary) == .validUntil("2026-12-14"))
+        check("timezone expiry at/after deadline is expired",
+              TeamKeyExpiry.evaluate("2026-12-14T23:59:59+08:00", now: atBoundary) == .expired)
+        check("nil or untrusted expiry without timezone stays validUnknownExpiry",
+              TeamKeyExpiry.evaluate(nil, now: beforeBoundary) == .validUnknownExpiry
+              && TeamKeyExpiry.evaluate("2026-12-31", now: beforeBoundary) == .validUnknownExpiry)
+
+        // 4) Expired/invalid key must NOT steal Disconnect in connected or recovery states.
+        let connExpired = resolve(phase: .connected(ip: "163.61.199.95", region: "新加坡"), key: .expired)
+        check("expired key during active session keeps 断开连接",
+              connExpired.ctaTitle == "断开连接" && connExpired.ctaAction == .disconnect)
+        let recExpired = resolve(phase: .disconnectFailed, key: .expired)
+        check("expired key during disconnect failure keeps 重试断开",
+              recExpired.ctaTitle == "重试断开" && recExpired.ctaAction == .disconnect)
+
+        // 5) Priority: system proxy + legacy service -> proxy shown first, then recomputes to legacy.
+        let proxyAndLegacy = resolve(proxyOn: true, backup: true, legacy: true)
+        check("proxy + legacy shows solvable proxy blocker first and retains restore link",
+              proxyAndLegacy.ctaTitle == "关闭系统代理"
+              && proxyAndLegacy.hint == "系统代理已开启。请先关闭，断开时会尝试恢复。"
+              && proxyAndLegacy.showSecondaryRestoreProxy)
+        let afterProxyClosed = resolve(proxyOn: false, backup: true, legacy: true)
+        check("after proxy closed, recomputes to legacy warning with 连接 CTA",
+              afterProxyClosed.ctaTitle == "连接"
+              && afterProxyClosed.hint == "旧版服务可能影响连接，请先退出旧版。")
+
+        // 6) Proxy restore failed with vs without usable backup.
+        let restoreFailBackup = resolve(backup: true, proxyRestoreFailed: true)
+        check("proxy restore failed with backup elevates 恢复系统代理",
+              restoreFailBackup.ctaTitle == "恢复系统代理"
+              && restoreFailBackup.hint == "连接已断开，系统代理未恢复。请重试恢复。")
+        let restoreFailNoBackup = resolve(backup: false, proxyRestoreFailed: true)
+        check("proxy restore failed without backup prompts System Settings",
+              restoreFailNoBackup.hint == "请在系统设置中检查网络代理。"
+              && restoreFailNoBackup.ctaTitle == "连接")
+
+        // 7) Auth stages, cancel auth, rollback, timeout, mismatch, disconnect failed, residual.
+        let waitAuth = resolve(phase: .connecting(.waitingAuthorization))
+        let verifying = resolve(phase: .connecting(.verifying))
+        check("connecting stages distinguish 等待授权 and 正在验证",
+              waitAuth.exitText == "等待授权" && verifying.exitText == "正在验证"
+              && waitAuth.ctaTitle == "连接中…" && waitAuth.ctaDisabled && !verifying.showInlineReplaceKey)
+
+        let cancelIdle = resolve(phase: .idle, notice: "已取消授权。")
+        check("cancelled auth returns to idle with 已取消授权。",
+              cancelIdle.title == "未连接" && cancelIdle.hint == "已取消授权。" && cancelIdle.ctaTitle == "连接")
+        let cancelConnected = resolve(phase: .connected(ip: "163.61.199.95", region: "新加坡"), notice: "已取消授权。")
+        check("cancelled disconnect while connected keeps 断开连接",
+              cancelConnected.title == "已连接" && cancelConnected.ctaTitle == "断开连接" && cancelConnected.hint == "已取消授权。")
+
+        let rollback = resolve(phase: .rollingBack)
+        check("rolling back immediately withdraws green and shows 正在断开…",
+              rollback.icon == .busy && rollback.title == "正在断开…"
+              && rollback.hint == "无法确认出口，正在断开。" && rollback.exitText == "无法确认" && rollback.ctaDisabled)
+
+        let timeout = resolve(phase: .connectFailed(.timeout))
+        check("confirmed timeout rollback shows 连接失败 / 重试连接",
+              timeout.title == "连接失败" && timeout.hint == "未能确认出口，已断开。请检查网络后重试。"
+              && timeout.ctaTitle == "重试连接")
+
+        let mismatch = resolve(phase: .connectFailed(.exitMismatch))
+        check("confirmed exit mismatch rollback shows 出口与预期不符，已断开。请重试。",
+              mismatch.title == "连接失败" && mismatch.hint == "出口与预期不符，已断开。请重试。"
+              && mismatch.ctaTitle == "重试连接")
+
+        let discFail = resolve(phase: .disconnectFailed)
+        check("disconnect failure never says 已断开 and shows 重试断开",
+              discFail.title == "断开失败" && discFail.hint == "上次连接可能仍在运行。请再次断开。"
+              && !(discFail.hint ?? "").contains("已断开")
+              && discFail.exitText == "无法确认" && discFail.ctaTitle == "重试断开" && !discFail.showInlineReplaceKey)
+
+        let residual = resolve(phase: .needsDisconnect)
+        check("first-discovered residual shows 需要断开 and 断开连接",
+              residual.title == "需要断开" && residual.ctaTitle == "断开连接" && residual.exitText == "无法确认")
+
+        // 8) CLI session detected: never GUI connected, never GUI cleanup.
+        let cli = resolve(cli: true)
+        check("CLI session shows terminal hint and disables GUI connect",
+              cli.title == "未连接" && cli.hint == "连接由终端启动，请在终端断开。" && cli.ctaDisabled)
+
+        // 9) Redaction & masking in Diagnostics.
+        check("member masking hides full name", Redactor.maskMember("jiaye") == "j***e" && Redactor.maskMember("ab") == "***")
+        check("IP masking hides middle octets", Redactor.maskIP("163.61.199.95") == "163.***.***.95")
+        let sanitized = Redactor.sanitizeDiagnostic("error at ~/Library/test/a.yaml for 163.61.199.95 id 12345678-1234-1234-1234-1234567890ab")
+        check("diagnostic sanitization redacts paths, raw IPs and UUIDs",
+              !sanitized.contains("Library/test") && !sanitized.contains("163.61.199.95") && !sanitized.contains("12345678-1234"))
+
+        print("ui state machine: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
+    private var diagnosticsPanel: EscapeClosingPanel?
     let model = AppModel()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
-        let view = ContentView().environmentObject(model)
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 300),
+        let contentView = ContentView(onIntrinsicHeightChange: { [weak self] height in
+            self?.resizeMainWindow(toContentHeight: height)
+        }).environmentObject(model)
+
+        let host = NSHostingView(rootView: contentView)
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 332),
                            styleMask: [.titled, .closable, .miniaturizable],
                            backing: .buffered, defer: false)
         win.title = "Claude Guard MVP"
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .visible
+        win.backgroundColor = WindowTheme.windowBgNSColor
         win.isReleasedWhenClosed = false
-        win.contentView = NSHostingView(rootView: view)
+        win.contentView = host
         win.center()
         win.makeKeyAndOrderFront(nil)
         window = win
         NSApp.activate(ignoringOtherApps: true)
-        model.refreshEnvironment()
+    }
+
+    private func resizeMainWindow(toContentHeight rawHeight: CGFloat) {
+        guard let win = window else { return }
+        let targetContentHeight = max(332, ceil(rawHeight))
+        let targetFrameSize = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 380, height: targetContentHeight)).size
+        let current = win.frame
+        guard abs(current.height - targetFrameSize.height) >= 1 else { return }
+        let newOriginY = current.maxY - targetFrameSize.height
+        win.setFrame(NSRect(x: current.origin.x, y: newOriginY, width: targetFrameSize.width, height: targetFrameSize.height),
+                     display: true, animate: false)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Spec: reopening main window keeps Diagnostics panel closed.
+        diagnosticsPanel?.close()
+        if !flag {
+            window?.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
+
+    @objc private func openDiagnosticsPanel(_ sender: Any?) {
+        if let panel = diagnosticsPanel {
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
+        // Opening Diagnostics NEVER triggers any automatic check or network probe.
+        let view = DiagnosticsPanelView().environmentObject(model)
+        let host = NSHostingView(rootView: view)
+        let fitting = host.fittingSize
+        let size = NSSize(width: 360, height: max(220, ceil(fitting.height)))
+        let panel = EscapeClosingPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "诊断"
+        panel.titlebarAppearsTransparent = true
+        panel.backgroundColor = WindowTheme.windowBgNSColor
+        panel.isFloatingPanel = false
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.contentView = host
+        if let mainFrame = window?.frame {
+            panel.setFrameOrigin(NSPoint(x: mainFrame.maxX + 16, y: mainFrame.maxY - panel.frame.height))
+        } else {
+            panel.center()
+        }
+        diagnosticsPanel = panel
+        panel.makeKeyAndOrderFront(nil)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil {
+        let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
+        let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
+        if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes {
             let alert = NSAlert()
-            alert.messageText = "TUN 可能仍在运行"
-            alert.informativeText = "退出前会尝试断开专线（需要管理员授权）。若失败，请重新打开应用点击「断开」。"
+            alert.messageText = "连接可能仍在运行。要断开并退出吗？"
+            alert.informativeText = "退出前会尝试断开连接（需要管理员授权）。若断开失败，可重新打开应用再次断开。"
             alert.addButton(withTitle: "断开并退出")
             alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
             if !model.cleanupBeforeQuit() {
                 let warn = NSAlert()
-                warn.messageText = "专线可能仍在运行"
-                warn.informativeText = "自动断开失败。退出后请重新打开应用再次断开，或手动结束 mihomo 进程。"
-                warn.addButton(withTitle: "仍然退出")
+                warn.messageText = "断开失败"
+                warn.informativeText = "上次连接可能仍在运行。建议取消并重试断开，或退出后重新打开应用再次断开。"
                 warn.addButton(withTitle: "取消")
-                return warn.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+                warn.addButton(withTitle: "仍然退出")
+                return warn.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
             }
         } else if !model.restoreProxyBeforeQuit() {
             let alert = NSAlert()
-            alert.messageText = "系统代理恢复失败，请检查代理设置后重试"
-            alert.runModal()
-            return .terminateCancel
+            alert.messageText = "连接已断开，系统代理未恢复。"
+            alert.informativeText = model.hasProxyBackup
+                ? "请返回重试恢复系统代理，或在系统设置中检查网络代理。"
+                : "请在系统设置中检查网络代理。"
+            alert.addButton(withTitle: "返回重试")
+            alert.addButton(withTitle: "仍然退出")
+            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
         }
         return .terminateNow
     }
 
     private func buildMenu() {
         let mainMenu = NSMenu()
+
+        // App Menu
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 Claude Guard MVP",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 Claude Guard MVP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
+
+        // Help Menu -> 诊断… (closed by default)
+        let helpItem = NSMenuItem()
+        mainMenu.addItem(helpItem)
+        let helpMenu = NSMenu(title: "帮助")
+        let diagItem = NSMenuItem(title: "诊断…", action: #selector(openDiagnosticsPanel(_:)), keyEquivalent: "")
+        diagItem.target = self
+        helpMenu.addItem(diagItem)
+        helpItem.submenu = helpMenu
+        NSApp.helpMenu = helpMenu
+
         NSApp.mainMenu = mainMenu
     }
 }
