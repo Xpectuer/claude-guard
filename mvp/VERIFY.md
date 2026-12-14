@@ -1,7 +1,12 @@
-# 真机验收（5 步，macOS）
+# 真机验收（5 步，macOS，0.2.7）
 
-前置：
+前置（**0.2.7 必做**，否则 start 会按设计 fail closed）：
 
+- 旧 ClaudeGuard 服务先停：`sudo launchctl bootout system/com.claudeguard.service`
+  （plist 保留；测完 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复）。
+- 清掉 Air 上 0.2.6 留下的外来/stale 路由（0.2.7 只检测，不代删）：
+  `netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'`；若有，确认它不属于正在用的 VPN 后
+  `sudo route delete -net 128.0.0.0/1`（或 `0.0.0.0/1`），或者重启。FlClash 退出、系统代理关闭。
 - 用 `~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app`（未公证，首次可能要点右键「打开」）。
 - 服务器侧必须先恢复机主的 UUID：本轮实测机主的 teamkey REALITY 认证通过、但 VLESS 首包后
   被服务端关闭（详见 `EXPERIENCE.md` §4）。UUID 不恢复，第 3 步一定停在「错误」。
@@ -23,6 +28,11 @@
 （想还原就点「恢复系统代理」。0.2.4 起快照绑定本轮 session，恢复后文件删除；
 没有 session 的旧备份在启动时会被改名为 `system-proxy-backup.json.stale`，不会被应用。）
 
+0.2.7 起：如果代理开着就直接点「连接」，**不会弹管理员密码**，而是报
+「系统代理会绕过 TUN（…）；请先点「关闭系统代理」再连接（本轮备份已记录该状态，断开时可恢复）」。
+这份备份是**点击连接那一刻**的全服务快照（不是先关再快照，也不复用旧文件）；
+关闭后再连接，断开时恢复的仍是原状态（例如 7890）。连接前本来就全关，断开后仍全关。
+
 ### 2. 确认 teamkey
 
 预期：第 1 步的 `✓` 行存在（默认读 `~/.claude-guard-admin/dist/ClaudeGuard-jiaye.teamkey`）。
@@ -40,13 +50,15 @@
 
 用途：在还没恢复机主 UUID、或只想确认「链路通不通 + 出口 IP 对不对」时先跑一遍。
 它用当前选中的 `.teamkey`，以 **user 模式**在本机回环端口起一个临时 mihomo（mixed 端口），
-只探 teamkey 里第一条 `probe_urls`，比对 `expected_exit_ip`，然后停进程、删临时配置。
+探 teamkey 里第一条 `probe_urls` 比对 `expected_exit_ip`，**再探 `https://claude.ai/cdn-cgi/trace`**
+（0.2.7）要求 `ip == expected_exit_ip` 且 `loc != CN`，然后停进程、删临时配置。
 
 操作：点「快速自检（免管理员）」按钮（在「检查出口」旁边）。
 
 预期：
-- 通过：按钮下方一行 `自检通过：出口 <expected_exit_ip>`。
-- 失败：`自检失败：服务端未放行 / 链路不通`，或 `自检失败：出口 x.x.x.x（期望 y.y.y.y）`。
+- 通过：按钮下方一行 `自检通过：出口 <expected_exit_ip>，Claude trace SG`。
+- 失败：`自检失败：服务端未放行 / 链路不通`，或 `自检失败：出口 x.x.x.x（期望 y.y.y.y）`，
+  或 `自检失败：upper-half/Claude 泄漏…`（trace 返回 CN / 非 SG）。
 - 全程不弹管理员密码、不改系统代理、不新增 `utun`；「连接」按钮的状态不变。
 
 命令行等价（退出码 0 只在 PASS）：
@@ -58,24 +70,43 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 
 输出逐步一行：`teamkey: OK` → `mixed config: mode 600, 127.0.0.1:<port>` →
 `mihomo -t: PASS` → `mihomo listening: 127.0.0.1:<port>` → `probe: <host>` →
-`exit ip: …` → `PASS`/`FAIL`。端口优先取 17890–17910 里第一个空闲的，被占用就顺延或改用临时端口；
+`claude trace: https://claude.ai/cdn-cgi/trace` → `exit ip: …` →
+`claude trace: ok (ip=163.61.199.95 loc=SG)` → `PASS`/`FAIL`。端口优先取 17890–17910
+里第一个空闲的，被占用就顺延或改用临时端口；
 临时配置在 `/tmp` 下（目录 700 / 文件 600），成功、失败、Ctrl-C 都会 kill 掉那个 mihomo PID 并删目录。
 
 注意：这条只证明「客户端参数 + 中转 + 落地」这一段；**它不证明 TUN 能起**，真实 TUN 仍需第 3 步。
+本机直连对照（0.2.7 的证据）：`$APP --claude-trace 163.61.199.95` 不经过隧道时应返回
+`loc=CN` 并以 1 退出；如果直连也返回 SG，说明探测被系统代理污染了，先关代理再测。
 
-### 2c. 连接前预检：系统 DNS / Tailscale / 旧 ClaudeGuard 服务（0.2.5 起，0.2.6 修 plist 误报）
+### 2c. 连接前预检：外来 /1 路由、系统 DNS、Tailscale、旧 ClaudeGuard 服务（0.2.7 起）
 
 Air 的 0.2.4 失败是两层：host route 被 TUN 改道，以及系统 resolver 还是 Tailscale 的
 `100.100.100.100`（SERVFAIL）。连接前先确认：
 
 ```sh
 APP=~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP
+$APP --env | grep -E 'half routes|legacy service|routes-owned|MVP TUN'
+netstat -rn -f inet | grep -E '^(0/1|128\.0/1)' || echo "no explicit /1 route"
 $APP --dns-check; echo "rc=$?"
 dig ipinfo.io +short
 curl --noproxy '*' -sS https://ipinfo.io/ip
 ```
 
-期望 `--dns-check` rc=0，并打印：
+`--env` 期望：
+
+```
+MVP TUN: none
+explicit half routes: none (both follow the default route)
+foreign half routes: none
+routes-owned: none
+legacy service: none
+```
+
+有显式 `128.0/1 -> en0`（或任何非 MVP utun）时 `foreign half routes:` 会列出来；此时
+连接会被拒绝，start 脚本也会 `exit 17`，**app 不会替你删它**。先按前置清理或重启。
+
+`--dns-check` 期望 rc=0，并打印：
 
 ```
 network service: Wi-Fi
@@ -95,7 +126,7 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   **不再看 plist 文件**。Air 复测可先 `sudo launchctl bootout system/com.claudeguard.service`
   （plist 保留），此时 `legacy service: none`，不应再有误报；测完用
   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.claudeguard.service.plist` 恢复。
-  本机可用 `$APP --preflight-test` 先确认 10 项里包含 “plist present but booted out: no legacy warning”。
+  本机可用 `$APP --preflight-test` 先确认 14 项里包含 “plist present but booted out: no legacy warning”。
 - 若 `resolve ipinfo.io: FAIL`：先 `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`，
   修好系统 DNS 再点连接。
 
@@ -104,17 +135,24 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
 操作：点「连接」→ 系统弹窗里输入管理员密码。
 
 预期：
-- 状态先变「连接中…」，25 秒内变成「已连接（出口 163.61.199.95）」。
+- 状态先变「连接中…」，60 秒窗口内变成「已连接（出口 163.61.199.95）」，
+  `probeResult` 同时带 `Claude trace ip=163.61.199.95 loc=SG`。
 - 同一时间 `ifconfig | grep utun` 会多一个 utun 接口，`inet` 是 `198.18.0.1`。
 - **默认路由不必变**（0.2.3 起只装 `0.0.0.0/1` + `128.0.0.0/1`，两条合起来覆盖全部 IPv4，
   比 default 更精确；0.2.6 起 `tun.auto-route: true` 由 mihomo 装这两条，脚本轮询
   `route -n get` 等**两半都选中新 utun** 后，才装 /32 host route），查找必须选中它：
 
   ```sh
-  netstat -rn -f inet | grep -E '^(0/1|128)'      # 两条都应出现，Netif 都是新 utun
+  netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'  # 两条都应出现，Netif 都是新 utun
   route -n get 1.1.1.1   | grep interface:          # 必须是新 utun
-  route -n get 128.1.1.1 | grep interface:          # 必须是新 utun（0.2.2 这里回 en0）
+  route -n get 128.1.1.1 | grep interface:          # 必须是新 utun（0.2.2/0.2.6 这里回 en0）
+  curl --noproxy '*' -sS https://claude.ai/cdn-cgi/trace | grep -E '^(ip|loc)='
+  # 0.2.7 主判据：必须 ip=163.61.199.95，loc=SG；CN/HK/其它都是泄漏
   ```
+
+  **连接后的 60 秒窗口里反复看**：`128.1.1.1` 必须一直是新 utun。0.2.6 的 Air 是启动日志
+  正确、之后被外来 `128.0/1 -> en0` 替换；0.2.7 一旦发现它离开 TUN 就立刻停 mihomo、
+  恢复 DNS/代理并报「upper-half/Claude 泄漏」，不会显示已连接。
 
   100.64/10（Tailscale）和局域网仍然走原接口，这是预期：MVP 只接管公网 IPv4。
 - **0.2.4–0.2.6 的关键新验收：DNS/代理 IP 不能被 TUN 抓走，系统 DNS 不能还走 Tailscale**。
@@ -131,11 +169,14 @@ OK: 系统 resolver 正常应答，Tailscale DNS 未接管默认解析
   ```
 
   `mihomo.log` 里应有 `physical default: en0 via <网关>`、
+  `preflight lookups: 1.1.1.1 -> en0, 128.1.1.1 -> en0`（默认路由正常答案，不是错误）、
   `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`（或先 `WARN: auto-route did not take
   both halves after 10s` 再 `fallback route installed: ...`），之后是
   `host routes: … -> en0 via <网关> (ifscope en0)`、
   `host routes survived TUN takeover: … -> en0`、
   `system DNS: Wi-Fi -> 223.5.5.5 119.29.29.29 (session saved, stop restores it)`、
+  `final lookup check: 1.1.1.1 + 128.1.1.1 -> utunN`、
+  `owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> en0`、
   `routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN`，且**不应**再有
   `Auto detect interface … get same name with tun` / `dns resolve failed`。
   若出现 `WARN: Tailscale DNS 100.100.100.100 is still the default resolver`，
@@ -194,7 +235,16 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
   `WARN: ignored stale DNS session` 或 `cannot restore system DNS`，把 `dns-session` 留下来发回。
   断开后 `dig ipinfo.io`、`curl --noproxy '*'` 都应正常（缓存已 flush）。
 - 系统代理回到「连接前」的状态：先点过「关闭系统代理」再连接，断开后应恢复；
-  连接前本来就全关，断开后仍全关；`system-proxy-backup.json` 已删除。
+  连接前本来就全关，断开后仍全关；`system-proxy-backup.json` 已删除。0.2.7 的备份是
+  **连接前**的全服务快照，不会把连接期间的 7890 当成原状态。
+- 0.2.7 的路由清理：`routes-owned` 被删除；`mihomo.log` 应有
+  `owned routes from start: tun utunN, iface en0, halves 0.0.0.0/1 128.0.0.0/1, hosts …`、
+  `removed MVP route 0.0.0.0/1` / `128.0.0.0/1`（或 `MVP route … already gone
+  (TUN teardown)`）、`removed owned host routes: …`。
+  `netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'` 应该没有条目；若仍有一条指向 en0 的
+  **外来** `128.0/1`，日志会打印
+  `WARN: 残留外来 128.0.0.0/1 -> en0 … 可能泄漏（不是 MVP 安装的，未删除）`，
+  把整行发回（0.2.7 不会替你删）。
 - 窗口里应有 `stopped (console user …), no MVP route left`；
   `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 被删除，
   `mihomo.pid` 不存在，`engine/` 被清掉。
@@ -236,5 +286,9 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 0.2.6 plist-only preflight（内置） | 已执行：`--preflight-test` **10 项全过**，含 “plist present but booted out: no legacy warning” |
 | 0.2.6 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、binding PASS；出口 `163.61.199.95` |
 | 0.2.6 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务（保留 plist），按第 2c、3、5 步验 |
+| 0.2.7 外来 128/1 fail-closed（桩） | 已执行：`route_cleanup_test.py` **191 项全过**，含 128/1、0/1 外来路由 `exit 17`、启动竞态不删外来路由、stop 只清自有 0/1 + /32 并报告外来 128/1 |
+| 0.2.7 Claude trace 判据 | 已执行：`--claude-trace-test` 12 项、`--connect-guard-test` 8 项全过；`--core-path-check` 返回 `ip=163.61.199.95 loc=SG`；本机直连返回 `loc=CN` 并被判泄漏 |
+| 0.2.7 代理 session 两条流程 | 已执行：`--proxy-session-flow-test` 17 项全过（全关保持全关、7890 恢复 7890、旧文件不重用） |
+| 0.2.7 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务、清 stale 128/1（或重启），按前置与第 3、5 步验 |
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |

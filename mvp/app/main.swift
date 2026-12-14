@@ -25,6 +25,9 @@ enum Env {
     /// 0.2.5: the saved pre-session system DNS. Written by start-mihomo.sh,
     /// restored and deleted by stop-mihomo.sh.
     static var dnsSession: URL { runtimeDir.appendingPathComponent("dns-session") }
+    /// 0.2.7: the 0/1 + 128/1 and /32 host routes start installed. stop removes
+    /// only what this file records (or provable MVP routes without it).
+    static var routesOwned: URL { runtimeDir.appendingPathComponent("routes-owned") }
     static var logFile: URL { runtimeDir.appendingPathComponent("mihomo.log") }
     /// Snapshot of routing/DNS/log state taken when a connect attempt fails.
     static var diagnosticFile: URL { runtimeDir.appendingPathComponent("last-connect-diagnostics.txt") }
@@ -625,6 +628,79 @@ enum SystemProxyControl {
 
     static func hasUsableBackup() -> Bool { validity().isUsable }
 
+    /// Whether a snapshot has any service with a proxy enabled. `scutil
+    /// --proxy` only describes the primary service; a snapshot covers all of
+    /// them, which is what the Air's second network service needed.
+    static func isEnabled(_ backup: ProxyBackup) -> Bool {
+        backup.services.values.contains {
+            $0.http.enabled || $0.https.enabled || $0.socks.enabled || $0.autoDiscoveryOn
+        }
+    }
+
+    static func enabledSummary(_ backup: ProxyBackup) -> String {
+        var parts: [String] = []
+        for name in backup.services.keys.sorted() {
+            guard let svc = backup.services[name] else { continue }
+            var items: [String] = []
+            if svc.http.enabled { items.append("HTTP \(svc.http.server):\(svc.http.port)") }
+            if svc.https.enabled { items.append("HTTPS \(svc.https.server):\(svc.https.port)") }
+            if svc.socks.enabled { items.append("SOCKS \(svc.socks.server):\(svc.socks.port)") }
+            if svc.autoDiscoveryOn { items.append("自动代理发现") }
+            if !items.isEmpty { parts.append("\(name) \(items.joined(separator: "/"))") }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Read every service's live proxy state. The app checks this before it
+    /// changes anything, and again after applying `off`, so a second network
+    /// service cannot stay proxied while the primary one looks clean.
+    static func anyEnabled() -> Bool {
+        for name in services() {
+            if parse(Shell.run(networksetup, ["-getwebproxy", name]).output).enabled { return true }
+            if parse(Shell.run(networksetup, ["-getsecurewebproxy", name]).output).enabled { return true }
+            if parse(Shell.run(networksetup, ["-getsocksfirewallproxy", name]).output).enabled { return true }
+            for raw in Shell.run(networksetup, ["-getautoproxyurl", name]).output.split(separator: "\n") {
+                let t = raw.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("Enabled: "), t.hasSuffix("Yes") { return true }
+            }
+        }
+        return false
+    }
+
+    struct SessionStart {
+        var session: String
+        var backup: ProxyBackup
+        var error: String?
+    }
+
+    /// 0.2.7: take a fresh snapshot of the live state and write it with a new
+    /// session **before** any proxy change. Never reuses a file from another
+    /// run — that reuse turned the Air's all-off pre-connect state into a
+    /// stale `127.0.0.1:7890 enabled=true` backup.
+    static func beginSession(to url: URL = Env.proxyBackup) -> SessionStart {
+        let fresh = newSession()
+        var backup = snapshot()
+        backup.session = fresh
+        backup.createdAt = SessionClock.stamp()
+        do {
+            try write(backup, to: url)
+        } catch {
+            return SessionStart(session: fresh, backup: backup,
+                                error: "无法保存系统代理备份：\(error.localizedDescription)")
+        }
+        return SessionStart(session: fresh, backup: backup, error: nil)
+    }
+
+    /// Apply the all-off state using the snapshot file written a moment ago,
+    /// so the file always describes the state before the change.
+    static func applySessionOff(session: String, to url: URL = Env.proxyBackup) -> String? {
+        guard validity(at: url, expectedSession: session).isUsable, let kept = load(at: url) else {
+            return "系统代理备份不可用，拒绝在本轮会话外关闭代理"
+        }
+        applyOff(kept)
+        return anyEnabled() ? "系统代理仍处于开启状态，请手动关闭" : nil
+    }
+
     private static func applyOff(_ backup: ProxyBackup) {
         for name in backup.services.keys.sorted() {
             _ = Shell.run(networksetup, ["-setwebproxystate", name, "off"])
@@ -650,8 +726,7 @@ enum SystemProxyControl {
         if let session, validity(at: url, expectedSession: session).isUsable,
            let kept = load(at: url) {
             applyOff(kept)
-            let now = SystemProxyState.current()
-            return (session, now.isEnabled ? "系统代理仍处于开启状态，请手动关闭" : nil)
+            return (session, anyEnabled() ? "系统代理仍处于开启状态，请手动关闭" : nil)
         }
 
         let fresh = session ?? newSession()
@@ -664,8 +739,7 @@ enum SystemProxyControl {
             return (nil, "无法保存系统代理备份：\(error.localizedDescription)")
         }
         applyOff(backup)
-        let now = SystemProxyState.current()
-        return (fresh, now.isEnabled ? "系统代理仍处于开启状态，请手动关闭" : nil)
+        return (fresh, anyEnabled() ? "系统代理仍处于开启状态，请手动关闭" : nil)
     }
 
     private static func apply(_ backup: ProxyBackup) {
@@ -893,6 +967,61 @@ enum TunProbe {
         return nil
     }
 
+    /// An explicit 0/1 or 128/1 entry, read from `netstat`.
+    ///
+    /// 0.2.7: `route -n get 128.1.1.1` answers en0 both for a normal default
+    /// route and for the stale `128.0.0.0/1 -> en0` killswitch route that
+    /// leaked the Air's upper half. Only the presence of an explicit /1 entry
+    /// distinguishes them. `netstat` prints these as `0/1` and `128.0/1`.
+    struct HalfRoute: Equatable {
+        var net: String
+        var iface: String
+        var gateway: String?
+
+        var displayInterface: String { iface.isEmpty ? "未知接口" : iface }
+    }
+
+    static func normalHalf(_ dest: String) -> String? {
+        switch dest {
+        case "0/1", "0.0/1", "0.0.0/1", "0.0.0.0/1": return "0.0.0.0/1"
+        case "128/1", "128.0/1", "128.0.0/1", "128.0.0.0/1": return "128.0.0.0/1"
+        default: return nil
+        }
+    }
+
+    static func explicitHalfRoutes() -> [HalfRoute] {
+        let out = Shell.run("/usr/sbin/netstat", ["-rn", "-f", "inet"]).output
+        var result: [HalfRoute] = []
+        for raw in out.split(separator: "\n") {
+            let fields = raw.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard fields.count >= 4, let net = normalHalf(fields[0]) else { continue }
+            if result.contains(where: { $0.net == net }) { continue }
+            result.append(HalfRoute(net: net, iface: fields[3], gateway: fields[1]))
+        }
+        return result
+    }
+
+    /// True when the interface carries the MVP fake-ip address, i.e. it is our
+    /// own (possibly leftover) tunnel rather than somebody else's route.
+    static func interfaceOwnsMVP(_ iface: String) -> Bool {
+        if iface == tunInterface() { return true }
+        let out = Shell.run("/sbin/ifconfig", [iface]).output
+        for raw in out.split(separator: "\n") {
+            let fields = raw.trimmingCharacters(in: .whitespaces)
+                .split(separator: " ", omittingEmptySubsequences: true)
+            guard fields.count >= 2, fields[0] == "inet" else { continue }
+            if fields[1] == "198.18.0.1" || fields[1].hasPrefix("198.18.0.1:") { return true }
+        }
+        return false
+    }
+
+    /// Explicit half routes that are not on the MVP TUN. Any of these makes
+    /// the start script fail closed (0.2.7); the app blocks before the admin
+    /// prompt and repeats the message after stop.
+    static func foreignHalfRoutes() -> [HalfRoute] {
+        explicitHalfRoutes().filter { !interfaceOwnsMVP($0.iface) }
+    }
+
     /// First few resolvers in force, in `scutil --dns` order. Read-only.
     static func dnsSummary() -> String {
         let out = Shell.run("/usr/sbin/scutil", ["--dns"]).output
@@ -920,6 +1049,18 @@ enum TunProbe {
             let iface = routeInterface(ip) ?? "none"
             let gateway = routeGateway(ip) ?? "-"
             lines.append("route -n get \(ip): \(iface) (gateway \(gateway))")
+        }
+        let halves = explicitHalfRoutes()
+        if halves.isEmpty {
+            lines.append("explicit half routes: none (both halves follow the default route)")
+        } else {
+            for half in halves {
+                lines.append("explicit half route \(half.net): \(half.iface) (gateway \(half.gateway ?? "-"))")
+            }
+        }
+        let foreign = foreignHalfRoutes()
+        if !foreign.isEmpty {
+            lines.append("foreign half routes: \(foreign.map { "\($0.net) -> \($0.iface)" }.joined(separator: ", "))")
         }
         let targets = RuntimeConfigProbe.hostRouteTargets()
         if !targets.isEmpty {
@@ -1165,6 +1306,132 @@ enum ScriptFailure {
     }
 }
 
+/// Claude's own Cloudflare trace is the upper-half criterion (0.2.7).
+///
+/// The Air 0.2.6 app only probed `https://ipinfo.io/ip`, whose address is in the
+/// lower half. The start log said both 0/1 and 128/1 went to the TUN, but a
+/// stale `128.0.0.0/1 -> en0` route replaced the upper half afterwards, so
+/// `claude.ai` (160.79.104.x) left direct and reported loc=CN while ipinfo
+/// still returned the team exit. This trace is the only probe that crosses the
+/// upper half *and* names the exit country.
+///
+/// `Prober.fetch` is deliberately used with `URLSessionConfiguration.ephemeral`
+/// and `connectionProxyDictionary = [:]`: an enabled system proxy would send
+/// this check through FlClash and make a leaked machine look green.
+enum ClaudeTrace {
+    static let urlString = "https://claude.ai/cdn-cgi/trace"
+
+    struct Snapshot: Equatable {
+        var ip: String?
+        var loc: String?
+    }
+
+    enum Verdict: Equatable {
+        case ok
+        /// Direct evidence that traffic left outside the team exit.
+        case leaked(String)
+        /// No usable answer yet (transient DNS/relay failure); keep polling.
+        case unavailable(String)
+
+        var isOk: Bool { if case .ok = self { return true }; return false }
+        var isLeaked: Bool { if case .leaked = self { return true }; return false }
+
+        var reason: String {
+            switch self {
+            case .ok: return "ok"
+            case .leaked(let why): return why
+            case .unavailable(let why): return why
+            }
+        }
+    }
+
+    /// Cloudflare trace: one `key=value` per line. Tolerate CRLF, spaces and
+    /// unknown keys; only `ip` and `loc` matter.
+    static func parse(_ body: String) -> Snapshot {
+        var snap = Snapshot()
+        // Swift treats "\r\n" as one grapheme, so split a normalized copy.
+        let normalized = body
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for raw in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw).trimmingCharacters(in: .whitespaces)
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if key == "ip", !value.isEmpty { snap.ip = value }
+            if key == "loc", !value.isEmpty { snap.loc = value }
+        }
+        return snap
+    }
+
+    /// `expectedIP` is the teamkey's fixed Singapore exit. A CN location is a
+    /// leak even when the IP looks plausible; a different IP is not the team
+    /// exit either. Missing fields stay "unavailable", never "ok".
+    static func evaluate(_ body: String?, expectedIP: String?) -> Verdict {
+        guard let body, !body.isEmpty else {
+            return .unavailable("Claude trace 无响应（域名解析或链路失败）")
+        }
+        let snap = parse(body)
+        guard let ip = snap.ip else {
+            return .unavailable("Claude trace 没有 ip= 字段")
+        }
+        guard let loc = snap.loc else {
+            return .unavailable("Claude trace 没有 loc= 字段")
+        }
+        if loc.uppercased() == "CN" {
+            return .leaked("upper-half/Claude 泄漏：Claude trace loc=CN（ip=\(ip)，走了直连/本地出口）")
+        }
+        if let expectedIP, ip != expectedIP {
+            return .leaked("upper-half/Claude 出口 \(ip) ≠ 期望 \(expectedIP)（trace loc=\(loc)）")
+        }
+        return .ok
+    }
+
+    static func live(expectedIP: String?,
+                     timeout: TimeInterval = 8) async -> (snapshot: Snapshot?, verdict: Verdict) {
+        let body = await Prober.fetch(urlString, timeout: timeout)
+        let verdict = evaluate(body, expectedIP: expectedIP)
+        return (body.map(parse), verdict)
+    }
+}
+
+/// Pure decision used by the 60 s connect window (0.2.7).
+///
+/// The Air leak was not a failed lookup at start: both halves were fine when the
+/// script returned, then 128/1 was replaced. Polling the routing lookup and the
+/// Claude trace together turns that state into a hard leak instead of a green
+/// light driven by the lower-half ipinfo probe alone.
+enum ConnectVerifier {
+    enum Outcome: Equatable {
+        case connected
+        case waiting(String)
+        case leaked(String)
+    }
+
+    static func evaluate(tun: String?, lower: String?, upper: String?,
+                         exitIP: String?, expectedIP: String?,
+                         trace: ClaudeTrace.Verdict?) -> Outcome {
+        guard let tun, !tun.isEmpty else {
+            return .leaked("MVP TUN 消失，路由已无法证明在隧道里")
+        }
+        let detail = "route -n get 1.1.1.1 -> \(lower ?? "none"), 128.1.1.1 -> \(upper ?? "none")，expected \(tun)"
+        if upper != tun {
+            return .leaked("128/1 已不在 MVP TUN（upper-half/Claude 会泄漏）：\(detail)")
+        }
+        if lower != tun {
+            return .leaked("0/1 已不在 MVP TUN：\(detail)")
+        }
+        guard let trace else { return .waiting("等待 Claude trace") }
+        if case .leaked(let why) = trace { return .leaked(why) }
+        if case .unavailable(let why) = trace { return .waiting(why) }
+        guard let exitIP else { return .waiting("等待 ipinfo 出口") }
+        if let expectedIP, exitIP != expectedIP {
+            return .waiting("ipinfo 出口 \(exitIP) ≠ 期望 \(expectedIP)")
+        }
+        return .connected
+    }
+}
+
 enum Prober {
     /// HTTPS GET without any proxy (no env vars, no system proxy).
     static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? {
@@ -1387,14 +1654,21 @@ enum CorePathCheck {
     }
 
     /// Synchronous wrapper: poll so a SIGINT/SIGTERM aborts the probe quickly.
-    private static func fetchThrough(_ urlString: String, port: Int) -> String? {
+    /// `firstLineOnly` keeps the ipinfo shape; a trace needs the whole body.
+    private static func fetchThrough(_ urlString: String, port: Int,
+                                     firstLineOnly: Bool = true) -> String? {
         let sem = DispatchSemaphore(value: 0)
         let box = Box()
         Task {
             if let body = await Prober.fetchVia(urlString, host: "127.0.0.1", port: port) {
-                let first = body.split(separator: "\n").first.map(String.init) ?? body
-                let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
-                box.value = trimmed.isEmpty || trimmed.count > 64 ? nil : trimmed
+                if firstLineOnly {
+                    let first = body.split(separator: "\n").first.map(String.init) ?? body
+                    let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                    box.value = trimmed.isEmpty || trimmed.count > 64 ? nil : trimmed
+                } else {
+                    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    box.value = trimmed.isEmpty ? nil : trimmed
+                }
             }
             sem.signal()
         }
@@ -1517,6 +1791,14 @@ enum CorePathCheck {
         log("probe: \(host)")
 
         let exitIP = fetchThrough(probeURL, port: port)
+        // 0.2.7: the lower-half IP alone let the Air pass while Claude's
+        // upper half leaked. Fetch the Claude trace through the same mixed
+        // port, with the same no-system-proxy URLSession.
+        var traceBody: String?
+        if exitIP != nil {
+            log("claude trace: \(ClaudeTrace.urlString)")
+            traceBody = fetchThrough(ClaudeTrace.urlString, port: port, firstLineOnly: false)
+        }
         cleanup.perform()
         log("mihomo: stopped, 临时配置已删除")
 
@@ -1530,13 +1812,20 @@ enum CorePathCheck {
         }
 
         log("exit ip: \(exitIP)")
-        if exitIP == tk.constraints.expectedExitIP {
-            log("PASS: 出口等于 expected_exit_ip（\(exitIP)）")
-            return Result(passed: true, exitIP: exitIP, summary: "自检通过：出口 \(exitIP)")
+        if exitIP != tk.constraints.expectedExitIP {
+            log("FAIL: 出口 \(exitIP) 与期望 \(tk.constraints.expectedExitIP) 不一致")
+            return Result(passed: false, exitIP: exitIP,
+                          summary: "自检失败：出口 \(exitIP)（期望 \(tk.constraints.expectedExitIP)）")
         }
-        log("FAIL: 出口 \(exitIP) 与期望 \(tk.constraints.expectedExitIP) 不一致")
-        return Result(passed: false, exitIP: exitIP,
-                      summary: "自检失败：出口 \(exitIP)（期望 \(tk.constraints.expectedExitIP)）")
+        log("PASS: 出口等于 expected_exit_ip（\(exitIP)）")
+        let traceSnapshot = traceBody.map(ClaudeTrace.parse)
+        let trace = ClaudeTrace.evaluate(traceBody, expectedIP: tk.constraints.expectedExitIP)
+        log("claude trace: \(trace.reason) (ip=\(traceSnapshot?.ip ?? "?") loc=\(traceSnapshot?.loc ?? "?"))")
+        guard trace.isOk else {
+            return Result(passed: false, exitIP: exitIP, summary: "自检失败：\(trace.reason)")
+        }
+        return Result(passed: true, exitIP: exitIP,
+                      summary: "自检通过：出口 \(exitIP)，Claude trace \(traceSnapshot?.loc ?? "ok")")
     }
 }
 
@@ -1568,6 +1857,8 @@ final class AppModel: ObservableObject {
     @Published var teamKeySummary: String?
     @Published var teamKeyError: String?
     @Published var systemProxy: SystemProxyState = SystemProxyState()
+    /// 0.2.7: any network service (not only the primary one) has a proxy on.
+    @Published var proxyAnyServiceEnabled = false
     @Published var tunConflict: String?
     @Published var preflightWarnings: [String] = []
     @Published var hasProxyBackup = false
@@ -1579,6 +1870,10 @@ final class AppModel: ObservableObject {
     private var teamKey: TeamKey?
     /// Session id of the system-proxy snapshot tied to this connect attempt.
     private var proxySession: String?
+    /// 0.2.7: true only when `proxySession` was written by this app run, before
+    /// any proxy change. A file adopted from disk at launch must never become
+    /// the connect-time backup (the Air reused an old 7890 file).
+    private var proxySnapshotFromThisRun = false
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: "teamKeyPath"), !saved.isEmpty {
@@ -1588,15 +1883,22 @@ final class AppModel: ObservableObject {
 
     func refreshEnvironment(loadKey: Bool = true) {
         systemProxy = SystemProxyState.current()
+        proxyAnyServiceEnabled = SystemProxyControl.anyEnabled()
         // 0.2.4: a 0.2.3 (or older) file has no session and is never applied.
         // Rename it out of the way once; a usable snapshot is adopted so its
         // restore button still works after an app relaunch.
         let quarantine = SystemProxyControl.quarantineStale(at: Env.proxyBackup)
-        hasProxyBackup = quarantine.usable
-        if quarantine.usable {
-            proxySession = SystemProxyControl.session(at: Env.proxyBackup)
-        } else if case .missing = SystemProxyControl.validity(at: Env.proxyBackup) {
-            proxySession = nil
+        if quarantine.usable, let diskSession = SystemProxyControl.session(at: Env.proxyBackup) {
+            hasProxyBackup = true
+            // A disk file is adopted for its restore button only. Connect must
+            // never reuse it; this run's own snapshot keeps its flag.
+            if !(proxySnapshotFromThisRun && proxySession == diskSession) {
+                proxySession = diskSession
+                proxySnapshotFromThisRun = false
+            }
+        } else {
+            hasProxyBackup = false
+            if !proxySnapshotFromThisRun { proxySession = nil }
         }
         if let note = quarantine.note {
             logTail = logTail.isEmpty ? note : "\(note)\n\(logTail)"
@@ -1608,6 +1910,16 @@ final class AppModel: ObservableObject {
         // Tailscale DNS (the app never changes either).
         var warnings: [String] = []
         if let legacy = DNSProbe.legacyServiceWarning() { warnings.append(legacy) }
+        // 0.2.7: report — never delete — a foreign 0/1 or 128/1 entry. A stale
+        // 128/1 -> en0 route is exactly what leaked Claude's upper half on the
+        // Air; connect() and the start script both refuse to run over it.
+        for half in TunProbe.foreignHalfRoutes() {
+            if half.net == "128.0.0.0/1" {
+                warnings.append("残留/外来 128/1 路由 -> \(half.displayInterface)（可能旧服务 killswitch/FlClash）：upper-half 会泄漏，连接会被拒绝；请先清理（sudo route delete -net 128.0.0.0/1）或重启")
+            } else {
+                warnings.append("残留/外来 0/1 路由 -> \(half.displayInterface)：mihomo 无法完整接管，连接会被拒绝；请先清理（sudo route delete -net 0.0.0.0/1）或重启")
+            }
+        }
         if DNSProbe.tailscaleOverridesDefault() {
             warnings.append("检测到 Tailscale DNS（100.100.100.100 是默认 resolver）会绕过 TUN；请临时关闭 Tailscale DNS 或把 Wi-Fi DNS 设为 223.5.5.5，可用 --dns-check 自检")
         }
@@ -1656,8 +1968,14 @@ final class AppModel: ObservableObject {
             phase = .failed("teamkey 不可用")
             return
         }
-        if systemProxy.isEnabled {
-            phase = .failed("请先关闭系统代理")
+        // 0.2.7: a stale/foreign /1 route is the Air leak. Fail before asking
+        // for an admin password; start-mihomo.sh repeats the same check.
+        if let foreign = TunProbe.foreignHalfRoutes().first(where: { $0.net == "128.0.0.0/1" }) {
+            phase = .failed("128/1 已被 \(foreign.displayInterface) 路由占用（可能旧服务 killswitch/FlClash），upper-half 会泄漏；请先清理该路由或重启后再试。")
+            return
+        }
+        if let foreign = TunProbe.foreignHalfRoutes().first(where: { $0.net == "0.0.0.0/1" }) {
+            phase = .failed("0/1 已被 \(foreign.displayInterface) 路由占用（可能旧服务 killswitch/FlClash），mihomo 无法完整接管；请先清理该路由或重启后再试。")
             return
         }
         if let conflict = tunConflict {
@@ -1676,23 +1994,48 @@ final class AppModel: ObservableObject {
             ? ""
             : preflightWarnings.map { "⚠️ \($0)" }.joined(separator: "\n")
 
-        // 0.2.4: every attempt gets a session snapshot of the system proxy, even
-        // when everything is already off. A usable snapshot from the manual
-        // 「关闭系统代理」 step is kept because it holds the pre-off state.
-        let begun = SystemProxyControl.disable(reusing: proxySession)
-        guard let session = begun.session else {
-            phase = .failed(begun.error ?? "无法保存系统代理备份")
+        // 0.2.7: snapshot the live proxy state **before** any change. Reuse
+        // only a snapshot this run wrote before the owner closed the proxy by
+        // hand; a file adopted at launch is never a connect backup.
+        var session: String?
+        if let existing = proxySession, proxySnapshotFromThisRun,
+           SystemProxyControl.validity(expectedSession: existing).isUsable {
+            session = existing
+        } else {
+            let begun = SystemProxyControl.beginSession()
+            if let err = begun.error {
+                phase = .failed(err)
+                refreshEnvironment(loadKey: false)
+                return
+            }
+            session = begun.session
+            proxySession = session
+            proxySnapshotFromThisRun = true
+            hasProxyBackup = true
+        }
+        guard let session else {
+            phase = .failed("无法保存系统代理备份")
             return
         }
-        proxySession = session
-        hasProxyBackup = true
-        systemProxy = SystemProxyState.current()
-        if let why = begun.error {
-            // The proxy is still on: do not take over routing on top of it.
+
+        // A proxy that is already on is the owner's decision, never a silent
+        // switch. The snapshot above holds the pre-close state, so pressing
+        // 「关闭系统代理」 now can apply off without losing the 7890 restore.
+        if SystemProxyControl.anyEnabled() {
+            let snapshot = SystemProxyControl.load()
+            let summary = snapshot.map { SystemProxyControl.enabledSummary($0) } ?? ""
+            let shown = summary.isEmpty ? SystemProxyState.current().summary : summary
+            phase = .failed("系统代理会绕过 TUN（\(shown)）；请先点「关闭系统代理」再连接（本轮备份已记录该状态，断开时可恢复）")
+            systemProxy = SystemProxyState.current()
+            refreshEnvironment(loadKey: false)
+            return
+        }
+        if let why = SystemProxyControl.applySessionOff(session: session) {
             phase = .failed(why)
             refreshEnvironment(loadKey: false)
             return
         }
+        systemProxy = SystemProxyState.current()
 
         do {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
@@ -1737,19 +2080,46 @@ final class AppModel: ObservableObject {
             return
         }
 
-        // Wait up to ~25s for the exit IP to match the teamkey expectation.
+        // 0.2.7: hold the green light for a full 60 s window. The start script
+        // proves both halves at t0; the Air showed 128/1 replaced afterwards.
+        // While waiting, check the routing lookup (not netstat), the lower-half
+        // ipinfo probe and the upper-half Claude trace. Any provable leak stops
+        // the tunnel immediately and never shows 「已连接」.
         let probes = tk.constraints.probeURLs
         let expected = tk.constraints.expectedExitIP
-        for _ in 0..<12 {
-            if let ip = await Prober.firstIP(probes) {
-                if ip == expected {
-                    phase = .connected(ip: ip)
-                    probeResult = "出口 \(ip)（符合预期）"
+        let deadline = Date().addingTimeInterval(60)
+        var leakReason: String?
+        var lastNote = "等待出口探测"
+        while Date() < deadline {
+            let tun = TunProbe.tunInterface()
+            let lower = TunProbe.routeInterface("1.1.1.1")
+            let upper = TunProbe.routeInterface("128.1.1.1")
+            let exitIP = await Prober.firstIP(probes)
+            let trace = await ClaudeTrace.live(expectedIP: expected)
+            let outcome = ConnectVerifier.evaluate(tun: tun, lower: lower, upper: upper,
+                                                   exitIP: exitIP, expectedIP: expected,
+                                                   trace: trace.verdict)
+            switch outcome {
+            case .connected:
+                // The probes take time; re-read the lookup before turning
+                // green so a leak during the probe window cannot slip by.
+                let nowTun = TunProbe.tunInterface()
+                if let nowTun,
+                   TunProbe.routeInterface("1.1.1.1") == nowTun,
+                   TunProbe.routeInterface("128.1.1.1") == nowTun {
+                    phase = .connected(ip: exitIP ?? expected)
+                    probeResult = "出口 \(exitIP ?? expected)（符合预期）；Claude trace ip=\(trace.snapshot?.ip ?? "?") loc=\(trace.snapshot?.loc ?? "?")"
                     refreshEnvironment(loadKey: false)
                     return
                 }
-                probeResult = "出口 \(ip)（与预期 \(expected) 不符）"
+                leakReason = "探针期间 0/1 或 128/1 离开了 MVP TUN"
+            case .leaked(let why):
+                leakReason = why
+            case .waiting(let why):
+                lastNote = why
+                probeResult = why
             }
+            if leakReason != nil { break }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
 
@@ -1767,12 +2137,12 @@ final class AppModel: ObservableObject {
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
         let stopOut = stopped.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let clean = stopped.status == 0 && !TunProbe.ourProcessRunning()
-        if clean {
-            endProxySession()
-            phase = .failed("25 秒内未确认出口 IP；已自动断开（TUN 清理结果见日志）")
-        } else {
-            phase = .failed("25 秒内未确认出口 IP；自动断开失败，请点「断开」重试")
-        }
+        if clean { endProxySession() }
+        let head = leakReason.map { "检测到泄漏：\($0)" }
+            ?? "60 秒内未确认出口（\(lastNote)）"
+        phase = .failed(clean
+            ? "\(head)；已自动断开，未显示「已连接」"
+            : "\(head)；自动断开失败，请点「断开」重试")
         logTail = stopOut.isEmpty ? diagnostics : diagnostics + "\n" + stopOut
         refreshEnvironment(loadKey: false)
     }
@@ -1790,6 +2160,7 @@ final class AppModel: ObservableObject {
             return
         }
         proxySession = nil
+        proxySnapshotFromThisRun = false
         hasProxyBackup = false
     }
 
@@ -1820,6 +2191,7 @@ final class AppModel: ObservableObject {
         let leftoverFiles = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
             || FileManager.default.fileExists(atPath: Env.pidFile.path)
             || FileManager.default.fileExists(atPath: Env.dnsSession.path)
+            || FileManager.default.fileExists(atPath: Env.routesOwned.path)
         guard TunProbe.ourProcessRunning() || leftoverTun != nil || leftoverFiles else {
             phase = .idle
             probeResult = nil
@@ -1852,7 +2224,8 @@ final class AppModel: ObservableObject {
     /// Best-effort synchronous cleanup used when the app terminates.
     func cleanupBeforeQuit() -> Bool {
         let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
-        guard TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns else {
+        let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
+        guard TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes else {
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
             return true
         }
@@ -1873,11 +2246,22 @@ final class AppModel: ObservableObject {
             probeResult = "探测失败（无网络或隧道未就绪）"
             return
         }
+        var parts: [String] = []
         if let expected {
-            probeResult = ip == expected ? "出口 \(ip)（符合预期）" : "出口 \(ip)（预期 \(expected)）"
+            parts.append(ip == expected ? "出口 \(ip)（符合预期）" : "出口 \(ip)（预期 \(expected)）")
         } else {
-            probeResult = "出口 \(ip)"
+            parts.append("出口 \(ip)")
         }
+        // 0.2.7: the lower-half IP alone is not evidence. Name the upper-half
+        // Claude trace result next to it, including a CN/leaked verdict.
+        let trace = await ClaudeTrace.live(expectedIP: expected)
+        switch trace.verdict {
+        case .ok:
+            parts.append("Claude trace ip=\(trace.snapshot?.ip ?? "?") loc=\(trace.snapshot?.loc ?? "?")")
+        case .leaked(let why), .unavailable(let why):
+            parts.append("⚠️ \(why)")
+        }
+        probeResult = parts.joined(separator: "；")
     }
 
     /// No-admin core-path check: bundled mihomo in user mode on a loopback mixed
@@ -1918,8 +2302,11 @@ final class AppModel: ObservableObject {
     }
 
     func disableSystemProxy() {
-        let r = SystemProxyControl.disable(reusing: proxySession)
+        // Reuse only this run's pre-close snapshot; a disk file is ignored and
+        // a fresh snapshot of the live state is written before switching off.
+        let r = SystemProxyControl.disable(reusing: proxySnapshotFromThisRun ? proxySession : nil)
         proxySession = r.session
+        if r.session != nil { proxySnapshotFromThisRun = true }
         if let err = r.error {
             phase = .failed(err)
         }
@@ -1936,6 +2323,7 @@ final class AppModel: ObservableObject {
             return
         }
         proxySession = nil
+        proxySnapshotFromThisRun = false
         hasProxyBackup = false
         refreshEnvironment(loadKey: false)
     }
@@ -1956,7 +2344,9 @@ struct ContentView: View {
     }
 
     private var proxyWarning: String? {
-        model.systemProxy.isEnabled ? "检测到系统代理已开启（\(model.systemProxy.summary)），会绕过 TUN" : nil
+        guard model.proxyAnyServiceEnabled else { return nil }
+        let summary = model.systemProxy.isEnabled ? "（\(model.systemProxy.summary)）" : ""
+        return "检测到系统代理已开启\(summary)，会绕过 TUN"
     }
 
     var body: some View {
@@ -2150,6 +2540,14 @@ enum CLI {
             exit(0)
         case "--proxy-backup-test":
             exit(ProxyBackupSessionTest.run())
+        case "--proxy-session-flow-test":
+            exit(ProxySessionFlowTest.run())
+        case "--claude-trace-test":
+            exit(ClaudeTraceTest.run())
+        case "--connect-guard-test":
+            exit(ConnectGuardTest.run())
+        case "--claude-trace":
+            claudeTrace(expected: args.count > 2 ? args[2] : nil)
         case "--failure-message-test":
             exit(ScriptFailureTest.run())
         case "--preflight-test":
@@ -2180,6 +2578,11 @@ enum CLI {
             print("tailscale dns override: \(DNSProbe.tailscaleOverridesDefault() ? "YES" : "no")")
             print("legacy service: \(DNSProbe.legacyServiceWarning() ?? "none")")
             print("dns session: \(FileManager.default.fileExists(atPath: Env.dnsSession.path) ? "present (stop restores it)" : "none")")
+            let halves = TunProbe.explicitHalfRoutes()
+            print("explicit half routes: \(halves.isEmpty ? "none (both follow the default route)" : halves.map { "\($0.net) -> \($0.iface)" }.joined(separator: ", "))")
+            let foreign = TunProbe.foreignHalfRoutes()
+            print("foreign half routes: \(foreign.isEmpty ? "none" : foreign.map { "\($0.net) -> \($0.iface)" }.joined(separator: ", "))")
+            print("routes-owned: \(FileManager.default.fileExists(atPath: Env.routesOwned.path) ? "present (stop removes only these)" : "none")")
             print("tun conflict: \(TunProbe.conflictingTun() ?? "none")")
             print("mihomo running: \(TunProbe.ourProcessRunning()) pids \(TunProbe.runningPIDs().map { String($0) }.joined(separator: ","))")
             exit(0)
@@ -2297,6 +2700,26 @@ enum CLI {
         print("tun conflict: \(model.tunConflict ?? "none")")
         print("proxy backup present: \(model.hasProxyBackup)")
         exit(0)
+    }
+
+    /// Live upper-half check for the Air: prints only ip/loc and the verdict
+    /// (no teamkey material). Exit 0 only when the trace passes.
+    private static func claudeTrace(expected: String?) {
+        final class ResultBox { var snapshot: ClaudeTrace.Snapshot?; var verdict: ClaudeTrace.Verdict? }
+        let box = ResultBox()
+        let sem = DispatchSemaphore(value: 0)
+        Task {
+            let r = await ClaudeTrace.live(expectedIP: expected)
+            box.snapshot = r.snapshot
+            box.verdict = r.verdict
+            sem.signal()
+        }
+        sem.wait()
+        print("url: \(ClaudeTrace.urlString)")
+        print("ip=\(box.snapshot?.ip ?? "?") loc=\(box.snapshot?.loc ?? "?") expected=\(expected ?? "-")")
+        let verdict = box.verdict ?? .unavailable("no result")
+        print("verdict: \(verdict.reason)")
+        exit(verdict.isOk ? 0 : 1)
     }
 
     private static func mask(_ s: String) -> String {
@@ -2576,6 +2999,380 @@ enum ProxyBackupSessionTest {
 
 // MARK: - App lifecycle
 
+/// 0.2.7: parser/decision tests for Claude's upper-half trace. The Air shape is
+/// the one that got past 0.2.6: ipinfo returned the team exit while the trace
+/// said ip=117.131.35.214 loc=CN.
+enum ClaudeTraceTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+
+        let okBody = """
+        fl=abc123
+        h=claude.ai
+        ip=163.61.199.95
+        ts=1765700000.000
+        visit_scheme=https
+        uag=claude-guard-mvp
+        colo=SIN
+        sliver=none
+        http=http/2
+        loc=SG
+        tls=TLSv1.3
+        sni=plaintext
+        warp=off
+        gateway=off
+        rbi=off
+        kex=X25519
+        """
+        let airBody = """
+        fl=air
+        h=claude.ai
+        ip=117.131.35.214
+        ts=1765690000.000
+        visit_scheme=https
+        loc=CN
+        colo=HKG
+        """
+        check("parse ip and loc", ClaudeTrace.parse(okBody) == ClaudeTrace.Snapshot(ip: "163.61.199.95", loc: "SG"))
+        check("CRLF and spaces are accepted",
+              ClaudeTrace.parse("ip = 163.61.199.95\r\nloc =sg \r\n")
+              == ClaudeTrace.Snapshot(ip: "163.61.199.95", loc: "sg"))
+        check("missing loc stays nil", ClaudeTrace.parse("ip=1.2.3.4") == ClaudeTrace.Snapshot(ip: "1.2.3.4", loc: nil))
+        check("unknown keys are ignored", ClaudeTrace.parse("gateway=off\nwarp=off\n").ip == nil)
+
+        if case .ok = ClaudeTrace.evaluate(okBody, expectedIP: "163.61.199.95") {
+            check("team exit + non-CN passes", true)
+        } else {
+            check("team exit + non-CN passes", false, "got \(ClaudeTrace.evaluate(okBody, expectedIP: "163.61.199.95"))")
+        }
+        let airVerdict = ClaudeTrace.evaluate(airBody, expectedIP: "163.61.199.95")
+        if case .leaked(let why) = airVerdict {
+            check("Air CN trace is a leak", why.contains("loc=CN") && why.contains("upper-half/Claude 泄漏"), why)
+        } else {
+            check("Air CN trace is a leak", false, "got \(airVerdict)")
+        }
+        let otherExit = ClaudeTrace.evaluate("ip=103.135.100.189\nloc=SG\n", expectedIP: "163.61.199.95")
+        if case .leaked(let why) = otherExit {
+            check("system-proxy IP (103.135.100.189) is a leak", why.contains("≠ 期望"), why)
+        } else {
+            check("system-proxy IP (103.135.100.189) is a leak", false, "got \(otherExit)")
+        }
+        if case .unavailable = ClaudeTrace.evaluate(nil, expectedIP: "163.61.199.95") {
+            check("no response is unavailable", true)
+        } else {
+            check("no response is unavailable", false)
+        }
+        if case .unavailable = ClaudeTrace.evaluate("fl=x\n", expectedIP: "163.61.199.95") {
+            check("missing ip is unavailable", true)
+        } else {
+            check("missing ip is unavailable", false)
+        }
+        if case .unavailable = ClaudeTrace.evaluate("ip=163.61.199.95\n", expectedIP: "163.61.199.95") {
+            check("missing loc is unavailable", true)
+        } else {
+            check("missing loc is unavailable", false)
+        }
+        if case .ok = ClaudeTrace.evaluate("ip=1.2.3.4\nloc=SG\n", expectedIP: nil) {
+            check("no expected exit: a non-CN trace is usable", true)
+        } else {
+            check("no expected exit: a non-CN trace is usable", false)
+        }
+        // A trace with no expected IP still refuses CN.
+        if case .leaked = ClaudeTrace.evaluate(airBody, expectedIP: nil) {
+            check("CN is refused without an expected exit", true)
+        } else {
+            check("CN is refused without an expected exit", false)
+        }
+
+        print("claude trace: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
+/// 0.2.7: the pure decision behind the 60 s connect window. The cases are the
+/// Air observations: routes that were correct at start, a 128/1 that moved to
+/// en0, and a Claude trace that reported CN while ipinfo still passed.
+enum ConnectGuardTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+
+        let expected = "163.61.199.95"
+        let connected = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+                                                 exitIP: expected, expectedIP: expected, trace: .ok)
+        check("both halves TUN + expected ip + trace → connected", connected == .connected, "\(connected)")
+
+        let upperMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "en0",
+                                                  exitIP: expected, expectedIP: expected, trace: .ok)
+        if case .leaked(let why) = upperMoved {
+            check("128/1 moved to en0 is a leak", why.contains("128/1") && why.contains("upper-half/Claude"), why)
+        } else {
+            check("128/1 moved to en0 is a leak", false, "\(upperMoved)")
+        }
+
+        let lowerMoved = ConnectVerifier.evaluate(tun: "utun13", lower: "en0", upper: "utun13",
+                                                  exitIP: expected, expectedIP: expected, trace: .ok)
+        if case .leaked(let why) = lowerMoved {
+            check("0/1 moved to en0 is a leak", why.contains("0/1"), why)
+        } else {
+            check("0/1 moved to en0 is a leak", false, "\(lowerMoved)")
+        }
+
+        let noTun = ConnectVerifier.evaluate(tun: nil, lower: "en0", upper: "en0",
+                                             exitIP: nil, expectedIP: expected, trace: nil)
+        if case .leaked = noTun {
+            check("a vanished TUN is a leak", true)
+        } else {
+            check("a vanished TUN is a leak", false, "\(noTun)")
+        }
+
+        let cnTrace = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+                                               exitIP: expected, expectedIP: expected,
+                                               trace: .leaked("upper-half/Claude 泄漏：Claude trace loc=CN"))
+        if case .leaked(let why) = cnTrace {
+            check("CN trace is a leak even with the right ipinfo", why.contains("loc=CN"), why)
+        } else {
+            check("CN trace is a leak even with the right ipinfo", false, "\(cnTrace)")
+        }
+
+        let waitingTrace = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+                                                    exitIP: expected, expectedIP: expected,
+                                                    trace: .unavailable("无响应"))
+        if case .waiting = waitingTrace {
+            check("an unavailable trace keeps polling", true)
+        } else {
+            check("an unavailable trace keeps polling", false, "\(waitingTrace)")
+        }
+
+        let waitingIP = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+                                                 exitIP: "1.2.3.4", expectedIP: expected, trace: .ok)
+        if case .waiting(let why) = waitingIP {
+            check("a wrong ipinfo exit keeps polling", why.contains("1.2.3.4"), why)
+        } else {
+            check("a wrong ipinfo exit keeps polling", false, "\(waitingIP)")
+        }
+
+        let waitingExit = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", upper: "utun13",
+                                                   exitIP: nil, expectedIP: expected, trace: .ok)
+        if case .waiting = waitingExit {
+            check("no ipinfo answer yet keeps polling", true)
+        } else {
+            check("no ipinfo answer yet keeps polling", false, "\(waitingExit)")
+        }
+
+        print("connect guard: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
+/// 0.2.7: the real proxy flow against a stateful networksetup stub:
+/// all-off before connect → still all-off after restore; 7890 on before
+/// connect → 7890 back after restore; a fresh `beginSession` overwrites an
+/// older file, so an adopted file can never become the connect backup.
+enum ProxySessionFlowTest {
+    static func run() -> Int32 {
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            if ok {
+                passed += 1
+                print("  PASS  \(name)")
+            } else {
+                failed += 1
+                print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            }
+        }
+
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("claude-guard-proxy-flow-\(getpid())", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            print("FAIL: cannot create \(dir.path)")
+            return 1
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stateURL = dir.appendingPathComponent("state.json")
+        let stub = dir.appendingPathComponent("networksetup")
+        let stubBody = #"""
+        #!/usr/bin/env python3
+        import json, os, sys
+        state_path = "\#(stateURL.path)"
+        try:
+            with open(state_path) as f: state = json.load(f)
+        except Exception:
+            state = {"services": {"Wi-Fi": {
+                "http": {"enabled": False, "server": "", "port": 0},
+                "https": {"enabled": False, "server": "", "port": 0},
+                "socks": {"enabled": False, "server": "", "port": 0},
+                "pac": "", "auto": False}}}
+        services = state["services"]
+        args = sys.argv[1:]
+        if not args: sys.exit(2)
+        cmd = args[0]
+
+        def save():
+            with open(state_path, "w") as f: json.dump(state, f)
+
+        def entry(name):
+            return services[name]
+
+        def print_entry(e):
+            print("Enabled: " + ("Yes" if e["enabled"] else "No"))
+            print("Server: " + e["server"])
+            print("Port: %d" % e["port"])
+
+        if cmd == "-listallnetworkservices":
+            print("An asterisk (*) denotes that a network service is disabled.")
+            for name in services: print(name)
+            sys.exit(0)
+        if cmd in ("-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"):
+            key = {"-getwebproxy": "http", "-getsecurewebproxy": "https",
+                   "-getsocksfirewallproxy": "socks"}[cmd]
+            print_entry(entry(args[1])[key]); sys.exit(0)
+        if cmd == "-getautoproxyurl":
+            svc = entry(args[1])
+            print("URL: " + (svc["pac"] if svc["pac"] else "(null)"))
+            print("Enabled: " + ("Yes" if svc["auto"] else "No"))
+            sys.exit(0)
+        if cmd in ("-setwebproxy", "-setsecurewebproxy", "-setsocksfirewallproxy"):
+            key = {"-setwebproxy": "http", "-setsecurewebproxy": "https",
+                   "-setsocksfirewallproxy": "socks"}[cmd]
+            e = entry(args[1])[key]
+            e["server"] = args[2]; e["port"] = int(args[3]); e["enabled"] = True
+            save(); sys.exit(0)
+        if cmd in ("-setwebproxystate", "-setsecurewebproxystate", "-setsocksfirewallproxystate"):
+            key = {"-setwebproxystate": "http", "-setsecurewebproxystate": "https",
+                   "-setsocksfirewallproxystate": "socks"}[cmd]
+            entry(args[1])[key]["enabled"] = (args[2] == "on")
+            save(); sys.exit(0)
+        if cmd == "-setproxyautodiscovery":
+            entry(args[1])["auto"] = (args[2] == "on"); save(); sys.exit(0)
+        if cmd == "-setproxyautoconfigurl":
+            entry(args[1])["pac"] = args[2]; save(); sys.exit(0)
+        sys.exit(2)
+        """#
+        do {
+            try stubBody.data(using: .utf8)?.write(to: stub)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        } catch {
+            print("FAIL: cannot create networksetup stub")
+            return 1
+        }
+        SystemProxyControl.networksetup = stub.path
+
+        func writeState(httpsEnabled: Bool) {
+            let state: [String: Any] = ["services": ["Wi-Fi": [
+                "http": ["enabled": false, "server": "", "port": 0],
+                "https": ["enabled": httpsEnabled,
+                          "server": httpsEnabled ? "127.0.0.1" : "",
+                          "port": httpsEnabled ? 7890 : 0],
+                "socks": ["enabled": false, "server": "", "port": 0],
+                "pac": "", "auto": false,
+            ]]]
+            let data = try! JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+            try! data.write(to: stateURL)
+        }
+        func service(httpsEnabled: Bool) -> ProxyBackup.Service {
+            let on = ProxyBackup.Entry(enabled: true, server: "127.0.0.1", port: 7890)
+            let off = ProxyBackup.Entry(enabled: false, server: "", port: 0)
+            return ProxyBackup.Service(http: off, https: httpsEnabled ? on : off, socks: off,
+                                       pacURL: nil, autoDiscoveryOn: false)
+        }
+        func writeOld(_ url: URL, session: String, httpsEnabled: Bool) {
+            let backup = ProxyBackup(session: session, createdAt: SessionClock.stamp(),
+                                     services: ["Wi-Fi": service(httpsEnabled: httpsEnabled)])
+            try? SystemProxyControl.write(backup, to: url)
+        }
+
+        // ---- A: pre-connect all off → connect → disconnect → still all off
+        writeState(httpsEnabled: false)
+        let fileA = dir.appendingPathComponent("a.json")
+        let a = SystemProxyControl.beginSession(to: fileA)
+        check("A: beginSession writes a snapshot", a.error == nil, a.error ?? "")
+        check("A: pre-connect snapshot is all off", !SystemProxyControl.isEnabled(a.backup))
+        check("A: file exists before any change", FileManager.default.fileExists(atPath: fileA.path))
+        check("A: applying off works", SystemProxyControl.applySessionOff(session: a.session, to: fileA) == nil)
+        check("A: every service is off during the session", !SystemProxyControl.anyEnabled())
+        check("A: restore deletes the file",
+              SystemProxyControl.restore(expectedSession: a.session, at: fileA) == nil
+              && !FileManager.default.fileExists(atPath: fileA.path))
+        check("A: disconnect leaves every service off", !SystemProxyControl.anyEnabled())
+
+        // ---- B: pre-connect 7890 → connect → disconnect → 7890 restored
+        writeState(httpsEnabled: true)
+        let fileB = dir.appendingPathComponent("b.json")
+        let b = SystemProxyControl.beginSession(to: fileB)
+        check("B: snapshot records the live 7890 state",
+              SystemProxyControl.isEnabled(b.backup)
+              && SystemProxyControl.enabledSummary(b.backup).contains("127.0.0.1:7890"),
+              SystemProxyControl.enabledSummary(b.backup))
+        let storedB = SystemProxyControl.load(at: fileB)
+        check("B: snapshot file is written before the change",
+              storedB?.services["Wi-Fi"]?.https.enabled == true
+              && storedB?.services["Wi-Fi"]?.https.port == 7890,
+              "\(String(describing: storedB?.services["Wi-Fi"]?.https))")
+        check("B: applying off works", SystemProxyControl.applySessionOff(session: b.session, to: fileB) == nil)
+        check("B: all services off during the session", !SystemProxyControl.anyEnabled())
+        let restoredB = SystemProxyControl.restore(expectedSession: b.session, at: fileB)
+        check("B: restore succeeds", restoredB == nil, restoredB ?? "")
+        let afterB = SystemProxyControl.snapshot()
+        check("B: 7890 is back on Wi-Fi",
+              afterB.services["Wi-Fi"]?.https.enabled == true
+              && afterB.services["Wi-Fi"]?.https.server == "127.0.0.1"
+              && afterB.services["Wi-Fi"]?.https.port == 7890,
+              "\(String(describing: afterB.services["Wi-Fi"]?.https))")
+
+        // ---- C: an old file is overwritten, never reused by beginSession
+        writeState(httpsEnabled: false)
+        let fileC = dir.appendingPathComponent("c.json")
+        writeOld(fileC, session: "old-session", httpsEnabled: true)
+        let c = SystemProxyControl.beginSession(to: fileC)
+        let storedC = SystemProxyControl.load(at: fileC)
+        check("C: beginSession creates a new session", c.session != "old-session")
+        check("C: the old 7890 snapshot is replaced by the live all-off state",
+              storedC?.session == c.session
+              && storedC?.services["Wi-Fi"]?.https.enabled == false,
+              "\(String(describing: storedC))")
+
+        // ---- D: manual close reuses the pre-close snapshot (the 7890 state)
+        writeState(httpsEnabled: true)
+        let fileD = dir.appendingPathComponent("d.json")
+        let d = SystemProxyControl.beginSession(to: fileD)
+        let disabled = SystemProxyControl.disable(reusing: d.session, to: fileD)
+        check("D: manual disable keeps the pre-close snapshot",
+              disabled.error == nil
+              && SystemProxyControl.load(at: fileD)?.services["Wi-Fi"]?.https.port == 7890,
+              String(describing: SystemProxyControl.load(at: fileD)?.services["Wi-Fi"]?.https))
+        let dBack = SystemProxyControl.restore(expectedSession: d.session, at: fileD)
+        check("D: restore brings 7890 back", dBack == nil && SystemProxyControl.anyEnabled(), dBack ?? "")
+
+        print("proxy session flow: \(passed) passed, \(failed) failed")
+        return failed == 0 ? 0 : 1
+    }
+}
+
 /// Built-in test for the 0.2.5 start-failure message. osascript wraps the
 /// helper's stderr in an "execution error: … (16)" line; the owner needs the
 /// script's own ERROR text (the Air showed only 「启动 mihomo 失败」).
@@ -2717,6 +3514,13 @@ enum PreflightTest {
               DNSProbe.legacyServiceWarning(pids: [], launchdLoaded: true, plistExists: true) != nil)
         check("live process without launchd: warns",
               DNSProbe.legacyServiceWarning(pids: [549], launchdLoaded: false, plistExists: false) != nil)
+
+        // 0.2.7: netstat prints 0/1 and 128.0/1; both short and long forms
+        // must normalize, and a longer prefix must not look like a half.
+        check("0/1 normalizes", TunProbe.normalHalf("0/1") == "0.0.0.0/1")
+        check("128.0/1 normalizes", TunProbe.normalHalf("128.0/1") == "128.0.0.0/1")
+        check("long 128.0.0.0/1 normalizes", TunProbe.normalHalf("128.0.0.0/1") == "128.0.0.0/1")
+        check("a /24 is not a half", TunProbe.normalHalf("128.0.0.0/24") == nil)
 
         print("preflight parsers: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

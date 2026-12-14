@@ -50,7 +50,9 @@ DMIT 香港中转(sing-box 1.12+，每人独立 UUID，白名单路由 → out-w
    不去杀别人的进程，也不碰旧 ClaudeGuard 守护进程。
 5. **探针必须比出口 IP，而不是比「连上了」**。旧产品的护栏是：出口 IP 不匹配、连续两轮探针全失败、
    隧道期间系统代理被打开、mihomo 崩溃 → 进 Kill-Switch 红灯。MVP 只保留最有价值的一条：
-   25 秒内拿到 `expected_exit_ip` 才算绿，其它情况如实报红/报错。
+   60 秒内同时拿到 `expected_exit_ip`、通过 Claude trace（`ip` = 团队出口，`loc` 非 CN）、
+   且 `0/1` + `128/1` 一直在 MVP TUN 上才算绿，其它情况如实报红/报错
+   （0.2.7 之前只看 ipinfo 的 lower-half，Air 上因此假绿过）。
 6. **`icanhazip.com` 不在白名单**，`api.ipify.org` 在某些网络不通。当前 teamkey 用的探针是
    `https://ipinfo.io/ip`（机主一份 1 个端点，QA 一份 2 个端点）。
 7. **不要臆测 mihomo 语法**：所有生成的配置都先过 `mihomo -t`（v1.19.34）再启动；
@@ -237,6 +239,50 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
    是否存在的检测都会误报。0.2.6 明确用 `launchctl print system/<label>` + pgrep，
    并在 `--preflight-test` 里固定“plist 在但未加载 = 不警告”。
 
+
+## 4g. Air 0.2.6 实测：128/1 被 en0 抢占，自检只测 lower-half 导致假绿（2026-12-14 14:03）
+
+现场（机主 `route`/`netstat`/`curl` + app 窗口）：
+
+- app 显示「已连接」，但 `route -n get 1.1.1.1` = utun13、`route -n get 128.1.1.1` = **en0**。
+  `netstat -rn -f inet` 里只有 `128.0/1 -> 10.26.0.1 en0`，没有 `0/1` 行；启动日志
+  13:59:09 曾打印 auto-route 两半都 -> utun13，之后 upper-half 被替换。
+- Claude 实际 IP `160.79.104.10`（128/1 段）-> en0；`https://claude.ai/cdn-cgi/trace`
+  返回 `ip=117.131.35.214 loc=CN`（上海直连）。app 只探 `ipinfo.io`（34.117.x，lower-half），
+  拿到 `163.61.199.95`，于是误报。
+- 连接期间系统代理被打开（HTTP/HTTPS/SOCKS `127.0.0.1:7890`）：
+  no-proxy ipinfo `163.61.199.95`，走系统代理 `103.135.100.189`。
+  `system-proxy-backup.json` 14:04:38Z 写入的内容是 `7890 enabled=true`，不是连接前全关。
+- 断开后 mihomo/utun13/DNS/系统代理都恢复了，但 routing table 仍残留
+  `128.0/1 -> 10.26.0.1 en0`；它不是 MVP TUN，但下一次连接会继续抢 upper-half。
+- 0.2.6 的 watcher 用 `ps -axo comm=`（带前导空格）再 `grep -qx mihomo`，永远不匹配；
+  这是测试脚本的问题，不是产品路径。
+
+根因与 0.2.7 的对应：
+
+1. **`route -n get` 的接口不是 /1 归属的证据**。正常默认路由和外来 `128.0/1` 都回答 en0；
+   只有 `netstat` 里是否存在显式 `0/1` / `128/1` 条目、以及它的 Netif 能区分。0.2.7 在
+   start 之前读这个，外来就 `exit 17`（fail closed），不删别人的路由；`route add` fallback
+   发现 /1 被换到非 MVP 接口时也只 abort，不 delete。
+2. **lower-half 的出口 IP 不能证明 upper-half**。`ipinfo.io` 在 0–127 段，`160.79.104.x`
+   在 128–255 段；两半可以一真一假。0.2.7 连接后 60 秒窗口内同时看
+   `route -n get 1.1.1.1` / `128.1.1.1`、ipinfo、以及 `claude.ai/cdn-cgi/trace`；
+   trace 的 `ip` 必须是 `163.61.199.95`，`loc` 不是 CN，CN/HK/其它都 FAIL。
+   直连对照：本机 `--claude-trace 163.61.199.95` 返回 `loc=CN`（rc=1），走 relay 的
+   `--core-path-check` 返回 `ip=163.61.199.95 loc=SG`（rc=0），判据确实能区分。
+3. **代理备份必须是“变更前”的状态，且不能跨 run 复用**。0.2.4 的 session 机制只解决了
+   “不应用别的天的文件”，没解决“连接时复用启动时 adopt 的旧文件”。0.2.7 在 connect 的
+   第一步就用 `beginSession()` 对所有网络服务做实时快照并覆盖写文件，之后才判断/关闭；
+   代理本来开着时先提示机主点「关闭系统代理」，按钮复用这份快照，断开恢复 7890。
+   两条流程有 stateful stubs：全关→全关、7890→7890。
+4. **自己装的路由要有归属记录**。mihomo 的 auto-route 装的两半也算本 session 的；
+   0.2.7 在成功前写 `routes-owned`（tun/iface/两个 half/所有 /32），stop 只删记录中且仍指向
+   MVP TUN 的条目，外来 `128/1 -> en0` 只打印
+   `WARN: 残留外来 128.0.0.0/1 … 可能泄漏（未删除）`。这既不会误删 FlClash/旧服务的路由，
+   也不会再把残留悄悄留给下一次连接。
+5. **测试脚本的 `ps` 前缀**：`ps -axo comm=` 在 macOS 上输出带前导空格，`grep -qx mihomo`
+   不匹配。用 `grep -q '[[:space:]]mihomo$'` 或 `ps -axo comm= | sed 's/^ *//'`。
+
 ## 5. 旧代码里哪些路径故意没有复用
 
 | 旧实现 | 为什么不复用 |
@@ -255,16 +301,23 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 ## 6. 下次继续时的最短路径
 
 1. 管理员在 DMIT 上确认机主 UUID 在 `sing-box` 的 vless inbound 里、且白名单含
-   `ipinfo.io` + `iplocation.net`；必要时重新签发 teamkey（`teamkey-gen`）。
-2. 机主先清掉 Air 上 0.2.2 的残留：`ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`，
-   确认无 `ClaudeGuardMVP/runtime.yaml` 进程、`route -n get 1.1.1.1` 回 en0。
-3. 打开 0.2.6 app → 先跑 `--preflight-test`（10 项，含 plist-only）和 `--dns-check`
-   （系统 DNS / Tailscale 默认 resolver 是否正常），再「连接」→ 输管理员密码。
-   验收不看 `netstat`，看 `route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 是否为新 utun，
-   **同时**看 `route -n get 223.5.5.5` / `140.235.96.213` 是否仍是 en0，以及 `dig ipinfo.io`、
-   `curl --noproxy '*'` 有没有应答。
-4. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核。
-5. 「断开」后再看两条 /1 路由是否消失、utun 是否消失（destroy 报 SIOCIFDESTROY 时 down 也算）、
-   `tun.name`/`runtime.yaml` 是否被删、系统代理是否回到本轮之前的状态。
-6. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
-   再用 `--diagnostics` / `--env` / `--selftest` 收集状态。
+   `ipinfo.io` + `iplocation.net` + `claude.ai`；必要时重新签发 teamkey（`teamkey-gen`）。
+2. 机主先清掉 Air 上的遗留：`sudo launchctl bootout system/com.claudeguard.service`（plist 保留），
+   确认无 `ClaudeGuardMVP/runtime.yaml` 进程；`netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'`
+   应无外来条目，必要时 `sudo route delete -net 128.0.0.0/1`（或 `0.0.0.0/1`）或重启；
+   FlClash 退出、系统代理关闭。
+3. 打开 0.2.7 app → 先跑 `--env`（foreign half routes / legacy service / routes-owned 应为 none）、
+   `--preflight-test`（14 项）、`--dns-check`，再 `--selftest` + `--core-path-check`
+   （后者要有 `claude trace: ok (ip=163.61.199.95 loc=SG)`），最后「连接」→ 输管理员密码。
+4. 连接后 60 秒窗口内验证：`route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 都是新 utun
+   （**两半都必须**），`netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'` 两半都在，
+   `curl --noproxy '*' -sS https://claude.ai/cdn-cgi/trace` 必须是
+   `ip=163.61.199.95`、`loc=SG`；CN/HK 都算失败。再看
+   `route -n get 223.5.5.5` / `140.235.96.213` 仍是 en0，以及 `dig ipinfo.io` 有无应答。
+5. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核
+   （现在会同时打印 Claude trace 的 ip/loc）。
+6. 「断开」后再看两条 /1 路由是否消失、utun 是否消失（destroy 报 SIOCIFDESTROY 时 down 也算）、
+   `tun.name`/`routes-owned`/`runtime.yaml` 是否被删、系统代理是否回到连接前的状态；
+   若日志有 `WARN: 残留外来 128.0.0.0/1 …`，把整行和 netstat 发回。
+7. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
+   再用 `--env` / `--diagnostics` / `--selftest` / `--claude-trace` 收集状态。

@@ -34,6 +34,10 @@ ENGINE="$RUNTIME_DIR/engine"
 PIDF="$RUNTIME_DIR/mihomo.pid"
 LOG="$RUNTIME_DIR/mihomo.log"
 TUN_NAME_FILE="$RUNTIME_DIR/tun.name"
+# 0.2.7: what this session installed, so stop removes exactly its own
+# 0/1 + 128/1 and /32 host routes — and reports, never deletes, a foreign half.
+ROUTES_OWNED="$RUNTIME_DIR/routes-owned"
+ROUTES_OWNED_STALE="$RUNTIME_DIR/routes-owned.stale"
 
 # 0.2.5: the system resolver is per-session too. The Air kept 100.100.100.100
 # (Tailscale DNS) as its default resolver while the TUN was up, so every app
@@ -83,6 +87,21 @@ route_iface() {
 
 route_gateway() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
+}
+
+# 0.2.7: exact /1 entry from the kernel table. `netstat` prints 0.0.0.0/1 as
+# "0/1" and 128.0.0.0/1 as "128.0/1" (short forms); long forms are accepted
+# too. Output is "<iface> <gateway>" on one line, empty when no explicit half
+# route exists. This is the only way to tell a stale killswitch route from a
+# normal default-route answer: `route -n get` answers en0 in both cases.
+half_route_entry() {
+  /usr/sbin/netstat -rn -f inet 2>/dev/null | /usr/bin/awk -v want="$1" '
+    function is_want(d) {
+      if (want == "0.0.0.0/1")
+        return d == "0/1" || d == "0.0/1" || d == "0.0.0/1" || d == "0.0.0.0/1"
+      return d == "128/1" || d == "128.0/1" || d == "128.0.0/1" || d == "128.0.0.0/1"
+    }
+    NF >= 4 && is_want($1) { print $4, $2; exit }'
 }
 
 is_ipv4() {
@@ -204,6 +223,31 @@ restore_dns_session() {
   return 0
 }
 
+# 0.2.7: record exactly what this session installed. stop may only remove
+# entries listed here (or, for an upgraded 0.2.6 session with no record, an
+# entry that provably resolves into the MVP TUN). The file is line based:
+#   protocol/ session/ created/ tun/ iface/ half: <net>/ host: <ip>
+write_routes_owned() {
+  tmp="$ROUTES_OWNED.tmp.$$"
+  {
+    printf '# Claude Guard MVP owned routes — stop removes only what is listed here.\n'
+    printf 'protocol: 1\n'
+    printf 'session: %s-%s\n' "$$" "$(/bin/date +%s)"
+    printf 'created: %s\n' "$(/bin/date +%s)"
+    printf 'tun: %s\n' "$TUN"
+    printf 'iface: %s\n' "$PHYS_IF"
+    printf 'half: 0.0.0.0/1\n'
+    printf 'half: 128.0.0.0/1\n'
+    for ip in $HOST_ROUTE_IPS; do
+      printf 'host: %s\n' "$ip"
+    done
+  } >"$tmp" 2>/dev/null || return 1
+  chown "$CONSOLE_USER" "$tmp" 2>/dev/null || true
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$ROUTES_OWNED" 2>/dev/null || return 1
+  return 0
+}
+
 # Tailscale's "override local DNS" installs 100.100.100.100 as the *default*
 # resolver. Supplemental/scoped resolvers (ts.net, en0) are harmless: only a
 # default block without a domain and without the Supplemental/Scoped flags
@@ -319,6 +363,30 @@ owns_mvp_v4() {
     END { exit found ? 0 : 1 }'
 }
 
+# 0.2.7: a stale/foreign 0/1 or 128/1 route is the Air 0.2.6 leak. mihomo's
+# auto-route can be replaced by another daemon (old ClaudeGuard killswitch,
+# FlClash) *after* the core installed it: 128/1 -> en0 sends every 128–255
+# destination — including Claude's 160.79.104.x — outside the tunnel while the
+# lower-half ipinfo probe still returns the team exit. Fail closed before any
+# DNS change or launch, and never delete a route this MVP did not install.
+preflight_foreign_halves() {
+  for net in 0.0.0.0/1 128.0.0.0/1; do
+    entry="$(half_route_entry "$net")"
+    [ -n "$entry" ] || continue
+    e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
+    e_gw="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $2}')"
+    case "${e_iface:-}" in
+      utun*) owns_mvp_v4 "$e_iface" && continue ;;
+    esac
+    if [ "$net" = "128.0.0.0/1" ]; then
+      echo "ERROR: 128/1 已被 ${e_iface:-unknown} 路由占用（可能旧服务 killswitch/FlClash），upper-half 会泄漏；请先清理该路由或重启后再试。foreign 128.0.0.0/1 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 128.0.0.0/1, or reboot)" >&2
+    else
+      echo "ERROR: 0/1 已被 ${e_iface:-unknown} 路由占用（可能旧服务 killswitch/FlClash），mihomo 无法完整接管；请先清理该路由或重启后再试。foreign 0.0.0.0/1 -> ${e_gw:-link} ${e_iface:-unknown} is not the MVP TUN; not deleting it (sudo route delete -net 0.0.0.0/1, or reboot)" >&2
+    fi
+    exit 17
+  done
+}
+
 # Destroy exactly one interface, and only when it still owns 198.18.0.1.
 # 0.2.3 left utun11 alive after mihomo exited; that interface is the one thing
 # that may keep a route (or a default) pointing into a dead tunnel.
@@ -400,6 +468,14 @@ if [ -f "$TUN_NAME_FILE" ]; then
   rm -f "$TUN_NAME_FILE"
 fi
 
+# A routes-owned file from a crashed run must never describe this new session.
+# Rename it out of the way; stop's provable-MVP fallback still covers an
+# upgraded 0.2.6 session that has no record at all.
+if [ -f "$ROUTES_OWNED" ]; then
+  mv -f "$ROUTES_OWNED" "$ROUTES_OWNED_STALE" 2>/dev/null || rm -f "$ROUTES_OWNED"
+  say "leftover routes-owned from an earlier run renamed to routes-owned.stale (not applied)"
+fi
+
 if ! "$MIHOMO" -t -d "$ENGINE" -f "$CFG" >/dev/null 2>&1; then
   echo "ERROR: mihomo config validation failed" >&2
   exit 14
@@ -432,6 +508,15 @@ case "$PHYS_IF" in
     ;;
 esac
 say "physical default: $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
+
+# 0.2.7 preflight, before any DNS change or process launch: an explicit half
+# route outside the MVP TUN is a leak that the start script cannot safely
+# repair (deleting it would delete somebody else's route). The lookups are
+# logged for the record; the explicit entries are what fail closed.
+pre_a="$(route_iface 1.1.1.1)"
+pre_b="$(route_iface 128.1.1.1)"
+say "preflight lookups: 1.1.1.1 -> ${pre_a:-none}, 128.1.1.1 -> ${pre_b:-none} (default-route answers are normal here)"
+preflight_foreign_halves
 
 # 0.2.5 preflight: the old product's daemon may still own routes/DNS, and the
 # system resolver may be pinned to Tailscale. Both are warnings, never actions.
@@ -680,6 +765,20 @@ else
     out="$(/sbin/route add -net "$net" -interface "$TUN" 2>&1)"
     rc=$?
     if [ "$rc" -ne 0 ]; then
+      # 0.2.7: a foreign daemon may have replaced this half after the preflight.
+      # Only a route that is provably on our TUN may be deleted and re-added.
+      entry="$(half_route_entry "$net")"
+      if [ -n "$entry" ]; then
+        e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
+        if [ "${e_iface:-}" != "$TUN" ]; then
+          e_gw="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $2}')"
+          if [ "$net" = "128.0.0.0/1" ]; then
+            abort_start "128/1 被 ${e_iface:-unknown} 重新占用（${e_gw:-link}），upper-half 会泄漏；未删除外来路由，请清理后重试"
+          else
+            abort_start "0/1 被 ${e_iface:-unknown} 重新占用（${e_gw:-link}）；未删除外来路由，请清理后重试"
+          fi
+        fi
+      fi
       # "File exists" means an entry is present but the lookup does not select
       # it (a scoped route from the core). Drop and re-add: a plain interface
       # route is what unbound sockets actually follow.
@@ -718,6 +817,21 @@ say "host routes: $HOST_ROUTE_IPS -> $PHYS_IF${PHYS_GW:+ via $PHYS_GW} (ifscope 
 # error names the target and the interface actually selected.
 verify_host_routes "after TUN takeover"
 say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
+
+# 0.2.7: one last lookup check immediately before the app is allowed to say
+# "connected", then record what stop may remove. The Air replaced 128/1 with an
+# en0 route after the start log had already claimed both halves; the app now
+# keeps checking for 60 s, but a drift caught here fails the start outright.
+if ! auto_route_ready; then
+  got_a="$(route_iface 1.1.1.1)"
+  got_b="$(route_iface 128.1.1.1)"
+  abort_start "IPv4 takeover lost before reporting success: 1.1.1.1 -> ${got_a:-none}, 128.1.1.1 -> ${got_b:-none}, expected $TUN"
+fi
+say "final lookup check: 1.1.1.1 + 128.1.1.1 -> $TUN"
+if ! write_routes_owned; then
+  abort_start "cannot record routes-owned; refusing to leave a tunnel whose routes stop cannot prove it owns"
+fi
+say "owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> $PHYS_IF (stop removes only these)"
 # The takeover may have failed a mihomo DNS dial before the /32 routes existed;
 # start (and abort_start) already flush, this clears anything from that window.
 flush_dns

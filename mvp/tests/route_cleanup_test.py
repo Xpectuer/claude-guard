@@ -115,6 +115,32 @@ if "-net" in args:
 sys.exit(2)
 """
 
+NETSTAT_STUB = r"""#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.environ["MVP_TEST_STATE"], "state.json")) as f: s = json.load(f)
+if sys.argv[1:] != ["-rn", "-f", "inet"]: sys.exit(2)
+print("Routing tables")
+print("")
+print("Internet:")
+print("Destination        Gateway            Flags               Netif Expire")
+default = s["routes"].get("default")
+if default:
+    print("%-18s %-18s %-19s %s" % ("default", default.get("gateway") or "link#0", "UGScg", default["iface"]))
+for key, r in s["routes"].items():
+    if key == "default": continue
+    if key.startswith("host:"):
+        dest = key[5:] + "/32"
+    elif key == "0.0.0.0/1":
+        dest = "0/1"
+    elif key == "128.0.0.0/1":
+        dest = "128.0/1"
+    else:
+        dest = key
+    gw = r.get("gateway") or "link#17"
+    print("%-18s %-18s %-19s %s" % (dest, gw, "UGSc", r["iface"]))
+sys.exit(0)
+"""
+
 NETWORKSETUP_STUB = r"""#!/usr/bin/env python3
 import json, os, sys
 state_path = os.path.join(os.environ["MVP_TEST_STATE"], "state.json")
@@ -296,6 +322,12 @@ if tun:
     halves = ["0.0.0.0/1", "128.0.0.0/1"]
     if mode == "half": halves = ["128.0.0.0/1"]
     if mode == "off": halves = []
+    if mode == "foreign":
+        # 0.2.7 race: the core's upper half is immediately replaced by an en0
+        # route (old killswitch / FlClash). The script must not delete it.
+        halves = []
+        s["routes"]["128.0.0.0/1"] = {"iface": "en0", "gateway": s["routes"]["default"]["gateway"]}
+        note("auto-route left 128.0.0.0/1 on en0 (foreign)")
     for key in halves:
         s["routes"][key] = {"iface": tun, "gateway": None}
         note("auto-route add -net %s -interface %s" % (key, tun))
@@ -364,6 +396,7 @@ class Env:
             "ifconfig": IFCONFIG_STUB,
             "dscacheutil": DSCACHEUTIL_STUB,
             "dig": DIG_STUB,
+            "netstat": NETSTAT_STUB,
             "networksetup": NETWORKSETUP_STUB,
             "scutil": SCUTIL_STUB,
             "killall": KILLALL_STUB,
@@ -421,8 +454,8 @@ class Env:
             'RUNTIME_DIR="%s"' % self.runtime,
         )
         for tool in ("/sbin/route", "/sbin/ifconfig", "/usr/bin/dscacheutil", "/usr/bin/dig",
-                     "/usr/sbin/networksetup", "/usr/sbin/scutil", "/usr/bin/killall",
-                     "/bin/launchctl", "/usr/bin/pgrep"):
+                     "/usr/sbin/netstat", "/usr/sbin/networksetup", "/usr/sbin/scutil",
+                     "/usr/bin/killall", "/bin/launchctl", "/usr/bin/pgrep"):
             text = text.replace(tool, os.path.basename(tool))
         self._write(os.path.join(self.res, name), text)
 
@@ -541,6 +574,20 @@ def scenario_happy(t, e, proxy="140.235.96.213"):
     t.check("output says auto-route took both halves", "auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utun11" in r.stderr,
             r.stderr[-600:])
     t.check("output says host routes survived", "host routes survived TUN takeover" in r.stderr)
+    # 0.2.7: the final lookup check and the ownership record.
+    t.check("final lookup check passed before success",
+            "final lookup check: 1.1.1.1 + 128.1.1.1 -> utun11" in r.stderr, r.stderr[-700:])
+    owned = os.path.join(e.runtime, "routes-owned")
+    body = open(owned).read() if os.path.exists(owned) else ""
+    t.check("start writes routes-owned", os.path.exists(owned))
+    t.check("routes-owned is mode 600", os.path.exists(owned) and (os.stat(owned).st_mode & 0o777) == 0o600)
+    t.check("routes-owned records the TUN and both halves",
+            "tun: utun11" in body and "half: 0.0.0.0/1" in body and "half: 128.0.0.0/1" in body, body)
+    for ip in ("223.5.5.5", "119.29.29.29", proxy):
+        t.check("routes-owned records host %s" % ip, "host: %s" % ip in body, body)
+    t.check("output says the owned routes were recorded",
+            "owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> en0" in r.stderr,
+            r.stderr[-700:])
     # 0.2.5 system DNS session.
     session = e.dns_session_path()
     body = open(session).read() if os.path.exists(session) else ""
@@ -574,6 +621,17 @@ def scenario_stop_destroy(t):
                 e.flush_log().count("dscacheutil -flushcache") >= 2
                 and e.flush_log().count("killall -HUP mDNSResponder") >= 2)
         t.check("stop log names the restore", "system DNS restored on Wi-Fi: 9.9.9.9" in stop.stderr, stop.stderr[-400:])
+        # 0.2.7: the /32 host routes and the ownership record are this session's.
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            t.check("owned host route %s removed by stop" % ip, e.route("host:" + ip) is None,
+                    str(e.route("host:" + ip)))
+        t.check("routes-owned removed", not os.path.exists(os.path.join(e.runtime, "routes-owned")))
+        t.check("stop log reports the removed host routes",
+                "removed owned host routes:" in stop.stderr, stop.stderr[-500:])
+        t.check("stop reports both halves were already gone with the TUN",
+                "MVP route 0.0.0.0/1 already gone (TUN teardown)" in stop.stderr
+                and "MVP route 128.0.0.0/1 already gone (TUN teardown)" in stop.stderr,
+                stop.stderr[-600:])
     finally:
         e.cleanup()
 
@@ -1056,6 +1114,117 @@ def scenario_auto_route_command_error(t):
         e.cleanup()
 
 
+
+
+def scenario_foreign_upper_half(t):
+    print("\n== 0.2.7: a stale 128/1 -> en0 route fails closed before mihomo starts")
+    e = Env("foreign-upper", tun_on_start=None)
+    e.state["routes"]["128.0.0.0/1"] = {"iface": "en0", "gateway": "192.168.5.1"}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=17", r.returncode == 17, "rc=%s out=%s" % (r.returncode, r.stderr[-700:]))
+        t.check("error names 128/1, en0 and the upper half",
+                "128/1 已被 en0 路由占用" in r.stderr and "upper-half 会泄漏" in r.stderr,
+                r.stderr[-900:])
+        t.check("error says the foreign route is not deleted", "not deleting it" in r.stderr)
+        t.check("foreign 128/1 untouched",
+                e.route("128.0.0.0/1") == {"iface": "en0", "gateway": "192.168.5.1"},
+                str(e.route("128.0.0.0/1")))
+        t.check("mihomo never started", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("no DNS change", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("no networksetup DNS call",
+                not any("-setdnsservers" in line for line in e.networksetup_log()))
+        t.check("no route add/delete attempted",
+                not any(line.split()[0] in ("add", "delete") for line in e.route_log() if line.strip()),
+                "\n".join(e.route_log()))
+    finally:
+        e.cleanup()
+
+
+def scenario_foreign_lower_half(t):
+    print("\n== 0.2.7: a stale 0/1 -> en0 route also fails closed")
+    e = Env("foreign-lower", tun_on_start=None)
+    e.state["routes"]["0.0.0.0/1"] = {"iface": "en0", "gateway": "192.168.5.1"}
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh")
+        e.load()
+        t.check("start rc=17", r.returncode == 17, "rc=%s out=%s" % (r.returncode, r.stderr[-700:]))
+        t.check("error names 0/1 and the incomplete takeover",
+                "0/1 已被 en0 路由占用" in r.stderr, r.stderr[-900:])
+        t.check("foreign 0/1 untouched",
+                e.route("0.0.0.0/1") == {"iface": "en0", "gateway": "192.168.5.1"},
+                str(e.route("0.0.0.0/1")))
+        t.check("mihomo never started", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("no DNS change", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+    finally:
+        e.cleanup()
+
+
+def scenario_foreign_race_in_fallback(t):
+    print("\n== 0.2.7: a 128/1 replaced during startup is never deleted, abort 16")
+    e = Env("foreign-race")
+    e.state["auto_route"] = "foreign"
+    e.save()
+    try:
+        r = e.run("start-mihomo.sh", timeout=90)
+        e.load()
+        t.check("start rc=16", r.returncode == 16, "rc=%s out=%s" % (r.returncode, r.stderr[-1100:]))
+        t.check("ERROR names the foreign interface",
+                "128/1 被 en0 重新占用" in r.stderr and "未删除外来路由" in r.stderr,
+                r.stderr[-1200:])
+        t.check("foreign 128/1 is still en0",
+                (e.route("128.0.0.0/1") or {}).get("iface") == "en0", str(e.route("128.0.0.0/1")))
+        log = e.route_log()
+        t.check("no delete was issued for 128/1",
+                not any("delete -net 128.0.0.0/1" in line for line in log), "\n".join(log[-10:]))
+        t.check("TUN destroyed after the abort", e.iface("utun11") is None)
+        t.check("pid removed", not os.path.exists(os.path.join(e.runtime, "mihomo.pid")))
+        t.check("DNS restored", e.service_dns() == ["9.9.9.9"], str(e.service_dns()))
+        t.check("no routes-owned record for an aborted start",
+                not os.path.exists(os.path.join(e.runtime, "routes-owned")))
+    finally:
+        e.cleanup()
+
+
+def scenario_stop_foreign_half(t):
+    print("\n== 0.2.7: stop removes its own 0/1, leaves and reports a foreign 128/1")
+    e = Env("stop-foreign")
+    try:
+        start = e.run("start-mihomo.sh")
+        t.check("start rc=0", start.returncode == 0, start.stderr[-400:])
+        e.load()
+        # The Air shape after connecting: the upper half is replaced by en0.
+        e.state["routes"]["128.0.0.0/1"] = {"iface": "en0", "gateway": "192.168.5.1"}
+        e.save()
+        stop = e.run("stop-mihomo.sh")
+        e.load()
+        t.check("stop rc=0", stop.returncode == 0, stop.stderr[-700:])
+        t.check("foreign 128/1 left in place",
+                (e.route("128.0.0.0/1") or {}).get("iface") == "en0",
+                str(e.route("128.0.0.0/1")))
+        t.check("stop reports the foreign residual as a leak",
+                "残留外来 128.0.0.0/1 -> en0" in stop.stderr and "可能泄漏" in stop.stderr,
+                stop.stderr[-900:])
+        t.check("stop says it did not delete the foreign route", "未删除" in stop.stderr)
+        t.check("MVP 0/1 removed", e.route("0.0.0.0/1") is None, str(e.route("0.0.0.0/1")))
+        t.check("stop says the 0/1 went with the TUN",
+                "MVP route 0.0.0.0/1 already gone (TUN teardown)" in stop.stderr,
+                stop.stderr[-700:])
+        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            t.check("owned host route %s removed" % ip, e.route("host:" + ip) is None,
+                    str(e.route("host:" + ip)))
+        t.check("routes-owned removed", not os.path.exists(os.path.join(e.runtime, "routes-owned")))
+        t.check("stop did not issue a delete for 128/1",
+                not any("delete -net 128.0.0.0/1" in line for line in e.route_log()),
+                "\n".join(e.route_log()[-10:]))
+        t.check("stderr carries the foreign warning after the TUN is gone",
+                "foreign 0/1 or 128/1 route left in place" in stop.stderr, stop.stderr[-500:])
+    finally:
+        e.cleanup()
+
 def main():
     t = Test()
     scenario_stop_destroy(t)
@@ -1079,6 +1248,10 @@ def main():
     scenario_auto_route_half(t)
     scenario_auto_route_silent_failure(t)
     scenario_auto_route_command_error(t)
+    scenario_foreign_upper_half(t)
+    scenario_foreign_lower_half(t)
+    scenario_foreign_race_in_fallback(t)
+    scenario_stop_foreign_half(t)
     return 0 if t.summary() else 1
 
 
