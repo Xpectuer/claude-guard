@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.1`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.2`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -53,7 +53,7 @@ cd mvp
 
 ```
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app
-~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.1.zip   # 版本号取自 Info.plist，构建时打印 sha256
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.2.zip   # 版本号取自 Info.plist，构建时打印 sha256
 ```
 
 自定义路径：`MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh`。
@@ -111,7 +111,9 @@ ClaudeGuardMVP.app/Contents/
 4. `osascript … with administrator privileges` 执行 bundle 内的 `start-mihomo.sh`
    （脚本不接受任何用户参数；`RUNTIME_DIR` 在运行时由控制台用户推导，见上一节）；
    脚本自己再校验一次配置和 `runtime.yaml` 的 owner，以 root 起 mihomo，pid 写进
-   `mihomo.pid`，日志写 `mihomo.log`。
+   `mihomo.pid`，日志写 `mihomo.log`。0.2.2 起用 `</dev/null >>"$LOG" 2>&1 &` 直接后台启动，
+   **不再经过 `nohup`**（无 tty 下 macOS `nohup` 会 `can't detach from console` 并拒绝 exec），
+   见「0.2.2」一节。
 5. 每 2 秒请求一次 teamkey 的 `probe_urls`（URLSession，`connectionProxyDictionary = [:]`，
    完全绕开系统代理和代理环境变量），最多约 25 秒；等于 `expected_exit_ip` 才显示已连接。
 
@@ -134,6 +136,69 @@ ClaudeGuardMVP.app/Contents/
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
 
+## 0.2.2（2026-12-14）：osascript 无 tty 下的启动失败修复
+
+0.2.1 修好了跨用户路径，但 Air（用户 `zhengjy`）点「连接」、输完管理员密码后仍然起不来：
+`mihomo.log` 只有一行
+
+```
+nohup: can't detach from console: Inappropriate ioctl for device
+```
+
+提权命令确实执行了（管理员密码没问题），是 `nohup` 自己在 exec 之前就退出。
+
+根因（对 `/usr/bin/nohup` 反汇编确认，`shell_cmds-329`）：它在 `execvp` 之前**无条件**调用
+`vproc_detach_from_console()`，失败就走 `err(127, "can't detach from console")`——
+目标程序根本没被执行。`do shell script … with administrator privileges` 的 shell 有 console
+关联但没有可 ioctl 的 tty，detach 返回 ENOTTY，就是 Air 日志那行；随后脚本 `kill -0` 失败，
+按 0.2.1 的逻辑报 `ERROR: mihomo exited during startup` 并清掉 `runtime.yaml`。
+
+修法（只动 `mvp/app/Resources/start-mihomo.sh` 的启动那一行）：
+
+```sh
+"$MIHOMO" -d "$ENGINE" -f "$CFG" </dev/null >>"$LOG" 2>&1 &
+NEWPID=$!
+```
+
+- 不经过 `nohup`。非交互 shell 退出不会给后台子进程发 SIGHUP，子进程由 launchd 收养（实测 PPID=1）。
+- `</dev/null` 让子进程在无 tty 时也不碰 console；stdout/stderr 直接落 `mihomo.log`，
+  `do shell script` 不会等管道 EOF。
+- 构建机 `command -v setsid` 无输出（macOS 不自带 `/usr/bin/setsid`），故不走 setsid；
+  brew 的 setsid **不用**——那样 `$!` 是 wrapper 的 pid，`mihomo.pid` 和 `kill -0` 校验会错位。
+- `sleep 3` + `kill -0`、PID 文件、`mihomo.log` 的 owner/权限、`stop-mihomo.sh` 全部不变。
+
+本机验证（普通用户、mixed 配置、无 TUN、无 root、不改系统代理；运行时目录测试前备份、测试后恢复）：
+
+| 检查 | 结果 |
+| --- | --- |
+| 旧写法失败复现 | 用 shim 让 `nohup` 按 Air 的方式失败后跑 0.2.1 脚本：`ERROR: mihomo exited during startup` + `nohup: can't detach from console: …(20)`，日志只有那一行、无进程 |
+| 真实 `nohup`（本机非提权 osascript） | **不复现**：`nohup /bin/sleep 5 &` 与 0.2.1 脚本都正常——本会话没有 console 关联，`vproc_detach_from_console` 成功；Air 的失败只出现在提权路径 |
+| 新写法，无 tty 启动 | `osascript -e 'do shell script "…/start-mihomo.sh"'` → `started pid 72549`，脚本返回后 mihomo 仍在跑（PPID=1），日志 700 字节，`127.0.0.1:17896` LISTEN |
+| 幂等 | 同样的 osascript 再跑一次 → `already running pid 72549` |
+| 新写法，无 tty 停止 | `stop-mihomo.sh` → `stopped (console user zhengjiaye)`；`runtime.yaml`/`engine/`/`mihomo.pid` 删除、无监听、无残留进程 |
+| `sh -n` | 两个脚本语法通过 |
+
+本机没有以 root 真实起停 TUN（按约束不提权），Air 上的 `连接/断开` 仍需机主验。
+
+交付物（本机当前）：
+
+```
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app          # 0.2.2 (CFBundleVersion 4)
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.2.zip
+sha256 43d966d7ea31a0ac3545ecf26958918a1e1e389523d6467e4d6d2a1c18f1b131
+主二进制 sha256 2f704d2425e7c5787ac345dafbc8c025a0b0f2cff6863043bddab516723323ac
+```
+
+### Air 复测入口（0.2.2）
+
+1. Taildrop 收到 `ClaudeGuardMVP-0.2.2.zip`（**不要再传 teamkey**，Air 上已有）；
+   `sha256` 应为上面的 `43d966d7…18f1b131`，`CFBundleShortVersionString` 应为 `0.2.2`。
+2. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`；先跑 `$APP --selftest`、
+   `$APP --core-path-check`，都应 PASS 且出口 `163.61.199.95`。
+3. 点「连接」输密码：**不应再出现 `nohup: can't detach from console`**；成功则
+   「已连接（出口 163.61.199.95）」，失败则窗口里应能看到 `mihomo.log` 尾部。
+4. 点「断开」，确认 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 消失、无残留 mihomo。
+
 ## 0.2.1（2026-12-14）：跨用户路径修复
 
 0.2.0 的 app 只在构建它的那个用户下能用（见「跨用户路径规则」）：M1 上构建的 bundle
@@ -141,7 +206,7 @@ ClaudeGuardMVP.app/Contents/
 `错误：启动 mihomo 失败 / 0:126: execution error: ERROR: runtime.yaml missing (12)`。
 0.2.1 把 `RUNTIME_DIR` 改成运行时从控制台用户推导，并在 `build.sh` 里对 bundle 做路径断言。
 
-交付物（本机当前）：
+交付物（0.2.1，历史记录；本机当前版本见上面的 0.2.2 一节）：
 
 ```
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app          # 0.2.1 (CFBundleVersion 3)

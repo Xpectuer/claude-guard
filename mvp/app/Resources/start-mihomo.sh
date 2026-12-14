@@ -83,7 +83,21 @@ fi
 chown "$CONSOLE_USER" "$LOG" 2>/dev/null || true
 chmod 600 "$LOG" 2>/dev/null || true
 
-nohup "$MIHOMO" -d "$ENGINE" -f "$CFG" >>"$LOG" 2>&1 &
+# Start mihomo detached, without nohup (0.2.2).
+#
+# Under `osascript … do shell script` — and even more so with administrator
+# privileges — this script has no tty. macOS nohup is fatal there: it calls
+# vproc_detach_from_console() unconditionally and, when that fails, does
+# `err(127, "can't detach from console")` *before* exec'ing the utility. That
+# is the 0.2.1 Air failure: mihomo never started and mihomo.log held only
+#   nohup: can't detach from console: Inappropriate ioctl for device
+#
+# A background child of a non-interactive shell gets no SIGHUP when the shell
+# exits and is re-parented to launchd; `</dev/null` keeps it off any console or
+# tty. macOS ships no /usr/bin/setsid (checked with `command -v setsid`), and a
+# brew-installed setsid is deliberately not used: `$!` would then be the
+# wrapper's pid instead of mihomo's, breaking mihomo.pid and the kill -0 check.
+"$MIHOMO" -d "$ENGINE" -f "$CFG" </dev/null >>"$LOG" 2>&1 &
 NEWPID=$!
 echo "$NEWPID" > "$PIDF"
 chmod 644 "$PIDF" 2>/dev/null || true
