@@ -39,7 +39,11 @@ enum Env {
         .appendingPathComponent(".claude-guard-admin/dist/ClaudeGuard-jiaye.teamkey")
 
     static var resources: URL {
+        #if AGENT_CLI
+        AgentCLI.executable.deletingLastPathComponent().deletingLastPathComponent()
+        #else
         Bundle.main.resourceURL ?? Bundle.main.bundleURL
+        #endif
     }
     static var mihomoPath: URL { resources.appendingPathComponent("mihomo") }
     static var startScript: URL { resources.appendingPathComponent("start-mihomo.sh") }
@@ -2893,7 +2897,11 @@ enum CLI {
         guard args.count > 1 else { return false }
         switch args[1] {
         case "--mvp-cli":
+            #if AGENT_CLI
             AgentCLI.run(Array(args.dropFirst(2)))
+            #else
+            exit(2) // Never fall back to GUI activation for a CLI request.
+            #endif
         case "--selftest":
             selftest(teamkeyPath: args.count > 2 ? args[2] : Env.defaultTeamKey.path)
         case "--gen-tun-config":
@@ -4098,12 +4106,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 enum ClaudeGuardMVPApp {
     static func main() {
+        #if AGENT_CLI
+        guard ["--mvp-cli", "--selftest"].contains(CommandLine.arguments.dropFirst().first ?? "") else { exit(2) }
+        _ = CLI.runIfRequested()
+        #else
         guard !CLI.runIfRequested() else { return }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         app.run()
+        #endif
     }
 }
 #endif

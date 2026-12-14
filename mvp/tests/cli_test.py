@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.4/ClaudeGuardMVP.app"))
+app = Path(os.environ.get("MVP_APP", Path.home() / "Downloads/ClaudeGuardMVP-0.3.5/ClaudeGuardMVP.app"))
 resources = app / "Contents/Resources"
 cli = resources / "cli"
 tool = cli / "claude-guard-mvp"
@@ -44,7 +44,7 @@ assert "scoped only" not in payload
 assert ". ./start-body" in (cli / "session.sh").read_text()
 print("packaged CLI route functions match shared route source")
 
-assert b"0.3.4" in run(tool, "--help")
+assert b"0.3.5" in run(tool, "--help")
 for command in ("status", "env", "preflight", "selftest"):
     result = check(command)
     if command != "selftest":
@@ -158,24 +158,82 @@ esac
         'FileManager.default.homeDirectoryForCurrentUser\n        .appendingPathComponent("Library/Application Support/ClaudeGuardMVP", isDirectory: true)',
         f'URL(fileURLWithPath: "{runtime}")').replace(
         'static var networksetup = "/usr/sbin/networksetup"', f'static var networksetup = "{network}"').replace(
-        'static func tunInterface() -> String? {', 'static func tunInterface() -> String? { return "utun13"\n').replace(
+        'static func tunInterface() -> String? {', 'static func tunInterface() -> String? { return AgentCLI.read("tun.name")\n').replace(
         'static func ipv6Lookup(_ ip: String) -> String {',
         'static func ipv6Lookup(_ ip: String) -> String { return AgentCLI.exists(AgentCLI.base.appendingPathComponent("lost")) ? "" : "interface: utun13\\nflags: <UP,REJECT>"\n'))
     assert f'static var networksetup = "{network}"' in main.read_text()
     assert f'static let runtimeDir: URL = URL(fileURLWithPath: "{runtime}")' in main.read_text()
+    # Simulate the fixed root helpers and network observations only. The real
+    # wrapper, start/stop state machine, user launchd job and probes' decisions
+    # run in separate processes as they will on the Air.
+    sudo = root / "fake-sudo"
+    sudo.write_text("""#!/bin/bash
+set -eu
+[[ "$1" == -n && "$2" == -- ]] || exit 1
+exec "$3"
+""")
+    sudo.chmod(0o700)
+    session_dir = base / "session"
+    start_stub = src / "start-helper"
+    stop_stub = src / "stop-helper"
+    start_stub.write_text("""#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../session"
+echo "$$-$(date +%s)" > session-id
+cat > routes-owned <<END
+session: $(cat session-id)
+tun: utun13
+iface: en0
+via: 10.26.0.1
+target: 223.5.5.5
+target: 119.29.29.29
+target: 140.235.96.213
+half: 64.0.0.0/2
+half: 128.0.0.0/1
+END
+echo utun13 > tun.name
+echo '[TCP] claude.ai:443 match DomainSuffix using PROXY' > mihomo.log
+""")
+    stop_stub.write_text("""#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../session"
+echo stop > ../called
+for file in tun.name routes-owned; do
+  if [[ -f "$file" ]]; then unlink "$file"; fi
+done
+""")
+    main.write_text(main.read_text().replace(
+        'static func current() -> SystemProxyState {', 'static func current() -> SystemProxyState { return SystemProxyState()\n').replace(
+        'static func defaultInterface() -> String? {', 'static func defaultInterface() -> String? { return "en0"\n').replace(
+        'static func runningPIDs() -> [Int32] {', 'static func runningPIDs() -> [Int32] { return []\n').replace(
+        'static func explicitHalfRoutes() -> [HalfRoute] {', '''static func explicitHalfRoutes() -> [HalfRoute] {
+        var testRoutes: [HalfRoute] = []
+        if AgentCLI.read("tun.name") != nil {
+            testRoutes = [HalfRoute(net: "64.0.0.0/2", iface: "utun13"),
+                          HalfRoute(net: "128.0.0.0/1", iface: "utun13")]
+        }
+        if AgentCLI.exists(AgentCLI.base.appendingPathComponent("foreign")) {
+            testRoutes.append(HalfRoute(net: "64.0.0.0/2", iface: "en0"))
+        }
+        return testRoutes
+''').replace(
+        'static func routeInterface(_ ip: String) -> String? {', '''static func routeInterface(_ ip: String) -> String? {
+        return AgentCLI.read("tun.name") != nil && ["1.1.1.1","64.1.1.1","128.1.1.1"].contains(ip) ? "utun13" : "en0"
+''').replace(
+        'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? {',
+        'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? { return urlString.contains("claude.ai") ? "ip=163.61.199.95\\nloc=SG" : "163.61.199.95"\n'))
     agent.write_text(agent.read_text().replace(
-        'static var running: Int32? {', 'static var running: Int32? { return 1234\n').replace(
-        'static func helper(_ action: String) -> CommandResult {',
-        'static func helper(_ action: String) -> CommandResult { try! Data(action.utf8).write(to: base.appendingPathComponent("called")); return CommandResult(status: 0, output: "")\n return ').replace(
-        '        var key = UserDefaults', """
-        if cmd == "test-watch" { done(launchMonitor()) }
+        'static var running: Int32? {', 'static var running: Int32? { return read("tun.name") == nil ? nil : 1234\n').replace(
+        '"/usr/bin/false"', '"' + str(sudo) + '"').replace(
+        'Env.resources.appendingPathComponent("cli/" + file)', 'executable.deletingLastPathComponent().appendingPathComponent(file)').replace(
+        '        var key = preferences', """
         if cmd == "test-off" {
             let saved = ProxySwitches.snapshot()!
             try! JSONEncoder().encode(saved).write(to: backup)
             done(saved.apply(enabled: false))
         }
         if cmd == "test-restore" { done(restore()) }
-        var key = UserDefaults"""))
+        var key = preferences"""))
     # Run the actual osascript bridge without requesting real privileges.
     # Test both argv quoting and a cancelled authorization with stdin closed.
     bridge = agent.read_text().replace(
@@ -186,8 +244,8 @@ esac
         '                do shell script shellCommand')
     assert "with administrator privileges" not in bridge and str(stub) in bridge
     agent.write_text(bridge)
-    fake = root / "smoke"
-    run("swiftc", "-parse-as-library", main, agent, "-o", fake)
+    fake = src / "guard-cli"
+    run("swiftc", "-parse-as-library", "-D", "AGENT_CLI", main, agent, "-o", fake)
     log = base / "session/mihomo.log"
     log.parent.mkdir()
     log.write_text("[UDP] private-data --> claude.ai:443 match DomainSuffix(claude.ai) using PROXY\n"
@@ -203,25 +261,6 @@ esac
     (root / "drift").unlink()
     run(fake, "--mvp-cli", "test-restore")
     assert not (runtime / "cli-proxy.json").exists()
-    run(fake, "--mvp-cli", "test-off")
-    record = log.parent / "routes-owned"
-    record.write_text("session: 101-202\n")
-    (log.parent / "tun.name").write_text("utun13")
-    run(fake, "--mvp-cli", "test-watch")
-    try:
-        time.sleep(5.5)
-        assert not (base / "called").exists()
-        (base / "lost").touch()
-        for _ in range(80):
-            if not (runtime / "cli-proxy.json").exists():
-                break
-            time.sleep(0.1)
-        assert (base / "called").read_text() == "stop"
-        assert not (root / "disabled").exists() and not (runtime / "cli-proxy.json").exists()
-        print("5s monitor, automatic stop, proxy endpoint readback and backup retry passed")
-    finally:
-        record.unlink(missing_ok=True)
-        (log.parent / "tun.name").unlink(missing_ok=True)
     print("redacted CLI log preserves UDP/TCP and rule selection")
     (base / "fail").unlink()
     def administer(action, expected=None, cancel=False):
@@ -258,6 +297,74 @@ esac
     stub.write_text(script.replace('visudo -cf "$tmp"', 'false'))
     administer("install-helper", ("rule-syntax", 47))
     stub.write_text(script)
+    def command(*args, success=True):
+        proc = subprocess.run([src / "claude-guard-mvp", *args, "--json"], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=40, start_new_session=True)
+        result = json.loads(proc.stdout)
+        assert (proc.returncode == 0) == result["ok"] == success, result
+        return result
+
+    def no_foreign(result):
+        assert not any("外来路由" in w for w in result["warnings"]), result
+
+    def gui_pids():
+        return subprocess.run(["/usr/bin/pgrep", "-x", "ClaudeGuardMVP"], capture_output=True).stdout
+
+    foreign = base / "foreign"
+    record = session_dir / "routes-owned"
+    original_gui = gui_pids()
+    foreign.touch()
+    blocked = command("start", success=False)
+    assert any("en0" in w for w in blocked["warnings"]) and not record.exists()
+    foreign.unlink()
+    for lose in (False, True):
+        try:
+            started = command("start")
+            no_foreign(started)
+            assert started["ipv6Monitor"] and started["monitorChecks"] >= 2
+            assert started["claudeTraceSG"] and started["exitIP"] == "163.61.199.95"
+            assert started["tun"] == "utun13" and all(started["ipv6Reject"].values())
+            time.sleep(2)
+            status = command("status")
+            no_foreign(status)
+            assert status["ipv6Monitor"] and status["monitorPid"] == started["monitorPid"]
+            assert gui_pids() == original_gui
+            assert "[TCP] claude.ai DomainSuffix PROXY" in command("logs")["mihomo.log"]
+            if not lose:
+                foreign.touch()
+                alerts = [w for w in command("status")["warnings"] if "外来路由" in w]
+                assert len(alerts) == 1 and "en0" in alerts[0], alerts
+                foreign.unlink()
+                original = record.read_text()
+                record.write_text(original.replace("half: 64.0.0.0/2", ""))
+                assert any("64.0.0.0/2" in w for w in command("status")["warnings"])
+                record.write_text(original)
+                time.sleep(4)
+                assert command("status")["monitorChecks"] > started["monitorChecks"]
+                stopped = command("stop")
+                assert stopped["proxyRestored"] and not stopped["ipv6Monitor"]
+            else:
+                (base / "lost").touch()
+                for _ in range(100):
+                    if not (runtime / "cli-proxy.json").exists():
+                        break
+                    time.sleep(0.1)
+                assert (base / "called").read_text().strip() == "stop"
+            assert not record.exists() and not (root / "disabled").exists()
+            assert not (runtime / "cli-proxy.json").exists()
+            final = command("status")
+            assert not final["ipv6Monitor"] and not final["mihomo"] and final["tun"] is None
+            assert all(route["interface"] == "en0" for route in final["routes"].values())
+            assert gui_pids() == original_gui
+            (base / "called").unlink()
+        finally:
+            sid = session_dir / "session-id"
+            if sid.exists():
+                job = f"gui/{os.getuid()}/com.claudeguard.mvp.ipv6.{sid.read_text().strip()}"
+                if subprocess.run(["/bin/launchctl", "print", job], capture_output=True).returncode == 0:
+                    run("/bin/launchctl", "bootout", job)
+                    raise AssertionError("monitor job survived stop")
+    print("isolated start/status/logs/stop, launchd heartbeat, foreign routes, GUI exclusion and IPv6 rollback passed")
     administer("uninstall-helper")
     assert not rule.exists() and not dest.exists()
     print("osascript no-TTY install/uninstall, cancellation, modes, access and visudo diagnostics passed")
