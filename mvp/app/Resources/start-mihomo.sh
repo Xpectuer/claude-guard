@@ -6,9 +6,27 @@
 #
 # Fixed paths only. This script accepts no arguments on purpose: the app writes
 # runtime.yaml first and then asks for one admin prompt to run exactly this file.
+#
+# The runtime directory is derived at run time from the GUI console user. Never
+# bake the build machine's $HOME in here: the same .app is handed to another Mac,
+# where the console user — the one the app itself writes runtime.yaml as — is
+# somebody else.
 set -u
 
-RUNTIME_DIR="__RUNTIME_DIR__"
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+case "$CONSOLE_USER" in
+  ''|root|*[!A-Za-z0-9._-]*)
+    echo "ERROR: cannot determine console user" >&2
+    exit 10
+    ;;
+esac
+CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}')"
+case "$CONSOLE_HOME" in
+  /?*) ;;
+  *) CONSOLE_HOME="/Users/$CONSOLE_USER" ;;
+esac
+RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"
+
 RES="$(cd "$(dirname "$0")" && pwd)"
 MIHOMO="$RES/mihomo"
 CFG="$RUNTIME_DIR/runtime.yaml"
@@ -21,8 +39,16 @@ if [ ! -x "$MIHOMO" ]; then
   exit 11
 fi
 if [ ! -f "$CFG" ]; then
-  echo "ERROR: runtime.yaml missing" >&2
+  echo "ERROR: runtime.yaml missing (looked in $CFG)" >&2
   exit 12
+fi
+
+# Only run a config the console user wrote (the app writes it 600 as that user).
+# Anything else means the GUI user and the admin session disagree: refuse.
+CFG_OWNER="$(/usr/bin/stat -f '%Su' "$CFG" 2>/dev/null || true)"
+if [ "$CFG_OWNER" != "$CONSOLE_USER" ]; then
+  echo "ERROR: runtime.yaml is not owned by $CONSOLE_USER (owner: ${CFG_OWNER:-unknown})" >&2
+  exit 15
 fi
 
 mkdir -p "$ENGINE" 2>/dev/null || {
@@ -37,7 +63,7 @@ if [ -f "$PIDF" ]; then
   case "${OLD:-}" in
     ''|*[!0-9]*) ;;
     *)
-      if kill -0 "$OLD" 2>/dev/null && ps -p "$OLD" -o command= 2>/dev/null | grep -Fq "runtime.yaml"; then
+      if kill -0 "$OLD" 2>/dev/null && ps -p "$OLD" -o command= 2>/dev/null | grep -Fq "$CFG"; then
         echo "already running pid $OLD"
         exit 0
       fi
@@ -51,11 +77,16 @@ if ! "$MIHOMO" -t -d "$ENGINE" -f "$CFG" >/dev/null 2>&1; then
   exit 14
 fi
 
+# mihomo runs as root, but the app (a normal user) shows the tail of this log,
+# so hand the file to the console user instead of leaving it 600 root.
 : >"$LOG" 2>/dev/null || true
+chown "$CONSOLE_USER" "$LOG" 2>/dev/null || true
 chmod 600 "$LOG" 2>/dev/null || true
+
 nohup "$MIHOMO" -d "$ENGINE" -f "$CFG" >>"$LOG" 2>&1 &
 NEWPID=$!
-echo "$NEWPID" >"$PIDF"
+echo "$NEWPID" > "$PIDF"
+chmod 644 "$PIDF" 2>/dev/null || true
 
 sleep 3
 if ! kill -0 "$NEWPID" 2>/dev/null; then

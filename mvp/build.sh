@@ -5,6 +5,10 @@
 # the admin public key are taken from the local admin staging directory; neither
 # is committed to git.
 #
+# The bundle is machine-independent: the root helper scripts derive the runtime
+# directory from the console user at run time, so nothing in the bundle may carry
+# this build machine's $HOME. The build fails if it finds one.
+#
 # Usage:
 #   ./build.sh                     # build + zip into ~/Downloads/ClaudeGuardMVP-20261213
 #   MIHOMO_SRC=... ADMIN_PUB_SRC=... OUT_DIR=... ./build.sh
@@ -15,10 +19,11 @@ MIHOMO_SRC="${MIHOMO_SRC:-$HOME/.claude-guard-admin/stage-arm64/mihomo}"
 ADMIN_PUB_SRC="${ADMIN_PUB_SRC:-$HOME/.claude-guard-admin/admin.pub}"
 MIHOMO_SHA256_EXPECTED="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
 OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-20261213}"
+PLIST="$HERE/app/Info.plist"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 APP="$OUT_DIR/ClaudeGuardMVP.app"
-ZIP="$OUT_DIR/ClaudeGuardMVP.app.zip"
+ZIP="$OUT_DIR/ClaudeGuardMVP-$VERSION.zip"
 BUILD="$HERE/.build"
-RUNTIME_DIR="$HOME/Library/Application Support/ClaudeGuardMVP"
 
 step() { printf '\n== %s\n' "$*"; }
 
@@ -26,6 +31,7 @@ step "preflight"
 command -v swiftc >/dev/null || { echo "swiftc not found (install Xcode Command Line Tools)"; exit 1; }
 [ -f "$MIHOMO_SRC" ] || { echo "mihomo not found: $MIHOMO_SRC"; exit 1; }
 [ -f "$ADMIN_PUB_SRC" ] || { echo "admin.pub not found: $ADMIN_PUB_SRC"; exit 1; }
+[ -n "$VERSION" ] || { echo "cannot read CFBundleShortVersionString from $PLIST"; exit 1; }
 
 actual_sha="$(shasum -a 256 "$MIHOMO_SRC" | awk '{print $1}')"
 if [ "$actual_sha" != "$MIHOMO_SHA256_EXPECTED" ]; then
@@ -36,6 +42,7 @@ if [ "$actual_sha" != "$MIHOMO_SHA256_EXPECTED" ]; then
   [ "${MIHOMO_ALLOW_ANY_SHA:-0}" = "1" ] || exit 1
 fi
 echo "mihomo sha256 ok ($actual_sha)"
+echo "version: $VERSION"
 
 step "compile"
 rm -rf "$BUILD"
@@ -49,17 +56,47 @@ step "assemble bundle"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/ClaudeGuardMVP" "$APP/Contents/MacOS/ClaudeGuardMVP"
-cp "$HERE/app/Info.plist" "$APP/Contents/Info.plist"
+cp "$PLIST" "$APP/Contents/Info.plist"
 cp "$MIHOMO_SRC" "$APP/Contents/Resources/mihomo"
 cp "$ADMIN_PUB_SRC" "$APP/Contents/Resources/admin.pub"
 chmod 755 "$APP/Contents/MacOS/ClaudeGuardMVP" "$APP/Contents/Resources/mihomo"
 
 for s in start-mihomo.sh stop-mihomo.sh; do
-  sed "s#__RUNTIME_DIR__#${RUNTIME_DIR}#g" "$HERE/app/Resources/$s" > "$APP/Contents/Resources/$s"
+  cp "$HERE/app/Resources/$s" "$APP/Contents/Resources/$s"
   chmod 755 "$APP/Contents/Resources/$s"
 done
 
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+step "check the bundle carries no build-machine path"
+# A baked-in $HOME is exactly the bug that made 0.2.0 fail on every other user:
+# the app writes runtime.yaml under the console user's home, while the root
+# helper looked under the builder's home. Literal `/Users/<name>/` paths are
+# rejected; `/Users/$CONSOLE_USER` (resolved at run time) is not a match.
+leaks="$(grep -R -a -l -E '/Users/[A-Za-z0-9._-]+/' "$APP" 2>/dev/null || true)"
+if [ -n "$leaks" ]; then
+  echo "FAIL: bundled files contain an absolute /Users/<name>/ path:"
+  printf '  %s\n' $leaks
+  exit 1
+fi
+leaks="$(grep -R -a -l -F "$HOME" "$APP" 2>/dev/null || true)"
+if [ -n "$leaks" ]; then
+  echo "FAIL: bundled files contain this build machine's \$HOME ($HOME):"
+  printf '  %s\n' $leaks
+  exit 1
+fi
+leaks="$(grep -R -a -l -F "/Users/$(id -un)" "$APP" 2>/dev/null || true)"
+if [ -n "$leaks" ]; then
+  echo "FAIL: bundled files contain the build user's home:"
+  printf '  %s\n' $leaks
+  exit 1
+fi
+if grep -a -Fq '__RUNTIME_DIR__' "$APP/Contents/Resources/start-mihomo.sh" \
+   || grep -a -Fq '__RUNTIME_DIR__' "$APP/Contents/Resources/stop-mihomo.sh"; then
+  echo "FAIL: build-time placeholder left in a helper script"
+  exit 1
+fi
+echo "ok: no /Users/<name>/ path, no \$HOME, no __RUNTIME_DIR__ placeholder in the bundle"
 
 step "ad-hoc codesign"
 codesign --force --deep -s - "$APP"
@@ -70,6 +107,7 @@ rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
 step "result"
+echo "version: $VERSION"
 echo "app:  $APP"
 echo "zip:  $ZIP"
 echo "zip sha256: $(shasum -a 256 "$ZIP" | awk '{print $1}')"

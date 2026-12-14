@@ -7,9 +7,25 @@
 # Fixed paths only, no arguments. Kills only the mihomo process that runs our
 # own runtime.yaml, then removes runtime.yaml so nothing can be restarted by
 # accident.
+#
+# Same rule as start-mihomo.sh: the runtime directory comes from the GUI console
+# user at run time, never from the build machine's $HOME.
 set -u
 
-RUNTIME_DIR="__RUNTIME_DIR__"
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+case "$CONSOLE_USER" in
+  ''|root|*[!A-Za-z0-9._-]*)
+    echo "ERROR: cannot determine console user" >&2
+    exit 10
+    ;;
+esac
+CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}')"
+case "$CONSOLE_HOME" in
+  /?*) ;;
+  *) CONSOLE_HOME="/Users/$CONSOLE_USER" ;;
+esac
+RUNTIME_DIR="$CONSOLE_HOME/Library/Application Support/ClaudeGuardMVP"
+
 CFG="$RUNTIME_DIR/runtime.yaml"
 ENGINE="$RUNTIME_DIR/engine"
 PIDF="$RUNTIME_DIR/mihomo.pid"
@@ -34,7 +50,7 @@ if [ -f "$PIDF" ]; then
   case "${PID:-}" in
     ''|*[!0-9]*) ;;
     *)
-      if kill -0 "$PID" 2>/dev/null && ps -p "$PID" -o command= 2>/dev/null | grep -Fq "runtime.yaml"; then
+      if kill -0 "$PID" 2>/dev/null && ps -p "$PID" -o command= 2>/dev/null | grep -Fq "$CFG"; then
         kill_wait "$PID" || {
           echo "ERROR: mihomo $PID did not exit" >&2
           exit 21
@@ -45,18 +61,19 @@ if [ -f "$PIDF" ]; then
   rm -f "$PIDF"
 fi
 
-# Safety net: any mihomo still bound to our exact config path.
-for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "ClaudeGuardMVP" | grep -F "runtime.yaml" | grep -v grep | awk '{print $1}'); do
+# Safety net: any mihomo still bound to our exact config path (never another
+# user's, never FlClash/ClashX, never the old ClaudeGuard daemon).
+for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "$CFG" | grep -v grep | awk '{print $1}'); do
   kill_wait "$p" || true
 done
 
 rm -f "$CFG"
 rm -rf "$ENGINE" 2>/dev/null || true
 
-if ps -axo command= 2>/dev/null | grep -F "ClaudeGuardMVP" | grep -F "runtime.yaml" | grep -v grep >/dev/null 2>&1; then
+if ps -axo command= 2>/dev/null | grep -F "$CFG" | grep -v grep >/dev/null 2>&1; then
   echo "ERROR: mihomo still running for $RUNTIME_DIR" >&2
   exit 22
 fi
 
-echo "stopped"
+echo "stopped (console user $CONSOLE_USER)"
 exit 0
