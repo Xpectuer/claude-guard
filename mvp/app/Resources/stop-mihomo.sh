@@ -30,6 +30,21 @@ CFG="$RUNTIME_DIR/runtime.yaml"
 ENGINE="$RUNTIME_DIR/engine"
 PIDF="$RUNTIME_DIR/mihomo.pid"
 
+# Interface that owns the MVP TUN address (fake-ip range 198.18.0.1/16).
+tun_iface() {
+  /sbin/ifconfig -a 2>/dev/null | /usr/bin/awk '
+    /^[A-Za-z0-9_.]+:/ { iface = $1; sub(":$", "", iface) }
+    $1 == "inet" && $2 ~ /^198[.]18[.]0[.]1(:|$)/ { print iface; exit }'
+}
+
+route_iface() {
+  /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}'
+}
+
+route_gateway() {
+  /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/gateway:/{print $2; exit}'
+}
+
 kill_wait() {
   pid="$1"
   kill -TERM "$pid" 2>/dev/null || true
@@ -67,6 +82,50 @@ for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "$CFG" | grep -v grep | a
   kill_wait "$p" || true
 done
 
+# ---- 0.2.3: undo the IPv4 takeover without touching anyone else's routes ----
+# Killing mihomo destroys utun, and macOS drops that interface's routes with it.
+# So normally there is nothing to delete; only a route that still provably
+# belongs to the MVP tunnel — the interface is alive and owns 198.18.0.1, or its
+# gateway is 198.18.0.1 — may be removed. en0's default, Tailscale's 100.64/10
+# and every other VPN's routes are left alone, even if 0.0.0.0/1 happened to be
+# taken over from them at start.
+i=0
+while [ "$i" -lt 15 ] && [ -n "$(tun_iface)" ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+
+route_is_mvp() {
+  probe="$1"
+  [ "$(route_gateway "$probe")" = "198.18.0.1" ] && return 0
+  iface="$(route_iface "$probe")"
+  case "${iface:-}" in
+    utun*) ;;
+    *) return 1 ;;
+  esac
+  /sbin/ifconfig "$iface" 2>/dev/null | /usr/bin/awk '
+    $1 == "inet" && $2 ~ /^198[.]18[.]0[.]1(:|$)/ { found = 1 }
+    END { exit found ? 0 : 1 }'
+}
+
+ROUTE_PROBLEM=""
+for pair in "0.0.0.0/1:1.1.1.1" "128.0.0.0/1:128.1.1.1"; do
+  net="${pair%%:*}"
+  probe="${pair##*:}"
+  route_is_mvp "$probe" || continue
+  iface="$(route_iface "$probe")"
+  if [ -n "$iface" ] && [ "$iface" = "$(tun_iface)" ]; then
+    /sbin/route delete -net "$net" -interface "$iface" >/dev/null 2>&1 || \
+      /sbin/route delete -net "$net" >/dev/null 2>&1 || true
+  else
+    # Gateway says 198.18.0.1 but the interface is not the MVP tunnel (or is
+    # already gone): report instead of deleting a route we cannot prove is ours.
+    ROUTE_PROBLEM="$probe still resolves through ${iface:-none} ($net)"
+    continue
+  fi
+  route_is_mvp "$probe" && ROUTE_PROBLEM="$probe still resolves through $net"
+done
+
 rm -f "$CFG"
 rm -rf "$ENGINE" 2>/dev/null || true
 
@@ -75,5 +134,10 @@ if ps -axo command= 2>/dev/null | grep -F "$CFG" | grep -v grep >/dev/null 2>&1;
   exit 22
 fi
 
-echo "stopped (console user $CONSOLE_USER)"
+if [ -n "$ROUTE_PROBLEM" ]; then
+  echo "ERROR: route not restored: $ROUTE_PROBLEM" >&2
+  exit 23
+fi
+
+echo "stopped (console user $CONSOLE_USER), no MVP route left"
 exit 0

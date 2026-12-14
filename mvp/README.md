@@ -1,4 +1,4 @@
-# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.2`）
+# Claude Guard MVP（macOS，MVP 分支 `mvp-0.2.3`）
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
@@ -104,7 +104,8 @@ ClaudeGuardMVP.app/Contents/
    单个 `vless` 代理 `PROXY`（tcp + tls + `xtls-rprx-vision` + reality-opts，`udp: false`）、
    `tun`（`gvisor` / `auto-route` / `auto-detect-interface` / `mtu 1500` / `dns-hijack any:53` /
    `strict-route false`）、fake-ip DNS（`198.18.0.1/16`，直连解析走 `223.5.5.5`、`119.29.29.29`,
-   `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、规则（每个 Claude 域 +
+   `proxy-server-nameserver 223.5.5.5`、`ipv6: false`）、`sniffer`（0.2.3 起：TLS SNI / HTTP Host，
+   `override-destination: true`）、规则（每个 Claude 域 +
    `ipinfo.io` + `iplocation.net` → `PROXY`，末尾 `MATCH,DIRECT`）。
    不监听任何 mixed/socks/http 端口，不写 PAC。
 3. 用 `mihomo -t` 校验配置；失败立刻报错并删掉 `runtime.yaml`。
@@ -113,9 +114,12 @@ ClaudeGuardMVP.app/Contents/
    脚本自己再校验一次配置和 `runtime.yaml` 的 owner，以 root 起 mihomo，pid 写进
    `mihomo.pid`，日志写 `mihomo.log`。0.2.2 起用 `</dev/null >>"$LOG" 2>&1 &` 直接后台启动，
    **不再经过 `nohup`**（无 tty 下 macOS `nohup` 会 `can't detach from console` 并拒绝 exec），
-   见「0.2.2」一节。
+   见「0.2.2」一节。0.2.3 起脚本还会显式装 `0.0.0.0/1` + `128.0.0.0/1` 路由并用
+   `route -n get` 验收，装不上就直接失败退出（不留下半接管状态），见「0.2.3」一节。
 5. 每 2 秒请求一次 teamkey 的 `probe_urls`（URLSession，`connectionProxyDictionary = [:]`，
    完全绕开系统代理和代理环境变量），最多约 25 秒；等于 `expected_exit_ip` 才显示已连接。
+   25 秒不对就把 `route -n get` 的接口、`scutil --dns` 摘要、`mihomo.log` 尾部写进
+   `last-connect-diagnostics.txt` 并显示在窗口里（0.2.3）。
 
 运行时文件（都在 `~/Library/Application Support/ClaudeGuardMVP/`）：
 
@@ -124,6 +128,7 @@ ClaudeGuardMVP.app/Contents/
 | `runtime.yaml` | 600 | 生成后立即校验；断开时删除 |
 | `mihomo.pid` | 644 root | 只用来精确 kill 我们自己的进程；644 让 app 能读 |
 | `mihomo.log` | 600，owner = 控制台用户 | mihomo 输出；root 创建后立即 `chown` 给控制台用户，界面才能显示尾部 |
+| `last-connect-diagnostics.txt` | 600 | 0.2.3 起：25 秒超时那一刻的路由/DNS/日志尾部快照，便于事后定位 |
 | `engine/` | 700 root | mihomo 的 `-d` 工作目录（cache.db 等） |
 | `system-proxy-backup.json` | 600 | 「关闭系统代理」前的逐服务快照，「恢复系统代理」后删除 |
 | `validate/` | 700 | 生成配置的 `mihomo -t` 校验目录 |
@@ -135,6 +140,127 @@ ClaudeGuardMVP.app/Contents/
 - 两个 helper 脚本不接受参数，只按写死路径操作；停止脚本只 kill 命令行里含
   `ClaudeGuardMVP/runtime.yaml` 的进程，不会误杀 FlClash/ClashX/旧 ClaudeGuard 守护进程。
 - App 无 App Sandbox，ad-hoc 签名，仅供本机 MVP 使用，不对外分发。
+
+## 0.2.3（2026-12-14）：TUN 路由真的接管 + sniffer 补域名 + 错误态可断开
+
+### Air 上 0.2.2 的现场（机主 11:23 复测）
+
+mihomo 确实起来了（root pid 36442、utun11 `198.18.0.1/30`），25 秒后 app 仍报「未确认出口 IP」：
+
+| 观察 | 值 |
+| --- | --- |
+| `netstat -rn -f inet` | 只有 `128.0.0.0/1 -> 198.18.0.1 utun11`，**没有** `0.0.0.0/1` |
+| `route -n get 1.1.1.1` / `128.1.1.1` | 都回 `en0`（默认网关 `10.26.0.1`） |
+| mihomo 日志 | `Tun adapter listening … auto route: true`，没有 route add/error 行 |
+| sniffer | 配置里没有该段，日志 `Sniffer is closed` |
+| 系统 DNS | 仍是 Tailscale `100.100.100.100` 等，`dig ipinfo.io` 拿到真实 IP（不是 fake-ip） |
+| 规则命中 | 每条连接都是 `match Match using DIRECT`，出口 `116.237.168.77`（本地） |
+
+也就是说：mihomo 的 auto-route 只把一条带 scope 的网关路由写进表里，**查找从来不选它**，
+`0.0.0.0/1` 干脆没装，流量根本没进 TUN；同时 DNS 被 Tailscale 接管，fake-ip 没生效，
+域名规则没有域名可匹配，于是全部 DIRECT。不是 nohup/密码问题，也不是链路问题。
+
+### 1) 启动脚本自己装路由，并用查找结果验收
+
+`start-mihomo.sh` 在 mihomo 启动成功（`sleep 3` + `kill -0`）之后：
+
+- 从 `ifconfig -a` 里按 `inet 198.18.0.1` 找 TUN（最多等 5 秒），找不到就 `exit 16`；
+- 对 `0.0.0.0/1`、`128.0.0.0/1` 先 `route change -net … -interface <tun>`，失败再 `route add`；
+- `route change` 会保留旧路由的 scope 标志（0.2.2 那条 128/1 就是这种），所以必须再用
+  `route -n get` 验收：查找没选中 TUN 就 `route delete -net` + `route add` 重装，再验收；
+- 仍不对就 `exit 16`，并按原有失败路径 `TERM`/`KILL` 掉刚起的 mihomo、删 pid、把日志尾部
+  打到 stderr 返回给 app —— **宁可连不上，也不留半接管**。
+
+`stop-mihomo.sh`：mihomo 停掉后 utun 消失，接口路由随之删除；脚本最多等 3 秒，只在路由仍
+**可证明属于 MVP TUN**（接口还活着且拥有 `198.18.0.1`，或网关是 `198.18.0.1`）时才 `route delete`。
+en0 默认路由、Tailscale 的 `100.64/10`、别的 VPN 的 utun 路由一律不碰；万一 0/1 是从别的 VPN
+“接管”来的，我们也不去恢复它（对方重连时会自己装），这一点写进「已知限制」。
+
+### 2) 生成配置里加 sniffer（域名从 TLS SNI 恢复）
+
+保持 fake-ip/dns 配置不变、**不改系统 DNS、不动 Tailscale**，只加：
+
+```yaml
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: true
+  sniff:
+    TLS:
+      ports: [443]
+    HTTP:
+      ports: [80]
+```
+
+这样即使系统 DNS 走 Tailscale 拿到真实 IP，连接进入 TUN 后也能按 SNI/Host 命中 Claude/
+`ipinfo.io`/`iplocation.net` 的域名规则；`override-destination: true` 让 PROXY 出站用恢复出的域名
+（服务端白名单是按域名放行的）。本机实测 mihomo v1.19.34：`-t` PASS，启动日志
+`Sniffer is loaded and working`，不再出现 `Sniffer is closed`。
+
+### 3) 「断开」在错误态不再被禁用
+
+根因：mihomo 以 root 运行，普通用户 `kill(pid, 0)` 得到的是 `EPERM`（进程在，但没有信号权限），
+而 0.2.2 的 `ourProcessRunning()` 只认 `kill(pid,0) == 0`，于是「25 秒未确认出口」时被当成
+「未连接」，按钮被 `.disabled` —— 机主无法清理。0.2.3：
+
+- `EPERM` 算「活着」；另外用 `ps -axo pid=,command=` 扫命令行里含我们 `runtime.yaml` 的进程，
+  pid 文件丢了也能发现（Air 上 pid 文件是 root 写的，不该假定一定读得到）；
+- 「断开」只在「连接中」禁用；点它时如果确实没有进程，就只清残留文件、**不弹管理员密码**；
+- 真在运行时照旧 `osascript … stop-mihomo.sh`，失败时把脚本输出 + 路由诊断一起显示。
+
+### 4) 超时诊断
+
+25 秒超时会把 `route -n get 1.1.1.1` / `128.1.1.1` 的接口与网关、默认路由接口、
+`scutil --dns` 的解析器摘要、`mihomo.log` 尾部写进 `last-connect-diagnostics.txt`（600），
+同时显示在窗口里；命令行 `--diagnostics` / `--env` 也能随时打印同一份信息。
+
+### 本机验证（普通用户，未提权，未动真实路由）
+
+| 检查 | 命令 / 方法 | 结果 |
+| --- | --- | --- |
+| 两个 helper 语法 | `sh -n start-mihomo.sh stop-mihomo.sh` | 通过 |
+| 路由逻辑（不动真路由） | 假 `ifconfig`/`route` 桩：0/1 缺失、128/1 是「在表里但查找不选」的 scoped 路由 | 22 项全过：装完两条都选中 utun；scoped 路由走 delete+add 兜底；无 TUN、装不上路由均退出 16 且 mihomo 被清掉 |
+| 停止逻辑（桩） | 128/1 指向别的 VPN（utun9 / 网关 `100.64.0.7`） | 退出 0，未删该路由 |
+| 真实解析 | 本机（Tailscale utun7，无 198.18.0.1）跑同一段 `tun_iface`/`route_iface` | TUN 判空、`1.1.1.1`/`128.1.1.1` 都是 en0（无误报） |
+| 真实 `stop-mihomo.sh`（无 TUN、无 mihomo） | 直接运行 | `stopped (console user zhengjiaye), no MVP route left`，退出 0 |
+| 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies its Designated Requirement |
+| 验签 + 配置 + `mihomo -t` | `--selftest` | teamkey OK，69 行配置，`mihomo -t: PASS`，`sniffer: PASS` |
+| sniffer 真的生效 | user 模式 mixed + 同一段 sniffer 起 mihomo，走 `ipinfo.io` | 日志 `Sniffer is loaded and working`、无 `Sniffer is closed`，出口 `163.61.199.95` |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95`（启动到断言 < 5 s） |
+| bundle 无构建机路径 | `grep -R -a '/Users/<name>/' ClaudeGuardMVP.app` | 0 命中（构建脚本内断言也执行了） |
+| 错误态「断开」可点 | 无 pid 文件、用假进程命令行含 `runtime.yaml` 触发 `--snapshot-ui` | 窗口红字「检测到 mihomo 仍在运行，请点「断开」清理」，「断开」正常可点（`--env` 也扫到该 pid） |
+
+**未在本机验证**：以 root 真实起停 TUN、真实路由接管后的上网、sniffer 在真实 TUN 下的域名命中 ——
+都要管理员密码且会改本机路由，按约束不提权；由机主在 Air 上验。
+
+交付物（本机当前）：
+
+```
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app          # 0.2.3 (CFBundleVersion 5)
+~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP-0.2.3.zip
+sha256 a7cd997f3a2830fbe40b3933b26f860d4745fb02cf1cb6bc2f7b1e5342b3b6aa
+主二进制 sha256 c81d14eb9082eb98dc1fc20d9052c997839720b342ec0e2b99a7017172bd1c8f
+```
+
+### Air 复测入口（0.2.3）
+
+0. Air 上 0.2.2 留下的 mihomo/TUN 由机主自己清理（我们不动 Air）：
+   解压 0.2.3 后先跑一次 `ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`（会要一次密码），
+   确认 `pgrep -f ClaudeGuardMVP/runtime.yaml` 无输出、`route -n get 1.1.1.1` 回到 en0。
+1. Taildrop 收到 `ClaudeGuardMVP-0.2.3.zip`（**不要再传 teamkey**，Air 上已有）；
+   sha256 应为上面的 `a7cd997f…b3b6aa`，`CFBundleShortVersionString` 应为 `0.2.3`。
+2. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`；先跑 `$APP --selftest`（应看到
+   `sniffer: PASS`）和 `$APP --core-path-check`（应 PASS 且出口 `163.61.199.95`）。
+3. 点「连接」输密码。成功应看到「已连接（出口 163.61.199.95）」；此时终端里应能验证：
+   `netstat -rn -f inet | grep -E '^0/1|^128'` 两条都在，且
+   `route -n get 1.1.1.1`、`route -n get 128.1.1.1` 的 `interface:` 都是新 utun；
+   `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 里应有
+   `routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN (route -n get verified)`，且没有 `Sniffer is closed`。
+4. 若失败：窗口应显示具体原因（`ERROR: route lookup for …` / `MVP TUN interface … not found` /
+   出口不符），并把 `last-connect-diagnostics.txt` 发回来；「断开」此时**应当可点**。
+5. 点「断开」：应看到 `未连接`、`stopped (console user …), no MVP route left`，
+   `route -n get 1.1.1.1` 回到 en0、utun 消失、`runtime.yaml` 删除。
 
 ## 0.2.2（2026-12-14）：osascript 无 tty 下的启动失败修复
 
@@ -244,7 +370,8 @@ sha256 2ed86f623b635ae920fdc40c17d6cb7f30c9da7a3f3ae3a8c148f2bc6e462e63
 ```sh
 APP=~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP
 $APP --selftest [teamkey]     # 验签+解密+生成 TUN 配置+mihomo -t，打印脱敏摘要
-$APP --env                    # 系统代理 / 默认路由接口 / TUN 冲突 / mihomo 是否在跑
+$APP --env                    # 系统代理 / 默认路由 / MVP TUN / 两个探针 IP 的实际路由 / DNS / mihomo 进程
+$APP --diagnostics           # 与超时诊断文件同一份内容（路由、DNS、日志尾部）
 $APP --probe https://ipinfo.io/ip   # 不走代理的探测，直接打印出口 IP
 $APP --core-path-check [teamkey]    # 免管理员快速自检：mixed 端口起 mihomo → 探针 → 比对出口 IP
 $APP --proxy-status | --proxy-off | --proxy-restore
@@ -260,10 +387,16 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
 2. **`iplocation.net` 对 QA 身份不在白名单**：经同一隧道访问在首包后被服务端关闭；
    机主身份恢复后按 SPEC 的白名单（含 `iplocation.net`）应可直连。客户端已把它写进 `PROXY` 规则。
 3. 本构建环境**没有执行过一次真实 TUN 起停**：需要管理员密码，按任务约束没有尝试提权。
-   首次「连接/断开」由机主本人完成。
-4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）。
+   0.2.2 在 Air 上已经能起 mihomo/utun，但路由没有被查找选中（见「0.2.3」一节）；
+   0.2.3 的显式装路由 + 验收仍需机主在 Air 上做首次真实复测。
+4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）；
+   系统 DNS 维持机器原状（含 Tailscale），靠 0.2.3 的 sniffer 从 SNI 恢复域名。
 5. 没有 IPv6 接管、没有 QUIC 拦截：`ipv6: false` 时 mihomo 不建 IPv6 路由，双栈网络下
    非 Claude 的 IPv6 流量走物理网卡直连（对 Claude 站点影响取决于站点是否启用 IPv6）。
 6. 只有一轮探测、没有后台巡检：断开或隧道中途失效时界面不会自动变红，需要手动「检查出口」。
 7. 「关闭系统代理」不弹管理员授权，直接改各网络服务；它只备份自己改之前的快照，
    不做「退出时自动恢复」——需要恢复时点「恢复系统代理」。
+8. 0.2.3 的接管目标是「IPv4 全部」：启动时会把 `0.0.0.0/1` / `128.0.0.0/1` 改成走 MVP TUN。
+   如果机器上别的 VPN 原本也占着这两条，它的路由会被改掉；断开时我们只删能证明属于 MVP TUN
+   的路由，**不会替别的 VPN 恢复**（对方重连/重装即可）。同时运行的其它 VPN 仍会被「TUN 冲突」
+   检测到，MVP 不鼓励共存。

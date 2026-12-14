@@ -22,6 +22,8 @@ enum Env {
     static var runtimeYAML: URL { runtimeDir.appendingPathComponent("runtime.yaml") }
     static var pidFile: URL { runtimeDir.appendingPathComponent("mihomo.pid") }
     static var logFile: URL { runtimeDir.appendingPathComponent("mihomo.log") }
+    /// Snapshot of routing/DNS/log state taken when a connect attempt fails.
+    static var diagnosticFile: URL { runtimeDir.appendingPathComponent("last-connect-diagnostics.txt") }
     static var proxyBackup: URL { runtimeDir.appendingPathComponent("system-proxy-backup.json") }
     static var validateDir: URL { runtimeDir.appendingPathComponent("validate", isDirectory: true) }
 
@@ -264,6 +266,26 @@ enum ConfigBuilder {
         - 223.5.5.5
     """
 
+    /// Sniffer (0.2.3). With Tailscale's resolvers in force the system resolves
+    /// real addresses instead of fake-ip answers, so a connection arrives at the
+    /// TUN as a bare IP and no `DOMAIN-SUFFIX` rule can match (Air, 2026-12-14:
+    /// every connection logged `match Match using DIRECT`). Reading the TLS SNI
+    /// / HTTP Host restores the domain, and `override-destination` makes the
+    /// PROXY outbound dial that recovered domain name — the relay whitelists by
+    /// domain, not by IP.
+    private static let snifferBlock = """
+    sniffer:
+      enable: true
+      force-dns-mapping: true
+      parse-pure-ip: true
+      override-destination: true
+      sniff:
+        TLS:
+          ports: [443]
+        HTTP:
+          ports: [80]
+    """
+
     /// runtime.yaml for the real TUN run.
     static func tunConfig(_ tk: TeamKey) throws -> String {
         let proxy = try proxyBlock(tk)
@@ -278,6 +300,8 @@ enum ConfigBuilder {
         unified-delay: true
 
         \(dnsBlock)
+
+        \(snifferBlock)
 
         proxies:
         \(proxy)
@@ -548,17 +572,119 @@ enum TunProbe {
         return "默认路由已被 \(iface) 接管（其他 TUN/VPN 正在运行）"
     }
 
-    /// True when our own mihomo is alive: pid file points at a live process whose
-    /// command line still contains our runtime.yaml path.
-    static func ourProcessRunning() -> Bool {
-        guard let pid = pidFromFile(), pid > 1, kill(pid, 0) == 0 else { return false }
-        let r = Shell.run("/bin/ps", ["-p", "\(pid)", "-o", "command="])
-        return r.status == 0 && r.output.contains("runtime.yaml")
+    /// `kill(pid, 0)` only answers 0 when the caller may signal the target. Our
+    /// mihomo runs as root, so a normal user gets EPERM for a perfectly alive
+    /// process — that is the 0.2.2 bug that greyed out 「断开」 in the error
+    /// state. EPERM means alive, never gone.
+    static func pidAlive(_ pid: Int32) -> Bool {
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
+
+    static func commandLine(_ pid: Int32) -> String? {
+        let r = Shell.run("/bin/ps", ["-p", "\(pid)", "-o", "command="])
+        return r.status == 0 ? r.output : nil
+    }
+
+    /// PIDs of our own mihomo: the pid file first, then a scan of every process
+    /// command line for our exact runtime.yaml path. The scan keeps detection
+    /// honest when the pid file was left behind or could not be written.
+    static func runningPIDs() -> [Int32] {
+        var pids: [Int32] = []
+        if let pid = pidFromFile(), pid > 1, pidAlive(pid),
+           let cmd = commandLine(pid), cmd.contains("runtime.yaml") {
+            pids.append(pid)
+        }
+        let out = Shell.run("/bin/ps", ["-axo", "pid=,command="]).output
+        for line in out.split(separator: "\n") {
+            let text = String(line).trimmingCharacters(in: .whitespaces)
+            guard let space = text.firstIndex(of: " "),
+                  let pid = Int32(text[text.startIndex..<space]), pid > 1,
+                  String(text[space...]).contains(Env.runtimeYAML.path) else { continue }
+            if !pids.contains(pid) { pids.append(pid) }
+        }
+        return pids
+    }
+
+    /// True when our own mihomo is alive — even though it is root-owned.
+    static func ourProcessRunning() -> Bool { !runningPIDs().isEmpty }
 
     static func pidFromFile() -> Int32? {
         guard let raw = try? String(contentsOf: Env.pidFile, encoding: .utf8) else { return nil }
         return Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Interface that owns the MVP TUN address (fake-ip range 198.18.0.1/16).
+    static func tunInterface() -> String? {
+        let out = Shell.run("/sbin/ifconfig", ["-a"]).output
+        var current: String?
+        for line in out.split(separator: "\n") {
+            if !line.hasPrefix("\t"), !line.hasPrefix(" ") {
+                let name = line.split(separator: ":").first.map(String.init) ?? ""
+                current = name.isEmpty ? nil : name
+                continue
+            }
+            let fields = line.trimmingCharacters(in: .whitespaces).split(separator: " ")
+            guard fields.count >= 2, fields[0] == "inet" else { continue }
+            if fields[1] == "198.18.0.1" || fields[1].hasPrefix("198.18.0.1:") {
+                return current
+            }
+        }
+        return nil
+    }
+
+    /// The interface the routing table actually picks for this destination. It
+    /// is the only authoritative check: 0.2.2 had a 128.0.0.0/1 entry visible in
+    /// `netstat -rn` that no lookup ever selected.
+    static func routeInterface(_ ip: String) -> String? {
+        let out = Shell.run("/sbin/route", ["-n", "get", ip]).output
+        for line in out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("interface: ") { return String(t.dropFirst(11)) }
+        }
+        return nil
+    }
+
+    static func routeGateway(_ ip: String) -> String? {
+        let out = Shell.run("/sbin/route", ["-n", "get", ip]).output
+        for line in out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("gateway: ") { return String(t.dropFirst(9)) }
+        }
+        return nil
+    }
+
+    /// First few resolvers in force, in `scutil --dns` order. Read-only.
+    static func dnsSummary() -> String {
+        let out = Shell.run("/usr/sbin/scutil", ["--dns"]).output
+        var servers: [String] = []
+        for line in out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("nameserver[") else { continue }
+            let value = t.split(separator: ":", maxSplits: 1).last?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            if !value.isEmpty, !servers.contains(value), servers.count < 4 {
+                servers.append(value)
+            }
+        }
+        return servers.isEmpty ? "unknown" : servers.joined(separator: ", ")
+    }
+
+    /// What to record when a connect attempt times out: the interface each probe
+    /// IP really uses, the resolvers in force, and the tail of mihomo.log.
+    static func diagnosticReport() -> String {
+        var lines: [String] = []
+        lines.append("MVP TUN: \(tunInterface() ?? "未找到 inet 198.18.0.1 接口")")
+        lines.append("default route: \(defaultInterface() ?? "?")")
+        for ip in ["1.1.1.1", "128.1.1.1"] {
+            let iface = routeInterface(ip) ?? "none"
+            let gateway = routeGateway(ip) ?? "-"
+            lines.append("route -n get \(ip): \(iface) (gateway \(gateway))")
+        }
+        lines.append("dns: \(dnsSummary())")
+        let tail = logTail(12)
+        if !tail.isEmpty { lines.append("mihomo.log tail:\n\(tail)") }
+        return lines.joined(separator: "\n")
     }
 
     static func logTail(_ lines: Int = 8) -> String {
@@ -990,7 +1116,9 @@ final class AppModel: ObservableObject {
         systemProxy = SystemProxyState.current()
         hasProxyBackup = SystemProxyControl.backupExists()
         tunConflict = TunProbe.conflictingTun()
-        if TunProbe.ourProcessRunning(), !phase.isConnected, !phase.isBusy {
+        // Only speak for an idle app: a .failed phase already carries the real
+        // diagnosis (and its log tail), and .connected must not be downgraded.
+        if case .idle = phase, TunProbe.ourProcessRunning() {
             phase = .failed("检测到 mihomo 仍在运行，请点「断开」清理")
         }
         if loadKey { loadTeamKey() }
@@ -1082,8 +1210,23 @@ final class AppModel: ObservableObject {
         }
 
         phase = .failed("25 秒内未确认出口 IP（mihomo 仍在运行，可点「断开」清理）")
-        logTail = TunProbe.logTail()
+        // 0.2.3: keep the evidence. Without it, "route did not take over" and
+        // "the relay refused our identity" look identical from the window.
+        let diagnostics = TunProbe.diagnosticReport()
+        logTail = diagnostics
+        saveDiagnostics(diagnostics)
         refreshEnvironment(loadKey: false)
+    }
+
+    /// Written 600 next to runtime.yaml so a failed attempt can be diagnosed
+    /// after the window (and the log tail) is gone.
+    private func saveDiagnostics(_ text: String) {
+        try? FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        guard let data = "# \(stamp)\n\(text)\n".data(using: .utf8) else { return }
+        try? data.write(to: Env.diagnosticFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                               ofItemAtPath: Env.diagnosticFile.path)
     }
 
     private func writeRuntime(_ yaml: String) throws {
@@ -1093,11 +1236,26 @@ final class AppModel: ObservableObject {
     }
 
     func disconnect() async {
+        // 0.2.3: a failed connect is not "not connected". mihomo runs as root,
+        // so a normal-user kill(pid, 0) answers EPERM — TunProbe treats that as
+        // alive, and the button stays usable in the error state.
+        guard TunProbe.ourProcessRunning() else {
+            // Nothing is alive: clean leftovers without an admin prompt.
+            let leftover = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
+            try? FileManager.default.removeItem(at: Env.runtimeYAML)
+            try? FileManager.default.removeItem(at: Env.pidFile)
+            phase = .idle
+            probeResult = nil
+            logTail = leftover ? "没有运行中的 mihomo；已清理残留的 runtime.yaml" : ""
+            refreshEnvironment(loadKey: false)
+            return
+        }
+
         let result = Shell.runAsAdmin(script: Env.stopScript)
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
         if result.status != 0 {
             phase = .failed("断开失败，请查看日志")
-            logTail = result.output + "\n" + TunProbe.logTail()
+            logTail = result.output + "\n" + TunProbe.diagnosticReport()
             return
         }
         if TunProbe.ourProcessRunning() {
@@ -1106,6 +1264,7 @@ final class AppModel: ObservableObject {
         }
         phase = .idle
         probeResult = nil
+        logTail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         refreshEnvironment(loadKey: false)
     }
 
@@ -1231,7 +1390,10 @@ struct ContentView: View {
                 Button("断开") {
                     Task { await model.disconnect() }
                 }
-                .disabled(model.phase.isBusy || (!model.phase.isConnected && !TunProbe.ourProcessRunning()))
+                // Only a running connect attempt blocks it: a red "25 秒内未确认
+                // 出口 IP" still means mihomo may be up, and the owner must be
+                // able to clean that up (0.2.2 disabled it exactly there).
+                .disabled(model.phase.isBusy)
 
                 Button("检查出口") {
                     Task { await model.checkExit() }
@@ -1380,8 +1542,16 @@ enum CLI {
             let st = SystemProxyState.current()
             print("system proxy: \(st.isEnabled ? st.summary : "off")")
             print("default route interface: \(TunProbe.defaultInterface() ?? "?")")
+            print("MVP TUN: \(TunProbe.tunInterface() ?? "none")")
+            for ip in ["1.1.1.1", "128.1.1.1"] {
+                print("route \(ip): \(TunProbe.routeInterface(ip) ?? "?") (gateway \(TunProbe.routeGateway(ip) ?? "-"))")
+            }
+            print("dns: \(TunProbe.dnsSummary())")
             print("tun conflict: \(TunProbe.conflictingTun() ?? "none")")
-            print("mihomo running: \(TunProbe.ourProcessRunning())")
+            print("mihomo running: \(TunProbe.ourProcessRunning()) pids \(TunProbe.runningPIDs().map { String($0) }.joined(separator: ","))")
+            exit(0)
+        case "--diagnostics":
+            print(TunProbe.diagnosticReport())
             exit(0)
         case "--render-ui":
             guard args.count > 2 else {
@@ -1519,7 +1689,11 @@ enum CLI {
             let r = Shell.run(Env.mihomoPath.path, ["-t", "-d", Env.validateDir.path, "-f", tmp.path])
             print("mihomo -t: \(r.status == 0 ? "PASS" : "FAIL")")
             if r.status != 0 { print(r.output) }
+            let sniffer = yaml.contains("sniffer:") && yaml.contains("force-dns-mapping: true")
+                && yaml.contains("override-destination: true")
+            print("sniffer: \(sniffer ? "PASS (TLS 443 / HTTP 80, override-destination)" : "FAIL (missing from tun config)")")
             try? FileManager.default.removeItem(at: tmp)
+            if r.status != 0 || !sniffer { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             exit(1)

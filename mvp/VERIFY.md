@@ -32,7 +32,7 @@
 
 ```sh
 ~/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP --selftest
-# 期望最后两行：tun config: generated … lines / mihomo -t: PASS
+# 期望最后三行：tun config: generated … lines / mihomo -t: PASS / sniffer: PASS …
 ```
 
 ### 2b. 免管理员快速自检（不弹密码、不起 TUN、不改系统代理）
@@ -68,9 +68,22 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 
 预期：
 - 状态先变「连接中…」，25 秒内变成「已连接（出口 163.61.199.95）」。
-- 同一时间 `ifconfig | grep utun` 会多一个 utun 接口，`route -n get default` 的 `interface`
-  变成该 `utun*`。
-- 失败时状态显示「错误：…」，界面下方会贴出 `mihomo.log` 尾部几行。
+- 同一时间 `ifconfig | grep utun` 会多一个 utun 接口，`inet` 是 `198.18.0.1`。
+- **默认路由不必变**（0.2.3 只装 `0.0.0.0/1` + `128.0.0.0/1`，两条合起来覆盖全部 IPv4，
+  比 default 更精确），但查找必须选中它：
+
+  ```sh
+  netstat -rn -f inet | grep -E '^(0/1|128)'      # 两条都应出现，Netif 都是新 utun
+  route -n get 1.1.1.1   | grep interface:          # 必须是新 utun
+  route -n get 128.1.1.1 | grep interface:          # 必须是新 utun（0.2.2 这里回 en0）
+  ```
+
+  100.64/10（Tailscale）和局域网仍然走原接口，这是预期：MVP 只接管公网 IPv4。
+- `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 里应有
+  `routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN (route -n get verified)`，且**不应**有
+  `Sniffer is closed`；`netstat` 表里有路由但 `route -n get` 不选它属于失败（0.2.2 的 bug）。
+- 失败时状态显示「错误：…」，界面下方会贴出路由/DNS/`mihomo.log` 尾部，
+  完整一份在 `last-connect-diagnostics.txt`；此时「断开」必须可点。
 
 失败时按顺序排查：
 1. 系统代理是否还开着（回到第 1 步）。
@@ -93,8 +106,10 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 
 预期：
 - 状态回到「未连接」。
-- `route -n get default` 的 `interface` 回到 `en0`（或原物理网卡），新增的 `utun` 消失。
-- `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 被删除，
+- 新增的 `utun` 消失；`route -n get 1.1.1.1`、`route -n get 128.1.1.1` 回到 `en0`（或原物理网卡），
+  `netstat -rn -f inet | grep -E '^(0/1|128)'` 不再有指向 MVP TUN 的条目。
+- 窗口里应有 `stopped (console user …), no MVP route left`；
+  `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 被删除，
   `mihomo.pid` 不存在，`engine/` 被清掉。
 - 直接关窗口/退出 app 时：如果 TUN 还在跑，会先弹「TUN 可能仍在运行」，确认后尝试断开；
   断开失败会再提示一次，不会静默留下 root 进程。
@@ -114,5 +129,9 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 | App 启动、窗口、UI 渲染 | 已执行：进程存活、CGWindowList 里 380×308 窗口在屏、`--snapshot-ui` 自绘截图 |
 | 真实 TUN 起停（第 3、5 步） | **未执行**：需要管理员密码，本轮无免密 sudo，按约束没有尝试提权 |
 | 免管理员快速自检（按钮 / `--core-path-check`） | 已执行：QA 身份 PASS（`163.61.199.95`），机主身份 FAIL（服务端关闭连接） |
+| 0.2.3 路由接管逻辑（桩测，不动真路由） | 已执行：22 项全过（0/1 缺失、128/1 scoped、装路由失败退出 16、停止不删别的 VPN 路由） |
+| 0.2.3 sniffer 生效 | 已执行：`mihomo -t` PASS，日志 `Sniffer is loaded and working`（无 `Sniffer is closed`），出口 `163.61.199.95` |
+| 0.2.3 错误态「断开」可点 | 已执行：假进程 + 无 pid 文件 → 被扫描到，`--snapshot-ui` 里红字状态且「断开」可点 |
+| 0.2.3 真实 TUN 路由接管后的上网 | **未执行**：需 root + 会改本机路由，留给机主在 Air 上验（本文件第 3 步） |
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 + 服务器侧恢复机主 UUID |

@@ -54,7 +54,9 @@ DMIT 香港中转(sing-box 1.12+，每人独立 UUID，白名单路由 → out-w
 6. **`icanhazip.com` 不在白名单**，`api.ipify.org` 在某些网络不通。当前 teamkey 用的探针是
    `https://ipinfo.io/ip`（机主一份 1 个端点，QA 一份 2 个端点）。
 7. **不要臆测 mihomo 语法**：所有生成的配置都先过 `mihomo -t`（v1.19.34）再启动；
-   MVP 只用 `tun` + `dns` + 单 `proxies` + `rules`，不碰 `geodata`、`sniffer`、`external-controller`。
+   MVP 只用 `tun` + `dns` + `sniffer` + 单 `proxies` + `rules`，不碰 `geodata`、
+   `external-controller`、订阅/策略组。`sniffer` 是 0.2.3 才加的，加的理由见 §4b（DNS 不归我们管时，
+   只靠 fake-ip 拿不到域名）。
 8. **旧版遗留**：本机装过旧的 ClaudeGuard root 守护进程（launchd `system/com.claudeguard.service`，
    `/var/run/claude-guard.sock`）。MVP 不读它的 socket、不读它的 `runtime.yaml`、不启停它。
 
@@ -88,6 +90,36 @@ DMIT 香港中转(sing-box 1.12+，每人独立 UUID，白名单路由 → out-w
 
 因此本轮交付的 app 是「链路参数正确、配置可校验、UI 可跑」，但**端到端要等服务器侧恢复机主 UUID**。
 
+## 4b. Air 0.2.2 实测：路由“在表里”≠“被选中”，DNS 被 Tailscale 接管（2026-12-14）
+
+0.2.2 在 Air 上 mihomo 确实起来了（root pid、utun11 `198.18.0.1/30`），但 25 秒后 app 报
+「未确认出口 IP」，同时：
+
+| 观察 | 值 |
+| --- | --- |
+| `netstat -rn -f inet` | 只有 `128.0.0.0/1 -> 198.18.0.1 utun11`，没有 `0.0.0.0/1` |
+| `route -n get 1.1.1.1` / `128.1.1.1` | 都回 `en0`（默认网关 `10.26.0.1`） |
+| mihomo 日志 | `Tun adapter listening … auto route: true`，无 route add/error 行 |
+| sniffer | 无该段，日志 `Sniffer is closed` |
+| 系统 DNS | 仍是 Tailscale `100.100.100.100` 等，`dig ipinfo.io` 得到真实 IP |
+| 规则命中 | 每条连接 `match Match using DIRECT`，出口 `116.237.168.77`（本地） |
+
+四条可以复用的经验：
+
+1. **`netstat` 不能当接管证据**。macOS 上带 interface scope 的路由可以存在于表里，
+   但不会给未绑定 scope 的普通 socket 用；唯一可信的验收是 `route -n get <目标>` 的
+   `interface:`。这正是 0.2.2 那条 128/1：`netstat` 有、查找不选。0.2.3 因此把两条 /1 路由
+   显式 `route change`/`add` + 查找验收，必要时 `delete`+`add` 重装。
+2. **`0.0.0.0/1` 和 `128.0.0.0/1` 要成对**。只有 128/1 时，1.x/2.x/…/127.x 仍走默认路由，
+   “看起来接管了”但一半 IPv4 没进 TUN。
+3. **DNS 不归我们管时，fake-ip 是空转**。Air 的系统解析器是 Tailscale 的，`100.64/10` 比
+   默认路由更精确，DNS 报文根本到不了 mihomo，拿到的就是真实 IP；`DOMAIN-SUFFIX` 规则没有域名
+   可匹配 → 全 DIRECT。修法不是改系统 DNS（会碰 Tailscale），而是开 `sniffer`：连接进 TUN 后从
+   TLS SNI / HTTP Host 恢复域名，`override-destination: true` 再用域名出站（服务端白名单按域名）。
+4. **root 进程的存活判断不能用 `kill(pid,0)==0`**。mihomo 跑在 root，普通用户 `kill -0` 返回
+   `EPERM`（进程在，没权限），0.2.2 把它当“没了”，于是错误态把「断开」禁用。要么把 `EPERM`
+   算活着，要么去扫进程命令行（pid 文件是 root 写的，也不能假定总能读）。
+
 ## 5. 旧代码里哪些路径故意没有复用
 
 | 旧实现 | 为什么不复用 |
@@ -107,8 +139,12 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 
 1. 管理员在 DMIT 上确认机主 UUID 在 `sing-box` 的 vless inbound 里、且白名单含
    `ipinfo.io` + `iplocation.net`；必要时重新签发 teamkey（`teamkey-gen`）。
-2. 机主打开 app → 「连接」→ 输管理员密码 → 看 UI 是否在 25 s 内变绿。
-3. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核。
-4. 「断开」后再看 `route -n get default` 是否回到 `en0`、`runtime.yaml` 是否被删。
-5. 任何一步不对，先看 `~/Library/Application Support/ClaudeGuardMVP/mihomo.log`（界面也会显示尾部），
-   再用 `--selftest` / `--env` 收集状态。
+2. 机主先清掉 Air 上 0.2.2 的残留：`ClaudeGuardMVP.app/Contents/Resources/stop-mihomo.sh`，
+   确认无 `ClaudeGuardMVP/runtime.yaml` 进程、`route -n get 1.1.1.1` 回 en0。
+3. 打开 0.2.3 app → 「连接」→ 输管理员密码。验收不看 `netstat`，看
+   `route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 是否为新 utun，
+   以及日志里有没有 `routes: … (route -n get verified)`。
+4. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核。
+5. 「断开」后再看两条 /1 路由是否消失、utun 是否消失、`runtime.yaml` 是否被删。
+6. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
+   再用 `--diagnostics` / `--env` / `--selftest` 收集状态。
