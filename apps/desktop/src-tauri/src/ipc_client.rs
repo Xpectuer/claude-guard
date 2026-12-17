@@ -105,6 +105,9 @@ pub enum IpcClientError {
     #[error("IPC request or response exceeded bounds or failed validation: {0}")]
     Protocol(String),
 
+    #[error("{0}")]
+    ModeRefusal(shared_types::ipc::FlClashRefusal),
+
     #[error("guard-service returned RPC error ({code}): {message}")]
     Rpc { code: i32, message: String },
 }
@@ -363,7 +366,17 @@ impl IpcClient {
     }
 
     pub async fn service_status(&self) -> Result<ServiceStatusResult, IpcClientError> {
-        let req = RpcRequest::new(self.alloc_id(), methods::SERVICE_STATUS, None);
+        self.service_status_with_observation(false).await
+    }
+
+    pub async fn service_status_with_observation(
+        &self,
+        observe_only: bool,
+    ) -> Result<ServiceStatusResult, IpcClientError> {
+        let params = observe_only.then(|| {
+            serde_json::Map::from_iter([("observe_only".into(), serde_json::Value::Bool(true))])
+        });
+        let req = RpcRequest::new(self.alloc_id(), methods::SERVICE_STATUS, params);
         self.call_typed(&req).await
     }
 
@@ -436,7 +449,17 @@ impl IpcClient {
     }
 
     pub async fn env_inspect(&self) -> Result<EnvInspectResult, IpcClientError> {
-        let req = RpcRequest::new(self.alloc_id(), methods::ENV_INSPECT, None);
+        self.env_inspect_with_observation(false).await
+    }
+
+    pub async fn env_inspect_with_observation(
+        &self,
+        observe_only: bool,
+    ) -> Result<EnvInspectResult, IpcClientError> {
+        let params = observe_only.then(|| {
+            serde_json::Map::from_iter([("observe_only".into(), serde_json::Value::Bool(true))])
+        });
+        let req = RpcRequest::new(self.alloc_id(), methods::ENV_INSPECT, params);
         self.call_typed(&req).await
     }
 
@@ -479,6 +502,27 @@ impl IpcClient {
             ));
         }
         if let Some(err) = resp.error() {
+            if request.method == methods::TUNNEL_START
+                && err.code == shared_types::ipc::error_codes::FLCLASH_REFUSED
+            {
+                let codes = err
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("reasons"))
+                    .and_then(|v| v.as_array());
+                let mut reason = shared_types::ipc::FlClashRefusal::default();
+                for code in codes.into_iter().flatten() {
+                    match code.as_str() {
+                        Some("TUN_ACTIVE") => reason.tun = true,
+                        Some("FAKE_IP_ACTIVE") => reason.fake_ip = true,
+                        _ => reason.unknown = true,
+                    }
+                }
+                if !reason.tun && !reason.fake_ip {
+                    reason.unknown = true;
+                }
+                return Err(IpcClientError::ModeRefusal(reason));
+            }
             return Err(IpcClientError::Rpc {
                 code: err.code,
                 message: err.message.clone(),
@@ -2048,6 +2092,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flclash_rpc_codes_render_local_instructions_and_reject_stale_reply() {
+        let request = RpcRequest::new(RpcId::Number(8), methods::TUNNEL_START, None);
+        let data = serde_json::json!({"reasons":["FAKE_IP_ACTIVE","TUN_ACTIVE"]});
+        let reply = |id| {
+            RpcResponse::failure(
+                Some(RpcId::Number(id)),
+                shared_types::ipc::error_codes::FLCLASH_REFUSED,
+                "untrusted display text",
+                Some(data.clone()),
+            )
+        };
+        let error =
+            IpcClient::decode_response::<serde_json::Value>(&request, &reply(8)).unwrap_err();
+        assert_eq!(error.to_string(),"请在 FlClash 中关闭 TUN，然后回到 Claude Guard 重试。 请在 FlClash 中将 DNS 增强模式从 fake-ip 改为 redir-host，应用更改后回到 Claude Guard 重试。");
+        assert!(!matches!(
+            IpcClient::decode_response::<serde_json::Value>(&request, &reply(9)),
+            Err(IpcClientError::ModeRefusal(_))
+        ));
     }
 
     #[tokio::test]

@@ -41,6 +41,9 @@ pub enum ServiceError {
     #[error("mihomo operation failed: {0}")]
     MihomoOperation(String),
 
+    #[error("{0}")]
+    FlClashRefused(crate::flclash::Refusal),
+
     #[error("unsupported on this platform: {0}")]
     UnsupportedOnPlatform(String),
 
@@ -83,6 +86,7 @@ impl ServiceError {
                 error_codes::INVALID_TEAMKEY
             }
             ServiceError::ForbiddenProxyTarget(_) => error_codes::FORBIDDEN_PROXY_TARGET,
+            ServiceError::FlClashRefused(_) => error_codes::FLCLASH_REFUSED,
             ServiceError::ConflictDetected(_) => error_codes::CONFLICT_DETECTED,
             ServiceError::ConfigCompile(_) | ServiceError::Fetch(_) => {
                 error_codes::CONFIG_COMPILE_FAILED
@@ -100,7 +104,21 @@ impl ServiceError {
         RpcError {
             code,
             message: self.to_string(),
-            data: None,
+            data: match self {
+                Self::FlClashRefused(reason) => {
+                    let mut data = serde_json::json!({"reasons": reason.codes()});
+                    if reason.unknown {
+                        data["unknown_basis"] = if reason.unknown_after_verified_tun_on {
+                            "TUN_ON_DNS_UNATTRIBUTED"
+                        } else {
+                            "MODE_OR_IDENTITY_UNVERIFIED"
+                        }
+                        .into();
+                    }
+                    Some(data)
+                }
+                _ => None,
+            },
         }
     }
 }

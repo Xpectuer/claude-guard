@@ -79,6 +79,12 @@ REQUIRED_REGRESSIONS = (
     "service::tests::item80_r3_logger_distinguishes_stderr_write_errors_from_enqueue_drops",
     "env_inspect::tests::item80_r4_linux_local_routes_require_same_snapshot_device_and_address",
     "ipc::tests::r3_09_client_rejects_unauthenticated_success_rpc_oversized_challenge_and_timeout",
+    "flclash::tests::classifier_retains_unnamed_background_by_endpoints_management_connections_and_identity",
+    "flclash::tests::classifier_excludes_normal_unrelated_processes_and_guard_rpc_client",
+)
+REQUIRED_UNIT = (
+    "flclash::tests::classifier_retains_unnamed_background_by_endpoints_management_connections_and_identity",
+    "flclash::tests::classifier_excludes_normal_unrelated_processes_and_guard_rpc_client",
 )
 if os.name == "posix":
     REQUIRED_REGRESSIONS += (
@@ -136,6 +142,13 @@ if sys.platform == "darwin":
         "item80_r5_offline_apply_stop_or_shutdown_preserves_published_subscription",
         "service::tests::item80_r5_offline_publication_rejects_cancelled_stage_and_preserves_memory",
         "item80_start_retries_reports_missing_cidr_and_interrupts_on_stop_or_child_exit",
+        "flclash::tests::macos_production_enumeration_classifies_unrelated_unnamed_background_and_native_mihomo",
+        "service::tests::flclash_native_mihomo_restarts_via_authenticated_rpc_and_production_enumeration",
+        "flclash_owned_child_restarts_without_excluding_a_second_background_core",
+    )
+    REQUIRED_UNIT += (
+        "flclash::tests::macos_production_enumeration_classifies_unrelated_unnamed_background_and_native_mihomo",
+        "service::tests::flclash_native_mihomo_restarts_via_authenticated_rpc_and_production_enumeration",
     )
 if os.name == "nt":
     REQUIRED_UI += (
@@ -326,7 +339,7 @@ def main(action):
     if action == "negative":
         return negative()
     if action == "unit":
-        return tests(action, ["--workspace", "--lib", "--bins", "--locked"], SKIP)
+        return tests(action, ["--workspace", "--lib", "--bins", "--locked"], SKIP, expected=REQUIRED_UNIT)
     if action == "workspace":
         return tests(action, ["--no-fail-fast", "--workspace", "--all-targets", "--locked"], SKIP,
                      expected=REQUIRED_UI + REQUIRED_REGRESSIONS)

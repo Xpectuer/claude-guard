@@ -822,6 +822,38 @@ impl MihomoControllerClient {
         Ok(())
     }
 
+    /// Read the controller's TUN field only over a PID-bound connection.
+    /// The caller must separately establish image, console and configuration-generation identity.
+    pub async fn read_reported_tun(&self) -> Result<bool, ServiceError> {
+        if self.expected_pid.is_none() {
+            return Err(ServiceError::MihomoOperation(
+                "TUN read requires a bound peer".into(),
+            ));
+        }
+        #[derive(serde::Deserialize)]
+        struct Config {
+            tun: Tun,
+        }
+        #[derive(serde::Deserialize)]
+        struct Tun {
+            enable: bool,
+        }
+        let response = self
+            .send_bound_request("GET", "/configs", None, "TUN read")
+            .await?;
+        if response.status != 200 {
+            return Err(ServiceError::MihomoOperation(format!(
+                "TUN read returned HTTP {}",
+                response.status
+            )));
+        }
+        serde_json::from_slice::<Config>(&response.body)
+            .map(|config| config.tun.enable)
+            .map_err(|_| {
+                ServiceError::MihomoOperation("missing or invalid controller TUN field".into())
+            })
+    }
+
     /// Hot-reload `mihomo` configuration from `runtime_yaml_path` (`PUT /configs?force=true`).
     pub async fn reload_config(&self, runtime_yaml_path: &Path) -> Result<(), ServiceError> {
         self.reload_config_tracked(runtime_yaml_path, || Ok(()))
@@ -997,6 +1029,90 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    async fn answer_configs(server: &TcpListener, status: u16, body: &str) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let port = server.local_addr().unwrap().port();
+        let (stream, peer) = server.accept().await.unwrap();
+        let mut input = BufReader::new(stream);
+        let mut line = String::new();
+        input.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /configs HTTP/1.1\r\n");
+        println!(
+            "fixture=controller peer={peer} port={port} pid={} line={} http={status}",
+            std::process::id(),
+            line.trim_end()
+        );
+        loop {
+            line.clear();
+            assert_ne!(input.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let reply = format!(
+            "HTTP/1.1 {status} response\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        input.get_mut().write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn identical_tun_reads_do_not_prove_an_unchanged_generation() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = MihomoControllerClient::new_for_pid(
+            server.local_addr().unwrap().port(),
+            Zeroizing::new("fixture".into()),
+            Some(std::process::id()),
+        )
+        .unwrap();
+        let mut generation = 0;
+        let mut endpoint_reads = Vec::new();
+        for enabled in [false, true, false] {
+            generation += 1;
+            let payload = serde_json::json!({"tun": {"enable": enabled}}).to_string();
+            let (read, ()) = tokio::join!(
+                client.read_reported_tun(),
+                answer_configs(&server, 200, &payload)
+            );
+            let actual = read.unwrap();
+            assert_eq!(actual, enabled);
+            endpoint_reads.push(actual);
+            println!("fixture=generation-control generation={generation} enabled={actual}");
+        }
+        assert_eq!(endpoint_reads[0], endpoint_reads[2]);
+        assert_ne!(endpoint_reads[0], endpoint_reads[1]);
+    }
+
+    #[tokio::test]
+    async fn pid_bound_tun_read_requires_success_and_boolean() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let client = MihomoControllerClient::new_for_pid(
+            port,
+            Zeroizing::new("fixture".into()),
+            Some(std::process::id()),
+        )
+        .unwrap();
+        assert!(
+            MihomoControllerClient::new(port, Zeroizing::new(String::new()))
+                .unwrap()
+                .read_reported_tun()
+                .await
+                .is_err()
+        );
+        for (status, body, expected) in [
+            (200, r#"{"tun":{"enable":true}}"#, Some(true)),
+            (200, r#"{"tun":{"enable":false}}"#, Some(false)),
+            (200, r#"{"tun":{"enable":"false"}}"#, None),
+            (200, "{}", None),
+            (401, r#"{"tun":{"enable":true}}"#, None),
+        ] {
+            let observe = answer_configs(&server, status, body);
+            let (result, ()) = tokio::join!(client.read_reported_tun(), observe);
+            assert_eq!(result.ok(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn n09_controller_binds_exact_tcp_four_tuple_and_transmits_zero_bytes_to_squatter() {
