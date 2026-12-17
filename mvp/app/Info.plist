@@ -8,6 +8,8 @@
 	<string>Claude Guard MVP</string>
 	<key>CFBundleExecutable</key>
 	<string>ClaudeGuardMVP</string>
+	<key>CFBundleIconFile</key>
+	<string>ClaudeGuard</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.claudeguard.mvp</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -19,7 +21,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.3.6</string>
 	<key>CFBundleVersion</key>
-	<string>20</string>
+	<string>34</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>

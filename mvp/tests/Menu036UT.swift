@@ -1,0 +1,303 @@
+// Native AppKit target only, with -parse-as-library -D MENU036_TEST.
+// Inputs: app/main.swift, app/Menu036Core.swift, tests/Menu036UT.swift.
+#if !MENU036_TEST || MENU036_CORE_TEST || VERIFY_ONLY || AGENT_CLI
+#error("Menu036UT requires MENU036_TEST alone, without core test or product entry points")
+#else
+import AppKit
+
+@main
+@MainActor
+enum Menu036UT {
+    typealias Action = StatusBarPresentation.Action
+    typealias Icon = StatusBarPresentation.Icon
+
+    @MainActor
+    final class FakeClock {
+        var jobs: [StatusBarMenuBinder.Job] = []
+        func drain() async {
+            var remaining = 16
+            while !jobs.isEmpty {
+                precondition(remaining > 0, "recursive menu scheduling")
+                remaining -= 1
+                let job = jobs.removeFirst()
+                await job()
+            }
+        }
+    }
+
+    static func main() async {
+        precondition(UIStateMachineTest.run() == 0)
+        // Only synthetic model fields. Neither the production init nor a real action runs.
+        let model = AppModel(simulatedKeyPath: "/private/fake.teamkey")
+        let clock = FakeClock()
+        var calls: [Action] = []
+        var renders = 0
+        var opens = 0
+        var quits = 0
+        let binder = StatusBarMenuBinder(model: model, showWindow: { opens += 1 },
+            requestQuit: { _ in quits += 1 },
+            onRender: { _ in renders += 1 }, schedule: { clock.jobs.append($0) },
+            run: { calls.append($0) })
+        let connected = AppModel.Phase.connected(ip: "192.0.2.1", region: "sensitive")
+        precondition(!binder.menu.autoenablesItems)
+        precondition(Set(Icon.allCases.map(\.rawValue)).count == 8)
+
+        func disabled(_ row: NSMenuItem) {
+            precondition(!row.isEnabled && row.target == nil && row.action == nil)
+            precondition(!binder.validateMenuItem(row))
+        }
+
+        func check(_ icon: Icon, _ action: Action?, quit: Bool = true, open: Bool = true) {
+            binder.menuWillOpen(binder.menu)
+            let p = model.statusBarPresentation()
+            precondition(p.icon == icon && p.action == action && p.canQuit == quit)
+            precondition(binder.validateMenuItem(binder.quit) == quit)
+            precondition(p.canOpenWindow == open && binder.validateMenuItem(binder.openWindow) == open)
+            if !open { disabled(binder.openWindow) }
+            if !quit { disabled(binder.quit) }
+            if action == nil {
+                disabled(binder.primary)
+                binder.primaryClicked(binder.primary)
+                disabled(binder.primary)
+            } else {
+                precondition(binder.primary.target === binder && binder.primary.action != nil)
+                precondition(binder.validateMenuItem(binder.primary))
+            }
+            let text = ([p.toolTip, p.accessibilityLabel] + binder.menu.items.map(\.title)).joined()
+            for secret in ["192.0.2.1", "sensitive", "fake.teamkey"] {
+                precondition(!text.contains(secret))
+            }
+        }
+
+        check(.checking, nil, quit: false)
+        model.cliSessionActive = true
+        model.phase = .connecting(.waitingAuthorization)
+        check(.connecting, nil, quit: false)
+        model.phase = .connecting(.verifying)
+        check(.connecting, nil, quit: false)
+        model.phase = .rollingBack
+        check(.disconnecting, nil, quit: false)
+        model.phase = .disconnecting
+        check(.disconnecting, nil, quit: false)
+        for phase in [connected, .needsDisconnect, .disconnectFailed, .idle, .connectFailed(.timeout)] {
+            model.phase = phase
+            check(.paused, nil)
+        }
+        model.cliSessionActive = false
+        model.phase = .idle
+        model.proxyAnyServiceEnabled = false
+        for key in [TeamKeyStatus.loading, .missing, .expired, .invalid] {
+            model.teamKeyStatus = key
+            check(.warning, nil)
+        }
+        model.teamKeyStatus = .validUnknownExpiry
+        model.transientNotice = "sensitive"
+        model.proxyAnyServiceEnabled = true
+        precondition(model.presentation.ctaAction == .disableSystemProxy)
+        check(.warning, nil)
+        model.phase = connected
+        model.teamKeyStatus = .expired
+        precondition(model.presentation.ctaAction == .disconnect && model.presentation.icon == .warning)
+        check(.unconfirmed, .disconnect)
+        model.proxyAnyServiceEnabled = false
+        check(.connected, .disconnect)
+        for phase in [AppModel.Phase.needsDisconnect, .disconnectFailed] {
+            model.phase = phase
+            check(.unconfirmed, .disconnect)
+        }
+        model.phase = .idle
+        model.teamKeyStatus = .validUntil("2099-01-01")
+        model.transientNotice = nil
+        model.tunConflict = "sensitive"
+        precondition(model.presentation.ctaAction == .connect && !model.presentation.ctaDisabled)
+        check(.warning, .connect)
+        model.tunConflict = nil
+        model.hasForeignHalfRoute = true
+        check(.warning, .connect)
+        model.hasForeignHalfRoute = false
+        for (legacy, dns) in [(true, false), (false, true), (true, true)] {
+            model.hasLegacyServiceWarning = legacy
+            model.hasTailscaleDNSWarning = dns
+            precondition(model.presentation.icon == .idle && model.presentation.ctaAction == .connect)
+            check(.warning, .connect)
+            precondition(model.statusBarPresentation().reason == model.presentation.hint)
+            model.phase = .connectFailed(.timeout)
+            check(.warning, .connect)
+            model.phase = .idle
+            model.tunConflict = "sensitive"
+            check(.warning, .connect)
+            model.tunConflict = nil
+            model.hasForeignHalfRoute = true
+            check(.warning, .connect)
+            model.hasForeignHalfRoute = false
+            model.proxyAnyServiceEnabled = true
+            check(.warning, nil)
+            model.phase = connected
+            check(.unconfirmed, .disconnect)
+            model.proxyAnyServiceEnabled = false
+            check(.connected, .disconnect)
+            model.phase = .idle
+        }
+        model.hasLegacyServiceWarning = false
+        model.hasTailscaleDNSWarning = false
+        check(.idle, .connect)
+        await clock.drain()
+        precondition(calls.isEmpty)
+
+        binder.openClicked(binder.openWindow)
+        binder.quitClicked(binder.quit)
+        precondition(opens == 1 && quits == 1)
+        let quitFlags: [@MainActor (Bool) -> Void] = [
+            { model.quitDialog = $0 }, { model.isTerminating = $0 }
+        ]
+        for setFlag in quitFlags {
+            let oldOpen = binder.openWindow
+            let oldQuit = binder.quit
+            setFlag(true)
+            precondition(!binder.validateMenuItem(oldOpen) && !binder.validateMenuItem(oldQuit))
+            binder.openClicked(oldOpen)
+            binder.quitClicked(oldQuit)
+            disabled(oldOpen)
+            disabled(oldQuit)
+            check(.idle, nil, quit: false, open: false)
+            binder.openClicked(binder.openWindow)
+            binder.quitClicked(binder.quit)
+            setFlag(false)
+            await clock.drain()
+            check(.idle, .connect)
+            binder.openClicked(oldOpen)
+            binder.quitClicked(oldQuit)
+            precondition(opens == 1 && quits == 1)
+        }
+        let diagnosticFlags: [@MainActor (Bool) -> Void] = [
+            { model.exitCheckBusy = $0 }, { model.quickCheckBusy = $0 }
+        ]
+        for setFlag in diagnosticFlags {
+            for phase in [AppModel.Phase.idle, connected] {
+                model.phase = phase
+                binder.refresh()
+                let oldQuit = binder.quit
+                setFlag(true)
+                binder.quitClicked(oldQuit)
+                disabled(oldQuit)
+                check(phase.isConnected ? .connected : .idle, nil, quit: false)
+                binder.quitClicked(binder.quit)
+                setFlag(false)
+                await clock.drain()
+                check(phase.isConnected ? .connected : .idle, phase.isConnected ? .disconnect : .connect)
+                precondition(quits == 1 && calls.isEmpty)
+            }
+        }
+        model.phase = .idle
+        await clock.drain()
+        binder.openClicked(binder.openWindow)
+        binder.quitClicked(binder.quit)
+        precondition(opens == 2 && quits == 2)
+
+        let key = TeamKey(schemaVersion: nil, memberName: nil, dnsProfile: nil, expiresAt: nil,
+                          relay: Relay(server: "example.invalid", port: 0, uuid: "", flow: nil,
+                                       sni: "", fingerprint: nil, publicKey: "", shortId: nil),
+                          constraints: Constraints(expectedExitIP: "192.0.2.1", probeURLs: [], claudeDomains: []))
+        let privateWrites: [@MainActor () -> Void] = [
+            { model.replaceKeyForMenuTest(key) },
+            { model.advanceGenerationForMenuTest() }
+        ]
+        // No @Published writes, explicit refresh or menuWillOpen before checking the render.
+        for change in privateWrites {
+            let prior = renders
+            let old = binder.primary
+            let start = model.actionEpoch
+            change()
+            precondition(clock.jobs.count == 1 && !binder.validateMenuItem(old))
+            change()
+            precondition(model.actionEpoch == start + 2 && clock.jobs.count == 1 && renders == prior)
+            await clock.drain()
+            precondition(renders == prior + 1 && clock.jobs.isEmpty)
+            disabled(old)
+            binder.primaryClicked(old)
+            precondition(binder.validateMenuItem(binder.primary) && calls.isEmpty && clock.jobs.isEmpty)
+        }
+
+        let before = renders
+        model.phase = .connecting(.verifying)
+        model.cliSessionActive = true
+        precondition(renders == before && clock.jobs.count == 1)
+        await clock.drain()
+        precondition(renders == before + 1)
+        disabled(binder.primary)
+        disabled(binder.quit)
+        model.phase = .idle
+        model.cliSessionActive = false
+        await clock.drain()
+
+        // Same title/action at both ends. Reject before enqueue and inside the task.
+        let flips: [@MainActor () -> Void] = [
+            { model.phase = connected; model.phase = .idle },
+            { model.teamKeyStatus = .expired; model.teamKeyStatus = .validUntil("2099-01-01") },
+            { model.teamKeyPath = "other"; model.teamKeyPath = "/private/fake.teamkey" },
+            { model.proxyAnyServiceEnabled = true; model.proxyAnyServiceEnabled = false },
+            { model.hasProxyBackup = true; model.hasProxyBackup = false },
+            { model.proxyRestoreFailed = true; model.proxyRestoreFailed = false },
+            { model.cliSessionActive = true; model.cliSessionActive = false },
+            { model.tunConflict = "tun"; model.tunConflict = nil },
+            { model.hasForeignHalfRoute = true; model.hasForeignHalfRoute = false },
+            { model.hasLegacyServiceWarning = true; model.hasLegacyServiceWarning = false },
+            { model.hasTailscaleDNSWarning = true; model.hasTailscaleDNSWarning = false },
+            { model.transientNotice = "sensitive"; model.transientNotice = nil },
+            { model.quitDialog = true; model.quitDialog = false },
+            { model.isTerminating = true; model.isTerminating = false },
+            { model.exitCheckBusy = true; model.exitCheckBusy = false },
+            { model.quickCheckBusy = true; model.quickCheckBusy = false }
+        ]
+        for flip in flips + privateWrites {
+            let old = binder.primary
+            flip()
+            precondition(!binder.validateMenuItem(old))
+            binder.primaryClicked(old)
+            disabled(old)
+            await clock.drain()
+            check(.idle, .connect)
+            let epoch = model.actionEpoch
+            binder.primaryClicked(binder.primary)
+            precondition(model.actionEpoch == epoch + 1)
+            check(.idle, nil, quit: false)
+            flip()
+            await clock.drain()
+            precondition(calls.isEmpty)
+            check(.idle, .connect)
+        }
+
+        let stale = binder.primary
+        model.phase = connected
+        binder.primaryClicked(stale)
+        await clock.drain()
+        precondition(calls.isEmpty)
+        check(.connected, .disconnect)
+        binder.primaryClicked(binder.primary)
+        model.phase = .idle
+        await clock.drain()
+        precondition(calls.isEmpty)
+
+        for phase in [AppModel.Phase.idle, connected, .needsDisconnect, .disconnectFailed] {
+            model.phase = phase
+            if phase.isConnected {
+                model.teamKeyStatus = .missing
+                model.proxyAnyServiceEnabled = true
+            }
+            binder.refresh()
+            let row = binder.primary
+            let count = calls.count
+            binder.primaryClicked(row)
+            binder.primaryClicked(row)
+            binder.primaryClicked(binder.primary)
+            disabled(row)
+            disabled(binder.quit)
+            await clock.drain()
+            let expected: Action = phase == .idle ? .connect : .disconnect
+            precondition(calls.count == count + 1 && calls.last == expected)
+        }
+        precondition(opens == 2 && quits == 2)
+        print("Menu036UT passed")
+    }
+}
+#endif

@@ -308,7 +308,7 @@ done
     assert "with administrator privileges" not in bridge and str(stub) in bridge
     agent.write_text(bridge)
     fake = src / "guard-cli"
-    run("swiftc", "-parse-as-library", "-D", "AGENT_CLI", main, agent, "-o", fake)
+    run("swiftc", "-parse-as-library", "-D", "AGENT_CLI", main, source / "app/Menu036Core.swift", agent, "-o", fake)
     log = base / "session/mihomo.log"
     log.parent.mkdir()
     log.write_text("[UDP] private-data --> claude.ai:443 match DomainSuffix(claude.ai) using PROXY\n"

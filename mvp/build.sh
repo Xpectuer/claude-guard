@@ -21,6 +21,19 @@ MIHOMO_SHA256_EXPECTED="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513c
 OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-0.3.6}"
 PLIST="$HERE/app/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$PLIST")"
+APP_ICON_SRC="$HERE/app/Resources/ClaudeGuard.icns"
+MENU_ICON_DIR="$HERE/app/Resources/Menu/18"
+MENU_ICONS=(
+  CheckingTemplate
+  IdleTemplate
+  ConnectingTemplate
+  ConnectedTemplate
+  DisconnectingTemplate
+  WarningTemplate
+  PausedTemplate
+  UnconfirmedTemplate
+)
 APP="$OUT_DIR/ClaudeGuardMVP.app"
 ZIP="$OUT_DIR/ClaudeGuardMVP-$VERSION.zip"
 BUILD="$HERE/.build"
@@ -32,6 +45,20 @@ command -v swiftc >/dev/null || { echo "swiftc not found (install Xcode Command 
 [ -f "$MIHOMO_SRC" ] || { echo "mihomo not found: $MIHOMO_SRC"; exit 1; }
 [ -f "$ADMIN_PUB_SRC" ] || { echo "admin.pub not found: $ADMIN_PUB_SRC"; exit 1; }
 [ -n "$VERSION" ] || { echo "cannot read CFBundleShortVersionString from $PLIST"; exit 1; }
+[ "${ICON_FILE%.icns}" = "ClaudeGuard" ] || { echo "unexpected CFBundleIconFile in $PLIST: ${ICON_FILE:-<empty>}"; exit 1; }
+[ -s "$APP_ICON_SRC" ] || { echo "app icon not found: $APP_ICON_SRC"; exit 1; }
+for icon in "${MENU_ICONS[@]}"; do
+  [ -s "$MENU_ICON_DIR/${icon}.png" ] || { echo "menu icon 1x not found: $MENU_ICON_DIR/${icon}.png"; exit 1; }
+  [ -s "$MENU_ICON_DIR/${icon}@2x.png" ] || { echo "menu icon 2x not found: $MENU_ICON_DIR/${icon}@2x.png"; exit 1; }
+done
+ICONSET_CHECK="$(mktemp -d)"
+trap 'rm -rf "$ICONSET_CHECK"' EXIT
+iconutil -c iconset -o "$ICONSET_CHECK/ClaudeGuard.iconset" "$APP_ICON_SRC"
+for slot in 16x16 16x16@2x 32x32 32x32@2x 128x128 128x128@2x 256x256 256x256@2x 512x512 512x512@2x; do
+  [ -s "$ICONSET_CHECK/ClaudeGuard.iconset/icon_${slot}.png" ] || { echo "missing macOS icon size in $APP_ICON_SRC: icon_${slot}.png"; exit 1; }
+done
+rm -rf "$ICONSET_CHECK"
+trap - EXIT
 
 actual_sha="$(shasum -a 256 "$MIHOMO_SRC" | awk '{print $1}')"
 if [ "$actual_sha" != "$MIHOMO_SHA256_EXPECTED" ]; then
@@ -50,7 +77,7 @@ mkdir -p "$BUILD"
 swiftc -O -parse-as-library \
   -target arm64-apple-macos13.0 \
   -o "$BUILD/ClaudeGuardMVP" \
-  "$HERE/app/main.swift"
+  "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift"
 
 step "assemble bundle"
 rm -rf "$APP"
@@ -66,10 +93,18 @@ for s in start-mihomo.sh stop-mihomo.sh; do
   chmod 755 "$APP/Contents/Resources/$s"
 done
 
+cp "$APP_ICON_SRC" "$APP/Contents/Resources/ClaudeGuard.icns"
+chmod 644 "$APP/Contents/Resources/ClaudeGuard.icns"
+for icon in "${MENU_ICONS[@]}"; do
+  cp "$MENU_ICON_DIR/${icon}.png" "$APP/Contents/Resources/${icon}.png"
+  cp "$MENU_ICON_DIR/${icon}@2x.png" "$APP/Contents/Resources/${icon}@2x.png"
+  chmod 644 "$APP/Contents/Resources/${icon}.png" "$APP/Contents/Resources/${icon}@2x.png"
+done
+
 CLI="$APP/Contents/Resources/cli"
 mkdir "$CLI"
 swiftc -O -parse-as-library -D AGENT_CLI -target arm64-apple-macos13.0 \
-  -o "$CLI/guard-cli" "$HERE/app/main.swift" "$HERE/cli/AgentCLI.swift"
+  -o "$CLI/guard-cli" "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" "$HERE/cli/AgentCLI.swift"
 swiftc -O -parse-as-library -D VERIFY_ONLY -target arm64-apple-macos13.0 \
   -o "$CLI/verify-runtime" "$HERE/app/main.swift"
 cp "$HERE/cli/"{claude-guard-mvp,session.sh,install.sh} "$CLI/"
@@ -133,6 +168,12 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 
 for doc in README.md VERIFY.md; do
   unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Resources/docs/$doc" | cmp - "$HERE/$doc"
+done
+unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Info.plist" | cmp - "$PLIST"
+unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Resources/ClaudeGuard.icns" | cmp - "$APP_ICON_SRC"
+for icon in "${MENU_ICONS[@]}"; do
+  unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Resources/${icon}.png" | cmp - "$MENU_ICON_DIR/${icon}.png"
+  unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Resources/${icon}@2x.png" | cmp - "$MENU_ICON_DIR/${icon}@2x.png"
 done
 
 step "result"

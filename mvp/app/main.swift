@@ -5,9 +5,10 @@
 //  - one fixed VLESS+Reality proxy from the .teamkey, no groups, no load balancing
 //  - secrets live in memory only (never logged, never printed, never committed)
 //
-// This file intentionally stays self-contained: no Xcode project, no package manager.
+// build.sh lists the Swift sources explicitly. No Xcode project or package manager.
 
 import AppKit
+import Combine
 import CoreGraphics
 import ImageIO
 import CryptoKit
@@ -2233,22 +2234,6 @@ enum SnifferRouteTest {
 
 // MARK: - TeamKey expiry, redaction, and UI presentation model (3.x UX)
 
-enum TeamKeyStatus: Equatable {
-    case loading
-    case missing
-    case invalid
-    case validUnknownExpiry
-    case validUntil(String) // YYYY-MM-DD in original timezone
-    case expired
-
-    var isUsable: Bool {
-        switch self {
-        case .validUnknownExpiry, .validUntil: return true
-        default: return false
-        }
-    }
-}
-
 enum TeamKeyExpiry {
     /// Only an ISO-8601 timestamp with an explicit timezone (`Z` or `±HH:MM`)
     /// from the Ed25519-signed & AES-256-GCM-authenticated payload is trusted.
@@ -2332,393 +2317,125 @@ struct DiagnosticFailureSummary: Equatable {
     let reason: String
 }
 
-struct MainWindowPresentation: Equatable {
-    enum HeroIcon: Equatable {
-        case idle
-        case busy
-        case connected
-        case warning
+// MARK: - In-memory status menu (installation belongs to the window owner)
+
+@MainActor
+final class StatusBarMenuBinder: NSObject, NSMenuDelegate, NSMenuItemValidation {
+    typealias Runner = @MainActor (StatusBarPresentation.Action) async -> Void
+    typealias Job = @MainActor () async -> Void
+    typealias Schedule = (@escaping Job) -> Void
+
+    let menu = NSMenu()
+    private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let reason = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private(set) var primary = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private(set) var quit = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private(set) var openWindow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let model: AppModel
+    private let showWindow: @MainActor () -> Void
+    private let requestQuit: @MainActor (NSMenuItem) -> Void
+    private let run: Runner
+    private let schedule: Schedule
+    private let onRender: (StatusBarPresentation) -> Void
+    private var observation: AnyCancellable?
+    private var rendering = MenuRendering()
+
+    #if !MENU036_TEST
+    convenience init(model: AppModel, showWindow: @escaping @MainActor () -> Void,
+                     onRender: @escaping (StatusBarPresentation) -> Void = { _ in }) {
+        self.init(model: model, showWindow: showWindow, requestQuit: { NSApp.terminate($0) },
+                  onRender: onRender, schedule: { job in Task { @MainActor in await job() } },
+                  run: { await model.runPrimary($0) })
+    }
+    #endif
+
+    init(model: AppModel, showWindow: @escaping @MainActor () -> Void,
+         requestQuit: @escaping @MainActor (NSMenuItem) -> Void,
+         onRender: @escaping (StatusBarPresentation) -> Void,
+         schedule: @escaping Schedule, run: @escaping Runner) {
+        self.model = model
+        self.showWindow = showWindow
+        self.requestQuit = requestQuit
+        self.onRender = onRender
+        self.schedule = schedule
+        self.run = run
+        super.init()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        for item in [status, reason, .separator(), primary, openWindow, .separator(), quit] {
+            menu.addItem(item)
+        }
+        observation = model.objectWillChange.merge(with: model.menuInvalidated)
+            .sink { [weak self] _ in self?.scheduleRefresh() }
+        refresh()
     }
 
-    enum CTAStyle: Equatable {
-        case prominent
-        case secondary
-        case disabled
-    }
-
-    enum CTAAction: Equatable {
-        case none
-        case connect
-        case disconnect
-        case importTeamKey
-        case disableSystemProxy
-        case restoreSystemProxy
-    }
-
-    let icon: HeroIcon
-    let title: String
-    let hint: String?
-    let exitText: String
-    let keyPrimaryText: String
-    let keySecondaryText: String?
-    let keyIsAlert: Bool
-    let showInlineReplaceKey: Bool
-    let ctaTitle: String
-    let ctaStyle: CTAStyle
-    let ctaAction: CTAAction
-    let ctaDisabled: Bool
-    let showSecondaryRestoreProxy: Bool
-
-    var announcementText: String {
-        if let hint, !hint.isEmpty {
-            return "\(title)。\(hint)"
-        }
-        return "\(title)，出口\(exitText)"
-    }
-
-    static func keyDisplay(for status: TeamKeyStatus) -> (primary: String, secondary: String?, isAlert: Bool) {
-        switch status {
-        case .loading:
-            return ("正在确认", nil, false)
-        case .missing:
-            return ("未导入", nil, false)
-        case .invalid:
-            return ("无法验证", nil, true)
-        case .validUnknownExpiry:
-            return ("可用", "· 有效期未知", false)
-        case .validUntil(let dateLabel):
-            return ("可用", "· 至 \(dateLabel)", false)
-        case .expired:
-            return ("已过期", nil, true)
+    private func scheduleRefresh() {
+        guard rendering.schedule() else { return }
+        schedule { [weak self] in
+            self?.rendering.dequeue()
+            self?.refresh()
         }
     }
 
-    static func resolve(
-        phase: AppModel.Phase,
-        teamKeyStatus: TeamKeyStatus,
-        proxyAnyServiceEnabled: Bool,
-        hasProxyBackup: Bool,
-        proxyRestoreFailed: Bool,
-        cliSessionActive: Bool,
-        hasForeignHalfRoute: Bool,
-        hasConflictingTun: Bool,
-        hasLegacyServiceWarning: Bool,
-        hasTailscaleDNSWarning: Bool,
-        transientNotice: String?
-    ) -> MainWindowPresentation {
-        let keyDisp = keyDisplay(for: teamKeyStatus)
+    func menuWillOpen(_ menu: NSMenu) { refresh() }
 
-        // Priority 1: Current cleanup / disconnect failure & residual state.
-        // Never allow key expiry/invalidity to obscure disconnect/cleanup.
-        switch phase {
-        case .disconnectFailed:
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "断开失败",
-                hint: "上次连接可能仍在运行。请再次断开。",
-                exitText: "无法确认",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "重试断开",
-                ctaStyle: .prominent,
-                ctaAction: .disconnect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
-            )
-        case .needsDisconnect:
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "需要断开",
-                hint: "上次连接可能仍在运行。请先断开。",
-                exitText: "无法确认",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "断开连接",
-                ctaStyle: .prominent,
-                ctaAction: .disconnect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
-            )
+    private func replace(_ old: NSMenuItem, title: String, selector: Selector?) -> NSMenuItem {
+        // Retire even same-title rows so queued senders never inherit a newer binding.
+        let index = menu.index(of: old)
+        old.action = nil
+        old.target = nil
+        old.isEnabled = false
+        menu.removeItem(at: index)
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+        if selector != nil { item.target = self }
+        item.isEnabled = selector != nil
+        menu.insertItem(item, at: index)
+        return item
+    }
 
-        // Priority 2: In-progress operations.
-        case .checkingStatus:
-            return MainWindowPresentation(
-                icon: .busy,
-                title: "正在确认…",
-                hint: nil,
-                exitText: "正在确认",
-                keyPrimaryText: "正在确认",
-                keySecondaryText: nil,
-                keyIsAlert: false,
-                showInlineReplaceKey: false,
-                ctaTitle: "正在确认…",
-                ctaStyle: .disabled,
-                ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
-        case .connecting(let stage):
-            return MainWindowPresentation(
-                icon: .busy,
-                title: "连接中…",
-                hint: nil,
-                exitText: stage == .waitingAuthorization ? "等待授权" : "正在验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "连接中…",
-                ctaStyle: .disabled,
-                ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
-        case .rollingBack:
-            return MainWindowPresentation(
-                icon: .busy,
-                title: "正在断开…",
-                hint: "无法确认出口，正在断开。",
-                exitText: "无法确认",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "断开中…",
-                ctaStyle: .disabled,
-                ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
-        case .disconnecting:
-            return MainWindowPresentation(
-                icon: .busy,
-                title: "断开中…",
-                hint: nil,
-                exitText: "正在断开",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "断开中…",
-                ctaStyle: .disabled,
-                ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
+    func refresh() {
+        let p = model.statusBarPresentation()
+        guard rendering.apply(p) else { return }
+        status.title = p.title
+        status.isEnabled = false
+        reason.title = p.reason ?? ""
+        reason.isHidden = p.reason == nil
+        reason.isEnabled = false
+        primary = replace(primary, title: p.primaryTitle,
+                          selector: p.action == nil ? nil : #selector(primaryClicked(_:)))
+        openWindow = replace(openWindow, title: "打开主窗口",
+                             selector: p.canOpenWindow ? #selector(openClicked(_:)) : nil)
+        quit = replace(quit, title: "退出 Claude Guard MVP",
+                       selector: p.canQuit ? #selector(quitClicked(_:)) : nil)
+        onRender(p)
+    }
 
-        // Priority 3: Verified connected session.
-        // Key status changes during an active session must NOT steal Disconnect.
-        case .connected(_, let region):
-            let exitLabel = region.map { "\($0) · 已验证" } ?? "已验证"
-            return MainWindowPresentation(
-                icon: .connected,
-                title: "已连接",
-                hint: transientNotice,
-                exitText: exitLabel,
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: true,
-                ctaTitle: "断开连接",
-                ctaStyle: .secondary,
-                ctaAction: .disconnect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
-            )
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let row: MenuRendering.Row
+        if item === primary { row = .primary }
+        else if item === openWindow { row = .open }
+        else if item === quit { row = .quit }
+        else { return false }
+        return rendering.allows(row, enabled: item.isEnabled, live: model.statusBarPresentation())
+    }
 
-        case .idle, .connectFailed:
-            break
+    @objc func openClicked(_ sender: NSMenuItem) {
+        guard sender === openWindow, validateMenuItem(sender) else { refresh(); return }
+        showWindow()
+    }
+
+    @objc func quitClicked(_ sender: NSMenuItem) {
+        guard sender === quit, validateMenuItem(sender) else { refresh(); return }
+        requestQuit(sender)
+    }
+
+    @objc func primaryClicked(_ sender: NSMenuItem) {
+        guard sender === primary, sender.isEnabled else { refresh(); return }
+        model.dispatch(rendering.rendered, schedule: schedule) { [weak self] action in
+            await self?.run(action)
         }
-
-        // Priority 4: Blocking reasons (when idle or after rolled-back connect failure).
-        if cliSessionActive {
-            return MainWindowPresentation(
-                icon: .idle,
-                title: "未连接",
-                hint: "连接由终端启动，请在终端断开。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "连接",
-                ctaStyle: .disabled,
-                ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
-        }
-
-        if proxyRestoreFailed && hasProxyBackup {
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "未连接",
-                hint: "连接已断开，系统代理未恢复。请重试恢复。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "恢复系统代理",
-                ctaStyle: .prominent,
-                ctaAction: .restoreSystemProxy,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
-            )
-        }
-
-        switch teamKeyStatus {
-        case .missing:
-            return MainWindowPresentation(
-                icon: .idle,
-                title: "未连接",
-                hint: "请选择团队发给你的密钥文件。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "导入 .teamkey…",
-                ctaStyle: .prominent,
-                ctaAction: .importTeamKey,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
-            )
-        case .invalid:
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "未连接",
-                hint: "无法验证这个文件，请重新选择团队提供的密钥。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "导入 .teamkey…",
-                ctaStyle: .prominent,
-                ctaAction: .importTeamKey,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
-            )
-        case .expired:
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "未连接",
-                hint: "团队密钥已过期，请向管理员获取新文件。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false,
-                ctaTitle: "更换密钥…",
-                ctaStyle: .prominent,
-                ctaAction: .importTeamKey,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
-            )
-        case .loading, .validUnknownExpiry, .validUntil:
-            break
-        }
-
-        if proxyAnyServiceEnabled {
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "未连接",
-                hint: "系统代理已开启。请先关闭，断开时会尝试恢复。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "关闭系统代理",
-                ctaStyle: .prominent,
-                ctaAction: .disableSystemProxy,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
-            )
-        }
-
-        if case .connectFailed(let kind) = phase {
-            let hintText: String
-            switch kind {
-            case .timeout:
-                hintText = "未能确认出口，已断开。请检查网络后重试。"
-            case .exitMismatch:
-                hintText = "出口与预期不符，已断开。请重试。"
-            case .startFailed:
-                hintText = "未能确认出口，已断开。请检查网络后重试。"
-            }
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "连接失败",
-                hint: hintText,
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "重试连接",
-                ctaStyle: .prominent,
-                ctaAction: .connect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
-            )
-        }
-
-        if hasConflictingTun || hasForeignHalfRoute {
-            let conflictHint = hasConflictingTun
-                ? "请先断开其他 VPN，再连接。"
-                : "检测到冲突路由，请先断开其他 VPN 或清理后再连接。"
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "未连接",
-                hint: conflictHint,
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "连接",
-                ctaStyle: .prominent,
-                ctaAction: .connect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
-            )
-        }
-
-        // Priority 5: General advisories or clean ready state.
-        let advisory: String?
-        if proxyRestoreFailed {
-            advisory = "请在系统设置中检查网络代理。"
-        } else if let notice = transientNotice, !notice.isEmpty {
-            advisory = notice
-        } else if hasLegacyServiceWarning {
-            advisory = "旧版服务可能影响连接，请先退出旧版。"
-        } else if hasTailscaleDNSWarning {
-            advisory = "系统 DNS 可能绕过连接，请先检查网络设置。"
-        } else {
-            advisory = nil
-        }
-
-        return MainWindowPresentation(
-            icon: proxyRestoreFailed ? .warning : .idle,
-            title: "未连接",
-            hint: advisory,
-            exitText: "尚未验证",
-            keyPrimaryText: keyDisp.primary,
-            keySecondaryText: keyDisp.secondary,
-            keyIsAlert: keyDisp.isAlert,
-            showInlineReplaceKey: teamKeyStatus.isUsable,
-            ctaTitle: "连接",
-            ctaStyle: .prominent,
-            ctaAction: .connect,
-            ctaDisabled: false,
-            showSecondaryRestoreProxy: hasProxyBackup
-        )
+        refresh()
     }
 }
 
@@ -2726,74 +2443,62 @@ struct MainWindowPresentation: Equatable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    enum ConnectStage: Equatable {
-        case waitingAuthorization
-        case verifying
+    typealias ConnectStage = MenuInputs.ConnectStage
+    typealias ConnectFailureKind = MenuInputs.ConnectFailureKind
+    typealias Phase = MenuInputs.Phase
+
+    // A menu item can outlive several model mutations in one run-loop turn.
+    // Advance on write, independently of coalesced objectWillChange rendering.
+    private var menuState = MenuState()
+    var actionEpoch: UInt64 { menuState.epoch }
+    var dispatchingAction: Bool { menuState.dispatching }
+    @Published var quitDialog = false {
+        didSet { menuState.observe(oldValue, quitDialog) }
     }
-
-    enum ConnectFailureKind: Equatable {
-        case timeout
-        case exitMismatch
-        case startFailed
+    @Published var isTerminating = false {
+        didSet { menuState.observe(oldValue, isTerminating) }
     }
-
-    enum Phase: Equatable {
-        case checkingStatus
-        case idle
-        case connecting(ConnectStage)
-        case connected(ip: String, region: String?)
-        case rollingBack
-        case disconnecting
-        case connectFailed(ConnectFailureKind)
-        case needsDisconnect
-        case disconnectFailed
-
-        var text: String {
-            switch self {
-            case .checkingStatus: return "正在确认…"
-            case .idle: return "未连接"
-            case .connecting: return "连接中…"
-            case .connected: return "已连接"
-            case .rollingBack: return "正在断开…"
-            case .disconnecting: return "断开中…"
-            case .connectFailed: return "连接失败"
-            case .needsDisconnect: return "需要断开"
-            case .disconnectFailed: return "断开失败"
-            }
-        }
-
-        var isConnected: Bool { if case .connected = self { return true }; return false }
-        var isBusy: Bool {
-            switch self {
-            case .checkingStatus, .connecting, .rollingBack, .disconnecting: return true
-            default: return false
-            }
-        }
-        var isRecovery: Bool {
-            switch self {
-            case .needsDisconnect, .disconnectFailed: return true
-            default: return false
-            }
-        }
+    @Published var phase: Phase = .checkingStatus {
+        didSet { menuState.observe(oldValue, phase) }
     }
-
-    @Published var phase: Phase = .checkingStatus
-    @Published var teamKeyPath: String = Env.defaultTeamKey.path
-    @Published var teamKeyStatus: TeamKeyStatus = .loading
+    @Published var teamKeyPath: String = Env.defaultTeamKey.path {
+        didSet { menuState.observe(oldValue, teamKeyPath) }
+    }
+    @Published var teamKeyStatus: TeamKeyStatus = .loading {
+        didSet { menuState.observe(oldValue, teamKeyStatus) }
+    }
     @Published var teamKeySummary: String?
     @Published var teamKeyError: String?
     @Published var systemProxy: SystemProxyState = SystemProxyState()
     /// 0.2.7: any network service (not only the primary one) has a proxy on.
-    @Published var proxyAnyServiceEnabled = false
-    @Published var tunConflict: String?
+    @Published var proxyAnyServiceEnabled = false {
+        didSet { menuState.observe(oldValue, proxyAnyServiceEnabled) }
+    }
+    @Published var tunConflict: String? {
+        didSet { menuState.observe(oldValue, tunConflict) }
+    }
     @Published var preflightWarnings: [String] = []
-    @Published var hasProxyBackup = false
-    @Published var proxyRestoreFailed = false
-    @Published var cliSessionActive = false
-    @Published var hasForeignHalfRoute = false
-    @Published var hasLegacyServiceWarning = false
-    @Published var hasTailscaleDNSWarning = false
-    @Published var transientNotice: String?
+    @Published var hasProxyBackup = false {
+        didSet { menuState.observe(oldValue, hasProxyBackup) }
+    }
+    @Published var proxyRestoreFailed = false {
+        didSet { menuState.observe(oldValue, proxyRestoreFailed) }
+    }
+    @Published var cliSessionActive = false {
+        didSet { menuState.observe(oldValue, cliSessionActive) }
+    }
+    @Published var hasForeignHalfRoute = false {
+        didSet { menuState.observe(oldValue, hasForeignHalfRoute) }
+    }
+    @Published var hasLegacyServiceWarning = false {
+        didSet { menuState.observe(oldValue, hasLegacyServiceWarning) }
+    }
+    @Published var hasTailscaleDNSWarning = false {
+        didSet { menuState.observe(oldValue, hasTailscaleDNSWarning) }
+    }
+    @Published var transientNotice: String? {
+        didSet { menuState.observe(oldValue, transientNotice) }
+    }
 
     // Diagnostics panel state (redacted / masked; never shown on main window).
     @Published var lastDiagnosticFailure: DiagnosticFailureSummary?
@@ -2802,15 +2507,27 @@ final class AppModel: ObservableObject {
     @Published var claudeDomainCount: Int = 0
     @Published var maskedExpectedExitIP: String?
     @Published var probeResult: String?
-    @Published var exitCheckBusy = false
-    @Published var quickCheckBusy = false
+    @Published var exitCheckBusy = false {
+        didSet { menuState.observe(oldValue, exitCheckBusy) }
+    }
+    @Published var quickCheckBusy = false {
+        didSet { menuState.observe(oldValue, quickCheckBusy) }
+    }
     @Published var quickCheckResult: String?
     @Published var logTail: String = ""
 
     /// Disabled only for deterministic simulated UI snapshot rendering.
     var autoRefreshOnAppear = true
 
-    private var teamKey: TeamKey?
+    // Private writes invalidate existing menu bindings without publishing key material.
+    fileprivate let menuInvalidated = PassthroughSubject<Void, Never>()
+    private var teamKey: TeamKey? {
+        // Replacing a key may leave both path and expiry status unchanged.
+        didSet {
+            menuState.keyReplaced()
+            menuInvalidated.send(())
+        }
+    }
     /// Session id of the system-proxy snapshot tied to this connect attempt.
     private var proxySession: String?
     /// 0.2.7: true only when `proxySession` was written by this app run, before
@@ -2818,8 +2535,26 @@ final class AppModel: ObservableObject {
     /// the connect-time backup (the Air reused an old 7890 file).
     private var proxySnapshotFromThisRun = false
     /// Monotonic token so stale async callbacks can never flip the window back to `.connected`.
-    private var sessionGeneration: UInt64 = 0
-    private var isRefreshing = false
+    private var sessionGeneration: UInt64 = 0 {
+        didSet {
+            if menuState.observe(oldValue, sessionGeneration) { menuInvalidated.send(()) }
+        }
+    }
+    @Published private var auxiliaryAction = false {
+        didSet { menuState.observe(oldValue, auxiliaryAction) }
+    }
+    @Published private var isRefreshing = false {
+        didSet { menuState.observe(oldValue, isRefreshing) }
+    }
+
+    #if MENU036_TEST
+    init(simulatedKeyPath: String) {
+        _teamKeyPath = Published(initialValue: simulatedKeyPath)
+        autoRefreshOnAppear = false
+    }
+    func replaceKeyForMenuTest(_ key: TeamKey) { teamKey = key }
+    func advanceGenerationForMenuTest() { sessionGeneration += 1 }
+    #endif
 
     init() {
         if let saved = UserDefaults.standard.string(forKey: "teamKeyPath"), !saved.isEmpty {
@@ -2827,21 +2562,18 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var presentation: MainWindowPresentation {
-        MainWindowPresentation.resolve(
-            phase: phase,
-            teamKeyStatus: teamKeyStatus,
-            proxyAnyServiceEnabled: proxyAnyServiceEnabled,
-            hasProxyBackup: hasProxyBackup,
-            proxyRestoreFailed: proxyRestoreFailed,
-            cliSessionActive: cliSessionActive,
-            hasForeignHalfRoute: hasForeignHalfRoute,
-            hasConflictingTun: tunConflict != nil,
-            hasLegacyServiceWarning: hasLegacyServiceWarning,
-            hasTailscaleDNSWarning: hasTailscaleDNSWarning,
-            transientNotice: transientNotice
-        )
+    fileprivate var menuInputs: MenuInputs {
+        MenuInputs(phase: phase, teamKeyStatus: teamKeyStatus, proxyAnyServiceEnabled: proxyAnyServiceEnabled,
+                   hasProxyBackup: hasProxyBackup, proxyRestoreFailed: proxyRestoreFailed,
+                   cliSessionActive: cliSessionActive, hasForeignHalfRoute: hasForeignHalfRoute,
+                   tunConflict: tunConflict, hasLegacyServiceWarning: hasLegacyServiceWarning,
+                   hasTailscaleDNSWarning: hasTailscaleDNSWarning, transientNotice: transientNotice,
+                   exitCheckBusy: exitCheckBusy, quickCheckBusy: quickCheckBusy,
+                   quitDialog: quitDialog, isTerminating: isTerminating, refreshing: isRefreshing || auxiliaryAction)
     }
+
+    var presentation: MainWindowPresentation { menuInputs.main }
+    func statusBarPresentation() -> StatusBarPresentation { menuState.project(menuInputs) }
 
     static func regionDisplayName(from loc: String?) -> String? {
         guard let code = loc?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
@@ -2957,7 +2689,7 @@ final class AppModel: ObservableObject {
         case .idle:
             if hasResidual { phase = .needsDisconnect }
         case .needsDisconnect, .disconnectFailed:
-            if !hasResidual { phase = .idle }
+            if !snap.cliSessionActive && !hasResidual { phase = .idle }
         case .connected, .connecting, .rollingBack, .disconnecting, .connectFailed:
             break
         }
@@ -3023,14 +2755,39 @@ final class AppModel: ObservableObject {
 
     // MARK: connect / disconnect
 
-    func performPrimaryAction() {
-        switch presentation.ctaAction {
-        case .none:
-            break
-        case .connect:
-            Task { await connect() }
+    // Reserve synchronously for both surfaces, then revalidate after the actor hop.
+    fileprivate func dispatch(_ binding: StatusBarPresentation?,
+                              schedule: StatusBarMenuBinder.Schedule,
+                              run: @escaping StatusBarMenuBinder.Runner) {
+        let inputs = menuInputs
+        guard let ticket = menuState.reserve(binding, inputs: inputs) else { return }
+        objectWillChange.send()
+        schedule { [self] in
+            defer {
+                if menuState.finish(ticket) { objectWillChange.send() }
+            }
+            let current = menuInputs
+            guard let action = menuState.claim(ticket, inputs: current) else { return }
+            await run(action)
+        }
+    }
+
+    fileprivate func runPrimary(_ action: StatusBarPresentation.Action) async {
+        switch action {
+        case .connect: await connect()
         case .disconnect:
-            Task { await disconnect() }
+            guard !TunProbe.cliSessionRunning() else { cliSessionActive = true; return }
+            await disconnect()
+        }
+    }
+
+    func performPrimaryAction(_ binding: StatusBarPresentation) {
+        guard binding == statusBarPresentation(), menuInputs.allowsPrimary(binding) else { return }
+        switch presentation.ctaAction {
+        case .none: break
+        case .connect, .disconnect:
+            dispatch(binding, schedule: { job in Task { @MainActor in await job() } },
+                     run: { [self] in await runPrimary($0) })
         case .importTeamKey:
             importTeamKey()
         case .disableSystemProxy:
@@ -3461,7 +3218,8 @@ final class AppModel: ObservableObject {
     /// Manual exit check invoked ONLY from Diagnostics panel.
     /// Never turns the main window into `.connected`.
     func checkExit() async {
-        guard !phase.isBusy, !exitCheckBusy else { return }
+        guard statusBarPresentation().canStartAction else { return }
+        guard !phase.isBusy, !phase.isRecovery, !exitCheckBusy else { return }
         exitCheckBusy = true
         defer { exitCheckBusy = false }
         let gen = sessionGeneration
@@ -3506,6 +3264,7 @@ final class AppModel: ObservableObject {
     /// No-admin core-path check invoked ONLY from Diagnostics panel.
     /// Never turns the main window into `.connected`.
     func quickCheck() async {
+        guard statusBarPresentation().canStartAction else { return }
         guard !quickCheckBusy, !phase.isBusy, !phase.isConnected else { return }
         if teamKey == nil { loadTeamKey() }
         guard teamKey != nil, teamKeyStatus.isUsable else {
@@ -3528,6 +3287,9 @@ final class AppModel: ObservableObject {
     }
 
     func importTeamKey() {
+        guard statusBarPresentation().canStartAction else { return }
+        auxiliaryAction = true
+        defer { auxiliaryAction = false }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -3542,6 +3304,9 @@ final class AppModel: ObservableObject {
     }
 
     func disableSystemProxy() {
+        guard statusBarPresentation().canStartAction else { return }
+        auxiliaryAction = true
+        defer { auxiliaryAction = false }
         transientNotice = nil
         proxyRestoreFailed = false
         let r = SystemProxyControl.disable(reusing: proxySnapshotFromThisRun ? proxySession : nil)
@@ -3557,6 +3322,9 @@ final class AppModel: ObservableObject {
     }
 
     func restoreSystemProxy() {
+        guard statusBarPresentation().canStartAction else { return }
+        auxiliaryAction = true
+        defer { auxiliaryAction = false }
         guard hasProxyBackup else {
             proxyRestoreFailed = true
             refreshEnvironment(loadKey: false)
@@ -3787,6 +3555,7 @@ struct ContentView: View {
 
     var body: some View {
         let p = model.presentation
+        let binding = model.statusBarPresentation()
         VStack(spacing: 0) {
             // Hero section: 23 pt below ~44 pt titlebar, 64 pt icon, 12 pt gap, 28 pt title, optional hint, 24 pt bottom.
             VStack(spacing: 12) {
@@ -3848,6 +3617,7 @@ struct ContentView: View {
                         Button("更换…") {
                             model.importTeamKey()
                         }
+                        .disabled(!binding.canStartAction)
                         .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
                         .accessibilityLabel("更换团队密钥")
                     }
@@ -3868,10 +3638,10 @@ struct ContentView: View {
             // Single primary action at bottom (332×36, 20 pt top margin).
             // Deliberately no `.keyboardShortcut(.defaultAction)` so Return never cascades from Connect into Disconnect.
             Button(p.ctaTitle) {
-                model.performPrimaryAction()
+                model.performPrimaryAction(binding)
             }
             .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast, reduceMotion: reduceMotion))
-            .disabled(p.ctaDisabled)
+            .disabled(!model.menuInputs.allowsPrimary(binding))
             .padding(.top, 20)
 
             // Conditional secondary recovery link only when a valid session proxy backup exists.
@@ -3879,6 +3649,7 @@ struct ContentView: View {
                 Button("恢复系统代理") {
                     model.restoreSystemProxy()
                 }
+                .disabled(!binding.canStartAction)
                 .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
                 .padding(.top, 6)
             }
@@ -3916,13 +3687,6 @@ struct ContentView: View {
                         .priority: NSAccessibilityPriorityLevel.medium.rawValue
                     ]
                 )
-            }
-        }
-        .task(id: model.phase.isConnected) {
-            while model.phase.isConnected {
-                do { try await Task.sleep(nanoseconds: 5_000_000_000) }
-                catch { return }
-                guard await model.verifyIPv6Session() else { return }
             }
         }
     }
@@ -4034,7 +3798,7 @@ struct DiagnosticsPanelView: View {
                         Button("检查出口") {
                             Task { await model.checkExit() }
                         }
-                        .disabled(model.phase.isBusy || model.exitCheckBusy)
+                        .disabled(!model.statusBarPresentation().canStartAction || model.phase.isRecovery)
                         Spacer(minLength: 8)
                         if model.exitCheckBusy {
                             ProgressView()
@@ -4054,7 +3818,7 @@ struct DiagnosticsPanelView: View {
                             Button("快速自检（免管理员）") {
                                 Task { await model.quickCheck() }
                             }
-                            .disabled(model.quickCheckBusy || model.phase.isBusy || model.phase.isConnected)
+                            .disabled(!model.statusBarPresentation().canStartAction || model.phase.isConnected)
                             Spacer(minLength: 8)
                             if model.quickCheckBusy {
                                 ProgressView()
@@ -5610,8 +5374,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var diagnosticsPanel: EscapeClosingPanel?
     let model = AppModel()
 
+    private var statusItem: NSStatusItem?
+    private var statusMenu: StatusBarMenuBinder?
+    private var phaseObservation: AnyCancellable?
+    private var protection: Task<Void, Never>?
+
+    private var icons: [StatusBarPresentation.Icon: NSImage] = [:]
+
+    private func template(_ icon: StatusBarPresentation.Icon) -> NSImage? {
+        if let cached = icons[icon] { return cached }
+        let image = NSImage(size: NSSize(width: 18, height: 18))
+        for suffix in ["", "@2x"] {
+            guard let url = Bundle.main.url(forResource: icon.rawValue + suffix, withExtension: "png"),
+                  let data = try? Data(contentsOf: url), let rep = NSBitmapImageRep(data: data) else { continue }
+            rep.size = image.size
+            image.addRepresentation(rep)
+        }
+        guard !image.representations.isEmpty else { return nil }
+        image.isTemplate = true
+        icons[icon] = image
+        return image
+    }
+
+    private func renderStatus(_ p: StatusBarPresentation) {
+        guard let button = statusItem?.button else { return }
+        button.image = template(p.icon)
+        button.title = button.image == nil ? "CG" : ""
+        button.toolTip = p.toolTip
+        button.setAccessibilityLabel(p.accessibilityLabel)
+    }
+
+    private func observeProtection() {
+        // A window can disappear while the session still requires protection.
+        phaseObservation = model.$phase.map(\.isConnected).removeDuplicates().sink { [weak self] connected in
+            guard let self else { return }
+            self.protection?.cancel()
+            self.protection = nil
+            guard connected else { return }
+            self.protection = Task { [model = self.model] in
+                while model.phase.isConnected {
+                    do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                    catch { return }
+                    guard await model.verifyIPv6Session() else { return }
+                }
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard window == nil else { showMainWindow(); return }
         buildMenu()
+        #if !MENU036_TEST
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusMenu = StatusBarMenuBinder(model: model, showWindow: { [weak self] in self?.showMainWindow() },
+                                         onRender: { [weak self] in self?.renderStatus($0) })
+        statusItem?.menu = statusMenu?.menu
+        #endif
+        observeProtection()
         let contentView = ContentView(onIntrinsicHeightChange: { [weak self] height in
             self?.resizeMainWindow(toContentHeight: height)
         }).environmentObject(model)
@@ -5644,15 +5463,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Spec: reopening main window keeps Diagnostics panel closed.
+        showMainWindow()
+        return false
+    }
+
+    private func showMainWindow() {
+        guard model.statusBarPresentation().canOpenWindow, let window else { return }
         diagnosticsPanel?.close()
-        if !flag {
-            window?.makeKeyAndOrderFront(nil)
-        }
-        return true
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @objc private func openDiagnosticsPanel(_ sender: Any?) {
+        guard model.statusBarPresentation().canOpenWindow else { return }
         if let panel = diagnosticsPanel {
             panel.makeKeyAndOrderFront(nil)
             return
@@ -5684,27 +5508,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.makeKeyAndOrderFront(nil)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    private func quitRoute() -> MenuQuitRoute {
         let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
         let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
-        if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes {
+        let evidence = TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes
+        return .resolve(cli: model.cliSessionActive || TunProbe.cliSessionRunning(), evidence: evidence,
+                        guiWarning: model.phase.isConnected || model.phase.isRecovery)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.statusBarPresentation().canQuit else { return .terminateCancel }
+        model.quitDialog = true
+        defer { model.quitDialog = false }
+        statusMenu?.refresh()
+        let plan = quitRoute()
+
+        func confirm(_ alert: NSAlert, _ button: NSApplication.ModalResponse) -> Bool {
+            let route = quitRoute()
+            let epoch = model.actionEpoch
+            return route.acceptsConfirmation(accepted: alert.runModal() == button, shownEpoch: epoch,
+                                             currentEpoch: model.actionEpoch, current: quitRoute())
+        }
+
+        if plan == .confirmCleanup {
             let alert = NSAlert()
             alert.messageText = "连接可能仍在运行。要断开并退出吗？"
             alert.informativeText = "退出前会尝试断开连接（需要管理员授权）。若断开失败，可重新打开应用再次断开。"
             alert.addButton(withTitle: "断开并退出")
             alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+            guard confirm(alert, .alertFirstButtonReturn), quitRoute() == plan else { return .terminateCancel }
             if !model.cleanupBeforeQuit() {
                 let warn = NSAlert()
                 warn.messageText = "断开失败"
                 warn.informativeText = "上次连接可能仍在运行。建议取消并重试断开，或退出后重新打开应用再次断开。"
                 warn.addButton(withTitle: "取消")
                 warn.addButton(withTitle: "仍然退出")
-                return warn.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+                guard confirm(warn, .alertSecondButtonReturn) else { return .terminateCancel }
             }
-        } else if !model.restoreProxyBeforeQuit() {
+        } else if plan == .warnUnconfirmed {
+            let alert = NSAlert()
+            alert.messageText = "图形界面清理仍未确认"
+            alert.informativeText = "退出不会断开终端连接。请保留记录并联系负责人核验。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "仍然退出")
+            guard confirm(alert, .alertSecondButtonReturn) else { return .terminateCancel }
+        } else if !model.cliSessionActive && !TunProbe.cliSessionRunning() && !model.restoreProxyBeforeQuit() {
             let alert = NSAlert()
             alert.messageText = "连接已断开，系统代理未恢复。"
             alert.informativeText = model.hasProxyBackup
@@ -5712,8 +5562,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 : "请在系统设置中检查网络代理。"
             alert.addButton(withTitle: "返回重试")
             alert.addButton(withTitle: "仍然退出")
-            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+            guard confirm(alert, .alertSecondButtonReturn) else { return .terminateCancel }
         }
+        model.isTerminating = true
+        protection?.cancel()
         return .terminateNow
     }
 
@@ -5746,6 +5598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - entry point (compiled with -parse-as-library)
 
+#if !MENU036_TEST
 @main
 @MainActor
 enum ClaudeGuardMVPApp {
@@ -5756,11 +5609,18 @@ enum ClaudeGuardMVPApp {
         #else
         guard !CLI.runIfRequested() else { return }
         let app = NSApplication.shared
+        if let id = Bundle.main.bundleIdentifier,
+           let existing = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
+            existing.activate(options: [.activateAllWindows])
+            return
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.regular)
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
         #endif
     }
 }
+#endif
 #endif
