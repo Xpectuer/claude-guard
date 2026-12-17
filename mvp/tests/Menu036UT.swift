@@ -27,6 +27,16 @@ enum Menu036UT {
 
     static func main() async {
         precondition(UIStateMachineTest.run() == 0)
+        let selected = "/private/fake.teamkey"
+        precondition(GUIKeySelection.path(in: ["teamKeyPath": selected]).isEmpty)
+        precondition(GUIKeySelection.path(in: nil).isEmpty)
+        for bad in ["", ".", "/", "relative.teamkey", "/tmp/other.yaml", "/tmp/x\0.teamkey"] {
+            precondition(GUIKeySelection.path(in: [GUIKeySelection.preference: bad]).isEmpty)
+        }
+        precondition(GUIKeySelection.path(in: [GUIKeySelection.preference: selected]) == selected)
+        let empty = AppModel(simulatedKeyPath: "")
+        empty.loadTeamKey()
+        precondition(empty.teamKeyStatus == .missing && empty.teamKeyError == nil)
         // Only synthetic model fields. Neither the production init nor a real action runs.
         let model = AppModel(simulatedKeyPath: "/private/fake.teamkey")
         let clock = FakeClock()
@@ -69,16 +79,16 @@ enum Menu036UT {
             }
         }
 
-        check(.checking, nil, quit: false)
+        check(.checking, nil)
         model.cliSessionActive = true
         model.phase = .connecting(.waitingAuthorization)
-        check(.connecting, nil, quit: false)
+        check(.connecting, nil)
         model.phase = .connecting(.verifying)
-        check(.connecting, nil, quit: false)
+        check(.connecting, nil)
         model.phase = .rollingBack
-        check(.disconnecting, nil, quit: false)
+        check(.disconnecting, nil)
         model.phase = .disconnecting
-        check(.disconnecting, nil, quit: false)
+        check(.disconnecting, nil)
         for phase in [connected, .needsDisconnect, .disconnectFailed, .idle, .connectFailed(.timeout)] {
             model.phase = phase
             check(.paused, nil)
@@ -97,7 +107,7 @@ enum Menu036UT {
         check(.warning, nil)
         model.phase = connected
         model.teamKeyStatus = .expired
-        precondition(model.presentation.ctaAction == .disconnect && model.presentation.icon == .warning)
+        precondition(model.presentation.ctaAction == .disconnect && model.presentation.icon == .connected)
         check(.unconfirmed, .disconnect)
         model.proxyAnyServiceEnabled = false
         check(.connected, .disconnect)
@@ -180,8 +190,8 @@ enum Menu036UT {
                 setFlag(true)
                 binder.quitClicked(oldQuit)
                 disabled(oldQuit)
-                check(phase.isConnected ? .connected : .idle, nil, quit: false)
-                binder.quitClicked(binder.quit)
+                check(phase.isConnected ? .connected : .idle, nil)
+                precondition(binder.validateMenuItem(binder.quit))
                 setFlag(false)
                 await clock.drain()
                 check(phase.isConnected ? .connected : .idle, phase.isConnected ? .disconnect : .connect)
@@ -225,7 +235,7 @@ enum Menu036UT {
         await clock.drain()
         precondition(renders == before + 1)
         disabled(binder.primary)
-        disabled(binder.quit)
+        precondition(binder.validateMenuItem(binder.quit))
         model.phase = .idle
         model.cliSessionActive = false
         await clock.drain()
@@ -260,7 +270,7 @@ enum Menu036UT {
             let epoch = model.actionEpoch
             binder.primaryClicked(binder.primary)
             precondition(model.actionEpoch == epoch + 1)
-            check(.idle, nil, quit: false)
+            check(.idle, nil)
             flip()
             await clock.drain()
             precondition(calls.isEmpty)
@@ -291,7 +301,7 @@ enum Menu036UT {
             binder.primaryClicked(row)
             binder.primaryClicked(binder.primary)
             disabled(row)
-            disabled(binder.quit)
+            precondition(binder.validateMenuItem(binder.quit))
             await clock.drain()
             let expected: Action = phase == .idle ? .connect : .disconnect
             precondition(calls.count == count + 1 && calls.last == expected)

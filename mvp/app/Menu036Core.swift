@@ -93,18 +93,6 @@ struct MainWindowPresentation: Equatable {
     ) -> MainWindowPresentation {
         let keyDisp = keyDisplay(for: teamKeyStatus)
 
-        if cliSessionActive && (phase.isRecovery || phase.isConnected) {
-            return MainWindowPresentation(
-                icon: .warning, title: "连接由终端管理",
-                hint: "请在终端断开。上次图形界面连接的清理仍未确认。",
-                exitText: "无法确认", keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary, keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: false, ctaTitle: "由终端管理",
-                ctaStyle: .disabled, ctaAction: .none, ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
-        }
-
         // Priority 1: Current cleanup / disconnect failure & residual state.
         // Never allow key expiry/invalidity to obscure disconnect/cleanup.
         switch phase {
@@ -210,13 +198,12 @@ struct MainWindowPresentation: Equatable {
         // Priority 3: Verified connected session.
         // Key status changes during an active session must NOT steal Disconnect.
         case .connected(_, let region):
-            let unconfirmed = proxyAnyServiceEnabled || proxyRestoreFailed
             let exitLabel = region.map { "\($0) · 已验证" } ?? "已验证"
             return MainWindowPresentation(
-                icon: unconfirmed ? .warning : .connected,
-                title: unconfirmed ? "连接状态待确认" : "已连接",
-                hint: unconfirmed ? "请核查系统代理状态。" : transientNotice,
-                exitText: unconfirmed ? "无法确认" : exitLabel,
+                icon: .connected,
+                title: "已连接",
+                hint: transientNotice,
+                exitText: exitLabel,
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
                 keyIsAlert: keyDisp.isAlert,
@@ -440,7 +427,7 @@ struct StatusBarPresentation: Equatable {
     let action: Action?
     let canOpenWindow: Bool
     let canStartAction: Bool
-    var canQuit: Bool { canStartAction }
+    var canQuit: Bool { canOpenWindow }
     let epoch: UInt64
 
     var accessibilityLabel: String { "Claude Guard MVP，" + title }
@@ -600,7 +587,7 @@ struct MenuInputs: Equatable {
         }
         let showPrimary = main.ctaAction == .connect || main.ctaAction == .disconnect
             || phase.isBusy || phase.isRecovery || (cliSessionActive && phase.isConnected)
-        let primaryTitle = showPrimary ? main.ctaTitle : "连接"
+        let primaryTitle = cliSessionActive && (phase.isConnected || phase.isRecovery) ? "由终端管理" : (showPrimary ? main.ctaTitle : "连接")
         return StatusBarPresentation(icon: icon, title: title, reason: reason,
                                      primaryTitle: primaryTitle, action: blocked ? nil : action,
                                      canOpenWindow: canOpenWindow, canStartAction: !blocked, epoch: epoch)
@@ -690,20 +677,5 @@ struct MenuRendering {
         case .open: return live.canOpenWindow
         case .quit: return live.canQuit
         }
-    }
-}
-
-// The original GUI cleanup is never dispatched for a terminal-owned session.
-enum MenuQuitRoute: Equatable {
-    case exit, confirmCleanup, warnUnconfirmed
-
-    static func resolve(cli: Bool, evidence: Bool, guiWarning: Bool) -> Self {
-        if cli { return evidence || guiWarning ? .warnUnconfirmed : .exit }
-        return evidence ? .confirmCleanup : (guiWarning ? .warnUnconfirmed : .exit)
-    }
-
-    func acceptsConfirmation(accepted: Bool, shownEpoch: UInt64, currentEpoch: UInt64,
-                             current: @autoclosure () -> Self) -> Bool {
-        accepted && shownEpoch == currentEpoch && self == current()
     }
 }

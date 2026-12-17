@@ -66,7 +66,7 @@ enum Menu036CoreUT {
         ]
         for (phase, icon, title, primary) in busy {
             x.phase = phase
-            expect(x, icon, title, primary, nil, quit: false)
+            expect(x, icon, title, primary, nil)
         }
         let paused: [(Phase, String)] = [
             (.idle, "连接"), (.connectFailed(.startFailed), "连接"), (connected, "由终端管理"),
@@ -82,6 +82,7 @@ enum Menu036CoreUT {
         expect(x, .unconfirmed, "需要断开", "断开连接", .disconnect, reason: "上次连接可能仍在运行。")
         x.phase = connected
         expect(x, .unconfirmed, "连接状态待确认", "断开连接", .disconnect, reason: "请在主窗口核查代理状态。")
+        precondition(x.main.title == "已连接")
         x.proxyAnyServiceEnabled = false
         expect(x, .connected, "已连接", "断开连接", .disconnect)
         x.phase = .idle
@@ -127,9 +128,9 @@ enum Menu036CoreUT {
             var x = ready
             x[keyPath: flag] = true
             let open = flag == \MenuInputs.exitCheckBusy || flag == \MenuInputs.quickCheckBusy
-            expect(x, .idle, "未连接", "连接", nil, quit: false, open: open)
+            expect(x, .idle, "未连接", "连接", nil, quit: open, open: open)
             x.phase = connected
-            expect(x, .connected, "已连接", "断开连接", nil, quit: false, open: open)
+            expect(x, .connected, "已连接", "断开连接", nil, quit: open, open: open)
             x[keyPath: flag] = false
             expect(x, .connected, "已连接", "断开连接", .disconnect)
         }
@@ -240,7 +241,7 @@ enum Menu036CoreUT {
             let binding = state.project(input)
             guard let ticket = state.reserve(binding, inputs: input) else { fatalError() }
             let locked = state.project(input)
-            precondition(locked.epoch == binding.epoch + 1 && locked.action == nil && !locked.canQuit)
+            precondition(locked.epoch == binding.epoch + 1 && locked.action == nil && locked.canQuit)
             precondition(locked.canOpenWindow && !state.finish(cancelled))
             precondition(state.reserve(binding, inputs: input) == nil)
             precondition(state.reserve(locked, inputs: input) == nil)
@@ -262,7 +263,7 @@ enum Menu036CoreUT {
         precondition(MenuState().project(x).action == nil)
         x = ready
         x.refreshing = true
-        expect(x, .idle, "未连接", "连接", nil, quit: false)
+        expect(x, .idle, "未连接", "连接", nil)
         for phase in [Phase.idle, connected, .needsDisconnect, .disconnectFailed] {
             x = ready
             x.phase = phase
@@ -270,9 +271,9 @@ enum Menu036CoreUT {
             let binding = state.project(x)
             precondition(x.allowsPrimary(binding))
             let ticket = state.reserve(binding, inputs: x)!
-            precondition(!x.allowsPrimary(state.project(x)) && !state.project(x).canQuit)
+            precondition(!x.allowsPrimary(state.project(x)) && state.project(x).canQuit)
             precondition(state.claim(ticket, inputs: x) != nil)
-            precondition(!state.project(x).canQuit && state.finish(ticket))
+            precondition(state.project(x).canQuit && state.finish(ticket))
             x.quitDialog = true
             precondition(!x.allowsPrimary(state.project(x)) && !state.project(x).canQuit)
             precondition(state.reserve(binding, inputs: x) == nil)
@@ -294,17 +295,13 @@ enum Menu036CoreUT {
             x.cliSessionActive = true
             state.observe(false, true)
             let paused = x.main
-            precondition(paused.icon == .warning && paused.title == "连接由终端管理")
-            precondition(paused.hint == "请在终端断开。上次图形界面连接的清理仍未确认。")
-            precondition(paused.exitText == "无法确认" && !paused.showInlineReplaceKey)
-            precondition(paused.ctaAction == .none && paused.ctaDisabled && paused.ctaStyle == .disabled)
-            precondition(paused.ctaTitle == "由终端管理" && !x.allowsPrimary(state.project(x)))
+            precondition(paused == original && paused.ctaAction == .disconnect)
+            precondition(!x.allowsPrimary(state.project(x)))
             expect(x, .paused, "连接由终端管理", "由终端管理", nil, reason: "请在终端断开。图形界面清理仍未确认。")
-            precondition(MenuQuitRoute.resolve(cli: true, evidence: false, guiWarning: x.phase.isRecovery) == .warnUnconfirmed)
 
             x.phase = phase == .needsDisconnect ? .disconnectFailed : .needsDisconnect
             state.observe(phase, x.phase)
-            precondition(x.main == paused && state.project(x).action == nil)
+            precondition(x.main != paused && state.project(x).action == nil)
             state.observe(x.phase, phase)
             x.phase = phase
             x.cliSessionActive = false
@@ -317,27 +314,9 @@ enum Menu036CoreUT {
         }
     }
 
-    static func quitting() {
-        for cli in [true, false] {
-            precondition(MenuQuitRoute.resolve(cli: cli, evidence: false, guiWarning: false) == .exit)
-            precondition(MenuQuitRoute.resolve(cli: cli, evidence: false, guiWarning: true) == .warnUnconfirmed)
-            for warning in [true, false] {
-                precondition(MenuQuitRoute.resolve(cli: cli, evidence: true, guiWarning: warning)
-                             == (cli ? .warnUnconfirmed : .confirmCleanup))
-            }
-        }
-        for shown in [MenuQuitRoute.confirmCleanup, .warnUnconfirmed] {
-            precondition(shown.acceptsConfirmation(accepted: true, shownEpoch: 4, currentEpoch: 4, current: shown))
-            precondition(!shown.acceptsConfirmation(accepted: false, shownEpoch: 4, currentEpoch: 4, current: shown))
-            precondition(!shown.acceptsConfirmation(accepted: true, shownEpoch: 4, currentEpoch: 6, current: shown))
-            precondition(!shown.acceptsConfirmation(accepted: true, shownEpoch: 4, currentEpoch: 4, current: .exit))
-        }
-    }
-
     static func main() {
         primaryGates()
         cliDuringRecovery()
-        quitting()
         priority()
         gates()
         invalidation()

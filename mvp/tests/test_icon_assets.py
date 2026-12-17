@@ -115,9 +115,10 @@ class IconAssets(unittest.TestCase):
         self.assertEqual(info["CFBundleShortVersionString"], "0.3.6")
         self.assertEqual(info["CFBundleVersion"], "34")
         self.assertNotIn("LSUIElement", info)
+        self.assertEqual(info["NSHumanReadableCopyright"], "Claude Guard MVP")
         baseline = data.replace(b"<string>34</string>", b"<string>20</string>", 1).replace(b"\t<key>CFBundleIconFile</key>\n\t<string>ClaudeGuard</string>\n", b"", 1)
         self.assertEqual(hashlib.sha256(baseline).hexdigest(),
-                         "830e0ce78cd39e8071e16ed92645ae5e31ae511720444cab32d9456f6a9ac6e9")
+                         "99fd844ce1d81e3aff6c94bf45c52876c5f3f1ee22c2daf69d00ebd48d7b336b")
 
     def test_build_scope(self):
         script = (MVP / "build.sh").read_bytes().decode("utf-8")

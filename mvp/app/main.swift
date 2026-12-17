@@ -35,9 +35,11 @@ enum Env {
     static var proxyBackup: URL { runtimeDir.appendingPathComponent("system-proxy-backup.json") }
     static var validateDir: URL { runtimeDir.appendingPathComponent("validate", isDirectory: true) }
 
+#if AGENT_CLI
     /// Default teamkey location for this MVP build (owner's admin staging dir).
     static let defaultTeamKey: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".claude-guard-admin/dist/ClaudeGuard-jiaye.teamkey")
+#endif
 
     static var resources: URL {
         #if AGENT_CLI
@@ -1565,7 +1567,11 @@ enum ClaudeTrace {
         guard loc.uppercased() == "SG" else {
             return .leaked("Claude trace loc=\(loc)，期望 SG")
         }
+        #if AGENT_CLI
         let expectedIP = expectedIP ?? "163.61.199.95"
+        #else
+        guard let expectedIP else { return .unavailable("未导入团队密钥，无法核对预期出口") }
+        #endif
         if ip != expectedIP {
             return .leaked("upper-half/Claude 出口 \(ip) ≠ 期望 \(expectedIP)（trace loc=\(loc)）")
         }
@@ -2441,6 +2447,20 @@ final class StatusBarMenuBinder: NSObject, NSMenuDelegate, NSMenuItemValidation 
 
 // MARK: - App model
 
+enum GUIKeySelection {
+    static let preference = "guiExplicitTeamKeyPathV1"
+
+    static func valid(_ path: String) -> Bool {
+        path.hasPrefix("/") && path.lowercased().hasSuffix(".teamkey")
+            && !path.utf8.contains(0)
+    }
+
+    static func path(in domain: [String: Any]?) -> String {
+        guard let path = domain?[preference] as? String, valid(path) else { return "" }
+        return path
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     typealias ConnectStage = MenuInputs.ConnectStage
@@ -2461,7 +2481,7 @@ final class AppModel: ObservableObject {
     @Published var phase: Phase = .checkingStatus {
         didSet { menuState.observe(oldValue, phase) }
     }
-    @Published var teamKeyPath: String = Env.defaultTeamKey.path {
+    @Published var teamKeyPath: String = "" {
         didSet { menuState.observe(oldValue, teamKeyPath) }
     }
     @Published var teamKeyStatus: TeamKeyStatus = .loading {
@@ -2557,8 +2577,9 @@ final class AppModel: ObservableObject {
     #endif
 
     init() {
-        if let saved = UserDefaults.standard.string(forKey: "teamKeyPath"), !saved.isEmpty {
-            teamKeyPath = saved
+        // Do not trust command-line defaults, legacy CLI paths or registration defaults.
+        if let id = Bundle.main.bundleIdentifier {
+            teamKeyPath = GUIKeySelection.path(in: UserDefaults.standard.persistentDomain(forName: id))
         }
     }
 
@@ -2689,7 +2710,7 @@ final class AppModel: ObservableObject {
         case .idle:
             if hasResidual { phase = .needsDisconnect }
         case .needsDisconnect, .disconnectFailed:
-            if !snap.cliSessionActive && !hasResidual { phase = .idle }
+            if !hasResidual { phase = .idle }
         case .connected, .connecting, .rollingBack, .disconnecting, .connectFailed:
             break
         }
@@ -2712,11 +2733,11 @@ final class AppModel: ObservableObject {
     }
 
     func loadTeamKey(now: Date = Date()) {
-        let url = URL(fileURLWithPath: teamKeyPath)
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        guard GUIKeySelection.valid(teamKeyPath),
+              FileManager.default.fileExists(atPath: teamKeyPath) else {
             teamKey = nil
             teamKeySummary = nil
-            teamKeyError = TeamKeyError.fileMissing(url.path).errorDescription
+            teamKeyError = teamKeyPath.isEmpty ? nil : TeamKeyError.fileMissing(teamKeyPath).errorDescription
             teamKeyStatus = .missing
             maskedMemberName = nil
             claudeDomainCount = 0
@@ -2724,13 +2745,12 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            let tk = try TeamKeyReader.load(path: url)
+            let tk = try TeamKeyReader.load(path: URL(fileURLWithPath: teamKeyPath))
             let expiryStatus = TeamKeyExpiry.evaluate(tk.expiresAt, now: now)
             teamKeyStatus = expiryStatus
             maskedMemberName = Redactor.maskMember(tk.memberName)
             claudeDomainCount = tk.constraints.claudeDomains.count
             maskedExpectedExitIP = Redactor.maskIP(tk.constraints.expectedExitIP)
-            UserDefaults.standard.set(teamKeyPath, forKey: "teamKeyPath")
             if expiryStatus == .expired {
                 teamKey = nil
                 teamKeySummary = nil
@@ -2776,18 +2796,18 @@ final class AppModel: ObservableObject {
         switch action {
         case .connect: await connect()
         case .disconnect:
-            guard !TunProbe.cliSessionRunning() else { cliSessionActive = true; return }
             await disconnect()
         }
     }
 
-    func performPrimaryAction(_ binding: StatusBarPresentation) {
-        guard binding == statusBarPresentation(), menuInputs.allowsPrimary(binding) else { return }
+    func performPrimaryAction() {
         switch presentation.ctaAction {
-        case .none: break
-        case .connect, .disconnect:
-            dispatch(binding, schedule: { job in Task { @MainActor in await job() } },
-                     run: { [self] in await runPrimary($0) })
+        case .none:
+            break
+        case .connect:
+            Task { await connect() }
+        case .disconnect:
+            Task { await disconnect() }
         case .importTeamKey:
             importTeamKey()
         case .disableSystemProxy:
@@ -3218,8 +3238,7 @@ final class AppModel: ObservableObject {
     /// Manual exit check invoked ONLY from Diagnostics panel.
     /// Never turns the main window into `.connected`.
     func checkExit() async {
-        guard statusBarPresentation().canStartAction else { return }
-        guard !phase.isBusy, !phase.isRecovery, !exitCheckBusy else { return }
+        guard !phase.isBusy, !exitCheckBusy else { return }
         exitCheckBusy = true
         defer { exitCheckBusy = false }
         let gen = sessionGeneration
@@ -3264,7 +3283,6 @@ final class AppModel: ObservableObject {
     /// No-admin core-path check invoked ONLY from Diagnostics panel.
     /// Never turns the main window into `.connected`.
     func quickCheck() async {
-        guard statusBarPresentation().canStartAction else { return }
         guard !quickCheckBusy, !phase.isBusy, !phase.isConnected else { return }
         if teamKey == nil { loadTeamKey() }
         guard teamKey != nil, teamKeyStatus.isUsable else {
@@ -3287,7 +3305,6 @@ final class AppModel: ObservableObject {
     }
 
     func importTeamKey() {
-        guard statusBarPresentation().canStartAction else { return }
         auxiliaryAction = true
         defer { auxiliaryAction = false }
         let panel = NSOpenPanel()
@@ -3295,16 +3312,17 @@ final class AppModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.message = "选择 .teamkey 文件（仅在本机内存中解密）"
-        panel.directoryURL = Env.defaultTeamKey.deletingLastPathComponent()
-        if panel.runModal() == .OK, let url = panel.url {
-            teamKeyPath = url.path
-            transientNotice = nil
-            loadTeamKey()
+        guard panel.runModal() == .OK, let url = panel.url, url.isFileURL,
+              GUIKeySelection.valid(url.path) else { return }
+        teamKeyPath = url.path
+        transientNotice = nil
+        loadTeamKey()
+        if teamKey != nil && teamKeyStatus.isUsable {
+            UserDefaults.standard.set(teamKeyPath, forKey: GUIKeySelection.preference)
         }
     }
 
     func disableSystemProxy() {
-        guard statusBarPresentation().canStartAction else { return }
         auxiliaryAction = true
         defer { auxiliaryAction = false }
         transientNotice = nil
@@ -3322,7 +3340,6 @@ final class AppModel: ObservableObject {
     }
 
     func restoreSystemProxy() {
-        guard statusBarPresentation().canStartAction else { return }
         auxiliaryAction = true
         defer { auxiliaryAction = false }
         guard hasProxyBackup else {
@@ -3555,7 +3572,6 @@ struct ContentView: View {
 
     var body: some View {
         let p = model.presentation
-        let binding = model.statusBarPresentation()
         VStack(spacing: 0) {
             // Hero section: 23 pt below ~44 pt titlebar, 64 pt icon, 12 pt gap, 28 pt title, optional hint, 24 pt bottom.
             VStack(spacing: 12) {
@@ -3617,7 +3633,6 @@ struct ContentView: View {
                         Button("更换…") {
                             model.importTeamKey()
                         }
-                        .disabled(!binding.canStartAction)
                         .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
                         .accessibilityLabel("更换团队密钥")
                     }
@@ -3638,10 +3653,10 @@ struct ContentView: View {
             // Single primary action at bottom (332×36, 20 pt top margin).
             // Deliberately no `.keyboardShortcut(.defaultAction)` so Return never cascades from Connect into Disconnect.
             Button(p.ctaTitle) {
-                model.performPrimaryAction(binding)
+                model.performPrimaryAction()
             }
             .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast, reduceMotion: reduceMotion))
-            .disabled(!model.menuInputs.allowsPrimary(binding))
+            .disabled(p.ctaDisabled)
             .padding(.top, 20)
 
             // Conditional secondary recovery link only when a valid session proxy backup exists.
@@ -3649,7 +3664,6 @@ struct ContentView: View {
                 Button("恢复系统代理") {
                     model.restoreSystemProxy()
                 }
-                .disabled(!binding.canStartAction)
                 .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
                 .padding(.top, 6)
             }
@@ -3798,7 +3812,7 @@ struct DiagnosticsPanelView: View {
                         Button("检查出口") {
                             Task { await model.checkExit() }
                         }
-                        .disabled(!model.statusBarPresentation().canStartAction || model.phase.isRecovery)
+                        .disabled(model.phase.isBusy || model.exitCheckBusy)
                         Spacer(minLength: 8)
                         if model.exitCheckBusy {
                             ProgressView()
@@ -3818,7 +3832,7 @@ struct DiagnosticsPanelView: View {
                             Button("快速自检（免管理员）") {
                                 Task { await model.quickCheck() }
                             }
-                            .disabled(!model.statusBarPresentation().canStartAction || model.phase.isConnected)
+                            .disabled(model.quickCheckBusy || model.phase.isBusy || model.phase.isConnected)
                             Spacer(minLength: 8)
                             if model.quickCheckBusy {
                                 ProgressView()
@@ -3878,6 +3892,7 @@ final class EscapeClosingPanel: NSPanel {
     }
 }
 
+#if AGENT_CLI
 // MARK: - CLI modes (used for real-machine verification without launching the UI)
 
 enum CLI {
@@ -4470,7 +4485,9 @@ enum CLI {
         return 0
     }
 }
+#endif
 
+#if AGENT_CLI || MENU036_TEST
 /// Built-in test for the 0.2.4 session-scoped system-proxy backup. No real
 /// network service is touched: every networksetup call goes to a shell stub that
 /// only records its arguments.
@@ -5367,6 +5384,7 @@ enum UIStateMachineTest {
         return failed == 0 ? 0 : 1
     }
 }
+#endif
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -5510,51 +5528,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    private func quitRoute() -> MenuQuitRoute {
-        let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
-        let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
-        let evidence = TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes
-        return .resolve(cli: model.cliSessionActive || TunProbe.cliSessionRunning(), evidence: evidence,
-                        guiWarning: model.phase.isConnected || model.phase.isRecovery)
-    }
-
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.statusBarPresentation().canQuit else { return .terminateCancel }
+        guard !model.quitDialog, !model.isTerminating else { return .terminateCancel }
         model.quitDialog = true
         defer { model.quitDialog = false }
         statusMenu?.refresh()
-        let plan = quitRoute()
-
-        func confirm(_ alert: NSAlert, _ button: NSApplication.ModalResponse) -> Bool {
-            let route = quitRoute()
-            let epoch = model.actionEpoch
-            return route.acceptsConfirmation(accepted: alert.runModal() == button, shownEpoch: epoch,
-                                             currentEpoch: model.actionEpoch, current: quitRoute())
+        let reply = confirmBuild20Termination(sender)
+        if reply == .terminateNow {
+            model.isTerminating = true
+            protection?.cancel()
         }
+        return reply
+    }
 
-        if plan == .confirmCleanup {
+    private func confirmBuild20Termination(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
+        let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
+        if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes {
             let alert = NSAlert()
             alert.messageText = "连接可能仍在运行。要断开并退出吗？"
             alert.informativeText = "退出前会尝试断开连接（需要管理员授权）。若断开失败，可重新打开应用再次断开。"
             alert.addButton(withTitle: "断开并退出")
             alert.addButton(withTitle: "取消")
-            guard confirm(alert, .alertFirstButtonReturn), quitRoute() == plan else { return .terminateCancel }
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
             if !model.cleanupBeforeQuit() {
                 let warn = NSAlert()
                 warn.messageText = "断开失败"
                 warn.informativeText = "上次连接可能仍在运行。建议取消并重试断开，或退出后重新打开应用再次断开。"
                 warn.addButton(withTitle: "取消")
                 warn.addButton(withTitle: "仍然退出")
-                guard confirm(warn, .alertSecondButtonReturn) else { return .terminateCancel }
+                return warn.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
             }
-        } else if plan == .warnUnconfirmed {
-            let alert = NSAlert()
-            alert.messageText = "图形界面清理仍未确认"
-            alert.informativeText = "退出不会断开终端连接。请保留记录并联系负责人核验。"
-            alert.addButton(withTitle: "取消")
-            alert.addButton(withTitle: "仍然退出")
-            guard confirm(alert, .alertSecondButtonReturn) else { return .terminateCancel }
-        } else if !model.cliSessionActive && !TunProbe.cliSessionRunning() && !model.restoreProxyBeforeQuit() {
+        } else if !model.restoreProxyBeforeQuit() {
             let alert = NSAlert()
             alert.messageText = "连接已断开，系统代理未恢复。"
             alert.informativeText = model.hasProxyBackup
@@ -5562,10 +5567,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 : "请在系统设置中检查网络代理。"
             alert.addButton(withTitle: "返回重试")
             alert.addButton(withTitle: "仍然退出")
-            guard confirm(alert, .alertSecondButtonReturn) else { return .terminateCancel }
+            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
         }
-        model.isTerminating = true
-        protection?.cancel()
         return .terminateNow
     }
 
@@ -5607,7 +5610,7 @@ enum ClaudeGuardMVPApp {
         guard ["--mvp-cli", "--selftest"].contains(CommandLine.arguments.dropFirst().first ?? "") else { exit(2) }
         _ = CLI.runIfRequested()
         #else
-        guard !CLI.runIfRequested() else { return }
+        if CommandLine.arguments.dropFirst().first?.hasPrefix("--") == true { exit(2) }
         let app = NSApplication.shared
         if let id = Bundle.main.bundleIdentifier,
            let existing = NSRunningApplication.runningApplications(withBundleIdentifier: id)
