@@ -2461,6 +2461,175 @@ enum GUIKeySelection {
     }
 }
 
+#if !AGENT_CLI
+import SystemConfiguration
+
+// Read only the effective proxy flags and service metadata. Never collect
+// the environment, adopt/quarantine a backup or retain endpoints/PAC URLs.
+enum ProxyObservation {
+    static let patterns = ["State:/Network/Global/(Proxies|IPv4|IPv6)",
+                           "(State|Setup):/Network/Service/[^/]+/Proxies"]
+    static func read() -> LiveProxy {
+        guard let current = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return .unknown }
+        if enabled(current) == true { return .enabled }
+        let records = SCDynamicStoreCopyMultiple(nil, nil, patterns as CFArray) as? [String: Any]
+        return classify(current, records)
+    }
+
+    private static func enabled(_ dictionary: [String: Any]) -> Bool? {
+        var valid = true
+        for key in ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable",
+                    "ProxyAutoDiscoveryEnable", "FTPEnable", "RTSPEnable"] {
+            guard let value = dictionary[key] else { continue }
+            guard let flag = value as? NSNumber else { valid = false; continue }
+            if flag == 1 { return true }
+            if flag != 0 { valid = false }
+        }
+        return valid ? false : nil
+    }
+
+    static func classify(_ current: [String: Any]?, _ records: [String: Any]?) -> LiveProxy {
+        guard let current, let active = enabled(current) else { return .unknown }
+        if active { return .enabled }
+        guard let records else { return .unknown }
+        let primary = ["IPv4", "IPv6"].compactMap {
+            (records["State:/Network/Global/" + $0] as? [String: Any])?["PrimaryService"] as? String
+        }
+        var other = false
+        for (key, value) in records where key.hasSuffix("/Proxies") {
+            guard let flags = value as? [String: Any], let on = enabled(flags) else { return .unknown }
+            if on {
+                let parts = key.split(separator: "/")
+                guard parts.count == 5, !primary.isEmpty, !primary.contains(String(parts[3])) else {
+                    return .unknown // conflicting effective and primary snapshots
+                }
+                other = true
+            }
+        }
+        return other ? .otherService : .off
+    }
+}
+
+// One outstanding synchronous SystemConfiguration read, even on timeout.
+// The deadline is for accepting a result, not for killing a system thread.
+@MainActor
+final class ProxyWatch {
+    typealias Completion = @MainActor (LiveProxy) -> Void
+    typealias Reader = (@escaping Completion) -> Void
+    private let read: Reader
+    private let attention: @MainActor () -> Void
+    private weak var model: AppModel?
+    private var store: SCDynamicStore?
+    private var poll: Task<Void, Never>?
+    private var deadline: Task<Void, Never>?
+    private var epoch = 0
+    // The physical read holds its slot until completion, even after timeout.
+    // Cancellation alone cannot retract a deadline already queued on MainActor.
+    private final class Attempt {}
+    private var activeRead: Attempt?
+    #if MENU036_TEST
+    private(set) var queuedTimeout: (@MainActor () -> Void)?
+    #endif
+    private var pending = false
+    private var warned = false
+    private let interval: Duration
+    private let limit: Duration
+
+    init(model: AppModel, interval: Duration = .seconds(8), limit: Duration = .seconds(2),
+         read: @escaping Reader = { finish in
+             DispatchQueue.global(qos: .utility).async {
+                 let result = ProxyObservation.read()
+                 DispatchQueue.main.async { finish(result) }
+             }
+         }, attention: @escaping @MainActor () -> Void = { _ = NSApp.requestUserAttention(.informationalRequest) }) {
+        self.model = model
+        self.interval = interval
+        self.limit = limit
+        self.read = read
+        self.attention = attention
+    }
+
+    func subscribe() {
+        guard let store = SCDynamicStoreCreate(nil, "Claude Guard proxy observation" as CFString,
+            { _, _, _ in
+                Task { @MainActor in (NSApp.delegate as? AppDelegate)?.proxyChanged() }
+            }, nil),
+              SCDynamicStoreSetNotificationKeys(store, nil, ProxyObservation.patterns as CFArray),
+              SCDynamicStoreSetDispatchQueue(store, .main) else { return } // polling remains available
+        self.store = store
+    }
+
+    func transition() {
+        epoch += 1
+        poll?.cancel()
+        deadline?.cancel()
+        deadline = nil
+        pending = false
+        warned = false
+        guard let model else { return }
+        model.liveProxy = nil
+        guard model.phase.isConnected else { return }
+        let token = epoch
+        poll = Task { [weak self, interval] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, self.epoch == token else { return }
+                self.request()
+            }
+        }
+        request()
+    }
+
+    func request() {
+        guard let model, model.phase.isConnected else { return }
+        if activeRead != nil {
+            pending = true
+            if deadline == nil { publish(.unknown) }
+            return
+        }
+        let attempt = Attempt()
+        activeRead = attempt
+        let token = epoch
+        let generation = model.sessionGeneration
+        let expires = ContinuousClock.now + limit
+        let expire: @MainActor () -> Void = { [weak self] in
+            guard let self, self.activeRead === attempt, self.deadline != nil,
+                  token == self.epoch, generation == self.model?.sessionGeneration else { return }
+            self.deadline = nil
+            self.publish(.unknown)
+        }
+        #if MENU036_TEST
+        queuedTimeout = expire
+        #endif
+        deadline = Task {
+            do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
+            expire()
+        }
+        read { [weak self] result in
+            guard let self, self.activeRead === attempt else { return }
+            let inTime = self.deadline != nil && ContinuousClock.now < expires
+            self.activeRead = nil
+            self.deadline?.cancel()
+            self.deadline = nil
+            if self.epoch == token, generation == self.model?.sessionGeneration {
+                self.publish(inTime ? result : .unknown)
+            }
+            if self.pending {
+                self.pending = false
+                self.request()
+            }
+        }
+    }
+
+    private func publish(_ value: LiveProxy) {
+        guard let model, model.phase.isConnected, model.liveProxy != value else { return }
+        model.liveProxy = value
+        if value == .enabled && !warned { warned = true; attention() }
+        if value == .off || value == .otherService { warned = false }
+    }
+}
+#endif
+
 @MainActor
 final class AppModel: ObservableObject {
     typealias ConnectStage = MenuInputs.ConnectStage
@@ -2478,8 +2647,19 @@ final class AppModel: ObservableObject {
     @Published var isTerminating = false {
         didSet { menuState.observe(oldValue, isTerminating) }
     }
+    #if !AGENT_CLI
+    var proxyWatch: ProxyWatch?
+    #endif
+    @Published fileprivate var liveProxy: LiveProxy? {
+        didSet { menuState.observe(oldValue, liveProxy) }
+    }
     @Published var phase: Phase = .checkingStatus {
-        didSet { menuState.observe(oldValue, phase) }
+        didSet {
+            menuState.observe(oldValue, phase)
+            #if !AGENT_CLI
+            if oldValue.isConnected != phase.isConnected { proxyWatch?.transition() }
+            #endif
+        }
     }
     @Published var teamKeyPath: String = "" {
         didSet { menuState.observe(oldValue, teamKeyPath) }
@@ -2555,7 +2735,7 @@ final class AppModel: ObservableObject {
     /// the connect-time backup (the Air reused an old 7890 file).
     private var proxySnapshotFromThisRun = false
     /// Monotonic token so stale async callbacks can never flip the window back to `.connected`.
-    private var sessionGeneration: UInt64 = 0 {
+    fileprivate private(set) var sessionGeneration: UInt64 = 0 {
         didSet {
             if menuState.observe(oldValue, sessionGeneration) { menuInvalidated.send(()) }
         }
@@ -2590,7 +2770,8 @@ final class AppModel: ObservableObject {
                    tunConflict: tunConflict, hasLegacyServiceWarning: hasLegacyServiceWarning,
                    hasTailscaleDNSWarning: hasTailscaleDNSWarning, transientNotice: transientNotice,
                    exitCheckBusy: exitCheckBusy, quickCheckBusy: quickCheckBusy,
-                   quitDialog: quitDialog, isTerminating: isTerminating, refreshing: isRefreshing || auxiliaryAction)
+                   quitDialog: quitDialog, isTerminating: isTerminating, refreshing: isRefreshing || auxiliaryAction,
+                   liveProxy: liveProxy)
     }
 
     var presentation: MainWindowPresentation { menuInputs.main }
@@ -5422,6 +5603,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.setAccessibilityLabel(p.accessibilityLabel)
     }
 
+    #if !AGENT_CLI
+    fileprivate func proxyChanged() { model.proxyWatch?.request() }
+    func applicationDidBecomeActive(_ notification: Notification) { proxyChanged() }
+    #endif
+
     private func observeProtection() {
         // A window can disappear while the session still requires protection.
         phaseObservation = model.$phase.map(\.isConnected).removeDuplicates().sink { [weak self] connected in
@@ -5447,6 +5633,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenu = StatusBarMenuBinder(model: model, showWindow: { [weak self] in self?.showMainWindow() },
                                          onRender: { [weak self] in self?.renderStatus($0) })
         statusItem?.menu = statusMenu?.menu
+        #endif
+        #if !AGENT_CLI && !MENU036_TEST
+        model.proxyWatch = ProxyWatch(model: model)
+        model.proxyWatch?.subscribe()
         #endif
         observeProtection()
         let contentView = ContentView(onIntrinsicHeightChange: { [weak self] height in

@@ -25,7 +25,124 @@ enum Menu036UT {
         }
     }
 
+    // No window, preferences, real proxy store, network, TUN or admin tools.
+    static func proxyWatchTests() async {
+        let primary = "State:/Network/Global/IPv4"
+        let other = "Setup:/Network/Service/other/Proxies"
+        let current = "State:/Network/Service/current/Proxies"
+        let on = ["HTTPSEnable": 1]
+        let off = ["HTTPSEnable": 0]
+        let routes = [primary: ["PrimaryService": "current"]]
+        for flag in ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable",
+                     "ProxyAutoDiscoveryEnable", "FTPEnable", "RTSPEnable"] {
+            precondition(ProxyObservation.classify([flag: 1], nil) == .enabled)
+        }
+        precondition(ProxyObservation.classify(nil, routes) == .unknown)
+        precondition(ProxyObservation.classify(off, nil) == .unknown)
+        precondition(ProxyObservation.classify(["HTTPEnable": "bad"], routes) == .unknown)
+        precondition(ProxyObservation.classify(off, routes) == .off)
+        precondition(ProxyObservation.classify(off, [other: on]) == .unknown)
+        precondition(ProxyObservation.classify(off, [primary: routes[primary]!, other: on]) == .otherService)
+        precondition(ProxyObservation.classify(off, [primary: routes[primary]!, current: on]) == .unknown)
+
+        let model = AppModel(simulatedKeyPath: "")
+        let connected = AppModel.Phase.connected(ip: "fixture", region: nil)
+        var reads = [ProxyWatch.Completion]()
+        var alerts = 0
+        let watch = ProxyWatch(model: model, interval: .seconds(60), limit: .milliseconds(100),
+                               read: { reads.append($0) }, attention: { alerts += 1 })
+        model.proxyWatch = watch
+        func finish(_ result: LiveProxy) {
+            precondition(reads.count == 1)
+            reads.removeFirst()(result)
+        }
+        func sample(_ result: LiveProxy) {
+            watch.request()
+            finish(result)
+            precondition(model.presentation.hint == result.notice)
+            precondition(model.statusBarPresentation().reason == result.notice)
+            precondition(model.presentation.ctaAction == .disconnect && !model.presentation.ctaDisabled)
+            precondition(model.statusBarPresentation().action == .disconnect)
+        }
+        watch.request()
+        precondition(reads.isEmpty)
+        model.phase = connected
+        finish(.off)
+        sample(.enabled)
+        precondition(model.presentation.icon == .warning && model.statusBarPresentation().icon == .warning)
+        precondition(model.presentation.exitText == "应用路径待确认")
+        let epoch = model.actionEpoch
+        for _ in 0..<20 { watch.request() }
+        finish(.enabled)
+        finish(.enabled)
+        precondition(reads.isEmpty && alerts == 1 && model.actionEpoch == epoch)
+        sample(.unknown)
+        sample(.enabled)
+        precondition(alerts == 1)
+        sample(.otherService)
+        precondition(model.presentation.icon == .connected && alerts == 1)
+        sample(.enabled)
+        sample(.off)
+        precondition(model.presentation.hint == nil && model.statusBarPresentation().icon == .connected)
+        precondition(alerts == 2)
+        // Force callbacks after sleep, without relying on scheduler timing.
+        watch.request()
+        let oldExpiry = watch.queuedTimeout!
+        let oldCompletion = reads[0]
+        watch.request()
+        finish(.off) // starts pending read in the same epoch and generation
+        let newExpiry = watch.queuedTimeout!
+        oldExpiry()
+        oldCompletion(.enabled)
+        precondition(model.presentation.hint == nil && alerts == 2 && reads.count == 1)
+        newExpiry() // old callbacks must not have disarmed this deadline
+        precondition(model.presentation.hint == LiveProxy.unknown.notice)
+        watch.request()
+        finish(.enabled) // expired, releases only its own slot
+        precondition(model.presentation.hint == LiveProxy.unknown.notice && alerts == 2)
+        finish(.off)
+        newExpiry()
+        precondition(model.presentation.hint == nil)
+        watch.request()
+        let obsolete = watch.queuedTimeout!
+        model.advanceGenerationForMenuTest()
+        obsolete()
+        precondition(model.presentation.hint == nil)
+        finish(.enabled)
+        precondition(alerts == 2 && model.presentation.hint == nil)
+        watch.request()
+        model.phase = .disconnecting
+        model.phase = connected
+        finish(.enabled) // from the previous connected phase
+        precondition(alerts == 2 && model.presentation.hint == LiveProxy.unknown.notice)
+        finish(.off)
+        watch.request()
+        try? await Task.sleep(for: .milliseconds(200))
+        precondition(model.presentation.hint == LiveProxy.unknown.notice)
+        finish(.enabled)
+        precondition(alerts == 2 && model.presentation.hint == LiveProxy.unknown.notice)
+        model.phase = .idle
+        watch.request()
+        precondition(reads.isEmpty && !model.proxyAnyServiceEnabled && !model.hasProxyBackup)
+
+        // The production poll loop does not depend on a visible window.
+        var polls = 0
+        model.proxyWatch = ProxyWatch(model: model, interval: .milliseconds(30),
+            read: { done in polls += 1; done(polls == 1 ? .off : .enabled) },
+            attention: { alerts += 1 })
+        model.phase = connected
+        precondition(polls == 1)
+        for _ in 0..<100 where polls < 2 { try? await Task.sleep(for: .milliseconds(5)) }
+        precondition(polls >= 2 && alerts == 3 && model.presentation.hint == LiveProxy.enabled.notice)
+        model.phase = .idle
+        let stopped = polls
+        try? await Task.sleep(for: .milliseconds(70))
+        precondition(polls == stopped && alerts == 3)
+        print("ProxyWatch fixtures passed (flags, mixed services, deadline, coalescing, epochs, windowless poll)")
+    }
+
     static func main() async {
+        await proxyWatchTests()
         precondition(UIStateMachineTest.run() == 0)
         let selected = "/private/fake.teamkey"
         precondition(GUIKeySelection.path(in: ["teamKeyPath": selected]).isEmpty)

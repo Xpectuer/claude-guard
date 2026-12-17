@@ -17,6 +17,19 @@ enum TeamKeyStatus: Equatable {
     }
 }
 
+enum LiveProxy: Equatable {
+    case off, enabled, unknown, otherService
+
+    var notice: String? {
+        switch self {
+        case .off: return nil
+        case .enabled: return "系统代理已开启，部分应用可能绕过 Claude Guard。请关闭其他代理后复核。"
+        case .unknown: return "系统代理状态未知，暂时无法确认应用的连接路径。"
+        case .otherService: return "其他网络服务已开启代理，切换网络后请复核。"
+        }
+    }
+}
+
 struct MainWindowPresentation: Equatable {
     enum HeroIcon: Equatable {
         case idle
@@ -89,7 +102,8 @@ struct MainWindowPresentation: Equatable {
         hasConflictingTun: Bool,
         hasLegacyServiceWarning: Bool,
         hasTailscaleDNSWarning: Bool,
-        transientNotice: String?
+        transientNotice: String?,
+        liveProxy: LiveProxy? = nil
     ) -> MainWindowPresentation {
         let keyDisp = keyDisplay(for: teamKeyStatus)
 
@@ -200,10 +214,10 @@ struct MainWindowPresentation: Equatable {
         case .connected(_, let region):
             let exitLabel = region.map { "\($0) · 已验证" } ?? "已验证"
             return MainWindowPresentation(
-                icon: .connected,
+                icon: (liveProxy == .enabled || liveProxy == .unknown) ? .warning : .connected,
                 title: "已连接",
-                hint: transientNotice,
-                exitText: exitLabel,
+                hint: liveProxy?.notice ?? transientNotice,
+                exitText: (liveProxy == .enabled || liveProxy == .unknown) ? "应用路径待确认" : exitLabel,
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
                 keyIsAlert: keyDisp.isAlert,
@@ -502,6 +516,7 @@ struct MenuInputs: Equatable {
     var quitDialog: Bool
     var isTerminating: Bool
     var refreshing = false
+    var liveProxy: LiveProxy? = nil
 
     var main: MainWindowPresentation {
         MainWindowPresentation.resolve(
@@ -515,7 +530,8 @@ struct MenuInputs: Equatable {
             hasConflictingTun: tunConflict != nil,
             hasLegacyServiceWarning: hasLegacyServiceWarning,
             hasTailscaleDNSWarning: hasTailscaleDNSWarning,
-            transientNotice: transientNotice
+            transientNotice: transientNotice,
+            liveProxy: liveProxy
         )
     }
 
@@ -554,7 +570,11 @@ struct MenuInputs: Equatable {
                 reason = "上次连接可能仍在运行。"
                 if disconnect { action = .disconnect }
             } else if phase.isConnected {
-                if proxyAnyServiceEnabled || proxyRestoreFailed || main.icon != .connected {
+                if let notice = liveProxy?.notice {
+                    icon = liveProxy == .enabled ? .warning : .unconfirmed
+                    title = liveProxy == .enabled ? "系统代理已开启" : "已连接 · 代理提示"
+                    reason = notice
+                } else if (liveProxy == nil && proxyAnyServiceEnabled) || proxyRestoreFailed || main.icon != .connected {
                     icon = .unconfirmed
                     title = "连接状态待确认"
                     reason = "请在主窗口核查代理状态。"
@@ -584,6 +604,9 @@ struct MenuInputs: Equatable {
                 // Preserve build 20's advisory CTA. The original preflight still runs.
                 action = .connect
             }
+        }
+        if cliSessionActive, phase.isConnected, let notice = liveProxy?.notice {
+            reason = notice + (reason ?? "")
         }
         let showPrimary = main.ctaAction == .connect || main.ctaAction == .disconnect
             || phase.isBusy || phase.isRecovery || (cliSessionActive && phase.isConnected)
