@@ -70,7 +70,7 @@ check_no_allow_acl() {
     local target="$1"
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${target}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]'; then
+    if grep -Eq '^[[:space:]]+[0-9]+:[[:space:]].*[[:space:]]allow[[:space:]]' <<< "${acl_lines}"; then
         echo "ERROR: security boundary violation: unexpected allow ACL entry on ${target}" >&2
         exit 1
     fi
@@ -80,7 +80,7 @@ check_no_extended_acl() {
     local target="$1"
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${target}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         echo "ERROR: security boundary violation: unexpected extended ACL entry on ${target}" >&2
         exit 1
     fi
@@ -118,12 +118,12 @@ verify_root_dir_component() {
             echo "ERROR: group-writable directory ${dir_path} (mode=${mode_oct})" >&2
             exit 1
         fi
-        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
             echo "ERROR: untrusted group gid=${gid} on group-writable directory ${dir_path}" >&2
             exit 1
         fi
     elif [ "${require_gid_when_ro}" -eq 1 ]; then
-        if ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+        if ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
             echo "ERROR: untrusted group gid=${gid} at ${dir_path}" >&2
             exit 1
         fi
@@ -150,7 +150,7 @@ verify_root_file_if_exists() {
     uid="$(/usr/bin/stat -f '%u' "${file_path}")"
     gid="$(/usr/bin/stat -f '%g' "${file_path}")"
     mode_oct="$(/usr/bin/stat -f '%OLp' "${file_path}")"
-    if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq "${allowed_gid_regex}"; then
+    if [ "${uid}" -ne 0 ] || ! grep -Eq "${allowed_gid_regex}" < <(printf '%s' "${gid}"); then
         echo "ERROR: untrusted file owner/group (${uid}:${gid}) at ${file_path}" >&2
         exit 1
     fi
@@ -552,7 +552,7 @@ verify_app_bundle_if_exists() {
         local uid gid
         uid="$(/usr/bin/stat -f '%u' "${entry}")"
         gid="$(/usr/bin/stat -f '%g' "${entry}")"
-        if [ "${uid}" -ne 0 ] || ! printf '%s' "${gid}" | grep -Eq '^(0|80)$'; then
+        if [ "${uid}" -ne 0 ] || ! grep -Eq '^(0|80)$' < <(printf '%s' "${gid}"); then
             scan_err="ERROR: untrusted owner/group (${uid}:${gid}) inside ${app_path}: ${entry}"
             break
         fi
@@ -776,7 +776,7 @@ verify_static_root_service_binary() {
     [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || return 1
     local acl_lines
     acl_lines="$(inspect_extended_acl_lines "${svc_bin}")"
-    if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+    if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
         return 1
     fi
     return 0
@@ -798,7 +798,7 @@ verify_launchdaemon_bound_to_root() {
         mode_dec=$((8#${mode_oct}))
         [ "${uid}" -eq 0 ] && [ "${gid}" -eq 0 ] && [ $((mode_dec & 0022)) -eq 0 ] || continue
         acl_lines="$(inspect_extended_acl_lines "${plist_candidate}")"
-        if printf '%s\n' "${acl_lines}" | grep -Eq '[^[:space:]]'; then
+        if grep -Eq '[^[:space:]]' <<< "${acl_lines}"; then
             continue
         fi
         prog0="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "${plist_candidate}" 2>/dev/null || true)"
@@ -1881,7 +1881,7 @@ parse_proxy_state_tuple() {
     if [ "${mode}" = "hostport" ]; then
         srv="$(extract_typed_marker_field "${base_path}.server" "string")" || return 1
         port_raw="$(extract_typed_marker_field "${base_path}.port" "integer")" || return 1
-        printf '%s' "${port_raw}" | grep -Eq '^[0-9]+$' || return 1
+        grep -Eq '^[0-9]+$' < <(printf '%s' "${port_raw}") || return 1
         if [ "${port_raw}" -lt 0 ] || [ "${port_raw}" -gt 65535 ]; then
             return 1
         fi
@@ -1985,7 +1985,7 @@ restore_owned_system_proxies() {
 
     local entry_count
     entry_count="$(/usr/bin/plutil -extract "owned_system_proxies" raw -o - "${OWNERSHIP_MARKER}" 2>/dev/null)" || return 1
-    if ! printf '%s' "${entry_count}" | grep -Eq '^[0-9]+$'; then
+    if ! grep -Eq '^[0-9]+$' < <(printf '%s' "${entry_count}"); then
         echo "ERROR: invalid owned_system_proxies count '${entry_count}' in ${OWNERSHIP_MARKER}; retaining marker" >&2
         return 1
     fi
@@ -2094,7 +2094,7 @@ restore_owned_system_proxies() {
             IFS='|' read -r p_en p_srv p_port <<< "${p_tuple}"
             cur_srv="$(parse_networksetup_required_kv "${cur_out}" "Server")" || return 1
             cur_port="$(parse_networksetup_required_kv "${cur_out}" "Port")" || return 1
-            printf '%s' "${cur_port}" | grep -Eq '^[0-9]+$' || return 1
+            grep -Eq '^[0-9]+$' < <(printf '%s' "${cur_port}") || return 1
             [ "${cur_srv}" = "(null)" ] && [ "${cur_en}" = "false" ] && cur_srv=""
 
             local is_written=0 is_half_done=0 is_previous=0
