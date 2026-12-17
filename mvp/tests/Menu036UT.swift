@@ -85,8 +85,29 @@ enum Menu036UT {
         sample(.off)
         precondition(model.presentation.hint == nil && model.statusBarPresentation().icon == .connected)
         precondition(alerts == 2)
+        // Force callbacks after sleep, without relying on scheduler timing.
         watch.request()
+        let oldExpiry = watch.queuedTimeout!
+        let oldCompletion = reads[0]
+        watch.request()
+        finish(.off) // starts pending read in the same epoch and generation
+        let newExpiry = watch.queuedTimeout!
+        oldExpiry()
+        oldCompletion(.enabled)
+        precondition(model.presentation.hint == nil && alerts == 2 && reads.count == 1)
+        newExpiry() // old callbacks must not have disarmed this deadline
+        precondition(model.presentation.hint == LiveProxy.unknown.notice)
+        watch.request()
+        finish(.enabled) // expired, releases only its own slot
+        precondition(model.presentation.hint == LiveProxy.unknown.notice && alerts == 2)
+        finish(.off)
+        newExpiry()
+        precondition(model.presentation.hint == nil)
+        watch.request()
+        let obsolete = watch.queuedTimeout!
         model.advanceGenerationForMenuTest()
+        obsolete()
+        precondition(model.presentation.hint == nil)
         finish(.enabled)
         precondition(alerts == 2 && model.presentation.hint == nil)
         watch.request()

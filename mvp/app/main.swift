@@ -2523,7 +2523,13 @@ final class ProxyWatch {
     private var poll: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var epoch = 0
-    private var busy = false
+    // The physical read holds its slot until completion, even after timeout.
+    // Cancellation alone cannot retract a deadline already queued on MainActor.
+    private final class Attempt {}
+    private var activeRead: Attempt?
+    #if MENU036_TEST
+    private(set) var queuedTimeout: (@MainActor () -> Void)?
+    #endif
     private var pending = false
     private var warned = false
     private let interval: Duration
@@ -2576,28 +2582,37 @@ final class ProxyWatch {
 
     func request() {
         guard let model, model.phase.isConnected else { return }
-        if busy {
+        if activeRead != nil {
             pending = true
             if deadline == nil { publish(.unknown) }
             return
         }
-        busy = true
+        let attempt = Attempt()
+        activeRead = attempt
         let token = epoch
         let generation = model.sessionGeneration
         let expires = ContinuousClock.now + limit
-        deadline = Task { [weak self] in
-            do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
-            guard let self, token == self.epoch, generation == self.model?.sessionGeneration else { return }
+        let expire: @MainActor () -> Void = { [weak self] in
+            guard let self, self.activeRead === attempt, self.deadline != nil,
+                  token == self.epoch, generation == self.model?.sessionGeneration else { return }
             self.deadline = nil
             self.publish(.unknown)
         }
+        #if MENU036_TEST
+        queuedTimeout = expire
+        #endif
+        deadline = Task {
+            do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
+            expire()
+        }
         read { [weak self] result in
-            guard let self else { return }
-            self.busy = false
+            guard let self, self.activeRead === attempt else { return }
+            let inTime = self.deadline != nil && ContinuousClock.now < expires
+            self.activeRead = nil
             self.deadline?.cancel()
             self.deadline = nil
             if self.epoch == token, generation == self.model?.sessionGeneration {
-                self.publish(ContinuousClock.now < expires ? result : .unknown)
+                self.publish(inTime ? result : .unknown)
             }
             if self.pending {
                 self.pending = false
