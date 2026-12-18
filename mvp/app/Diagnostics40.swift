@@ -520,8 +520,22 @@ extension Diagnostics40 {
             // Snapshot supplies physical order within each source, including
             // across rotation. Mark both sides of every inversion before sorting.
             // Prefix maxima and suffix minima also catch nonadjacent crossings.
+            // A duplicated old row invalidates its own operation. It must
+            // not turn every intervening operation into an inversion.
+            struct Position: Hashable { let run, seq: UInt64 }
+            var seenPositions = Set<Position>()
+            var repeated = Set<Position>()
+            for row in events {
+                let pos = Position(run: row.run, seq: row.seq)
+                if !seenPositions.insert(pos).inserted { repeated.insert(pos) }
+            }
             var high = [Source: (UInt64, UInt64)]()
             for row in events {
+                if repeated.contains(Position(run: row.run, seq: row.seq)) {
+                    excluded46.insert(Action(row))
+                    self.gaps.insert(.invalid)
+                    continue
+                }
                 let key = (row.run, row.seq)
                 if let seen = high[row.src], seen >= key {
                     excluded46.insert(Action(row))
@@ -530,6 +544,7 @@ extension Diagnostics40 {
             }
             var low = [Source: (UInt64, UInt64)]()
             for row in events.reversed() {
+                if repeated.contains(Position(run: row.run, seq: row.seq)) { continue }
                 let key = (row.run, row.seq)
                 if let seen = low[row.src], seen <= key {
                     excluded46.insert(Action(row))
@@ -893,7 +908,7 @@ extension Diagnostics40 {
             if exporter.build == 46 {
                 header += ["shutdownBranch=unknown", "signal=unknown", "cleanupStart=unknown",
                            "cleanupEnd=unknown", "exitOrExec=unknown",
-                           "stopNote=请求键为版本/客户端/run/op/非零代次/request46。仅列本方派发与返回。baseline 仅在本 run/代次内标记连接基准。返回行携带派发记录后至返回记录前的异步观测，可能早于停止脚本启动。仅比较特征，不能证明停后状态、同一实例或排除同 PID exec、索引复用。noReturnAtCut 仅指该截点记录器仍待回执，不证明脚本还在运行。缺行不推定未派发或超时。"]
+                           "stopNote=请求键为版本/客户端/run/op/非零代次/request46。仅列本方派发与返回。baseline 仅在本 run/代次内标记连接基准。返回行携带派发记录后至返回记录前的异步观测，可能早于停止脚本启动。仅比较特征，不能证明停后状态、同一实例或排除同 PID exec、索引复用。截点未返回仅指该截点记录器仍待回执，不证明脚本还在运行。缺行不推定未派发或超时。"]
             }
             if Release.supportsEvidence44(exporter.build) {
                 header += ["coreExitReason=unknown", "externalSender=unknown",
