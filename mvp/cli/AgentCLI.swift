@@ -47,7 +47,9 @@ enum AgentCLI {
     static var running: Int32? {
         let call = Diagnostics40Trace.current?.dispatch(.coreState)
         guard let pid = Int32(read("mihomo.pid") ?? ""), pid > 1, TunProbe.pidAlive(pid),
-              TunProbe.commandLine(pid)?.contains(state.appendingPathComponent("runtime.yaml").path) == true
+              let command = TunProbe.commandLine(pid),
+              command.contains(" -f " + Probe44.cliPath),
+              Probe44.core(CommandResult(status: 0, output: "\(pid) " + command), path: Probe44.cliPath).pids == [pid]
         else {
             Diagnostics40Trace.current?.core(call, seen: false)
             return nil
@@ -68,12 +70,7 @@ enum AgentCLI {
         }
     }
     static func acquireLock() -> Bool {
-        let fd = open(Env.runtimeDir.appendingPathComponent("cli.lock").path,
-                      O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return false }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true } // Held until exit.
-        close(fd)
-        return false
+        Handoff48.acquire() != nil // Held until process exit, including monitor stop.
     }
     struct Pulse: Codable {
         let session: String
@@ -271,7 +268,7 @@ enum AgentCLI {
     // Do not emit raw log lines, YAML, URLs or arbitrary probe responses.
     static func logs(_ count: Int) -> Object {
         let log = state.appendingPathComponent("mihomo.log")
-        let file = exists(log) ? log : Env.logFile
+        let file = exists(log) ? log : Env.runtimeDir.appendingPathComponent("mihomo.log")
         var events = [String]()
         if exists(file) {
             let tail = Shell.run("/usr/bin/tail", ["-n", String(count), file.path])
@@ -545,10 +542,8 @@ enum AgentCLI {
     }
 
     static func clearConfig() -> Bool {
-        let inputRemoved = removeFile(input)
-        // The GUI uses the same user runtime path.
-        guard !TunProbe.ourProcessRunning() else { return false }
-        return removeFile(Env.runtimeYAML) && inputRemoved
+        guard Handoff48.check(cli: true) else { return false }
+        return Handoff48.removePrivate(input.path) && Handoff48.removePrivate(Env.runtimeYAML.path)
     }
 
     static func startHelperFailure(_ code: Int32) -> (String, String) {
@@ -572,6 +567,10 @@ enum AgentCLI {
         let observation = Diagnostics40Trace.current
         let stage: Diagnostics40.Kind = failure == nil ? .disconnect : .rollback
         observation?.begin(stage)
+        guard Handoff48.check(cli: true, stopping: true) else {
+            observation?.decision(stage, .stop)
+            fail("无法核实 GUI 授权状态或 helper 版本，请检查会话及安装版本")
+        }
         let session = sessionID
         let call = observation?.dispatch(.stop)
         let r = helper("stop")
@@ -580,9 +579,10 @@ enum AgentCLI {
         if r.status == 1 { fail(auth) }
         if r.status == 18 { fail("helper 正忙") }
         if r.status == 15 { fail(auth) }
-        let monitorRemoved = r.status == 0 && removeFile(monitorFile)
-        let configRemoved = clearConfig()
-        if let session, r.status == 0 || sessionID != session {
+        let coreClean = r.status == 0 && Handoff48.check(cli: true)
+        let monitorRemoved = coreClean && removeFile(monitorFile)
+        let configRemoved = coreClean && clearConfig()
+        if let session, coreClean {
             // A monitor removing its own job can be terminated by launchd.
             // Complete file cleanup first and do not rely on a reply from it.
             retire(session)
@@ -590,10 +590,6 @@ enum AgentCLI {
         if fromMonitor { finishCommand(false); exit(1) }
         var result = status()
         result["proxyRestored"] = false
-        let coreClean = r.status == 0 && running == nil &&
-            !["mihomo.pid", "dns-session", "routes-owned", "tun.name"].contains {
-                exists(state.appendingPathComponent($0))
-            }
         result["coreClean"] = coreClean
         result["configRemoved"] = configRemoved
         let clean = coreClean && monitorRemoved && configRemoved &&
@@ -610,13 +606,9 @@ enum AgentCLI {
             observation?.decision(.preflight, .preflight)
             fail("已有会话，请先断开")
         }
-        for file in ["start-body", "stop-body", "verify-runtime"] {
-            let installed = base.appendingPathComponent("helper/" + file)
-            let bundled = Env.resources.appendingPathComponent("cli/" + file)
-            guard FileManager.default.contentsEqual(atPath: installed.path, andPath: bundled.path) else {
-                observation?.decision(.preflight, .preflight)
-                fail("helper 版本不匹配，请先用当前版本 install-helper")
-            }
+        guard Handoff48.check(cli: true) else {
+            observation?.decision(.preflight, .preflight)
+            fail("会话或授权未清理，或 helper 版本不匹配，请检查后用当前版本 install-helper")
         }
         guard TunProbe.explicitHalfRoutes().isEmpty, conflictingTun() == nil,
               let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) else {
@@ -636,31 +628,37 @@ enum AgentCLI {
                 : "无法核实系统代理状态，请检查系统设置"
             done(false, ["error": message, "proxyState": proxy.rawValue])
         }
+        let envelope: stat
+        let source: stat
         do {
-            try writePrivate(raw, to: input)
-            try writePrivate(Data(yaml.utf8), to: Env.runtimeYAML)
+            guard clearConfig() else { throw Handoff48.Failure.unsafe }
+            envelope = try Handoff48.create(raw, at: input.path)
+            source = try Handoff48.create(Data(yaml.utf8), at: Env.runtimeYAML.path)
+            guard Handoff48.check(cli: true), Handoff48.matches(input.path, envelope),
+                  Handoff48.matches(Env.runtimeYAML.path, source) else { throw Handoff48.Failure.unsafe }
         } catch {
             observation?.decision(.config, .config)
-            let removed = clearConfig()
-            done(false, ["error": "无法写入运行配置", "configRemoved": removed,
+            done(false, ["error": "无法写入运行配置", "configRemoved": false,
                          "proxyRestored": false, "proxyState": SystemProxyControl.inspect().rawValue])
         }
         observation?.result(.config, true)
         let startCall = observation?.dispatch(.start)
         let r = helper("start")
         observation?.returned(startCall, status: r.status)
-        let inputRemoved = removeFile(input)
         guard r.status == 0 else {
             observation?.decision(.attempt, .start)
             let mapped = startHelperFailure(r.status)
             saveFailureDiagnostics("helper start exit \(r.status) (\(mapped.0))")
-            let removed = clearConfig()
+            let removed = Handoff48.check(cli: true) &&
+                Handoff48.removePrivate(input.path, expected: envelope) &&
+                Handoff48.removePrivate(Env.runtimeYAML.path, expected: source)
             done(false, ["stage": mapped.0, "error": mapped.1,
                          "code": r.status, "proxyRestored": false, "configRemoved": removed,
                          "proxyState": SystemProxyControl.inspect().rawValue,
                          "diagnosticsSaved": exists(diagnosticsFile), "warnings": warnings()])
         }
-        guard inputRemoved else {
+        guard Handoff48.check(cli: true, stopping: true),
+              Handoff48.removePrivate(input.path, expected: envelope) else {
             observation?.decision(.config, .config)
             stop("无法清理运行输入文件")
         }

@@ -1,4 +1,192 @@
 #!/bin/sh
+# GUI_ONLY_BEGIN
+# Shared GUI transaction. start sources only this section. CLI generation strips it.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+unset PERL5LIB PERL5OPT PERLLIB CDPATH ENV BASH_ENV
+BASE48='/Library/Application Support/ClaudeGuardMVP'
+META48="$BASE48/gui-meta"
+RUN48="$BASE48/gui-run"
+MARK48="$META48/config.present"
+LABEL48=com.claudeguard.mvp.core
+if [ "${0##*/}" != start-mihomo.sh ]; then
+  CORE_SHA48="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+fi
+readonly CORE_SHA48
+rollback48=0
+registering48=0
+
+absent48() {
+  /usr/bin/perl -e 'exit((!lstat($ARGV[0]) && $!{ENOENT}) ? 0 : 1)' "$1"
+}
+acl48() {
+  local list
+  list=$(/bin/ls -lde "$1") || return 1
+  case "$list" in *" allow "*) return 1;; esac
+}
+file48() {
+  [ -f "$1" ] && [ ! -L "$1" ] &&
+    [ "$(/usr/bin/stat -f '%u:%g:%l:%Lp' "$1")" = "0:0:1:$2" ] && acl48 "$1"
+}
+dir48() {
+  [ -d "$1" ] && [ ! -L "$1" ] &&
+    [ "$(/usr/bin/stat -f '%u:%g:%Lp' "$1")" = "0:0:$2" ] && acl48 "$1"
+}
+ensure48() {
+  if absent48 "$1"; then
+    /bin/mkdir -m "$2" "$1" && /usr/sbin/chown root:wheel "$1" || return 1
+  fi
+  dir48 "$1" "$2"
+}
+digest48() {
+  local sum
+  sum=$(/usr/bin/shasum -a 256 <"$1") || return 1
+  [ "${sum%% *}" = "$CORE_SHA48" ]
+}
+finish48() {
+  local status=$?
+  trap - EXIT
+  if [ "$rollback48" = 1 ]; then
+    dispose48 || { echo 'ERROR: incomplete GUI cleanup' >&2; status=21; }
+  fi
+  /bin/rmdir "$BASE48/lock" || status=18
+  exec 9>&-
+  exit "$status"
+}
+enter48() {
+  local p
+  [ "$(id -u)" = 0 ] || return 1
+  for p in / /Library '/Library/Application Support'; do
+    [ ! -L "$p" ] && [ -d "$p" ] && acl48 "$p" &&
+      /usr/bin/perl -e 'my @s=stat $ARGV[0]; exit(!@s || $s[4] || ($s[2]&022) ? 1 : 0)' "$p" || return 1
+  done
+  ensure48 "$BASE48" 755 || return 1
+  p="$BASE48/root.lock"
+  if absent48 "$p"; then (umask 077; set -C; : >"$p") || return 1; fi
+  file48 "$p" 600 || return 1
+  exec 9<>"$p"
+  /usr/bin/lockf -s -t 0 9 && file48 "$p" 600 &&
+    /usr/bin/perl -e 'my @a=stat STDIN; my @b=lstat $ARGV[0]; exit(@a && @b && $a[0]==$b[0] && $a[1]==$b[1] ? 0 : 1)' "$p" <&9 || return 1
+  /bin/mkdir -m 700 "$BASE48/lock" || return 1
+  trap finish48 EXIT
+  trap 'trap - EXIT; exit 18' HUP INT TERM
+  [ "$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory)" = "NFSHomeDirectory: $CONSOLE_HOME" ] || return 1
+  UID48=$(id -u "$CONSOLE_USER") && [ "$UID48" = "$(stat -f %u /dev/console)" ] || return 1
+  if ! absent48 "$BASE48/helper"; then
+    dir48 "$BASE48/helper" 755 && file48 "$BASE48/helper/session.sh" 755 &&
+      /usr/bin/cmp -s "$BASE48/helper/session.sh" "$RES/cli/session.sh" || return 1
+  fi
+  if ! absent48 "$BASE48/session"; then
+    dir48 "$BASE48/session" 711 || return 1
+    for p in mihomo.pid routes-owned dns-session tun.name runtime.yaml runtime.tmp; do
+      absent48 "$BASE48/session/$p" || return 1
+    done
+  fi
+  ensure48 "$META48" 755 && ensure48 "$RUN48" 700 || return 1
+  CFG="$RUN48/runtime.yaml"
+  ENGINE="$RUN48/engine"
+  MIHOMO="$META48/mihomo"
+  LOG="$META48/mihomo.log"
+  if ! absent48 "$LOG"; then
+    [ ! -L "$LOG" ] && [ -f "$LOG" ] && [ "$(stat -f '%u:%g:%l:%Lp' "$LOG")" = 0:0:1:600 ] || return 1
+  fi
+}
+# Bound the command, not the service. A lost reply never proves absence.
+ctl48() {
+  /usr/bin/perl -e 'alarm 10; exec "/bin/launchctl", @ARGV; exit 127' -- "$@"
+}
+# Return success only for a readable service or an explicit not-found response.
+query48() {
+  local rc
+  info48=$(ctl48 print "system/$1" 2>&1) && { [ -n "$info48" ]; return; }
+  rc=$?
+  [ "$rc" = 113 ] || return 1
+  local missing="Could not find service \"$1\" in domain for system"
+  [ "$info48" = "$missing" ] || [ "$info48" = "$(printf 'Bad request.\n%s' "$missing")" ] || return 1
+  info48=''
+}
+field48() {
+  printf '%s\n' "$info48" | /usr/bin/awk -v k="$1" '
+    index($0,"\t"k" = ")==1 {n++; print substr($0,length(k)+5)}
+    END {if(n!=1)exit 1}'
+}
+quiet48() {
+  local snapshot
+  snapshot=$(/bin/ps -axww -o command=) && [ -n "$snapshot" ] || return 1
+  case "$snapshot" in
+    *" -f $CFG"*|*" -f $RUNTIME_DIR/runtime.yaml"*|*" -f $BASE48/session/runtime.yaml"*|*"$MIHOMO "*) return 1;;
+  esac
+}
+identity48() {
+  local cmd born exe
+  case "$1" in ''|0*|1|*[!0-9]*) return 1;; esac
+  born=$(/bin/ps -p "$1" -o lstart=) && [ -n "$born" ] &&
+    exe=$(/bin/ps -ww -p "$1" -o comm=) && [ "$exe" = "$MIHOMO" ] &&
+    cmd=$(/bin/ps -ww -p "$1" -o command=) && [ "$cmd" = "$MIHOMO -d $ENGINE -f $CFG" ] &&
+    [ "$(/bin/ps -p "$1" -o uid= | tr -d ' ')" = 0 ] &&
+    [ "$born" = "$(/bin/ps -p "$1" -o lstart=)" ] || return 1
+  printf '%s %s\n' "$1" "$born"
+}
+ticket48() {
+  file48 "$MARK48" 644 || return 1
+  token48=$(cat "$MARK48") && printf '%s\n' "$token48" | /usr/bin/grep -Eq '^[0-9A-Fa-f-]{36}$' &&
+    [ "$(stat -f %z "$MARK48")" = 37 ] || return 1
+  plist48="$META48/$token48.plist"
+}
+inspect48() {
+  local state
+  fingerprint48=''
+  query48 "$LABEL48" || return 1
+  [ -n "$info48" ] || return 0
+  file48 "$plist48" 644 && file48 "$MIHOMO" 755 && digest48 "$MIHOMO" &&
+    [ "$(field48 path)" = "$plist48" ] && [ "$(field48 program)" = "$MIHOMO" ] || return 1
+  state=$(field48 state) || return 1
+  case "$state" in
+    running)
+      pid48=$(field48 pid) && fingerprint48=$(identity48 "$pid48") || return 1
+      if ! absent48 "$RUN48/identity"; then
+        file48 "$RUN48/identity" 600 && [ "$(cat "$RUN48/identity")" = "$fingerprint48" ] || return 1
+      else
+        [ "$registering48" = 1 ] || return 1
+      fi;;
+    'not running'|exited)
+      case "$info48" in *"$(printf '\t')pid = "*) return 1;; esac
+      quiet48 || return 1;;
+    *) return 1;;
+  esac
+}
+ready48() {
+  inspect48 && [ -n "$fingerprint48" ] && [ "$pid48" = "$NEWPID" ] && file48 "$RUN48/identity" 600
+}
+dispose48() {
+  local first n previous
+  rollback48=0
+  if absent48 "$MARK48"; then
+    for n in "$META48/"*.plist; do absent48 "$n" || return 1; done
+    absent48 "$CFG" && absent48 "$RUN48/identity" && query48 "$LABEL48" && [ -z "$info48" ] && quiet48
+    return
+  fi
+  ticket48 && inspect48 || return 1
+  if [ -n "$info48" ]; then
+    first=$fingerprint48
+    previous=$plist48
+    ticket48 && [ "$plist48" = "$previous" ] && inspect48 && [ -n "$info48" ] && [ "$first" = "$fingerprint48" ] || return 1
+    ctl48 bootout "system/$LABEL48" >/dev/null 2>&1 || return 1
+  fi
+  n=0
+  while [ "$n" -lt 40 ]; do
+    query48 "$LABEL48" || return 1
+    if [ -z "$info48" ] && quiet48; then break; fi
+    n=$((n+1)); sleep 0.2
+  done
+  [ "$n" -lt 40 ] && [ "$(cat "$MARK48")" = "$token48" ] || return 1
+  if ! absent48 "$CFG"; then file48 "$CFG" 600 || return 1; fi
+  if ! absent48 "$plist48"; then file48 "$plist48" 644 || return 1; fi
+  if ! absent48 "$ENGINE"; then dir48 "$ENGINE" 700 && rm -rf "$ENGINE" || return 1; fi
+  rm -f "$CFG" "$plist48" "$RUN48/identity" &&
+    absent48 "$CFG" && absent48 "$plist48" && rm "$MARK48" && absent48 "$MARK48"
+}
+if [ "${0##*/}" = start-mihomo.sh ]; then return 0; fi
+# GUI_ONLY_END
 # Claude Guard MVP — stop mihomo with root privileges.
 #
 # Invoked by the app as:
@@ -226,6 +414,9 @@ destroy_tun() {
   fi
 }
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_229'
+# GUI_ONLY_END
 kill_wait() {
   pid="$1"
   kill -TERM "$pid" 2>/dev/null || true
@@ -240,6 +431,11 @@ kill_wait() {
   kill -0 "$pid" 2>/dev/null && return 1
   return 0
 }
+# GUI_ONLY_BEGIN
+CLI_ONLY_229
+RES="$(cd "$(dirname "$0")" && pwd)" || exit 18
+enter48 || { echo "ERROR: GUI session unavailable" >&2; exit 18; }
+# GUI_ONLY_END
 
 # 0.2.9: before killing mihomo (while the MVP TUN is still up), check whether
 # 64.0.0.0/2 and 128.0.0.0/1 still resolve to the TUN. If either was corrupted
@@ -264,6 +460,9 @@ if [ -n "$PRE_STOP_TUN" ] && owns_mvp_v4 "$PRE_STOP_TUN"; then
   fi
 fi
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_267'
+# GUI_ONLY_END
 if [ -f "$PIDF" ]; then
   PID="$(cat "$PIDF" 2>/dev/null || true)"
   case "${PID:-}" in
@@ -289,6 +488,12 @@ flush_dns
 for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "$CFG" | grep -v grep | awk '{print $1}'); do
   kill_wait "$p" || true
 done
+# GUI_ONLY_BEGIN
+CLI_ONLY_267
+dispose48 || { echo "ERROR: GUI ownership or unload unconfirmed" >&2; exit 21; }
+rm -f "$PIDF"
+flush_dns
+# GUI_ONLY_END
 
 # 0.2.7: read what start installed before touching the routing table. A file
 # from another day is renamed .stale and never used for deletion.
@@ -425,8 +630,15 @@ if [ -f "$ROUTES_OWNED" ]; then
   fi
 fi
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_428'
+# GUI_ONLY_END
 rm -f "$CFG"
 rm -rf "$ENGINE" 2>/dev/null || true
+# GUI_ONLY_BEGIN
+CLI_ONLY_428
+:
+# GUI_ONLY_END
 
 # 0.2.5: put the system DNS back even when the route cleanup found a problem
 # (and even if mihomo is still around, handled above), so a failed stop cannot
@@ -434,10 +646,17 @@ rm -rf "$ENGINE" 2>/dev/null || true
 restore_dns_session "stop"
 flush_dns
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_437'
+# GUI_ONLY_END
 if ps -axo command= 2>/dev/null | grep -F "$CFG" | grep -v grep >/dev/null 2>&1; then
   echo "ERROR: mihomo still running for $RUNTIME_DIR" >&2
   exit 22
 fi
+# GUI_ONLY_BEGIN
+CLI_ONLY_437
+quiet48 || exit 22
+# GUI_ONLY_END
 
 if [ -n "$ROUTE_PROBLEM" ]; then
   echo "ERROR: route not restored: $ROUTE_PROBLEM" >&2

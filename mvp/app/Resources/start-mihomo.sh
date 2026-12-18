@@ -570,6 +570,9 @@ destroy_tun() {
   fi
 }
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_573'
+# GUI_ONLY_END
 if [ ! -x "$MIHOMO" ]; then
   echo "ERROR: mihomo binary missing in app bundle" >&2
   exit 11
@@ -607,6 +610,106 @@ if [ -f "$PIDF" ]; then
   esac
   rm -f "$PIDF"
 fi
+# GUI_ONLY_BEGIN
+CLI_ONLY_573
+CORE_SHA48="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+. "$RES/stop-mihomo.sh" || exit 18
+enter48 || { echo 'ERROR: GUI session unavailable' >&2; exit 18; }
+
+migrate48() {
+  # No copy fallback. Destination is in a private directory, under both locks.
+  /usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
+    use strict;
+    my ($src,$pending,$dst,$uid)=@ARGV;
+    sub opened {
+      my ($name,$who)=@_;
+      sysopen(my $f,$name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or die;
+      my @s=stat $f;
+      die unless @s && S_ISREG($s[2]) && ($s[2]&07777)==0600 && $s[3]==1 && $s[4]==$who;
+      return ($f,@s[0,1]);
+    }
+    my ($p,$pd,$pi)=opened($pending,$uid);
+    my ($f,$dev,$ino)=opened($src,$uid);
+    my $v;
+    die unless sysread($p,$v,64) && $v eq "$ino\n";
+    die if lstat($dst) || !$!{ENOENT};
+    rename($src,$dst) or die;
+    my ($g,$d,$i)=opened($dst,$uid);
+    die unless $d==$dev && $i==$ino;
+    chown(0,0,$g)==1 && chmod(0600,$g)==1 or die;
+    my ($h,$dd,$ii)=opened($dst,0);
+    die unless $dd==$dev && $ii==$ino;
+  ' "$RUNTIME_DIR/runtime.yaml" "$RUNTIME_DIR/gui-start.pending" "$CFG" "$UID48" 2>/dev/null
+}
+prepare48() {
+  local src p
+  src="$RES/mihomo"
+  query48 com.claudeguard.service && [ -z "$info48" ] || return 1
+  /usr/bin/pgrep -f 'claude-guard-service' >/dev/null 2>&1
+  [ "$?" = 1 ] || return 1
+  query48 "$LABEL48" && [ -z "$info48" ] && quiet48 || return 1
+  for p in "$META48/"*.plist "$MARK48" "$CFG" "$RUN48/identity" "$PIDF"; do absent48 "$p" || return 1; done
+  for p in "$CONSOLE_HOME" "$CONSOLE_HOME/Library" "$CONSOLE_HOME/Library/Application Support" "$RUNTIME_DIR"; do
+    [ -d "$p" ] && [ ! -L "$p" ] || return 1
+  done
+  [ "$(stat -f %u "$RUNTIME_DIR")" = "$UID48" ] || return 1
+  [ -f "$src" ] && [ ! -L "$src" ] && digest48 "$src" &&
+    acl48 "$RUNTIME_DIR/runtime.yaml" && acl48 "$RUNTIME_DIR/gui-start.pending" || return 1
+  if ! absent48 "$MIHOMO"; then file48 "$MIHOMO" 755 && digest48 "$MIHOMO" || return 1; else
+    (umask 077; set -C; cat "$src" >"$MIHOMO") && chmod 755 "$MIHOMO" || return 1
+  fi
+  file48 "$MIHOMO" 755 && digest48 "$MIHOMO" && digest48 "$src" || return 1
+  if ! absent48 "$LOG"; then /bin/rm "$LOG" || return 1; fi
+  (umask 077; set -C; : >"$LOG") && chmod -N "$LOG" && file48 "$LOG" 600 &&
+    chmod +a "user:$CONSOLE_USER allow read,readattr" "$LOG" || return 1
+  [ "$(stat -f %u /dev/console)" = "$UID48" ] && absent48 "$ENGINE" || return 1
+  token48=$(/usr/bin/uuidgen) && (umask 022; set -C; printf '%s\n' "$token48" >"$MARK48") &&
+    ticket48 && absent48 "$plist48" || return 1
+  rollback48=1
+  ensure48 "$ENGINE" 700 && migrate48 && file48 "$CFG" 600 && absent48 "$RUNTIME_DIR/runtime.yaml" || return 1
+  (umask 022; set -C; cat >"$plist48" <<PLIST48
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL48</string>
+<key>Program</key><string>$MIHOMO</string>
+<key>ProgramArguments</key><array><string>$MIHOMO</string><string>-d</string><string>$ENGINE</string><string>-f</string><string>$CFG</string></array>
+<key>WorkingDirectory</key><string>$ENGINE</string>
+<key>UserName</key><string>root</string><key>Umask</key><integer>63</integer>
+<key>StandardOutPath</key><string>$LOG</string><key>StandardErrorPath</key><string>$LOG</string>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><false/><key>EnablePressuredExit</key><false/>
+</dict></plist>
+PLIST48
+  ) && file48 "$plist48" 644 && /usr/bin/plutil -lint "$plist48" >/dev/null
+}
+launch48() {
+  local n
+  digest48 "$MIHOMO" && digest48 "$RES/mihomo" && file48 "$CFG" 600 &&
+    file48 "$plist48" 644 && [ "$(stat -f %u /dev/console)" = "$UID48" ] || return 1
+  registering48=1
+  ctl48 bootstrap system "$plist48" >/dev/null 2>&1 || {
+    local code=$?
+    # An interrupted registration can outlive this script. Leave an unresolved
+    # reservation unless a loaded job can already be attributed and unloaded.
+    if [ "$code" -gt 128 ] && ! (inspect48 && [ -n "$info48" ]); then rollback48=0; fi
+    return 1
+  }
+  n=0
+  while [ "$n" -lt 20 ]; do
+    if inspect48 && [ -n "$fingerprint48" ]; then
+      NEWPID=$pid48
+      (umask 077; set -C; printf '%s\n' "$fingerprint48" >"$RUN48/identity") &&
+      ready48 && digest48 "$RES/mihomo" &&
+      # User-directory group inheritance varies. The hint never authorizes a stop.
+      (umask 022; set -C; printf '%s\n' "$NEWPID" >"$PIDF") &&
+      [ ! -L "$PIDF" ] && [ "$(stat -f '%u:%l:%Lp' "$PIDF")" = 0:1:644 ]
+      return
+    fi
+    n=$((n+1)); sleep 0.1
+  done
+  return 1
+}
+prepare48 || { echo 'ERROR: GUI handoff rejected' >&2; exit 18; }
+# GUI_ONLY_END
 
 # A leftover TUN recorded by a previous 0.2.4 run is the only interface we can
 # prove is ours. It may still own the default route; destroy it before reading
@@ -636,11 +739,18 @@ if ! "$MIHOMO" -t -d "$ENGINE" -f "$CFG" >/dev/null 2>&1; then
   exit 14
 fi
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_639'
+# GUI_ONLY_END
 # mihomo runs as root, but the app (a normal user) shows the tail of this log,
 # so hand the file to the console user instead of leaving it 600 root.
 : >"$LOG" 2>/dev/null || true
 chown "$CONSOLE_USER" "$LOG" 2>/dev/null || true
 chmod 600 "$LOG" 2>/dev/null || true
+# GUI_ONLY_BEGIN
+CLI_ONLY_639
+:
+# GUI_ONLY_END
 
 # ---- 0.2.4: DNS upstreams and the proxy server stay on the physical NIC -----
 # On the Air, once 0/1 + 128/1 pointed at the TUN, mihomo auto-detected the
@@ -675,7 +785,14 @@ preflight_foreign_halves
 
 # 0.2.5 preflight: the old product's daemon may still own routes/DNS, and the
 # system resolver may be pinned to Tailscale. Both are warnings, never actions.
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_678'
+# GUI_ONLY_END
 warn_legacy_service
+# GUI_ONLY_BEGIN
+CLI_ONLY_678
+:
+# GUI_ONLY_END
 flush_dns
 
 add_target() {
@@ -862,6 +979,9 @@ rollback_net_routes() {
 # already here belongs to another client and must never be destroyed by us.
 PRE_TUN="$(tun_iface)"
 
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_865'
+# GUI_ONLY_END
 # A background child of a non-interactive shell gets no SIGHUP when the shell
 # exits and is re-parented to launchd; `</dev/null` keeps it off any console or
 # tty. macOS ships no /usr/bin/setsid (checked with `command -v setsid`), and a
@@ -871,11 +991,24 @@ PRE_TUN="$(tun_iface)"
 NEWPID=$!
 echo "$NEWPID" > "$PIDF"
 chmod 644 "$PIDF" 2>/dev/null || true
+# GUI_ONLY_BEGIN
+CLI_ONLY_865
+launch48 || { echo "ERROR: GUI bootstrap failed" >&2; exit 20; }
+# GUI_ONLY_END
 
 sleep 3
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_876'
+# GUI_ONLY_END
 if ! kill -0 "$NEWPID" 2>/dev/null; then
   echo "ERROR: mihomo exited during startup" >&2
   tail -n 20 "$LOG" >&2 2>/dev/null || true
+# GUI_ONLY_BEGIN
+CLI_ONLY_876
+if ! ready48; then
+  dispose48 || exit 21
+  echo "ERROR: mihomo exited during startup" >&2
+# GUI_ONLY_END
   rm -f "$PIDF"
   STALE_TUN="$(tun_iface)"
   if [ -n "$STALE_TUN" ] && [ "$STALE_TUN" != "$PRE_TUN" ]; then
@@ -893,6 +1026,9 @@ fi
 abort_start() {
   why="$1"
   say "ERROR: $why"
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_896'
+# GUI_ONLY_END
   kill -TERM "$NEWPID" 2>/dev/null || true
   i=0
   while [ "$i" -lt 20 ]; do
@@ -901,6 +1037,10 @@ abort_start() {
     i=$((i + 1))
   done
   kill -KILL "$NEWPID" 2>/dev/null || true
+# GUI_ONLY_BEGIN
+CLI_ONLY_896
+  dispose48 || exit 21
+# GUI_ONLY_END
   rm -f "$PIDF"
   rollback_net_routes
   # 0.2.4: a failed start must not leave its own utun behind (0.2.3 did, and the
@@ -920,7 +1060,14 @@ abort_start() {
     restore_dns_session "start aborted"
   fi
   flush_dns
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_923'
+# GUI_ONLY_END
   tail -n 20 "$LOG" >&2 2>/dev/null || true
+# GUI_ONLY_BEGIN
+CLI_ONLY_923
+:
+# GUI_ONLY_END
   exit 16
 }
 
@@ -1133,7 +1280,14 @@ warn_dns_environment
 
 
 sleep 2
+# GUI_ONLY_BEGIN
+: <<'CLI_ONLY_1136'
+# GUI_ONLY_END
 kill -0 "$NEWPID" 2>/dev/null || abort_start "mihomo exited during route verification"
+# GUI_ONLY_BEGIN
+CLI_ONLY_1136
+ready48 || abort_start "mihomo exited during route verification"
+# GUI_ONLY_END
 verify_host_routes "2s after TUN takeover"
 say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
 
@@ -1156,6 +1310,10 @@ say "owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> $PHYS_IF (s
 # start (and abort_start) already flush, this clears anything from that window.
 flush_dns
 
+# GUI_ONLY_BEGIN
+ready48 || abort_start "GUI job changed before commit"
+rollback48=0
+# GUI_ONLY_END
 # From here on the machine is fully taken over: everything below is read-only
 # reporting. A failure after this point would leave DNS on the session value,
 # so keep it to echoes.

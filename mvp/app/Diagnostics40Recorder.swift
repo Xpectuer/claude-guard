@@ -410,7 +410,7 @@ final class Diagnostics40Recorder: @unchecked Sendable {
         if run == 0 || !actions.isEmpty || writing || buffers.values.contains(where: { !$0.rows.isEmpty })
             || run != snapshotRun || seq != maxSeq { reasons.insert(.incomplete) }
         // A request-specific partial snapshot, never a completeness watermark.
-        if context.client == .gui, D.Release.current?.build == 46, run > 0,
+        if context.client == .gui, D.Release.supportsStop46(D.Release.current?.build), run > 0,
            snapshotRun == run, seq == maxSeq, !writing, buffers.values.allSatisfy({ $0.rows.isEmpty }) {
             for (op, usage) in actions where usage.helper == .used {
                 for (request, kind) in usage.pending where kind == .stop {

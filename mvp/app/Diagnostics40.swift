@@ -161,14 +161,18 @@ enum Diagnostics40 {
             #endif
         }()
 
+        static func supportsStop46(_ build: Int?) -> Bool {
+            build == 46 || build == 48
+        }
+
         static func supportsEvidence44(_ build: Int) -> Bool {
-            build == 44 || build == 45 || build == 46
+            build == 44 || build == 45 || supportsStop46(build)
         }
 
         // A historical 40 label can also come from build 42. Preserve the
         // recorded pair without inferring which executable produced it.
         static func accepts(app: String, build: Int) -> Bool {
-            if app == "0.3.6" && (build == 40 || build == 43 || (build == 44 && current?.build == 45) || ([44,45].contains(build) && current?.build == 46)) { return true }
+            if app == "0.3.6" && (build == 40 || build == 43 || (build == 44 && current?.build == 45) || ([44,45].contains(build) && current?.build == 46) || ([44,45,46].contains(build) && current?.build == 48)) { return true }
             guard let current else { return false }
             return app == current.app && build == current.build
         }
@@ -291,7 +295,7 @@ enum Diagnostics40 {
                   (helperUse == .unknown && coreUse == .unknown)
                     || (src == .guard && (kind == .attempt || kind == .runEnd) && phase == .result)
             else { return false }
-            if build == 46 && client == .gui && kind == .stop {
+            if Release.supportsStop46(build) && client == .gui && kind == .stop {
                 guard src == .helper, op >= 2, let generation, let request46, request46 > 0,
                       site46 != nil, evidence44 == nil, count == 0 else { return false }
                 if phase == .begin {
@@ -467,13 +471,13 @@ extension Diagnostics40 {
         // GUI currently issues at most one stop per operation. Never join on
         // kind or adjacency. Raw rows survive even if the projection is unsafe.
         private static func stopState(_ rows: [Event], atCut: Bool) -> String? {
-            guard let start = rows.first, start.client == .gui, start.build == 46 else { return nil }
+            guard let start = rows.first, start.client == .gui, Release.supportsStop46(start.build) else { return nil }
             let calls = rows.filter { $0.kind == .stop }
             let intents = rows.filter { $0.evidence44?.column == .request }
             let outcomes = rows.filter { $0.evidence44?.column == .stop }
             let auth = rows.filter { $0.evidence44?.column == .authorization }
             guard !(calls.isEmpty && intents.isEmpty && outcomes.isEmpty && auth.isEmpty) else { return nil }
-            guard rows.allSatisfy({ $0.build == 46 && $0.client == .gui }),
+            guard rows.allSatisfy({ $0.build == start.build && $0.client == .gui }),
                   Set(rows.compactMap(\.generation)).count == 1,
                   calls.count <= 2, let begin = calls.first, begin.phase == .begin,
                   let gen = begin.generation, gen > 0, let site = begin.site46,
@@ -599,7 +603,7 @@ extension Diagnostics40 {
                 // Reserve the incident slot even if its envelope is malformed.
                 // A later manual cleanup must not become the original monitor loss.
                 for head in group where head.op >= 2 && actions[head.op]?.first?.seq == head.seq {
-                    guard let records = actions[head.op], records.contains(where: { $0.build == 46 }) else { continue }
+                    guard let records = actions[head.op], records.contains(where: { Release.supportsStop46($0.build) }) else { continue }
                     if head.kind != .attempt || head.phase != .begin ||
                         records.contains(where: { duplicates.contains($0.seq) }) ||
                         records.filter({ $0.kind == .attempt && $0.phase == .begin }).count != 1 {
@@ -667,7 +671,7 @@ extension Diagnostics40 {
                     } else if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
                         Set(action.compactMap(\.generation)).count > 1 {
                         self.gaps.insert(.invalid)
-                        if action.contains(where: { $0.build == 46 }) {
+                        if action.contains(where: { Release.supportsStop46($0.build) }) {
                             excluded46.insert(key)
                             if action.contains(where: { $0.reason == .monitorUnconfirmed }) {
                                 monitor44 = (key, "unknown")
@@ -905,7 +909,7 @@ extension Diagnostics40 {
                 "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
                 "coverageNote=" + note, "lastStage=" + last.kind.rawValue
             ]
-            if exporter.build == 46 {
+            if Release.supportsStop46(exporter.build) {
                 header += ["shutdownBranch=unknown", "signal=unknown", "cleanupStart=unknown",
                            "cleanupEnd=unknown", "exitOrExec=unknown",
                            "stopNote=请求键为版本/客户端/run/op/非零代次/request46。仅列本方派发与返回。baseline 仅在本 run/代次内标记连接基准。返回行携带派发记录后至返回记录前的异步观测，可能早于停止脚本启动。仅比较特征，不能证明停后状态、同一实例或排除同 PID exec、索引复用。截点未返回仅指该截点记录器仍待回执，不证明脚本还在运行。缺行不推定未派发或超时。"]
@@ -934,7 +938,7 @@ extension Diagnostics40 {
                         header.append("\(label).call46=\(site.rawValue)@\(begin.seq)/\(gen)->\(result.rawValue)@\(end.seq)")
                     }
                     guard operation.allSatisfy({ $0.build == first.build && $0.client == .gui }),
-                          first.build != 46 || !operation.contains(where: { $0.generation == 0 }),
+                          !Release.supportsStop46(first.build) || !operation.contains(where: { $0.generation == 0 }),
                           Set(operation.compactMap(\.generation)).count <= 1,
                           samples.contains(where: { $0.evidence44 != nil }) else { continue }
                     header.append("\(label)=\(first.run)/\(first.op)")

@@ -18,6 +18,13 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 MIHOMO_SRC="${MIHOMO_SRC:-$HOME/.claude-guard-admin/stage-arm64/mihomo}"
 ADMIN_PUB_SRC="${ADMIN_PUB_SRC:-$HOME/.claude-guard-admin/admin.pub}"
 MIHOMO_SHA256_EXPECTED="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
+check_core_anchor() {
+  [[ "$(grep '^CORE_SHA48=' "$1")" == "CORE_SHA48=\"$MIHOMO_SHA256_EXPECTED\"" ]] || {
+    echo "GUI core SHA anchor missing, duplicated or mismatched" >&2
+    exit 1
+  }
+}
+check_core_anchor "$HERE/app/Resources/start-mihomo.sh"
 OUT_DIR="${OUT_DIR:-$HOME/Downloads/ClaudeGuardMVP-0.3.6}"
 PLIST="$HERE/app/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
@@ -118,16 +125,39 @@ swiftc -O -parse-as-library -D VERIFY_ONLY -target arm64-apple-macos13.0 \
 cp "$HERE/cli/"{claude-guard-mvp,session.sh,install.sh} "$CLI/"
 # Share the GUI route implementation. Strip its user-directory prologue,
 # ownership transfers and broad process scan for the isolated root session.
+# Freeze the b46 inputs and outputs independently of GUI-only changes.
+check_core_anchor "$APP/Contents/Resources/start-mihomo.sh"
+check_b46() {
+  [[ "$(shasum -a 256 "$1" | awk '{print $1}')" == "$2" ]] || {
+    echo "b46 CLI isolation failed: ${1##*/}" >&2
+    exit 1
+  }
+}
 for action in start stop; do
+  stripped="$BUILD/$action-b46.sh"
+  awk '
+    /^# GUI_ONLY_BEGIN$/ { if (inside) exit 1; inside=1; next }
+    /^# GUI_ONLY_END$/   { if (!inside) exit 1; inside=0; next }
+    !inside { print }
+    END { if (inside) exit 1 }
+  ' "$APP/Contents/Resources/$action-mihomo.sh" > "$stripped"
+  case "$action" in
+    start) check_b46 "$stripped" 18c05afc7e5645f7c65dfd72299de0882390fd489239fb25f03573b888277f81 ;;
+    stop)  check_b46 "$stripped" f5847b5f6f0c4e5723f55bb229b407091dd16a437afffa762d3975b93d270340 ;;
+  esac
   sed "s/ACTION/$action/" "$HERE/cli/helper.sh" > "$CLI/$action-helper"
   sed -e '1,/^RUNTIME_DIR=/d' -e '/^RES=/d' -e '/^[[:space:]]*chown /d' \
     -e 's/if \[ "$CFG_OWNER" != "$CONSOLE_USER" \]/if [ "$CFG_OWNER" != root ]/' \
     -e '/^for p in .*ps -axo/,/^done/d' -e '/tail -n 20/d' \
-    "$HERE/app/Resources/$action-mihomo.sh" > "$CLI/$action-body"
+    "$stripped" > "$CLI/$action-body"
   grep -q '^CFG=' "$CLI/$action-body"
   /bin/bash -n "$CLI/$action-body"
 done
 grep -Fq 'if [ "$CFG_OWNER" != root ]' "$CLI/start-body"
+check_b46 "$CLI/start-body" ba66132747c698f9ca15638b055a04b90105522814c5dbba4bc0a723690a6815
+check_b46 "$CLI/stop-body" a977ee3b5db09ee503a255c948b7253d2dbef05bdec60cb0ad26d1e048f154de
+check_b46 "$CLI/start-helper" 0ed1f0d2e5cd75053959d873193e9996c287956912a9f91d77ba53900c7fa531
+check_b46 "$CLI/stop-helper" f6b72fc78f284d73b0f136329455580cfd4aa8bcda28f3bd247831763a2adab7
 chmod 755 "$CLI"/*
 
 DOCS="$APP/Contents/Resources/docs"

@@ -29,7 +29,7 @@ enum Env {
     /// 0.2.7: the 0/1 + 128/1 and /32 host routes start installed. stop removes
     /// only what this file records (or provable MVP routes without it).
     static var routesOwned: URL { runtimeDir.appendingPathComponent("routes-owned") }
-    static var logFile: URL { runtimeDir.appendingPathComponent("mihomo.log") }
+    static var logFile: URL { URL(fileURLWithPath: "/Library/Application Support/ClaudeGuardMVP/gui-meta/mihomo.log") }
     /// Snapshot of routing/DNS/log state taken when a connect attempt fails.
     static var diagnosticFile: URL { runtimeDir.appendingPathComponent("last-connect-diagnostics.txt") }
     static var validateDir: URL { runtimeDir.appendingPathComponent("validate", isDirectory: true) }
@@ -873,6 +873,20 @@ enum Probe44 {
         return (.missing, nil)
     }
 
+    static let guiPath = "/Library/Application Support/ClaudeGuardMVP/gui-run/runtime.yaml"
+    static let guiMarker = "/Library/Application Support/ClaudeGuardMVP/gui-meta/config.present"
+
+    static func guiCore(_ raw: CommandResult, legacy: String) -> (State, [Int32]) {
+        let samples = [core(raw, path: legacy), core(raw, path: guiPath)]
+        let pids = samples.flatMap { $0.pids }
+        if samples.contains(where: { $0.state == .exec }) { return (.exec, []) }
+        if samples.contains(where: { $0.state == .parse }) || pids.count > 1 { return (.parse, pids) }
+        for (sample, path) in zip(samples, [legacy, guiPath]) where sample.state == .match {
+            guard raw.output.contains(" -f " + path) else { return (.parse, []) }
+        }
+        return (pids.isEmpty ? .missing : .match, pids)
+    }
+
     static let cliPath = "/Library/Application Support/ClaudeGuardMVP/session/runtime.yaml"
 
     static func core(_ result: CommandResult, path: String) -> (state: State, pids: [Int32]) {
@@ -903,6 +917,196 @@ enum Probe44 {
             matches.append(pid)
         }
         return (matches.isEmpty ? .missing : .match, matches)
+    }
+}
+
+// Shared GUI / CLI handoff. The advisory lock serializes local writers only.
+// The on-disk reservation survives a frontend crash while authorization is in flight.
+enum Handoff48 {
+    static let base = "/Library/Application Support/ClaudeGuardMVP"
+    static let gui = Probe44.guiPath
+    static let marker = Probe44.guiMarker
+    static let pending = Env.runtimeDir.path + "/gui-start.pending"
+    static let lockPath = Env.runtimeDir.path + "/cli.lock"
+    static let label = "com.claudeguard.mvp.core"
+    static let residues = ["mihomo.pid", "routes-owned", "dns-session", "tun.name", "runtime.yaml"]
+    enum Failure: LocalizedError {
+        case unsafe
+        var errorDescription: String? { "无法确认会话已清理或 helper 版本匹配，请检查授权状态及安装版本" }
+    }
+
+    static func absent(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == -1 && errno == ENOENT
+    }
+
+    static func regular(_ path: String, owner: uid_t, mode: mode_t, fd: Int32? = nil) -> stat? {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == owner, info.st_nlink == 1, info.st_mode & 0o7777 == mode,
+              owner != 0 || info.st_gid == 0 else { return nil }
+        if let fd {
+            var opened = stat()
+            guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
+                  opened.st_uid == owner, opened.st_nlink == 1, opened.st_mode == info.st_mode else { return nil }
+        }
+        return info
+    }
+
+    static func acquire() -> Int32? {
+        var dir = stat()
+        guard getuid() != 0, getuid() == geteuid(), lstat(Env.runtimeDir.path, &dir) == 0,
+              dir.st_mode & S_IFMT == S_IFDIR, dir.st_uid == getuid() else { return nil }
+        let fd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0,
+              regular(lockPath, owner: getuid(), mode: 0o600, fd: fd) != nil else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    static func create(_ data: Data, at path: String) throws -> stat {
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.unsafe }
+        defer { close(fd) }
+        guard data.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == data.count,
+              fsync(fd) == 0, let info = regular(path, owner: getuid(), mode: 0o600, fd: fd)
+        else { throw Failure.unsafe }
+        return info
+    }
+
+    static func matches(_ path: String, _ expected: stat) -> Bool {
+        guard let info = regular(path, owner: getuid(), mode: 0o600) else { return false }
+        return info.st_dev == expected.st_dev && info.st_ino == expected.st_ino
+    }
+
+    static func removePrivate(_ path: String, expected: stat? = nil) -> Bool {
+        if absent(path) { return expected == nil }
+        guard let info = regular(path, owner: getuid(), mode: 0o600),
+              matches(path, expected ?? info) else { return false }
+        return unlink(path) == 0
+    }
+
+    static func console() -> Bool {
+        var info = stat()
+        return getuid() != 0 && getuid() == geteuid() && lstat("/dev/console", &info) == 0 &&
+            info.st_uid == getuid()
+    }
+
+    static func trusted(_ path: String, directory: Bool = true) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_uid == 0, info.st_mode & 0o022 == 0,
+              !path.hasPrefix(base) || info.st_gid == 0,
+              directory ? info.st_mode & S_IFMT == S_IFDIR :
+                regular(path, owner: 0, mode: 0o755) != nil else { return false }
+        let acl = Shell.run("/bin/ls", ["-lde", path])
+        let lines = acl.output.split(separator: "\n")
+        return acl.status == 0 && !lines.isEmpty && lines.dropFirst().allSatisfy { $0.contains(" deny ") }
+    }
+
+    static func parents() -> Bool {
+        trusted("/") && trusted("/Library") && trusted("/Library/Application Support") &&
+            (absent(base) || trusted(base))
+    }
+
+    static func installed(required: Bool) -> Bool {
+        let helper = base + "/helper"
+        if absent(helper) { return !required }
+        guard trusted(helper) else { return false }
+        return ["session.sh", "start-helper", "stop-helper", "start-body", "stop-body", "verify-runtime"].allSatisfy {
+            let path = helper + "/" + $0
+            let bundled = Env.resources.appendingPathComponent("cli/" + $0)
+            return trusted(path, directory: false) &&
+                FileManager.default.contentsEqual(atPath: path, andPath: bundled.path)
+        }
+    }
+
+    static func missingJob(_ name: String) -> Bool {
+        let result = Shell.run("/bin/launchctl", ["print", "system/" + name])
+        let message = "Could not find service \"\(name)\" in domain for system"
+        let out = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.status == 113 && (out == message || out == "Bad request.\n" + message)
+    }
+
+    static func sessionEmpty() -> Bool {
+        let dir = base + "/session"
+        return absent(dir) || (trusted(dir) && residues.allSatisfy { absent(dir + "/" + $0) })
+    }
+
+    static func check(cli: Bool, stopping: Bool = false, reservation: Reservation? = nil) -> Bool {
+        func free() -> Bool {
+            console() && (reservation?.current ?? absent(pending)) && absent(base + "/lock") && absent(marker)
+        }
+        guard parents(), free(), installed(required: cli),
+              absent(base + "/gui-meta") || trusted(base + "/gui-meta"),
+              missingJob(label), missingJob("com.claudeguard.service"),
+              residues.dropLast().allSatisfy({ absent(Env.runtimeDir.path + "/" + $0) }),
+              stopping || sessionEmpty() else { return false }
+        let ps = Shell.run("/bin/ps", ["-axww", "-o", "pid=,command="])
+        return !ps.output.contains("claude-guard-service") &&
+            [gui, Env.runtimeYAML.path].allSatisfy { Probe44.core(ps, path: $0).state == .missing } &&
+            (stopping || Probe44.core(ps, path: Probe44.cliPath).state == .missing) && free()
+    }
+
+    final class Reservation {
+        private let fd: Int32
+        var current: Bool { regular(pending, owner: getuid(), mode: 0o600, fd: fd) != nil }
+
+        init() throws {
+            fd = open(pending, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0, current, fsync(fd) == 0 else { throw Failure.unsafe }
+        }
+        deinit { if fd >= 0 { close(fd) } }
+
+        func publish(_ source: stat) throws {
+            guard check(cli: false, reservation: self), matches(Env.runtimeYAML.path, source)
+            else { throw Failure.unsafe }
+            let data = Data("\(source.st_ino)\n".utf8)
+            guard data.withUnsafeBytes({ Darwin.write(fd, $0.baseAddress, $0.count) }) == data.count,
+                  fsync(fd) == 0, current, console(), matches(Env.runtimeYAML.path, source)
+            else { throw Failure.unsafe }
+        }
+
+        func withdraw() {
+            guard current, console() else { return }
+            _ = unlink(pending)
+        }
+
+        func settle(_ result: CommandResult, source: stat) {
+            guard console(), current,
+                  (try? Data(contentsOf: URL(fileURLWithPath: pending))) == Data("\(source.st_ino)\n".utf8)
+            else { return }
+            if result.status == 0 {
+                guard absent(Env.runtimeYAML.path), parents(), trusted(base + "/gui-meta"),
+                      regular(marker, owner: 0, mode: 0o644) != nil else { return }
+            } else {
+                // An explicit cancellation ends authorization. Timeouts, signals
+                // and ambiguous script errors must leave the reservation intact.
+                let line = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard result.status == 1, !line.contains("\n"),
+                      line.range(of: #"^[0-9]+:[0-9]+: .+ \(-128\)$"#, options: .regularExpression) != nil,
+                      matches(Env.runtimeYAML.path, source), check(cli: false, reservation: self),
+                      removePrivate(Env.runtimeYAML.path, expected: source) else { return }
+            }
+            withdraw()
+        }
+    }
+
+    static func logReader(_ url: URL) -> FileHandle? {
+        if url != Env.logFile { return try? FileHandle(forReadingFrom: url) }
+        guard parents(), trusted(base + "/gui-meta") else { return nil }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        let acl = Shell.run("/bin/ls", ["-lde", url.path])
+        let rows = acl.output.split(separator: "\n")
+        guard regular(url.path, owner: 0, mode: 0o600, fd: fd) != nil, acl.status == 0, rows.count == 2,
+              rows[1].trimmingCharacters(in: .whitespaces) == "0: user:\(NSUserName()) allow read,readattr" else {
+            close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 }
 
@@ -941,29 +1145,13 @@ enum TunProbe {
         return r.status == 0 ? r.output : nil
     }
 
-    /// PIDs of our own mihomo: the pid file first, then a scan of every process
-    /// command line for our exact runtime.yaml path. The scan keeps detection
-    /// honest when the pid file was left behind or could not be written.
+    /// A stale PID file alone cannot identify a GUI core. Scan both GUI paths.
     static func runningPIDs() -> [Int32] { coreSample().pids }
 
     static func coreSample() -> Recovery44.Core {
         let call = Diagnostics40Trace.current?.dispatch(.coreState)
-        var pids: [Int32] = []
-        if let pid = pidFromFile(), pid > 1, pidAlive(pid),
-           let cmd = commandLine(pid), cmd.contains("runtime.yaml") {
-            pids.append(pid)
-        }
         let raw = Shell.run("/bin/ps", ["-axo", "pid=,command="])
-        let out = raw.output
-        for line in out.split(separator: "\n") {
-            let text = String(line).trimmingCharacters(in: .whitespaces)
-            guard let space = text.firstIndex(of: " "),
-                  let pid = Int32(text[text.startIndex..<space]), pid > 1,
-                  String(text[space...]).contains(Env.runtimeYAML.path) else { continue }
-            if !pids.contains(pid) { pids.append(pid) }
-        }
-        let parsed = Probe44.core(raw, path: Env.runtimeYAML.path)
-        let state: Probe44.State = parsed.state == .exec || parsed.pids == pids ? parsed.state : .parse
+        let (state, pids) = Probe44.guiCore(raw, legacy: Env.runtimeYAML.path)
         Diagnostics40Trace.current?.core(call, seen: !pids.isEmpty, certain: state == .match || state == .missing)
         // A GUI PID does not rule out a concurrent CLI. Parse the same ps bytes.
         return (state, pids, Probe44.core(raw, path: Probe44.cliPath).state)
@@ -977,21 +1165,9 @@ enum TunProbe {
     static func cliSessionRunning() -> Bool { cliSample().active }
 
     static func cliSample() -> (active: Bool, known: Bool) {
-        let cliRuntime = Probe44.cliPath
         let raw = Shell.run("/bin/ps", ["-axo", "pid=,command="])
-        let out = raw.output
-        for line in out.split(separator: "\n") {
-            let text = String(line).trimmingCharacters(in: .whitespaces)
-            guard let space = text.firstIndex(of: " "),
-                  let pid = Int32(text[text.startIndex..<space]), pid > 1 else { continue }
-            if String(text[space...]).contains(cliRuntime) { return (true, true) }
-        }
-        return (false, Probe44.core(raw, path: cliRuntime).state == .missing)
-    }
-
-    static func pidFromFile() -> Int32? {
-        guard let raw = try? String(contentsOf: Env.pidFile, encoding: .utf8) else { return nil }
-        return Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let state = Probe44.core(raw, path: Probe44.cliPath).state
+        return (state == .match, state == .match || state == .missing)
     }
 
     /// Interface that owns the MVP TUN address (fake-ip range 198.18.0.1/16).
@@ -1324,13 +1500,13 @@ enum TunProbe {
     }
 
     static func logTail(_ lines: Int = 8, logURL: URL = Env.logFile) -> String {
-        guard let file = try? FileHandle(forReadingFrom: logURL) else { return "" }
+        guard let file = Handoff48.logReader(logURL) else { return "" }
         defer { try? file.close() }
         guard let size = try? file.seekToEnd() else { return "" }
         let limit: UInt64 = lines > 100 ? 1048576 : 65536
         try? file.seek(toOffset: size - min(size, limit))
         guard let data = try? file.read(upToCount: Int(limit)) else { return "" }
-        return redact(String(decoding: data, as: UTF8.self).split(separator: "\n").suffix(lines).joined(separator: "\n"))
+        return Redactor.sanitizeDiagnostic(String(decoding: data, as: UTF8.self).split(separator: "\n").suffix(lines).joined(separator: "\n"))
     }
 }
 
@@ -1645,7 +1821,7 @@ enum ClaudeTrace {
     static func live(expectedIP: String?, logURL: URL = Env.logFile,
                      timeout: TimeInterval = 8) async -> (snapshot: Snapshot?, verdict: Verdict) {
         // Only attribute matches observed during this request window.
-        let reader = try? FileHandle(forReadingFrom: logURL)
+        let reader = Handoff48.logReader(logURL)
         defer { try? reader?.close() }
         _ = try? reader?.seekToEnd()
         let body = await Prober.fetch(urlString, timeout: timeout)
@@ -1653,7 +1829,7 @@ enum ClaudeTrace {
             for line in String(decoding: data, as: UTF8.self).split(separator: "\n")
                 where line.contains(" match ") && (line.contains("claude.ai:443") ||
                     line.contains("160.79.104.0/23") || line.contains("117.131.35.214:443")) {
-                NSLog("Claude trace window: %@", TunProbe.redact(String(line)))
+                NSLog("Claude trace window: %@", Redactor.sanitizeDiagnostic(String(line)))
             }
         }
         let verdict = evaluate(body, expectedIP: expectedIP)
@@ -3293,10 +3469,25 @@ final class AppModel: ObservableObject {
             ? ""
             : preflightWarnings.map { "⚠️ \($0)" }.joined(separator: "\n")
 
+        var lock: Int32?
+        var reservation: Handoff48.Reservation?
+        var dispatched = false
+        defer {
+            if !dispatched { reservation?.withdraw() }
+            if let lock { close(lock) }
+        }
+        let source: stat
         do {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
             let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
-            try writeRuntime(yaml)
+            lock = Handoff48.acquire()
+            guard lock != nil, Handoff48.check(cli: false) else { throw Handoff48.Failure.unsafe }
+            let token = try Handoff48.Reservation()
+            reservation = token
+            // A direct helper may have passed its own gate just before O_EXCL.
+            guard Handoff48.check(cli: false, reservation: token),
+                  Handoff48.removePrivate(Env.runtimeYAML.path) else { throw Handoff48.Failure.unsafe }
+            source = try Handoff48.create(Data(yaml.utf8), at: Env.runtimeYAML.path)
             observation?.result(.config, true)
         } catch {
             earlyFailure(.config, .config)
@@ -3319,24 +3510,35 @@ final class AppModel: ObservableObject {
             earlyFailure(.validate, .validate)
             lastDiagnosticFailure = DiagnosticFailureSummary(stage: "配置校验", reason: "mihomo 配置校验未通过")
             logTail = validation.output
-            try? FileManager.default.removeItem(at: Env.runtimeYAML)
+            if let reservation, Handoff48.check(cli: false, reservation: reservation) {
+                _ = Handoff48.removePrivate(Env.runtimeYAML.path, expected: source)
+            }
             phase = .connectFailed(.startFailed)
             refreshEnvironment(loadKey: false)
             return
         }
 
         observation?.result(.validate, true)
+        guard let token = reservation, (try? token.publish(source)) != nil else {
+            earlyFailure(.config, .config)
+            phase = .connectFailed(.startFailed)
+            refreshEnvironment(loadKey: false)
+            return
+        }
+        dispatched = true
         let startCall = observation?.dispatch(.start)
         let started = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.startScript)
         }.value
+        if gen == sessionGeneration { token.settle(started, source: source) }
+        if let fd = lock { close(fd) }
+        lock = nil
         guard gen == sessionGeneration else {
             observation?.returned(startCall, status: started.status)
             return
         }
         if started.status != 0 {
             let out = started.output
-            try? FileManager.default.removeItem(at: Env.runtimeYAML)
             if Self.isAuthorizationCancelled(out) {
                 observation?.returned(startCall, status: started.status, cancelled: true)
                 observation?.decision(.attempt, .authorization, cancelled: true)
@@ -3448,7 +3650,6 @@ final class AppModel: ObservableObject {
         observation?.stopped(stopCall, status: stopped.status, events: Recovery44.stopEvents(stopped))
         guard gen == sessionGeneration else { return }
         connection44.emit(Recovery44.stopEvents(stopped))
-        try? FileManager.default.removeItem(at: Env.runtimeYAML)
 
         let stopOut = stopped.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let clean = stopped.status == 0 && readback44()
@@ -3480,19 +3681,16 @@ final class AppModel: ObservableObject {
                                                ofItemAtPath: Env.diagnosticFile.path)
     }
 
-    private func writeRuntime(_ yaml: String) throws {
-        try yaml.data(using: .utf8)?.write(to: Env.runtimeYAML, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                              ofItemAtPath: Env.runtimeYAML.path)
-    }
-
     // Reuse the existing post-stop process and interface reads. A remaining
     // process already rules out success, so keep the original short circuit.
     private func readback44() -> Bool {
         let core = TunProbe.coreSample()
         let tun = core.pids.isEmpty ? TunProbe.residualSample() :
             Recovery44.Residual(name: nil, known: false, cli: false)
-        let events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
+        var events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
+        if events == [.noResidual], Recovery44.Marker.read(URL(fileURLWithPath: Probe44.guiMarker)) != .absent {
+            events = [.cleanupUnknown]
+        }
         connection44.emit([connection44.coreEvent(core)] + events)
         return events == [.noResidual]
     }
@@ -3532,7 +3730,8 @@ final class AppModel: ObservableObject {
 
         let epoch = sessionGeneration
         let leftover = TunProbe.residualSample()
-        let leftoverFiles = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
+        let leftoverFiles = Recovery44.Marker.read(URL(fileURLWithPath: Probe44.guiMarker)) != .absent
+            || FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
             || FileManager.default.fileExists(atPath: Env.pidFile.path)
         let check = Recovery44.Check(core: TunProbe.coreSample(), residual: leftover)
         token.emit([token.coreEvent(check.core)])
@@ -3619,7 +3818,6 @@ final class AppModel: ObservableObject {
         observation?.result(.residual, lastResidual44 == [.noResidual])
         if lastResidual44 != [.noResidual] { token.emit(lastResidual44) }
         else {
-            try? FileManager.default.removeItem(at: Env.runtimeYAML)
             connection44 = Recovery44(generation: 0)
         }
     }
@@ -3631,9 +3829,8 @@ final class AppModel: ObservableObject {
             connection44.emit([connection44.coreEvent(check.core)] + check.events)
             return false
         }
-        if check.events == [.noResidual] {
+        if check.events == [.noResidual] && Recovery44.Marker.read(URL(fileURLWithPath: Probe44.guiMarker)) == .absent {
             connection44.emit(check.events)
-            try? FileManager.default.removeItem(at: Env.runtimeYAML)
             return true
         }
         connection44.emit([connection44.coreEvent(check.core), .stopQuit])
@@ -3646,8 +3843,7 @@ final class AppModel: ObservableObject {
         if result.status != 0 { connection44.emit([.cleanupUnknown]) }
         let ok = result.status == 0 && readback44()
         Diagnostics40Trace.current?.result(.disconnect, ok)
-        if ok { try? FileManager.default.removeItem(at: Env.runtimeYAML) }
-        else { phase = .disconnectFailed }
+        if !ok { phase = .disconnectFailed }
         return ok
     }
 
