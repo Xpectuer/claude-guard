@@ -330,7 +330,7 @@ final class Diagnostics40Recorder: @unchecked Sendable {
     // Caller emits transitions, anomalies and stop observations only. Keep these
     // on the existing buffered path, without extra syncs or a second operation.
     func observe44(_ action: Action, _ evidence: D.Evidence44, generation: UInt64) {
-        guard D.Release.current?.build == 44, context.client == .gui, enter(.guard) else { return }
+        guard let build = D.Release.current?.build, D.Release.supportsEvidence44(build), context.client == .gui, enter(.guard) else { return }
         defer { lock.unlock() }
         guard known(action, .guard) else { return }
         enqueue(.init(kind: .evidence44, phase: .result, result: evidence.outcome),

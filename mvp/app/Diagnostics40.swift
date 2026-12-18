@@ -112,10 +112,14 @@ enum Diagnostics40 {
             #endif
         }()
 
+        static func supportsEvidence44(_ build: Int) -> Bool {
+            build == 44 || build == 45
+        }
+
         // A historical 40 label can also come from build 42. Preserve the
         // recorded pair without inferring which executable produced it.
         static func accepts(app: String, build: Int) -> Bool {
-            if app == "0.3.6" && (build == 40 || build == 43) { return true }
+            if app == "0.3.6" && (build == 40 || build == 43 || (build == 44 && current?.build == 45)) { return true }
             guard let current else { return false }
             return app == current.app && build == current.build
         }
@@ -234,7 +238,7 @@ enum Diagnostics40 {
                     || (src == .guard && (kind == .attempt || kind == .runEnd) && phase == .result)
             else { return false }
             if kind == .evidence44 {
-                guard app == "0.3.6", build == 44, client == .gui, src == .guard, op >= 2,
+                guard app == "0.3.6", Release.supportsEvidence44(build), client == .gui, src == .guard, op >= 2,
                       phase == .result, let evidence44, generation != nil,
                       result == evidence44.outcome, elapsedMs == nil, gap == .none, count == 0
                 else { return false }
@@ -466,18 +470,19 @@ extension Diagnostics40 {
                     }
                     // An explicit monitor decision survives later cleanup attempts.
                     // Never infer that decision from a cancelled prompt or a missing process.
-                    if start.build == 44, action.allSatisfy({ $0.build == 44 && $0.client == .gui }) {
+                    if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
+                        Set(action.compactMap(\.generation)).count > 1 {
+                        self.gaps.insert(.invalid)
+                        monitor44 = nil
+                        cause = "unknown"
+                    } else if Release.supportsEvidence44(start.build), start.client == .gui {
                         let request = action.first { $0.evidence44?.column == .request }
                         if request != nil || action.contains(where: { $0.kind == .disconnect }) {
                             latestStop44 = Action(start)
                         }
                         // An unrelated later failure must not inherit an older incident.
                         if !disconnected && (failed || decision != nil) { monitor44 = nil }
-                        if Set(action.compactMap(\.generation)).count > 1 {
-                            self.gaps.insert(.invalid)
-                            monitor44 = nil
-                            cause = "unknown"
-                        } else if let loss = action.first(where: {
+                        if let loss = action.first(where: {
                             $0.kind == .watch && $0.phase == .decision && $0.reason == .monitorUnconfirmed
                         }) {
                             monitor44 = (Action(start), loss.reason.rawValue)
@@ -639,7 +644,7 @@ extension Diagnostics40 {
                     keys.append(index)
                     stages[Stage(row), default: []].append(index)
                     if evidence.selected == Evidence.Action(row) {
-                        if row.reason == .monitorUnconfirmed && row.build == 44 && !keptMonitor {
+                        if row.reason == .monitorUnconfirmed && Release.supportsEvidence44(row.build) && !keptMonitor {
                             required.insert(index)
                             keptMonitor = true
                         }
@@ -701,7 +706,7 @@ extension Diagnostics40 {
                 "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
                 "coverageNote=" + note, "lastStage=" + last.kind.rawValue
             ]
-            if exporter.build == 44 {
+            if Release.supportsEvidence44(exporter.build) {
                 header += ["coreExitReason=unknown", "externalSender=unknown",
                            "evidenceNote=仅列本方观测和请求。优先列出最近一次监护失证操作，各项首条按值@记录序号/代次列示。代次 0 未绑定。匹配仅指采样特征相同，不能确认进程身份。stopOK 仅指停止调用返回成功，authTimeout 仅指调用超时。待核标记或其消失均不能证明网络恢复。"]
                 // Project only retained key rows. Each observation carries its own
@@ -709,7 +714,12 @@ extension Diagnostics40 {
                 for (label, stages) in [("incident", selectedStages), ("latestStop", stopStages)] {
                     if label == "latestStop" && evidence.latestStop44 == evidence.selected { continue }
                     let samples = stages.values.compactMap { $0.first }.sorted().map { rows[$0] }
-                    guard let first = samples.first, first.build == 44,
+                    guard let first = samples.first, Release.supportsEvidence44(first.build),
+                          let key = label == "incident" ? evidence.selected : evidence.latestStop44 else { continue }
+                    // Check the full operation before projecting retained, possibly trimmed rows.
+                    let operation = rows.filter { Evidence.Action($0) == key }
+                    guard operation.allSatisfy({ $0.build == first.build && $0.client == .gui }),
+                          Set(operation.compactMap(\.generation)).count <= 1,
                           samples.contains(where: { $0.evidence44 != nil }) else { continue }
                     header.append("\(label)=\(first.run)/\(first.op)")
                     for column in Evidence44.Column.allCases {

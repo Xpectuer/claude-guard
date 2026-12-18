@@ -273,6 +273,10 @@ enum ConfigBuilder {
 
     static let extraProxyDomains = ["claude.ai", "ipinfo.io", "iplocation.net", "claude.fedstart.com"]
 
+    // Plain YAML scalar. Keep commas out of the regex (mihomo rule separator).
+    // At least one complete DNS label; allow a final root dot, never the apex.
+    static let mcpRule = #"  - DOMAIN-REGEX,^(?:(?![a-z0-9-]{64})[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+claudemcpcontent\.com\.?$,PROXY"#
+
     static func rulesBlock(_ tk: TeamKey) throws -> String {
         // Secondary guard for literal IPv6 destinations reaching the core.
         var lines = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
@@ -286,6 +290,7 @@ enum ConfigBuilder {
         for extra in extraProxyDomains where seen.insert(extra).inserted {
             lines.append("  - DOMAIN-SUFFIX,\(extra),PROXY")
         }
+        lines.append(mcpRule)
         // Air's trace IP is an egress observation, not a dedicated server.
         // Restrict that fallback to unnamed web traffic. Never resolve an
         // unrelated hostname to match a destination IP rule.
@@ -4895,6 +4900,7 @@ func rulesSelftest(_ yaml: String, domains: [String]) -> (ok: Bool, message: Str
     let suffixes = (domains + ConfigBuilder.extraProxyDomains).filter { seen.insert($0).inserted }
     let expected = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
         + suffixes.map { "  - DOMAIN-SUFFIX,\($0),PROXY" }
+        + [ConfigBuilder.mcpRule]
         + ["  - IP-CIDR,160.79.104.0/23,PROXY,no-resolve",
            "  - AND,((IP-CIDR,117.131.35.214/32,no-resolve),(DST-PORT,80/443),(NOT,((DOMAIN-REGEX,.+)))),PROXY",
            "  - MATCH,DIRECT"]

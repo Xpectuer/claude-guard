@@ -192,7 +192,8 @@ enum Menu036UT {
                                                                     probeURLs: [], claudeDomains: input))
             let expected = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
                 + suffixes.map { "  - DOMAIN-SUFFIX,\($0),PROXY" }
-                + ["  - IP-CIDR,160.79.104.0/23,PROXY,no-resolve",
+                + [#"  - DOMAIN-REGEX,^(?:(?![a-z0-9-]{64})[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+claudemcpcontent\.com\.?$,PROXY"#,
+                   "  - IP-CIDR,160.79.104.0/23,PROXY,no-resolve",
                    "  - AND,((IP-CIDR,117.131.35.214/32,no-resolve),(DST-PORT,80/443),(NOT,((DOMAIN-REGEX,.+)))),PROXY",
                    "  - MATCH,DIRECT"]
             for yaml in [try ConfigBuilder.tunConfig(key, physInterface: "en0"),

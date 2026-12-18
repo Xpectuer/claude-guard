@@ -45,7 +45,7 @@ enum CodecUT {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let snap = D.Snapshot([.init(source: .guard, slot: 0, bytes: data)])
         let rows = snap.events
-        precondition(rows.count == 16 && snap.gaps.isEmpty && rows.allSatisfy { $0.build == 44 })
+        precondition(rows.count == 16 && snap.gaps.isEmpty && rows.allSatisfy { $0.build == D.Release.current?.build })
         precondition(D.Evidence(snap).gaps.contains(.incomplete))
         let reading = recorder.reading(snapshotRun: 1, maxSeq: 16)
         let live = D.Evidence(events: rows, watermark: reading.watermark)
@@ -67,7 +67,7 @@ enum CodecUT {
 
     static func codec(_ rows: [D.Event]) {
         let sample = String(decoding: rows[2].encoded()!, as: UTF8.self)
-        for (key, value) in [("\"build\":44", "\"build\":40"), ("\"build\":44", "\"build\":43"),
+        for (key, value) in [("\"build\":\(rows[2].build)", "\"build\":40"), ("\"build\":\(rows[2].build)", "\"build\":43"),
                              ("gui", "cli"), ("guard", "helper"), ("evidence44\"", "watch\""),
                              ("fail", "ok"), ("null", "123"), (",\"generation\":7", ""),
                              ("\"generation\":7", "\"generation\":-1"), ("\"generation\":7", "\"generation\":7.0"),
@@ -161,7 +161,7 @@ enum CodecUT {
     static func main() throws {
         let home = CommandLine.arguments[1]
         precondition(home.hasPrefix("/tmp/672-recorder.") && !home.contains(".."))
-        precondition(D.Release.current?.build == 44)
+        precondition([44,45].contains(D.Release.current!.build))
         let rows = try replay(home)
         codec(rows)
         limits(rows)
