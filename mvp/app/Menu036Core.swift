@@ -28,12 +28,6 @@ enum MenuProxyState: String {
         case .unknown: return "系统代理状态未知，请核对系统设置后重新检查。"
         }
     }
-
-    func connectedObservation(_ live: LiveProxy?) -> LiveProxy {
-        if self == .unknown || live == .unknown { return .unknown }
-        if self == .on { return .enabled }
-        return live ?? .off
-    }
 }
 
 enum LiveProxy: Equatable {
@@ -42,9 +36,9 @@ enum LiveProxy: Equatable {
     var notice: String? {
         switch self {
         case .off: return nil
-        case .enabled: return "系统代理已开启，部分应用可能绕过 Claude Guard。请关闭其他代理后复核。"
+        case .enabled: return "系统代理已开启，应用路径待确认。"
         case .unknown: return "系统代理状态未知，暂时无法确认应用的连接路径。"
-        case .otherService: return "其他网络服务已开启代理，切换网络后请复核。"
+        case .otherService: return "其他网络服务配置了代理，切换网络后请复核。"
         }
     }
 }
@@ -84,6 +78,10 @@ struct MainWindowPresentation: Equatable {
     let ctaStyle: CTAStyle
     let ctaAction: CTAAction
     let ctaDisabled: Bool
+
+    static func verifiedExit(region: String?) -> String {
+        region.map { "\($0) · 连接时已验证" } ?? "连接时已验证"
+    }
 
     var announcementText: String {
         if let hint, !hint.isEmpty {
@@ -222,13 +220,13 @@ struct MainWindowPresentation: Equatable {
         // Priority 3: Verified connected session.
         // Key status changes during an active session must NOT steal Disconnect.
         case .connected(_, let region):
-            let observed = proxyState.connectedObservation(liveProxy)
-            let exitLabel = region.map { "\($0) · 已验证" } ?? "已验证"
+            let observed = liveProxy ?? .unknown
+            let exitLabel = Self.verifiedExit(region: region)
             return MainWindowPresentation(
                 icon: observed != .off ? .warning : .connected,
-                title: observed == .unknown ? "应用路径待确认" : "已连接",
+                title: "已连接",
                 hint: observed.notice ?? transientNotice,
-                exitText: observed != .off ? "应用路径待确认" : exitLabel,
+                exitText: exitLabel,
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
                 keyIsAlert: keyDisp.isAlert,
@@ -547,11 +545,13 @@ struct MenuInputs: Equatable {
                 icon = .unconfirmed
                 reason = "上次连接可能仍在运行。" + (proxyState == .unknown ? "系统代理状态未知。" : "")
                 if disconnect { action = .disconnect }
-            } else if phase.isConnected {
-                let observed = proxyState.connectedObservation(liveProxy)
+            } else if case .connected(_, let region) = phase {
+                // Only the known display name from regionDisplayName may appear in the menu.
+                let exit = MainWindowPresentation.verifiedExit(region: region == "新加坡" ? region : nil)
+                title = "已连接 · 出口" + exit
+                let observed = liveProxy ?? .unknown
                 if let notice = observed.notice {
                     icon = observed == .enabled ? .warning : .unconfirmed
-                    title = observed == .enabled ? "系统代理已开启" : main.title
                     reason = notice
                 } else {
                     icon = .connected
@@ -580,7 +580,7 @@ struct MenuInputs: Equatable {
                 action = .connect
             }
         }
-        if cliSessionActive, phase.isConnected, let notice = proxyState.connectedObservation(liveProxy).notice {
+        if cliSessionActive, phase.isConnected, let notice = (liveProxy ?? .unknown).notice {
             reason = notice + (reason ?? "")
         }
         let showPrimary = main.ctaAction == .connect || main.ctaAction == .disconnect
