@@ -254,7 +254,8 @@ final class Diagnostics40Recorder: @unchecked Sendable {
 
     @discardableResult
     private func enqueue(_ observation: Observation, op: UInt64, source: Source = .guard,
-                         use: Usage? = nil, version: String? = nil, count: UInt32 = 0) -> UInt64? {
+                         use: Usage? = nil, version: String? = nil, count: UInt32 = 0,
+                         evidence44: D.Evidence44? = nil, generation: UInt64? = nil) -> UInt64? {
         guard seq < .max else { gaps.insert(.invalid); finished = true; return nil }
         seq += 1
         let now = context.clock.nanoseconds()
@@ -267,7 +268,8 @@ final class Diagnostics40Recorder: @unchecked Sendable {
                         elapsedMs: o.elapsedMs, code: o.code, kind: o.kind, phase: o.phase,
                         result: o.result, reason: o.reason, family: o.family, target: o.target,
                         tun: o.tun, route: o.route, probe: o.probe, parse: o.parse, role: o.role,
-                        gap: o.gap, count: count, helperUse: use?.helper ?? .unknown, coreUse: use?.core ?? .unknown)
+                        gap: o.gap, count: count, helperUse: use?.helper ?? .unknown, coreUse: use?.core ?? .unknown,
+                        evidence44: evidence44, generation: generation)
         // Validate against the widest segment before admission, then bind the real
         // segment under the writer lease. Never enqueue unvalidated strings.
         guard row.encoded() != nil else {
@@ -323,6 +325,16 @@ final class Diagnostics40Recorder: @unchecked Sendable {
             return
         }
         enqueue(observation, op: action.op)
+    }
+
+    // Caller emits transitions, anomalies and stop observations only. Keep these
+    // on the existing buffered path, without extra syncs or a second operation.
+    func observe44(_ action: Action, _ evidence: D.Evidence44, generation: UInt64) {
+        guard D.Release.current?.build == 44, context.client == .gui, enter(.guard) else { return }
+        defer { lock.unlock() }
+        guard known(action, .guard) else { return }
+        enqueue(.init(kind: .evidence44, phase: .result, result: evidence.outcome),
+                op: action.op, evidence44: evidence, generation: generation)
     }
 
     func dispatch(_ action: Action, _ kind: DispatchKind) -> Call? {

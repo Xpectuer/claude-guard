@@ -8,7 +8,36 @@ enum Diagnostics40 {
     enum Arch: String, Codable, Sendable { case arm64, x86_64, unknown }
     enum Kind: String, Codable, Sendable {
         case runOpen, runEnd, attempt, preflight, config, validate, start, tun, route, probe
-        case verify, watch, disconnect, rollback, stop, residual, restore, quit, coreState, drop
+        case verify, watch, disconnect, rollback, stop, residual, restore, quit, coreState, drop, evidence44
+    }
+    enum Evidence44: String, Codable, Sendable {
+        case tunExec, tunParse, tunMissing, tunNoAddress, tunMatch, tunChanged
+        case coreExec, coreParse, coreMissing, coreMatch, coreChanged, coreUnbound
+        case stopMonitor, stopManual, stopQuit, stopOther
+        case authCancelled, authDenied, authTimeout, authUnknown, stopOK, stopFailed
+        case pendingDNS, pendingRoutes, pendingCore, pendingTun, cleanupUnknown, noResidual
+
+        enum Column: String, CaseIterable { case tun, core, request, authorization, stop, residual }
+        var column: Column {
+            switch self {
+            case .tunExec, .tunParse, .tunMissing, .tunNoAddress, .tunMatch, .tunChanged: return .tun
+            case .coreExec, .coreParse, .coreMissing, .coreMatch, .coreChanged, .coreUnbound: return .core
+            case .stopMonitor, .stopManual, .stopQuit, .stopOther: return .request
+            case .authCancelled, .authDenied, .authTimeout, .authUnknown: return .authorization
+            case .stopOK, .stopFailed: return .stop
+            case .pendingDNS, .pendingRoutes, .pendingCore, .pendingTun, .cleanupUnknown, .noResidual: return .residual
+            }
+        }
+
+        var outcome: Outcome {
+            switch self {
+            case .tunExec, .tunParse, .coreExec, .coreParse, .coreUnbound, .stopOther,
+                 .authUnknown, .cleanupUnknown: return .unknown
+            case .tunMatch, .coreMatch, .stopMonitor, .stopManual, .stopQuit, .stopOK, .noResidual: return .ok
+            case .authCancelled: return .cancelled
+            default: return .fail
+            }
+        }
     }
     enum Phase: String, Codable, Sendable { case begin, result, decision }
     enum Outcome: String, Codable, Sendable { case ok, fail, cancelled, unknown, notRun }
@@ -58,7 +87,9 @@ enum Diagnostics40 {
         }
 
         static let current: Release? = {
-            #if DIAGNOSTICS40_PUBLISHER_UT || DIAGNOSTICS40_RECORDER_TEST || DIAGNOSTICS40_GUI_UT || DIAGNOSTICS40_MODEL_UT
+            #if DIAGNOSTICS44_CODEC_TEST
+            return embedded()
+            #elseif DIAGNOSTICS40_PUBLISHER_UT || DIAGNOSTICS40_RECORDER_TEST || DIAGNOSTICS40_GUI_UT || DIAGNOSTICS40_MODEL_UT
             return Release(["CFBundleIdentifier": "com.claudeguard.mvp", "CFBundleExecutable": "ClaudeGuardMVP",
                             "CFBundleShortVersionString": "0.3.6", "CFBundleVersion": "43"])
             #else
@@ -84,7 +115,7 @@ enum Diagnostics40 {
         // A historical 40 label can also come from build 42. Preserve the
         // recorded pair without inferring which executable produced it.
         static func accepts(app: String, build: Int) -> Bool {
-            if app == "0.3.6" && build == 40 { return true }
+            if app == "0.3.6" && (build == 40 || build == 43) { return true }
             guard let current else { return false }
             return app == current.app && build == current.build
         }
@@ -167,6 +198,9 @@ enum Diagnostics40 {
         var count: UInt32 = 0
         var helperUse: Use = .unknown, coreUse: Use = .unknown
 
+        var evidence44: Evidence44?
+        var generation: UInt64?
+
         var critical: Bool {
             kind == .drop || [.rollback, .stop, .disconnect, .residual, .restore, .quit, .runEnd].contains(kind)
                 || (phase == .decision && (result == .fail || result == .cancelled))
@@ -199,6 +233,14 @@ enum Diagnostics40 {
                   (helperUse == .unknown && coreUse == .unknown)
                     || (src == .guard && (kind == .attempt || kind == .runEnd) && phase == .result)
             else { return false }
+            if kind == .evidence44 {
+                guard app == "0.3.6", build == 44, client == .gui, src == .guard, op >= 2,
+                      phase == .result, let evidence44, generation != nil,
+                      result == evidence44.outcome, elapsedMs == nil, gap == .none, count == 0
+                else { return false }
+                return true
+            }
+            guard evidence44 == nil, generation == nil else { return false }
             if result == .notRun && (target != nil || tun != nil || route != nil || probe != nil ||
                 family != nil || role != nil || parse != nil || helperVersion != nil || code != nil) { return false }
             if kind == .drop { return op == 1 && count > 0 && gap == .dropped && helperVersion == nil }
@@ -220,6 +262,10 @@ enum Diagnostics40 {
             guard valid else { return nil }
             func quote(_ value: String?) -> String { value.map { "\"\($0)\"" } ?? "null" }
             func number<T: FixedWidthInteger>(_ value: T?) -> String { value.map(String.init) ?? "null" }
+            let extra: String
+            if let evidence44, let generation {
+                extra = #","evidence44":"\#(evidence44.rawValue)","generation":\#(generation)"#
+            } else { extra = "" }
             let line = #"{"v":1,"build":\#(build),"app":"\#(app)","os":\#(quote(os)),"helperVersion":\#(quote(helperVersion)),"#
                 + #""arch":"\#(arch.rawValue)","src":"\#(src.rawValue)","observer":"caller","client":"\#(client.rawValue)","#
                 + #""segment":\#(segment),"run":\#(run),"op":\#(op),"seq":\#(seq),"#
@@ -231,7 +277,7 @@ enum Diagnostics40 {
                 + #""probe":\#(quote(probe?.rawValue)),"parse":\#(quote(parse?.rawValue)),"#
                 + #""role":\#(quote(role?.rawValue)),"gap":"\#(gap.rawValue)","#
                 + #""count":\#(count),"#
-                + #""helperUse":"\#(helperUse.rawValue)","coreUse":"\#(coreUse.rawValue)"}"#
+                + #""helperUse":"\#(helperUse.rawValue)","coreUse":"\#(coreUse.rawValue)"\#(extra)}"#
             let data = Data((line + "\n").utf8)
             return data.count <= 1024 ? data : nil
         }
@@ -333,6 +379,7 @@ extension Diagnostics40 {
         private(set) var cause = "noIncident"
         private(set) var helperVersion = "未知"
         private(set) var selected: Action?
+        private(set) var latestStop44: Action?
         struct Action: Hashable, Sendable {
             let run, op: UInt64
             init(_ event: Event) { run = event.run; op = event.op }
@@ -349,6 +396,7 @@ extension Diagnostics40 {
             var versions = Set<String>()
             var helperUnknown = false, helperUsed = false
             let runs = Dictionary(grouping: rows, by: \.run)
+            var monitor44: (action: Action, cause: String)?
             var priorRun: UInt64?
             var priorUTC: String?
             for run in runs.keys.sorted() {
@@ -407,12 +455,26 @@ extension Diagnostics40 {
                     let end = ends.count == 1 && ends.first?.seq == action.last?.seq ? ends.first : nil
                     let decision = action.first { $0.phase == .decision && ($0.result == .fail || $0.result == .cancelled) }
                     let failed = end?.result == .fail || end?.result == .cancelled
-                    let disconnected = action.contains { $0.kind == .disconnect || $0.kind == .rollback }
+                    let disconnected = action.contains {
+                        $0.kind == .disconnect || $0.kind == .rollback || $0.evidence44?.column == .request
+                    }
                     if end == nil || failed || decision != nil || disconnected {
                         selected = Action(start)
                         if let decision, end != nil, decision.reason != .none {
                             cause = decision.reason.rawValue
                         } else { cause = "unknown" }
+                    }
+                    // An explicit monitor decision survives later cleanup attempts.
+                    // Never infer that decision from a cancelled prompt or a missing process.
+                    if start.build == 44, action.allSatisfy({ $0.build == 44 && $0.client == .gui }) {
+                        let request = action.first { $0.evidence44?.column == .request }
+                        if request != nil { latestStop44 = Action(start) }
+                        if let loss = action.first(where: { $0.reason == .monitorUnconfirmed }) {
+                            monitor44 = (Action(start), loss.reason.rawValue)
+                        } else if request?.evidence44 == .stopMonitor {
+                            monitor44 = (Action(start), "unknown")
+                            self.gaps.insert(.incomplete)
+                        }
                     }
                     if end == nil { settled = false; self.gaps.insert(.incomplete) }
                     if (failed && decision == nil) || decision?.reason == Reason.none {
@@ -483,6 +545,10 @@ extension Diagnostics40 {
                 }
                 helperUsed = helperUsed || usedHelper
             }
+            if let monitor44 {
+                selected = monitor44.action
+                cause = monitor44.cause
+            }
             if let watermark, rows.last?.run != watermark.run || rows.last?.seq != watermark.allocatedSeq {
                 self.gaps.insert(.incomplete)
             }
@@ -516,12 +582,14 @@ extension Diagnostics40 {
             let phase: Phase
             let family: Family?
             let target: UInt8?
+            let evidence44: Evidence44?
             init(_ event: Event) {
                 source = event.src
                 kind = event.kind
                 phase = event.phase
                 family = event.family
                 target = event.target
+                evidence44 = event.evidence44
             }
         }
 
@@ -548,21 +616,30 @@ extension Diagnostics40 {
             // Protect stage boundaries for the selected action independently of
             // any older critical cleanup of the same kind.
             var selectedStages = [Stage: [Int]]()
+            var keptMonitor = false
+            var stopStages = [Stage: [Int]]()
             var stages = [Stage: [Int]]()
             for (index, row) in rows.enumerated() {
                 guard let data = row.encoded() else { return nil }
                 lines.append(data)
-                if row.critical || evidence.selected == Evidence.Action(row) {
+                let latestStop = evidence.latestStop44 == Evidence.Action(row)
+                    && (row.evidence44 != nil || row.kind == .attempt)
+                if row.critical || row.evidence44 != nil || latestStop || evidence.selected == Evidence.Action(row) {
+                    if latestStop { stopStages[Stage(row), default: []].append(index) }
                     keys.append(index)
                     stages[Stage(row), default: []].append(index)
                     if evidence.selected == Evidence.Action(row) {
+                        if row.reason == .monitorUnconfirmed && row.build == 44 && !keptMonitor {
+                            required.insert(index)
+                            keptMonitor = true
+                        }
                         selectedStages[Stage(row), default: []].append(index)
                     }
                 } else {
                     tails[row.src, default: []].append(index)
                 }
             }
-            for indices in Array(stages.values) + Array(selectedStages.values) {
+            for indices in Array(stages.values) + Array(selectedStages.values) + Array(stopStages.values) {
                 if let first = indices.first, let last = indices.last {
                     required.insert(first)
                     required.insert(last)
@@ -614,6 +691,27 @@ extension Diagnostics40 {
                 "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
                 "coverageNote=" + note, "lastStage=" + last.kind.rawValue
             ]
+            if exporter.build == 44 {
+                header += ["coreExitReason=unknown", "externalSender=unknown",
+                           "evidenceNote=仅列本方观测和请求。优先列出最近一次监护失证操作，各项首条按值@记录序号/代次列示。代次 0 未绑定。待核标记或其消失均不能证明网络恢复。"]
+                // Project only retained key rows. Each observation carries its own
+                // sequence and generation, including unbound and concurrent samples.
+                for (label, stages) in [("incident", selectedStages), ("latestStop", stopStages)] {
+                    if label == "latestStop" && evidence.latestStop44 == evidence.selected { continue }
+                    let samples = stages.values.compactMap { $0.first }.sorted().map { rows[$0] }
+                    guard let first = samples.first, first.build == 44,
+                          samples.contains(where: { $0.evidence44 != nil }) else { continue }
+                    header.append("\(label)=\(first.run)/\(first.op)")
+                    for column in Evidence44.Column.allCases {
+                        let values = samples.compactMap { row -> String? in
+                            guard let item = row.evidence44, item.column == column,
+                                  let generation = row.generation else { return nil }
+                            return "\(item.rawValue)@\(row.seq)/\(generation)"
+                        }
+                        header.append("\(label).\(column.rawValue)=" + (values.isEmpty ? "unknown" : values.joined(separator: ",")))
+                    }
+                }
+            }
             header += Source.allCases.map { Self.range($0, rows: rows) }
             header += ["rawLinesRead=0", "rawLinesSkipped=null", "gaps=" + (codes.isEmpty ? "none" : codes),
                        "trimmed=" + counts]
