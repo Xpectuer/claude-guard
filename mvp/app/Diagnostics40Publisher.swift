@@ -954,7 +954,7 @@ private extension Diagnostics40Publisher.Job {
             try fs.writeBytes(report.bytes, file)
             let digest = Data(SHA256.hash(data: report.bytes))
             let stamp = context.generatedUTC.prefix(19).filter { $0 != "-" && $0 != ":" }
-            let base = "ClaudeGuard-Diagnostics-" + stamp + "Z-build40"
+            let base = "ClaudeGuard-Diagnostics-" + stamp + "Z-build" + String(report.exporter.build)
             for index in 0...999 {
                 let suffix = index == 0 ? "" : String(format: "-%03d", index)
                 let name = base + suffix + ".txt"

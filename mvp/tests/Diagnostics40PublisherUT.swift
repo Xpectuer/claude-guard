@@ -7,7 +7,7 @@ enum Diagnostics40PublisherUT {
     typealias D = Diagnostics40
     static let context = D.Context(generatedUTC: "2026-12-18T08:30:16.000Z", os: "15.1.0", arch: .arm64)
     static let pending = ".ClaudeGuard-Diagnostics.pending"
-    static let base = "ClaudeGuard-Diagnostics-20261218T083016Z-build40"
+    static let base = "ClaudeGuard-Diagnostics-20261218T083016Z-build43"
     static let fm = FileManager.default
 
     final class Clock: @unchecked Sendable {
@@ -184,6 +184,16 @@ enum Diagnostics40PublisherUT {
     }
 
     static func evidence() {
+        let history = Fixture()
+        var old = [first, last]
+        for i in old.indices { old[i].build = 40 }
+        history.segment(old)
+        let exported = success(history.run(), .complete)
+        precondition(exported.path.hasSuffix("/" + base + ".txt"))
+        let bytes = read(exported.path)
+        precondition(String(decoding: bytes, as: UTF8.self).contains("\napp=0.3.6\nbuild=43\n"))
+        for row in old { precondition(bytes.range(of: row.encoded()!) != nil) }
+
         let f = Fixture()
         fail(f.run(), .empty)
         precondition(!fm.fileExists(atPath: f.exports))

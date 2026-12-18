@@ -143,7 +143,7 @@ enum Diagnostics40CLIUT {
         precondition(empty.code == 1 && empty.stdout.isEmpty && message(empty).contains("暂无可导出的运行记录"))
         precondition(!FileManager.default.fileExists(atPath: fixture.segment))
         fixture.store(closed: false)
-        let file = "/ClaudeGuard-Diagnostics-20261218T083016Z-build40.txt"
+        let file = "/ClaudeGuard-Diagnostics-20261218T083016Z-build43.txt"
         let partial = fixture.execute([export])
         precondition(partial.code == 2 && partial.stdout == Data((fixture.downloads + file + "\n").utf8))
         precondition(message(partial).contains("仍可将此文件发给支持人员排查。"))

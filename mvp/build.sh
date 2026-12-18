@@ -74,9 +74,12 @@ echo "version: $VERSION"
 step "compile"
 rm -rf "$BUILD"
 mkdir -p "$BUILD"
+# Freeze one plist for both diagnostics sections and the packaged app.
+cp "$PLIST" "$BUILD/Info.plist"
+DIAG_INFO=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __cg_info -Xlinker "$BUILD/Info.plist")
 swiftc -O -parse-as-library \
   -target arm64-apple-macos13.0 \
-  -o "$BUILD/ClaudeGuardMVP" \
+  "${DIAG_INFO[@]}" -o "$BUILD/ClaudeGuardMVP" \
   "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" \
   "$HERE/app/Diagnostics40.swift" "$HERE/app/Diagnostics40Publisher.swift" \
   "$HERE/app/Diagnostics40Recorder.swift" "$HERE/app/Diagnostics40Runtime.swift" \
@@ -86,7 +89,7 @@ step "assemble bundle"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/ClaudeGuardMVP" "$APP/Contents/MacOS/ClaudeGuardMVP"
-cp "$PLIST" "$APP/Contents/Info.plist"
+cp "$BUILD/Info.plist" "$APP/Contents/Info.plist"
 cp "$MIHOMO_SRC" "$APP/Contents/Resources/mihomo"
 cp "$ADMIN_PUB_SRC" "$APP/Contents/Resources/admin.pub"
 chmod 755 "$APP/Contents/MacOS/ClaudeGuardMVP" "$APP/Contents/Resources/mihomo"
@@ -107,7 +110,7 @@ done
 CLI="$APP/Contents/Resources/cli"
 mkdir "$CLI"
 swiftc -O -parse-as-library -D AGENT_CLI -target arm64-apple-macos13.0 \
-  -o "$CLI/guard-cli" "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" "$HERE/cli/AgentCLI.swift" \
+  "${DIAG_INFO[@]}" -o "$CLI/guard-cli" "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" "$HERE/cli/AgentCLI.swift" \
   "$HERE/app/Diagnostics40.swift" "$HERE/app/Diagnostics40Publisher.swift" \
   "$HERE/app/Diagnostics40Recorder.swift" "$HERE/app/Diagnostics40Runtime.swift" "$HERE/cli/Diagnostics40CLI.swift"
 swiftc -O -parse-as-library -D VERIFY_ONLY -target arm64-apple-macos13.0 \

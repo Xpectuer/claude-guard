@@ -11,7 +11,7 @@ ClaudeGuard Diagnostics 1
 status=partial
 generatedUTC=2026-12-18T08:30:16.000Z
 app=0.3.6
-build=40
+build=43
 os=15.1.0
 arch=arm64
 helperVersion=未知
@@ -68,7 +68,8 @@ tail={"v":1,"build":40,"app":"0.3.6","os":"15.1.0","helperVersion":null,"arch":"
         precondition(five.encoded() == data)
         precondition(D.Header.decode(Data(header.utf8))?.encoded() == Data(header.utf8))
         precondition(D.Report(D.Evidence(events: [five]), context: context)?.bytes == Data(fixture.utf8))
-        precondition(report([open])?.bytes == Data(fixture.replacingOccurrences(of: #""segment":5"#, with: #""segment":1"#).utf8))
+        precondition(report([open])?.bytes == Data(fixture.replacingOccurrences(of: #""build":40"#, with: #""build":43"#)
+            .replacingOccurrences(of: #""segment":5"#, with: #""segment":1"#).utf8))
         precondition(report([five])!.gaps.contains(.sourceMissing))
         for (old, replacement) in [
             (#""v":1"#, #""v":1,"v":1"#), (#""v":1"#, #""x":1,"v":1"#),
@@ -110,6 +111,62 @@ tail={"v":1,"build":40,"app":"0.3.6","os":"15.1.0","helperVersion":null,"arch":"
         max.target = nil
         max.os = "secret"
         precondition(max.encoded() == nil)
+    }
+
+    static func releases() {
+        let info: [String: Any] = ["CFBundleIdentifier": "com.claudeguard.mvp",
+                                   "CFBundleExecutable": "ClaudeGuardMVP",
+                                   "CFBundleShortVersionString": "0.3.6", "CFBundleVersion": "43"]
+        precondition(D.Release(info) == D.Release.current)
+        for key in info.keys {
+            var absent = info
+            absent[key] = nil
+            precondition(D.Release(absent) == nil)
+            for bad: Any in ["", " ", "0", "-1", "043", "43\n", "1.2.03", "43.0", 43, true, NSNull()] {
+                var malformed = info
+                malformed[key] = bad
+                precondition(D.Release(malformed) == nil)
+            }
+        }
+        for (old, replacement) in [
+            (#""v":1"#, #""v":2"#), (#""build":40,"#, ""), (#""app":"0.3.6","#, ""),
+            (#""build":40"#, #""build":42"#), (#""build":40"#, #""build":44"#),
+            (#""build":40"#, #""build":"43""#), (#""build":40"#, #""build":43.0"#),
+            ("0.3.6", "0.3.7"), ("0.3.6", "0.03.6")
+        ] {
+            let bad = event.replacingOccurrences(of: old, with: replacement)
+            precondition(E.decode(Data(bad.utf8)) == nil)
+            let snapshot = D.Snapshot([segment([open, end], suffix: bad)])
+            let partial = D.Report(D.Evidence(snapshot), context: context)
+            status(partial, .partial)
+            precondition(partial?.gaps.contains(.invalid) == true && !string(partial).contains(bad))
+        }
+
+        var old = [open, end]
+        for i in old.indices { old[i].build = 40 }
+        var next = [open, end]
+        for i in next.indices {
+            next[i].run = 4
+            next[i].segment = 2
+            next[i].client = .cli
+        }
+        let mixed = D.Report(D.Evidence(D.Snapshot([segment(old), segment(next)])), context: context)
+        status(mixed, .complete)
+        precondition(string(mixed).contains("\napp=0.3.6\nbuild=43\n"))
+        for e in old + next { precondition(mixed!.bytes.range(of: e.encoded()!) != nil) }
+        precondition(report([old[0], end])?.gaps.contains(.invalid) == true)
+
+        let watch = row(3, .watch, .result, 2)
+        let done = row(4, .attempt, .result, 2, .guard, .unused)
+        let monitor = [open, begin, watch, done]
+        let live = report(monitor, [], .init(run: 3, allocatedSeq: 4))
+        status(live, .complete)
+        precondition(live?.helperVersion == "未涉及")
+        for partial in [report(monitor), report([open, begin, done], [], .init(run: 3, allocatedSeq: 4))] {
+            status(partial, .partial)
+            precondition(partial?.gaps.contains(.incomplete) == true && partial?.helperVersion == "未知")
+            precondition(string(partial).contains("cause=noIncident\n"))
+        }
     }
 
     static func classification() {
@@ -288,6 +345,13 @@ tail={"v":1,"build":40,"app":"0.3.6","os":"15.1.0","helperVersion":null,"arch":"
     }
 
     static func main() {
+        if CommandLine.arguments.contains("--expect-unavailable") {
+            precondition(D.Release.current == nil && open.encoded() == nil)
+            let historical = E.decode(Data(event.utf8))!
+            precondition(D.Report(D.Evidence(events: [historical]), context: context) == nil)
+            return
+        }
+        releases()
         codec()
         classification()
         sources()

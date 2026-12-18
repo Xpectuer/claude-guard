@@ -1,4 +1,5 @@
 import Foundation
+import MachO
 
 /// Schema 1. Only canonical Data crosses the persistence boundary.
 enum Diagnostics40 {
@@ -26,6 +27,67 @@ enum Diagnostics40 {
     enum Gap: String, Codable, CaseIterable, Sendable {
         case none, unknown, sourceMissing, noAccess, busy, dropped, writeFailed
         case incomplete, rotated, clock, timeout, invalid, trimmed
+    }
+
+    struct Release: Equatable, Sendable {
+        let app: String
+        let build: Int
+
+        init?(_ info: [String: Any]) {
+            guard info["CFBundleIdentifier"] as? String == "com.claudeguard.mvp",
+                  info["CFBundleExecutable"] as? String == "ClaudeGuardMVP",
+                  let app = info["CFBundleShortVersionString"] as? String, validVersion(app),
+                  let value = info["CFBundleVersion"] as? String,
+                  let build = Int(value), build > 0, String(build) == value else { return nil }
+            self.app = app
+            self.build = build
+        }
+
+        // The linker copies the packaging plist into both executables. A private
+        // section avoids changing the CLI's Bundle.main or resource lookup.
+        private static func embedded() -> Release? {
+            guard let header = _dyld_get_image_header(0) else { return nil }
+            let image = UnsafeRawPointer(header).assumingMemoryBound(to: mach_header_64.self)
+            var size: UInt = 0
+            guard let bytes = getsectiondata(image, "__TEXT", "__cg_info", &size),
+                  (1...65536).contains(size),
+                  let info = try? PropertyListSerialization.propertyList(
+                    from: Data(bytes: bytes, count: Int(size)), format: nil) as? [String: Any]
+            else { return nil }
+            return Release(info)
+        }
+
+        static let current: Release? = {
+            #if DIAGNOSTICS40_PUBLISHER_UT || DIAGNOSTICS40_RECORDER_TEST || DIAGNOSTICS40_GUI_UT || DIAGNOSTICS40_MODEL_UT
+            return Release(["CFBundleIdentifier": "com.claudeguard.mvp", "CFBundleExecutable": "ClaudeGuardMVP",
+                            "CFBundleShortVersionString": "0.3.6", "CFBundleVersion": "43"])
+            #else
+            guard let release = embedded() else { return nil }
+            #if AGENT_CLI
+            // A standalone CLI has only the embedded copy. In the distribution
+            // also check the enclosing app, independently of the working directory.
+            guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
+            let cli = executable.deletingLastPathComponent()
+            let root = cli.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            guard root.pathExtension == "app",
+                  cli.pathComponents.suffix(3).elementsEqual(["Contents", "Resources", "cli"])
+            else { return release }
+            let info = Bundle(url: root)?.infoDictionary
+            #else
+            let info = Bundle.main.infoDictionary
+            #endif
+            guard let info, Release(info) == release else { return nil }
+            return release
+            #endif
+        }()
+
+        // A historical 40 label can also come from build 42. Preserve the
+        // recorded pair without inferring which executable produced it.
+        static func accepts(app: String, build: Int) -> Bool {
+            if app == "0.3.6" && build == 40 { return true }
+            guard let current else { return false }
+            return app == current.app && build == current.build
+        }
     }
 
     static func validVersion(_ value: String) -> Bool {
@@ -77,7 +139,9 @@ enum Diagnostics40 {
     /// Only dedicated validation/process observations emit mihomo results.
     /// Combined CLI watch results stay on guard. Never pass command output here.
     struct Event: Decodable, Sendable {
-        var v = 1, build = 40, app = "0.3.6"
+        var v = 1
+        var build = Release.current?.build ?? 0
+        var app = Release.current?.app ?? ""
         var os: String?, helperVersion: String?
         var arch: Arch
         var src: Source
@@ -122,7 +186,7 @@ enum Diagnostics40 {
             guard code == nil || acceptsCode,
                   elapsedMs == nil || (phase == .result && result != .notRun &&
                       ![.runOpen, .runEnd, .drop].contains(kind)),
-                  v == 1, build == 40, app == "0.3.6", observer == "caller",
+                  v == 1, Release.accepts(app: app, build: build), observer == "caller",
                   segment > 0, run > 0, op > 0, seq > 0, validUTC(utc),
                   os.map(validVersion) ?? true,
                   helperVersion.map({ src == .helper && phase == .result && validVersion($0) }) ?? true,
@@ -156,7 +220,7 @@ enum Diagnostics40 {
             guard valid else { return nil }
             func quote(_ value: String?) -> String { value.map { "\"\($0)\"" } ?? "null" }
             func number<T: FixedWidthInteger>(_ value: T?) -> String { value.map(String.init) ?? "null" }
-            let line = #"{"v":1,"build":40,"app":"0.3.6","os":\#(quote(os)),"helperVersion":\#(quote(helperVersion)),"#
+            let line = #"{"v":1,"build":\#(build),"app":"\#(app)","os":\#(quote(os)),"helperVersion":\#(quote(helperVersion)),"#
                 + #""arch":"\#(arch.rawValue)","src":"\#(src.rawValue)","observer":"caller","client":"\#(client.rawValue)","#
                 + #""segment":\#(segment),"run":\#(run),"op":\#(op),"seq":\#(seq),"#
                 + #""utc":"\#(utc)","monoMs":\#(monoMs),"#
@@ -304,7 +368,8 @@ extension Diagnostics40 {
                         if row.monoMs < p.monoMs || row.utc < p.utc { self.gaps.insert(.clock) }
                     }
                     previous = row
-                    if row.client != first.client || row.os != first.os || row.arch != first.arch {
+                    if row.build != first.build || row.app != first.app ||
+                        row.client != first.client || row.os != first.os || row.arch != first.arch {
                         self.gaps.insert(.invalid)
                     }
                     if row.os == nil || row.arch == .unknown || row.result == .unknown ||
@@ -435,6 +500,7 @@ extension Diagnostics40 {
 
     struct Report: Sendable {
         let bytes: Data
+        let exporter: Release
         let gaps: Set<Gap>
         let helperVersion: String
 
@@ -471,7 +537,7 @@ extension Diagnostics40 {
 
         init?(_ evidence: Evidence, context: Context) {
             let rows = evidence.rows
-            guard validUTC(context.generatedUTC), context.os.map(validVersion) ?? true,
+            guard let exporter = Release.current, validUTC(context.generatedUTC), context.os.map(validVersion) ?? true,
                   rows.contains(where: { $0.kind != .drop }), let last = rows.last else { return nil }
             var gaps = evidence.gaps
             if context.os == nil || context.arch == .unknown { gaps.insert(.unknown) }
@@ -543,7 +609,7 @@ extension Diagnostics40 {
             let counts = Source.allCases.map { String(trimmed[$0] ?? 0) }.joined(separator: ",")
             var header = [
                 "ClaudeGuard Diagnostics 1", "status=" + (gaps.isEmpty ? "complete" : "partial"),
-                "generatedUTC=" + context.generatedUTC, "app=0.3.6", "build=40",
+                "generatedUTC=" + context.generatedUTC, "app=" + exporter.app, "build=" + String(exporter.build),
                 "os=" + (context.os ?? "null"), "arch=" + context.arch.rawValue,
                 "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
                 "coverageNote=" + note, "lastStage=" + last.kind.rawValue
@@ -555,6 +621,7 @@ extension Diagnostics40 {
             guard prefix.count <= 32768, prefix.count + body.count <= 524288 else { return nil }
             let output = prefix + body
             guard Self.validate(output, header: header, expectedBody: body) else { return nil }
+            self.exporter = exporter
             self.bytes = output
             self.gaps = gaps
             self.helperVersion = evidence.helperVersion

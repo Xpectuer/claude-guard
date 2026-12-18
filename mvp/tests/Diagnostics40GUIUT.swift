@@ -7,7 +7,7 @@ private enum Diagnostics40GUIUT {
     typealias G = Diagnostics40GUI
     typealias P = Diagnostics40Publisher
     static let folder = "/合成 目录/回退"
-    static let path = folder + "/ClaudeGuard-Diagnostics-20261218T083015Z-build40-003.txt"
+    static let path = folder + "/ClaudeGuard-Diagnostics-20261218T083015Z-build43-003.txt"
 
     struct Trace: Sendable {
         var samples = 0
