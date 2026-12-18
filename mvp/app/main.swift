@@ -763,21 +763,59 @@ enum Probe44 {
         name == "gif0" || name == "stf0"
     }
 
+    // Parse addresses locally. Never ask a resolver about an interface token.
+    private static func ipv6Detail(_ fields: [Substring]) -> Bool {
+        guard fields.count >= 4, fields[2] == "prefixlen",
+              let prefix = UInt8(fields[3]), prefix <= 128, String(prefix) == fields[3] else { return false }
+        let parts = fields[1].split(separator: "%", omittingEmptySubsequences: false)
+        guard parts.count == 1 || (parts.count == 2 &&
+            parts[1].range(of: #"^[a-zA-Z0-9_.-]+$"#, options: .regularExpression) != nil) else { return false }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, String(parts[0]), &address) == 1 else { return false }
+        var seen = Set<Substring>()
+        var i = 4
+        while i < fields.count {
+            let key = fields[i]
+            guard seen.insert(key).inserted else { return false }
+            i += 1
+            switch key {
+            case "autoconf", "secured", "temporary", "deprecated", "tentative", "duplicated",
+                 "detached", "optimistic", "dynamic", "anycast", "nodad", "clat46":
+                continue
+            case "scopeid":
+                guard i < fields.count, fields[i].range(of: #"^0x[0-9a-fA-F]{1,8}$"#,
+                    options: .regularExpression) != nil else { return false }
+            case "pltime", "vltime":
+                guard i < fields.count, fields[i] == "infty" || UInt32(fields[i]) != nil else { return false }
+            default: return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    private static func flagDetail(_ field: String) -> Bool {
+        return field.range(of: #"^(options|flags|capabilities|hwassist|eflags|xflags)=(?:0x)?[0-9a-fA-F]{1,16}(?:<(?:[a-zA-Z0-9_-]+(?:,[a-zA-Z0-9_-]+)*)?>)?$"#,
+                                options: .regularExpression) != nil
+    }
+
     private static func otherDetail(_ detail: String, fields: [Substring]) -> Bool {
         guard let key = fields.first, !fields.contains("inet"),
               !fields.contains("198.18.0.1") else { return false }
         switch key {
         case "inet6":
-            return fields.count >= 4 && fields[1].contains(":") &&
-                fields[2] == "prefixlen" && UInt8(fields[3]).map { $0 <= 128 } == true
-        case "Configuration:": return true
-        case "ether", "lladdr", "media:", "status:", "nd6", "member:", "id", "root",
+            return ipv6Detail(fields)
+        case "Configuration:": return fields.count == 1
+        case "nd6":
+            return fields.count == 2 && fields[1].hasPrefix("options=") && flagDetail(String(fields[1]))
+        case "member:":
+            return fields.count == 3 && fields[2].hasPrefix("flags=") && flagDetail(String(fields[2]))
+        case "ether", "lladdr", "media:", "status:", "id", "root",
              "priority", "ifmaxaddr", "maxage", "ipfilter", "agent", "desc:", "description:",
              "vlan:", "tunnel", "groups:", "netif:", "flowswitch:", "generation", "link":
             return fields.count > 1
         default:
-            return detail.range(of: #"^(options|flags|capabilities|hwassist|eflags|xflags)=.+"#,
-                                options: .regularExpression) != nil
+            return flagDetail(detail)
         }
     }
 
@@ -791,7 +829,7 @@ enum Probe44 {
         for line in lines {
             if !line.hasPrefix("\t") && !line.hasPrefix(" ") {
                 guard current == nil || hasDetail || headerOnly(current),
-                      line.range(of: #"^[a-zA-Z][a-zA-Z0-9_.-]*: flags=[0-9a-fA-F]+<[^<>]*> (?:metric [0-9]+ )?mtu [0-9]+ *$"#,
+                      line.range(of: #"^[a-zA-Z][a-zA-Z0-9_.-]*: flags=[0-9a-fA-F]{1,16}<(?:[a-zA-Z0-9_-]+(?:,[a-zA-Z0-9_-]+)*)?> (?:metric [0-9]+ )?mtu [0-9]+ *$"#,
                                  options: .regularExpression) != nil,
                       let name = line.split(separator: ":").first.map(String.init),
                       names.insert(name).inserted else { return (.parse, nil) }
@@ -829,6 +867,8 @@ enum Probe44 {
         if let expected, names.contains(expected) { return (.noAddress, expected) }
         return (.missing, nil)
     }
+
+    static let cliPath = "/Library/Application Support/ClaudeGuardMVP/session/runtime.yaml"
 
     static func core(_ result: CommandResult, path: String) -> (state: State, pids: [Int32]) {
         guard result.status == 0 else { return (.exec, []) }
@@ -920,7 +960,8 @@ enum TunProbe {
         let parsed = Probe44.core(raw, path: Env.runtimeYAML.path)
         let state: Probe44.State = parsed.state == .exec || parsed.pids == pids ? parsed.state : .parse
         Diagnostics40Trace.current?.core(call, seen: !pids.isEmpty, certain: state == .match || state == .missing)
-        return (state, pids)
+        // A GUI PID does not rule out a concurrent CLI. Parse the same ps bytes.
+        return (state, pids, Probe44.core(raw, path: Probe44.cliPath).state)
     }
 
     /// True when our own mihomo is alive — even though it is root-owned.
@@ -931,7 +972,7 @@ enum TunProbe {
     static func cliSessionRunning() -> Bool { cliSample().active }
 
     static func cliSample() -> (active: Bool, known: Bool) {
-        let cliRuntime = "/Library/Application Support/ClaudeGuardMVP/session/runtime.yaml"
+        let cliRuntime = Probe44.cliPath
         let raw = Shell.run("/bin/ps", ["-axo", "pid=,command="])
         let out = raw.output
         for line in out.split(separator: "\n") {
@@ -998,6 +1039,12 @@ enum TunProbe {
         result.name = nil
         result.known = result.known && up.known && lower.known && upper.known
         return result
+    }
+
+    static func quitAssessment() -> Recovery44.Check {
+        let core = coreSample()
+        let residual = core.pids.isEmpty ? residualSample() : nil
+        return Recovery44.Check(core: core, residual: residual)
     }
 
     static func tunIsUp(_ name: String) -> (value: Bool, known: Bool) {
@@ -2471,7 +2518,7 @@ final class StatusBarMenuBinder: NSObject, NSMenuDelegate, NSMenuItemValidation 
 // during a rollback; the connection token must survive a manual retry.
 struct Recovery44 {
     typealias Event = Diagnostics40.Evidence44
-    typealias Core = (state: Probe44.State, pids: [Int32])
+    typealias Core = (state: Probe44.State, pids: [Int32], cli: Probe44.State)
     struct Tun {
         let legacy: String?
         let event: Event
@@ -2526,11 +2573,28 @@ struct Recovery44 {
         if tun.name != nil { pending.append(.pendingTun) }
         if dns == .pending { pending.append(.pendingDNS) }
         if routes == .pending { pending.append(.pendingRoutes) }
-        if dns == .unknown || routes == .unknown || !tun.known || tun.cli ||
+        if dns == .unknown || routes == .unknown || !tun.known || tun.cli || core.cli != .missing ||
             (core.state != .match && core.state != .missing) {
             pending.append(.cleanupUnknown)
         }
         return pending.isEmpty ? [.noResidual] : pending
+    }
+
+    struct Check {
+        let core: Core
+        let cliActive: Bool
+        let events: [Event]
+
+        // nil means the original quit check short-circuited on a live GUI PID.
+        // No extra TUN lookup. A pending core still precludes a clean result.
+        init(core: Core, residual: Residual?) {
+            self.core = core
+            cliActive = core.cli == .match || residual?.cli == true
+            let tun = residual ?? Residual(name: nil, known: !core.pids.isEmpty, cli: false)
+            events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
+        }
+
+        var eligible: Bool { !cliActive && !events.contains(.cleanupUnknown) }
     }
 
     static func stopEvents(_ result: CommandResult) -> [Event] {
@@ -2948,8 +3012,8 @@ final class AppModel: ObservableObject {
     private nonisolated static func collectEnvironment() -> EnvSnapshot {
         let proxy = inspectProxy()
         let cli = TunProbe.cliSample()
-        let cliActive = cli.active
         let core = TunProbe.coreSample()
+        let cliActive = cli.active || core.cli == .match
         let conflict = cliActive ? nil : TunProbe.conflictingTun()
         let legacy = DNSProbe.legacyServiceWarning()
         let foreign = cliActive ? [] : TunProbe.foreignHalfRoutes()
@@ -3459,29 +3523,22 @@ final class AppModel: ObservableObject {
         let leftover = TunProbe.residualSample()
         let leftoverFiles = FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
             || FileManager.default.fileExists(atPath: Env.pidFile.path)
-            || FileManager.default.fileExists(atPath: Env.dnsSession.path)
-            || FileManager.default.fileExists(atPath: Env.routesOwned.path)
-        let before = TunProbe.coreSample()
-        token.emit([token.coreEvent(before)])
-        guard !leftover.cli else {
+        let check = Recovery44.Check(core: TunProbe.coreSample(), residual: leftover)
+        token.emit([token.coreEvent(check.core)])
+        guard check.eligible else {
             resultCode = .unknown
-            token.emit([.cleanupUnknown])
+            token.emit(check.events)
             phase = .disconnectFailed
-            cliSessionActive = true
+            cliSessionActive = check.cliActive
             return
         }
-        guard !before.pids.isEmpty || leftover.name != nil || leftoverFiles else {
+        guard check.events != [.noResidual] || leftoverFiles else {
             phase = .idle
             probeResult = nil
             logTail = ""
-            let initial = Recovery44.assessment(before, leftover, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
             refreshEnvironment(loadKey: false)
-            if initial != [.noResidual] {
-                resultCode = .unknown
-                phase = .needsDisconnect
-            }
-            token.emit(initial == [.noResidual] ? lastResidual44 : initial)
-            if initial == [.noResidual] && lastResidual44 == initial { connection44 = Recovery44(generation: 0) }
+            token.emit(lastResidual44)
+            if lastResidual44 == [.noResidual] { connection44 = Recovery44(generation: 0) }
             return
         }
 
@@ -3496,7 +3553,6 @@ final class AppModel: ObservableObject {
         observation?.returned(stopCall, status: result.status, cancelled: cancelled)
         token.emit(stop)
         guard epoch == sessionGeneration else { resultCode = .unknown; return }
-        try? FileManager.default.removeItem(at: Env.runtimeYAML)
 
         if result.status != 0 && Self.isAuthorizationCancelled(result.output) {
             if cancelled { observation?.decision(kind, .authorization, cancelled: true) }
@@ -3548,33 +3604,34 @@ final class AppModel: ObservableObject {
         refreshEnvironment(loadKey: false)
         observation?.result(.residual, lastResidual44 == [.noResidual])
         if lastResidual44 != [.noResidual] { token.emit(lastResidual44) }
-        else { connection44 = Recovery44(generation: 0) }
+        else {
+            try? FileManager.default.removeItem(at: Env.runtimeYAML)
+            connection44 = Recovery44(generation: 0)
+        }
     }
 
     /// Best-effort synchronous cleanup used when the app terminates.
     func cleanupBeforeQuit() -> Bool {
-        let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
-        let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
-        let core = TunProbe.coreSample()
-        let tun = core.pids.isEmpty ? TunProbe.residualSample() :
-            Recovery44.Residual(name: nil, known: false, cli: cliSessionActive)
-        guard !tun.cli else { connection44.emit([.cleanupUnknown]); return false }
-        guard !core.pids.isEmpty || tun.name != nil || pendingDns || pendingRoutes else {
-            try? FileManager.default.removeItem(at: Env.runtimeYAML)
-            let events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
-            connection44.emit(events)
-            return events == [.noResidual]
+        let check = TunProbe.quitAssessment()
+        guard check.eligible else {
+            connection44.emit([connection44.coreEvent(check.core)] + check.events)
+            return false
         }
-        connection44.emit([connection44.coreEvent(core), .stopQuit])
+        if check.events == [.noResidual] {
+            connection44.emit(check.events)
+            try? FileManager.default.removeItem(at: Env.runtimeYAML)
+            return true
+        }
+        connection44.emit([connection44.coreEvent(check.core), .stopQuit])
         let call = Diagnostics40Trace.current?.dispatch(.stop)
         let result = Shell.runAsAdmin(script: Env.stopScript)
         Diagnostics40Trace.current?.returned(call, status: result.status)
-        try? FileManager.default.removeItem(at: Env.runtimeYAML)
         connection44.emit(Recovery44.stopEvents(result))
         if result.status != 0 { connection44.emit([.cleanupUnknown]) }
         let ok = result.status == 0 && readback44()
         Diagnostics40Trace.current?.result(.disconnect, ok)
-        if !ok { phase = .disconnectFailed }
+        if ok { try? FileManager.default.removeItem(at: Env.runtimeYAML) }
+        else { phase = .disconnectFailed }
         return ok
     }
 
@@ -5592,20 +5649,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func confirmBuild20Termination(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let pendingDns = FileManager.default.fileExists(atPath: Env.dnsSession.path)
-        let pendingRoutes = FileManager.default.fileExists(atPath: Env.routesOwned.path)
-        if TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil || pendingDns || pendingRoutes {
-            let alert = NSAlert()
-            alert.messageText = "连接可能仍在运行。要断开并退出吗？"
-            alert.informativeText = "退出前会尝试断开连接（需要管理员授权）。若断开失败，可重新打开应用再次断开。"
-            alert.addButton(withTitle: "断开并退出")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-            if !model.cleanupBeforeQuit() {
+        let check = TunProbe.quitAssessment()
+        if check.events != [.noResidual] {
+            if check.eligible {
+                let alert = NSAlert()
+                alert.messageText = "连接可能仍在运行。要断开并退出吗？"
+                alert.informativeText = "退出前会尝试断开连接（需要管理员授权）。若断开失败，可重新打开应用再次断开。"
+                alert.addButton(withTitle: "断开并退出")
+                alert.addButton(withTitle: "取消")
+                guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+            }
+            if !check.eligible || !model.cleanupBeforeQuit() {
                 Diagnostics40Trace.current?.decision(.quit, .unknown)
                 let warn = NSAlert()
-                warn.messageText = "断开失败"
-                warn.informativeText = "上次连接可能仍在运行。建议取消并重试断开，或退出后重新打开应用再次断开。"
+                warn.messageText = check.cliActive ? "检测到终端会话" : "未确认断开"
+                warn.informativeText = check.cliActive
+                    ? "图形界面未停止终端会话。请在终端核对连接状态。"
+                    : "上次连接可能仍在运行。请先核对连接和清理状态。"
                 warn.addButton(withTitle: "取消")
                 warn.addButton(withTitle: "仍然退出")
                 return warn.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel

@@ -16,7 +16,7 @@ def take(start, end="\n    }"):
 parts = [take(s, "\n}") for s in ("struct CommandResult {", "enum Probe44 {", "struct Recovery44 {")]
 parts[2] = parts[2].replace(take("static func read(_ url: URL)", "\n        }"),
                             "static func read(_ url: URL) -> Self { Memory.files[url] ?? .absent }")
-tun = [take(s) for s in ("static func tunSample(", "private static func legacyOwner(")]
+tun = [take(s) for s in ("static func tunSample(", "private static func legacyOwner(", "static func quitAssessment(")]
 methods = [take(s) for s in ("static func isAuthorizationCancelled(", "private func readback44(",
                              "func disconnect(rollbackReason:", "private func disconnectObserved(",
                              "func cleanupBeforeQuit()", "func verifyIPv6Session(",
@@ -24,6 +24,8 @@ methods = [take(s) for s in ("static func isAuthorizationCancelled(", "private f
 switch = take("lastResidual44 = snap.responsibility", "\n        }")
 fixture = (here / "RecoveryUT.swift").read_text()
 code = fixture.replace("// TYPES", "\n".join(parts)).replace("// TUN", "\n".join(tun))
+code = code.replace("// CONFIRM", take("private func confirmBuild20Termination("))
+code = code.replace("// CORE", take("static func coreSample("))
 code = code.replace("// METHODS", "\n".join(methods)).replace("// REFRESH", switch)
 code = code.replace("FileManager.default", "Memory.shared")
 for word in ("Process(", "FileManager", "lstat(", "access(", "URLSession", "Task.sleep", "system(", "Darwin."):

@@ -53,6 +53,14 @@ for bad in ["", "\n", "  \n", addr, header, String(sample.dropLast()), sample + 
     tun(bad, .parse)
 }
 
+for detail in ["inet6 : prefixlen 64", "flags=???", "inet6 fe80::1 prefixlen 64 inet6???",
+               "inet6 fe80::1 prefixlen 129", "inet6 ::1 prefixlen +1", "inet6 ::1 prefixlen 64 scopeid",
+               "inet6 fe80::% prefixlen 64", "inet6 fe80::1 prefixlen 64 scopeid 0xZZ",
+               "options=bad?", "options=42<UP,?>", "nd6 options=???", "flags=1<UP> junk", "member: en1 flags=???"] {
+    tun(sample + " " + detail + "\n", .parse)
+}
+tun(sample + " inet6 2001:db8::1 prefixlen 64 autoconf secured\n", .match, "utun7")
+tun(sample + " inet6 fe80::1%utun7 prefixlen 64 secured scopeid 0x12\n", .match, "utun7")
 private let path = "/test/Application Support/session/runtime.yaml"
 private let ps = "    0 kernel_task\n    1 /sbin/launchd\n  123 unrelated\n"
 private let hit = "  321 /bin/core -f " + path + " -d /test\n"
