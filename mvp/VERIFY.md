@@ -7,7 +7,7 @@
 - GUI 主窗、菜单和 CLI `start` 均重新读回。仅 `off` 可继续。逐项模拟 HTTP、HTTPS、SOCKS、PAC、自动发现或非当前服务开启，预期 `on` 并拒连。清单漂移、读取失败或状态矛盾应为 `unknown`，拒连并提示核对。拒连前不得写运行配置或更改代理。
 - 包内 `guard-cli --proxy-status` 只报三态，未知时非零。CLI status 的 `systemProxy` 对应 true、false 或 null。检查界面「关闭系统代理」及包内 `guard-cli --proxy-off` 的提示「关闭后不会自动恢复。如需开启，请前往系统设置或对应软件」。已关零写，未知拒写，仅关闭已证开启项，保留地址、端口及 PAC URL。取消、部分失败或读回未证时不能报成功。
 - 显式关闭并读回全关后重试。启动失败、保护回滚、手断、monitor 与退出均不改代理。用户另行开启时保留其设置。旧件无论是否存在、损坏或为链接均零访问，无隔离动作。日志不含备份信息、代理端点或凭据。
-- 被动事件与容量回归见 [Swift 独立单测](tests/build42/proxyEvents/README.md)。以下旧版本现场步骤不属于本轮离线验收。
+- 源码仓库中的离线用例分别见 mvp/tests/build42 下的 proxyCLI（启动与清理）、proxyControl（五项读回）、proxyEntry（命令分派）各目录的 README.md。以下旧版本现场步骤不属于本轮离线验收。
 
 ## 0.3.6 原有验收步骤
 1. 在构建机运行 `OUT_DIR=/tmp/cg-mvp-verify ./build.sh`（避免覆盖已有交付包）并用 `MVP_APP=/tmp/cg-mvp-verify/ClaudeGuardMVP.app python3 tests/cli_test.py` 验收。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚、输入篡改拒绝、脱敏失败快照落盘（`cli-last-diagnostics.txt`）、监控就绪后绿灯前路由漂移拦截，以及 `dns-check` / `claude-trace` / 状态告警。路由回归跑 `python3 tests/route_cleanup_test.py`（352 项）及 `python3 tests/route_cleanup_test.py --cli-bodies "$MVP_APP/Contents/Resources/cli"`（对打包生成的 `start-body`/`stop-body` 全量复跑 352 项）。CLI 测试还会比对包内 `start-body`/`stop-body` 与源码函数并断言无 `route change -host`。

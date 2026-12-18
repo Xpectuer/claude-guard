@@ -1,6 +1,6 @@
 # build42 代理命令入口
 
-基线 `07a8efb3d76abf0fd0e40a2e5e17a53cc00a3f74`。在仓库根目录执行
+历史基线 `07a8efb3d76abf0fd0e40a2e5e17a53cc00a3f74`。在仓库根目录执行
 
 ```sh
 python3 mvp/tests/build42/proxyEntry/run.py

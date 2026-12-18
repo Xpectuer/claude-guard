@@ -1,6 +1,6 @@
 # build42 696 · 方案 A 的 CLI 消费端
 
-基线 `0314b90e68520d138026e101879d0f4c4221c716`，按 PROXY.md 和 SPEC 稿 9。仓库根执行
+仅验证构建 42 系统代理的 CLI 逻辑。仓库根执行
 
 ```sh
 sh mvp/tests/build42/proxyCLI/run.sh
@@ -15,7 +15,7 @@ sh mvp/tests/build42/proxyCLI/run.sh
 |案例与初态|预期顺序和结果|实得|
 |---|---|---|
 |S1 15:14，同 PID、14:21 三服务 7890 旧快照标签，15:12 重连，实际 off|W → 超时诊断 → C → off，核心干净，启动失败|一致，保留超时与旧标签|
-|S2 15:19 on，旧快照标签保留|读 on 拒绝并提示顶层 --proxy-off，外部给 off 后 W → launch → off 成功，手断 C → off，次日再给 on、off 重试|两轮均拒绝后可连，断开后 off|
+|S2 15:19 on，旧快照标签保留|读 on 拒绝并提示运行 `claude-guard-mvp --proxy-off`（包内也可用 `guard-cli --proxy-off`），外部给 off 后 W → launch → off 成功，手断 C → off，次日再给 on、off 重试|两轮均拒绝后可连，断开后 off|
 |S3 本地、远端、其他端口、混合、PAC、发现、部分关闭后仍 on|各读 on 一次，不写配置、不派 helper|7 组均拒绝|
 |S4 uid、console、helper、runtime、父锁|按序短路到首败，另核全过|6 条轨迹一致，未改锁|
 |S4 已有 CLI、GUI、版本、外来路由、TUN 冲突、物理接口、配置无效|代理读取前拒绝|7 组均无写入|
@@ -37,7 +37,7 @@ sh mvp/tests/build42/proxyCLI/run.sh
 
 ## 证据边界
 
-宿主静核确认 monitor 仍走原锁和代检查，C148、父锁与 helper 脚本均未改。原 session.sh 对 mihomo.pid、routes-owned、dns-session、tun.name 的残留拒绝仍在。用户 runtime.yaml 与 GUI 共用，清理时见 GUI 运行则保留并报未清理，未证明并发换件安全。原诊断、实际进程归属、文件权限和 unlink 系统调用未实测。cli_test.py 只迁移并静读，未执行。未编译产品，合树类型检查由 Dev 负责。共享 inspect 的逐服务解析、显式关闭及取消、顶层命令、GUI、真实网络与现场均未证。父锁交接等 D 残余不变。
+宿主静核确认 monitor 仍走原锁和代检查，父锁与 helper 脚本均未改。原 session.sh 对 mihomo.pid、routes-owned、dns-session、tun.name 的残留拒绝仍在。用户 runtime.yaml 与 GUI 共用，清理时见 GUI 运行则保留并报未清理，未证明并发换件安全。原诊断、实际进程归属、文件权限和 unlink 系统调用未实测。cli_test.py 只迁移并静读，未执行。未编译产品，合树类型检查由 Dev 负责。共享 inspect 的逐服务解析、显式关闭及取消、命令分派（另见 ../proxyEntry/README.md）、GUI、真实网络与现场均未证。未验证父锁交接。
 
 ## 首败与资源
 

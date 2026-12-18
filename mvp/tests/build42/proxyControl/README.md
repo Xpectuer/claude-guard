@@ -1,6 +1,6 @@
 # build42 方案 A 共享代理控制层
 
-FTPPassive 增量基线 `07a8efb3d76abf0fd0e40a2e5e17a53cc00a3f74`。早期 S5 修复基线 `5a216123be21f67f93c63c885eb914c4cdec097c`。按 PROXY 第 2、3 条与 SPEC 稿 9 核对。仅用 Swift 独立 UT，不启动产品。先静核下面抽取范围和本目录 main.swift。CommandResult、SystemProxyState、SystemProxyControl 按原文抽取，排除产品 Shell、Env 和所有启动逻辑。三个 CLI 分支仅将 exit 改为 return、print 局部捕获，保留 fflush。Shell.run 只有内存队列，逐项比对路径与全部参数，无执行后端，无子进程、网络、授权、文件或真实配置访问。Swift 编译与测试产物限临时目录。
+FTPPassive 增量历史基线 `07a8efb3d76abf0fd0e40a2e5e17a53cc00a3f74`。早期 S5 修复基线 `5a216123be21f67f93c63c885eb914c4cdec097c`。按本版五项读回和显式关闭规则核对。仅用 Swift 独立 UT，不启动产品。先静核下面抽取范围和本目录 main.swift。CommandResult、SystemProxyState、SystemProxyControl 按原文抽取，排除产品 Shell、Env 和所有启动逻辑。三个 CLI 分支仅将 exit 改为 return、print 局部捕获，保留 fflush。Shell.run 只有内存队列，逐项比对路径与全部参数，无执行后端，无子进程、网络、授权、文件或真实配置访问。Swift 编译与测试产物限临时目录。
 
 ## 在仓库根目录用 zsh 复现
 
@@ -43,14 +43,7 @@ done
 |S5 动态与漂移|五项逐一动态开且服务全关、相符开启、关闭后冲突；坏字典、非 0/1、截断、重复、缺端点、动态无效但服务开、末表漂移|分别 unknown、on、RWR 报错；异常均 unknown 拒写，写后末表漂移亦报错。旧构造兼容，开态摘要只有类型，失证 isValid=false、摘要 unknown，旧布尔保守阻止显示 off|
 |S6|每窗分别交叉无监听、预期、其他、未知和 IPv4/IPv6 回环、通配 4×4；7890 仅合成标签|各 16 组完整复跑，与各自 S1/S2 基线同序同次数同结果，无监听探测|
 
-## FTPPassive 增量复现
-
-复现首败时，保留本目录新增用例，把上方脚本中的 `src=mvp/app/main.swift` 替换为以下两行。
-
-```sh
-src="$d/baseline.swift"
-git show 07a8efb:mvp/app/main.swift > "$src"
-```
+## 历史 FTPPassive 首败记录（当前回归无需旧提交）
 
 首败记录时仅在临时测试副本中把 check 的 fatalError 改成打印同一消息并 exit(1)，循环中继续下一模式。两模式均通过原 483 案，随后报 `S5 FTPPassive : 0 alone line 69 state, call 9598`。三服务全关，动态字典仅含该字段，基线按未知键拒绝，预期 off。复跑修复版使用原 fatalError 和上方完整脚本。
 
@@ -78,7 +71,7 @@ git show 07a8efb:mvp/app/main.swift > "$src"
 
 首次启动命令因临时目录清理使用 rm -rf 被环境拒绝，未进入编译，改为仅遍历本次 mktemp 目录清理。首次普通和优化 UT 均通过 442 例。随后加重复表头拒绝、读回漂移和动态失证与服务开启交叉，复跑如上。单案最多 41 条队列项，串行一次消费一条，结束必须为空。未测真实进程时延、峰值内存或平台输出兼容性。
 
-清单按英文标准表头识别。scutil 接受完整非空字典，允许省略未设置的开关和标准 ExceptionsList，无法解释的字段、嵌套作用域或空字典保守报 unknown。PAC 校验 HTTP、HTTPS 或绝对 file URL 的结构，不访问目标。无跨命令原子性保证。S1/S2 的阶段、旧件和 S6 监听均为独立合成标签。S4 只证顶层分支和共享代码，GUI、菜单、CLI 宿主、monitor、G 首因、清理与退出时序、真实取消、合树类型检查和独立 QA 均未在此验证。
+清单按英文标准表头识别。scutil 接受完整非空字典，允许省略未设置的开关和标准 ExceptionsList，无法解释的字段、嵌套作用域或空字典保守报 unknown。PAC 校验 HTTP、HTTPS 或绝对 file URL 的结构，不访问目标。无跨命令原子性保证。S1/S2 的阶段、旧件和 S6 监听均为独立合成标签。S4 只证顶层分支和共享代码，GUI、菜单、CLI 宿主、monitor、清理与退出时序、真实取消、合树类型检查和独立 QA 均未在此验证。
 
 ## 合树 S5 复核
 
