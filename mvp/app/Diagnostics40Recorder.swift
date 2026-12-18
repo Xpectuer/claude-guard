@@ -48,6 +48,8 @@ final class Diagnostics40Recorder: @unchecked Sendable {
         let action: Action
         let kind: DispatchKind
         fileprivate let seq: UInt64
+        fileprivate let site: D.Site46?
+        fileprivate let generation: UInt64?
     }
 
     /// Passing this proof requires auditing every dispatch point, including
@@ -255,7 +257,10 @@ final class Diagnostics40Recorder: @unchecked Sendable {
     @discardableResult
     private func enqueue(_ observation: Observation, op: UInt64, source: Source = .guard,
                          use: Usage? = nil, version: String? = nil, count: UInt32 = 0,
-                         evidence44: D.Evidence44? = nil, generation: UInt64? = nil) -> UInt64? {
+                         evidence44: D.Evidence44? = nil, generation: UInt64? = nil,
+                         site: D.Site46? = nil, request: UInt64? = nil,
+                         returned: D.Return46? = nil, process: D.Match46? = nil,
+                         interface: D.Match46? = nil) -> UInt64? {
         guard seq < .max else { gaps.insert(.invalid); finished = true; return nil }
         seq += 1
         let now = context.clock.nanoseconds()
@@ -269,7 +274,9 @@ final class Diagnostics40Recorder: @unchecked Sendable {
                         result: o.result, reason: o.reason, family: o.family, target: o.target,
                         tun: o.tun, route: o.route, probe: o.probe, parse: o.parse, role: o.role,
                         gap: o.gap, count: count, helperUse: use?.helper ?? .unknown, coreUse: use?.core ?? .unknown,
-                        evidence44: evidence44, generation: generation)
+                        evidence44: evidence44, generation: generation,
+                        request46: site == nil ? nil : (request ?? seq), site46: site,
+                        process46: process, interface46: interface, returned46: returned)
         // Validate against the widest segment before admission, then bind the real
         // segment under the writer lease. Never enqueue unvalidated strings.
         guard row.encoded() != nil else {
@@ -337,7 +344,9 @@ final class Diagnostics40Recorder: @unchecked Sendable {
                 op: action.op, evidence44: evidence, generation: generation)
     }
 
-    func dispatch(_ action: Action, _ kind: DispatchKind) -> Call? {
+    func dispatch(_ action: Action, _ kind: DispatchKind,
+                  site: D.Site46? = nil, generation: UInt64? = nil,
+                  process: D.Match46? = nil, interface: D.Match46? = nil) -> Call? {
         guard enter(kind.source) else { return nil }
         defer { lock.unlock() }
         guard known(action, kind.source) else { return nil }
@@ -349,13 +358,16 @@ final class Diagnostics40Recorder: @unchecked Sendable {
         }
         if pending.values.contains(kind) { gaps.insert(.incomplete) }
         guard let id = enqueue(.init(kind: kind.kind, phase: .begin, result: .ok),
-                               op: action.op, source: kind.source) else { return nil }
+                               op: action.op, source: kind.source, generation: generation, site: site,
+                               process: process, interface: interface) else { return nil }
         actions[action.op]?.pending[id] = kind
-        return Call(action: action, kind: kind, seq: id)
+        return Call(action: action, kind: kind, seq: id, site: site, generation: generation)
     }
 
     func returned(_ call: Call, result: D.Outcome, code: UInt8? = nil,
-                  elapsedMs: UInt32? = nil, helperVersion: String? = nil, gap: Gap = .none) {
+                  elapsedMs: UInt32? = nil, helperVersion: String? = nil, gap: Gap = .none,
+                  classification: D.Return46? = nil, process: D.Match46? = nil,
+                  interface: D.Match46? = nil) {
         let source = call.kind.source
         guard enter(source) else { return }
         defer { lock.unlock() }
@@ -366,7 +378,9 @@ final class Diagnostics40Recorder: @unchecked Sendable {
         }
         enqueue(.init(kind: call.kind.kind, phase: .result, result: result,
                       elapsedMs: elapsedMs, code: code, gap: gap),
-                op: call.action.op, source: source, version: helperVersion)
+                op: call.action.op, source: source, version: helperVersion,
+                generation: call.generation, site: call.site, request: call.seq,
+                returned: classification, process: process, interface: interface)
     }
 
     private var uncertain: Bool {
@@ -395,6 +409,12 @@ final class Diagnostics40Recorder: @unchecked Sendable {
         if losses.values.contains(where: { $0.value != 0 }) { reasons.insert(.dropped) }
         if run == 0 || !actions.isEmpty || writing || buffers.values.contains(where: { !$0.rows.isEmpty })
             || run != snapshotRun || seq != maxSeq { reasons.insert(.incomplete) }
+        // A request-specific partial snapshot, never a completeness watermark.
+        if context.client == .gui, D.Release.current?.build == 46, run > 0,
+           snapshotRun == run, seq == maxSeq, !writing, buffers.values.allSatisfy({ $0.rows.isEmpty }),
+           actions.values.contains(where: { $0.pending[seq] == .stop }) {
+            reasons.insert(.pending46)
+        }
         let eligible = reasons.isEmpty && hasLocal && !finished && exitRequest.value == 0
         return Reading(watermark: eligible ? .init(run: run, allocatedSeq: seq) : nil, gaps: reasons)
     }

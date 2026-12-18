@@ -39,6 +39,19 @@ enum Diagnostics40 {
             }
         }
     }
+    enum Site46: String, Codable, Sendable {
+        case startupRollback, monitor, manual, rollback, quit
+        var request: Evidence44 {
+            switch self {
+            case .monitor: return .stopMonitor
+            case .manual: return .stopManual
+            case .quit: return .stopQuit
+            case .startupRollback, .rollback: return .stopOther
+            }
+        }
+    }
+    enum Match46: String, Codable, Sendable { case baseline, sameFeatures, changed, unknown }
+    enum Return46: String, Codable, Sendable { case success, cancelled, denied, timeout, failed }
     enum Phase: String, Codable, Sendable { case begin, result, decision }
     enum Outcome: String, Codable, Sendable { case ok, fail, cancelled, unknown, notRun }
     enum Reason: String, Codable, Sendable {
@@ -55,7 +68,7 @@ enum Diagnostics40 {
     enum Use: String, Codable, Sendable { case used, unused, unknown }
     enum Gap: String, Codable, CaseIterable, Sendable {
         case none, unknown, sourceMissing, noAccess, busy, dropped, writeFailed
-        case incomplete, rotated, clock, timeout, invalid, trimmed
+        case incomplete, rotated, clock, timeout, invalid, trimmed, pending46
     }
 
     struct Release: Equatable, Sendable {
@@ -113,13 +126,13 @@ enum Diagnostics40 {
         }()
 
         static func supportsEvidence44(_ build: Int) -> Bool {
-            build == 44 || build == 45
+            build == 44 || build == 45 || build == 46
         }
 
         // A historical 40 label can also come from build 42. Preserve the
         // recorded pair without inferring which executable produced it.
         static func accepts(app: String, build: Int) -> Bool {
-            if app == "0.3.6" && (build == 40 || build == 43 || (build == 44 && current?.build == 45)) { return true }
+            if app == "0.3.6" && (build == 40 || build == 43 || (build == 44 && current?.build == 45) || ([44,45].contains(build) && current?.build == 46)) { return true }
             guard let current else { return false }
             return app == current.app && build == current.build
         }
@@ -204,6 +217,11 @@ enum Diagnostics40 {
 
         var evidence44: Evidence44?
         var generation: UInt64?
+        var request46: UInt64?
+        var site46: Site46?
+        var process46: Match46?
+        var interface46: Match46?
+        var returned46: Return46?
 
         var critical: Bool {
             kind == .drop || [.rollback, .stop, .disconnect, .residual, .restore, .quit, .runEnd].contains(kind)
@@ -221,7 +239,7 @@ enum Diagnostics40 {
         }
 
         private var valid: Bool {
-            guard code == nil || acceptsCode,
+            guard gap != .pending46, code == nil || acceptsCode,
                   elapsedMs == nil || (phase == .result && result != .notRun &&
                       ![.runOpen, .runEnd, .drop].contains(kind)),
                   v == 1, Release.accepts(app: app, build: build), observer == "caller",
@@ -237,6 +255,27 @@ enum Diagnostics40 {
                   (helperUse == .unknown && coreUse == .unknown)
                     || (src == .guard && (kind == .attempt || kind == .runEnd) && phase == .result)
             else { return false }
+            if build == 46 && client == .gui && kind == .stop {
+                guard src == .helper, op >= 2, let generation, let request46, request46 > 0,
+                      site46 != nil, evidence44 == nil, count == 0 else { return false }
+                if phase == .begin {
+                    return request46 == seq && result == .ok && returned46 == nil &&
+                        (process46 == .unknown || (generation > 0 && process46 == .baseline)) &&
+                        (interface46 == .unknown || (process46 == .baseline && interface46 == .baseline))
+                }
+                guard phase == .result, request46 < seq, let process46, let interface46, let returned46,
+                      process46 != .baseline, interface46 != .baseline,
+                      generation != 0 || (process46 == .unknown && interface46 == .unknown)
+                else { return false }
+                switch returned46 {
+                case .success: return result == .ok && code == 0
+                case .cancelled: return result == .cancelled && code == 1
+                case .denied, .timeout: return result == .fail && code == 1
+                case .failed: return result == .fail && code != 0
+                }
+            }
+            guard request46 == nil, site46 == nil, process46 == nil, interface46 == nil,
+                  returned46 == nil else { return false }
             if kind == .evidence44 {
                 guard app == "0.3.6", Release.supportsEvidence44(build), client == .gui, src == .guard, op >= 2,
                       phase == .result, let evidence44, generation != nil,
@@ -269,6 +308,8 @@ enum Diagnostics40 {
             let extra: String
             if let evidence44, let generation {
                 extra = #","evidence44":"\#(evidence44.rawValue)","generation":\#(generation)"#
+            } else if let request46, let generation, let site46 {
+                extra = #","request46":\#(request46),"generation":\#(generation),"site46":"\#(site46.rawValue)","process46":\#(quote(process46?.rawValue)),"interface46":\#(quote(interface46?.rawValue)),"returned46":\#(quote(returned46?.rawValue))"#
             } else { extra = "" }
             let line = #"{"v":1,"build":\#(build),"app":"\#(app)","os":\#(quote(os)),"helperVersion":\#(quote(helperVersion)),"#
                 + #""arch":"\#(arch.rawValue)","src":"\#(src.rawValue)","observer":"caller","client":"\#(client.rawValue)","#
@@ -384,6 +425,47 @@ extension Diagnostics40 {
         private(set) var helperVersion = "未知"
         private(set) var selected: Action?
         private(set) var latestStop44: Action?
+        private(set) var excluded46 = Set<Action>()
+        private(set) var stops46 = [Action: String]()
+
+        // GUI currently issues at most one stop per operation. Never join on
+        // kind or adjacency. Raw rows survive even if the projection is unsafe.
+        private static func stopState(_ rows: [Event], atCut: Bool) -> String? {
+            guard let start = rows.first, start.client == .gui, start.build == 46 else { return nil }
+            let calls = rows.filter { $0.kind == .stop }
+            let intents = rows.filter { $0.evidence44?.column == .request }
+            let outcomes = rows.filter { $0.evidence44?.column == .stop }
+            let auth = rows.filter { $0.evidence44?.column == .authorization }
+            guard !(calls.isEmpty && intents.isEmpty && outcomes.isEmpty && auth.isEmpty) else { return nil }
+            guard rows.allSatisfy({ $0.build == 46 && $0.client == .gui }),
+                  Set(rows.compactMap(\.generation)).count == 1,
+                  calls.count <= 2, let begin = calls.first, begin.phase == .begin,
+                  let gen = begin.generation, gen > 0, let site = begin.site46,
+                  begin.request46 == begin.seq, intents.count == 1, let intent = intents.first,
+                  intent.evidence44 == site.request, intent.seq < begin.seq else { return "unpaired" }
+            guard calls.count == 2 else {
+                if atCut && outcomes.isEmpty && auth.isEmpty && rows.last?.seq == begin.seq { return "noReturnAtCut" }
+                return "missingReturn"
+            }
+            let end = calls[1]
+            guard end.phase == .result, end.request46 == begin.seq, end.site46 == site,
+                  let returned = end.returned46, end.seq > begin.seq,
+                  begin.process46 == .baseline || end.process46 == .unknown,
+                  begin.interface46 == .baseline || end.interface46 == .unknown,
+                  outcomes.count == 1, let outcome = outcomes.first, outcome.seq > end.seq,
+                  outcome.evidence44 == (returned == .success ? .stopOK : .stopFailed),
+                  auth.count <= 1, auth.allSatisfy({ $0.seq > end.seq }) else { return "unpaired" }
+            let required: Evidence44?
+            switch returned {
+            case .success: required = nil
+            case .cancelled: required = .authCancelled
+            case .denied: required = .authDenied
+            case .timeout: required = .authTimeout
+            case .failed: required = .authUnknown
+            }
+            guard required == auth.first?.evidence44 else { return "unpaired" }
+            return "paired"
+        }
         struct Action: Hashable, Sendable {
             let run, op: UInt64
             init(_ event: Event) { run = event.run; op = event.op }
@@ -436,6 +518,19 @@ extension Diagnostics40 {
                     }
                 }
                 let actions = Dictionary(grouping: group.filter { $0.op >= 2 }, by: \.op)
+                // Reserve the incident slot even if its envelope is malformed.
+                // A later manual cleanup must not become the original monitor loss.
+                for head in group where head.op >= 2 && actions[head.op]?.first?.seq == head.seq {
+                    guard let records = actions[head.op], records.contains(where: { $0.build == 46 }) else { continue }
+                    if head.kind != .attempt || head.phase != .begin ||
+                        records.contains(where: { duplicates.contains($0.seq) }) ||
+                        records.filter({ $0.kind == .attempt && $0.phase == .begin }).count != 1 {
+                        excluded46.insert(Action(head))
+                        if records.contains(where: { $0.reason == .monitorUnconfirmed }) {
+                            monitor44 = (Action(head), "unknown")
+                        }
+                    }
+                }
                 let starts = group.filter { $0.kind == .attempt && $0.phase == .begin }
                 var hasLocal = false, settled = true
                 var usedHelper = false, usedCore = false
@@ -457,6 +552,14 @@ extension Diagnostics40 {
                     }
                     let ends = action.filter { $0.kind == .attempt && $0.phase == .result }
                     let end = ends.count == 1 && ends.first?.seq == action.last?.seq ? ends.first : nil
+                    let key = Action(start)
+                    let atCut = gaps.contains(.pending46) && action.last?.seq == last.seq &&
+                        rows.last?.run == run && duplicates.isEmpty &&
+                        self.gaps.isDisjoint(with: [.dropped, .invalid, .rotated, .writeFailed, .trimmed, .busy, .noAccess])
+                    if let state = Self.stopState(action, atCut: atCut) {
+                        stops46[key] = state == "paired" && end == nil ? "incompleteOperation" : state
+                        if stops46[key] != "paired" { self.gaps.insert(.incomplete) }
+                    }
                     let decision = action.first { $0.phase == .decision && ($0.result == .fail || $0.result == .cancelled) }
                     let failed = end?.result == .fail || end?.result == .cancelled
                     let disconnected = action.contains {
@@ -473,7 +576,12 @@ extension Diagnostics40 {
                     if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
                         Set(action.compactMap(\.generation)).count > 1 {
                         self.gaps.insert(.invalid)
-                        monitor44 = nil
+                        if action.contains(where: { $0.build == 46 }) {
+                            excluded46.insert(key)
+                            if action.contains(where: { $0.reason == .monitorUnconfirmed }) {
+                                monitor44 = (key, "unknown")
+                            }
+                        } else { monitor44 = nil }
                         cause = "unknown"
                     } else if Release.supportsEvidence44(start.build), start.client == .gui {
                         let request = action.first { $0.evidence44?.column == .request }
@@ -638,7 +746,7 @@ extension Diagnostics40 {
                 guard let data = row.encoded() else { return nil }
                 lines.append(data)
                 let latestStop = evidence.latestStop44 == Evidence.Action(row)
-                    && (row.evidence44 != nil || row.kind == .attempt)
+                    && (row.evidence44 != nil || row.kind == .attempt || row.request46 != nil)
                 if row.critical || row.evidence44 != nil || latestStop || evidence.selected == Evidence.Action(row) {
                     if latestStop { stopStages[Stage(row), default: []].append(index) }
                     keys.append(index)
@@ -706,6 +814,11 @@ extension Diagnostics40 {
                 "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
                 "coverageNote=" + note, "lastStage=" + last.kind.rawValue
             ]
+            if exporter.build == 46 {
+                header += ["shutdownBranch=unknown", "signal=unknown", "cleanupStart=unknown",
+                           "cleanupEnd=unknown", "exitOrExec=unknown",
+                           "stopNote=请求键为版本/客户端/run/op/非零代次/request46。仅列本方派发与返回。baseline 仅在本 run/代次内标记连接基准。返回行比较派发至返回间异步取得的特征，不能排除同 PID exec 或索引复用。缺行不推定未派发或超时。"]
+            }
             if Release.supportsEvidence44(exporter.build) {
                 header += ["coreExitReason=unknown", "externalSender=unknown",
                            "evidenceNote=仅列本方观测和请求。优先列出最近一次监护失证操作，各项首条按值@记录序号/代次列示。代次 0 未绑定。匹配仅指采样特征相同，不能确认进程身份。stopOK 仅指停止调用返回成功，authTimeout 仅指调用超时。待核标记或其消失均不能证明网络恢复。"]
@@ -717,8 +830,20 @@ extension Diagnostics40 {
                     guard let first = samples.first, Release.supportsEvidence44(first.build),
                           let key = label == "incident" ? evidence.selected : evidence.latestStop44 else { continue }
                     // Check the full operation before projecting retained, possibly trimmed rows.
+                    guard !evidence.excluded46.contains(key) else { continue }
                     let operation = rows.filter { Evidence.Action($0) == key }
+                    if let state = evidence.stops46[key] {
+                        let kept = samples.filter { $0.request46 != nil }
+                        let clipped = kept.count != operation.filter { $0.request46 != nil }.count && state == "paired"
+                        let status = clipped ? "trimmed" : state
+                        header.append("stop46.\(key.run).\(key.op)=\(status)")
+                        guard status == "paired", let begin = kept.first, let end = kept.last,
+                              let site = begin.site46, let gen = begin.generation,
+                              let result = end.returned46 else { continue }
+                        header.append("\(label).call46=\(site.rawValue)@\(begin.seq)/\(gen)->\(result.rawValue)@\(end.seq)")
+                    }
                     guard operation.allSatisfy({ $0.build == first.build && $0.client == .gui }),
+                          first.build != 46 || !operation.contains(where: { $0.generation == 0 }),
                           Set(operation.compactMap(\.generation)).count <= 1,
                           samples.contains(where: { $0.evidence44 != nil }) else { continue }
                     header.append("\(label)=\(first.run)/\(first.op)")

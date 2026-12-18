@@ -2545,6 +2545,7 @@ struct Recovery44 {
     let generation: UInt64
     var interface: String?
     var pid: Int32?
+    var baseline46: Identity46?
 
     static func tun(_ raw: CommandResult, legacy: String?, expected: String?) -> Tun {
         let parsed = Probe44.tun(raw, expected: expected)
@@ -2588,12 +2589,14 @@ struct Recovery44 {
     struct Check {
         let core: Core
         let cliActive: Bool
+        let observedInterface: String?
         let events: [Event]
 
         // nil means the original quit check short-circuited on a live GUI PID.
         // No extra TUN lookup. A pending core still precludes a clean result.
         init(core: Core, residual: Residual?) {
             self.core = core
+            observedInterface = residual?.known == true ? residual?.name : nil
             cliActive = core.cli == .match || residual?.cli == true
             let tun = residual ?? Residual(name: nil, known: !core.pids.isEmpty, cli: false)
             events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
@@ -3407,6 +3410,9 @@ final class AppModel: ObservableObject {
                     connection44.interface = owner.known ? nowTun : nil
                     connection44.emit([owner.event])
                     if snapshot.core.state == .match { connection44.pid = snapshot.core.pids.first }
+                    if observation != nil, snapshot.core.state == .match, snapshot.core.pids.count == 1 {
+                        connection44.baseline46 = Identity46.sample(pid: snapshot.core.pids.first, name: connection44.interface)
+                    }
                     connection44.emit([connection44.coreEvent(snapshot.core)])
                     applyEnvironment(snapshot, loadKey: false)
                     return
@@ -3435,11 +3441,11 @@ final class AppModel: ObservableObject {
         phase = .rollingBack
         observation?.begin(.rollback)
         connection44.emit([.stopOther])
-        let stopCall = observation?.dispatch(.stop)
+        let stopCall = observation?.stopping(.startupRollback, generation: connection44.generation)
         let stopped = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.stopScript)
         }.value
-        observation?.returned(stopCall, status: stopped.status)
+        observation?.stopped(stopCall, status: stopped.status, events: Recovery44.stopEvents(stopped))
         guard gen == sessionGeneration else { return }
         connection44.emit(Recovery44.stopEvents(stopped))
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
@@ -3549,13 +3555,16 @@ final class AppModel: ObservableObject {
 
         phase = rollbackReason != nil ? .rollingBack : .disconnecting
         token.emit([monitor ? .stopMonitor : rollbackReason == nil ? .stopManual : .stopOther])
-        let stopCall = observation?.dispatch(.stop)
+        let stopCall = observation?.stopping(monitor ? .monitor : rollbackReason == nil ? .manual : .rollback,
+                                             generation: token.generation, baseline: token.baseline46,
+                                             pid: check.core.pids.count == 1 ? check.core.pids.first : nil,
+                                             name: check.observedInterface)
         let result = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.stopScript)
         }.value
         let stop = Recovery44.stopEvents(result)
         let cancelled = stop.contains(.authCancelled)
-        observation?.returned(stopCall, status: result.status, cancelled: cancelled)
+        observation?.stopped(stopCall, status: result.status, events: stop)
         token.emit(stop)
         guard epoch == sessionGeneration else { resultCode = .unknown; return }
 
@@ -3628,9 +3637,11 @@ final class AppModel: ObservableObject {
             return true
         }
         connection44.emit([connection44.coreEvent(check.core), .stopQuit])
-        let call = Diagnostics40Trace.current?.dispatch(.stop)
+        let call = Diagnostics40Trace.current?.stopping(.quit, generation: connection44.generation,
+            baseline: connection44.baseline46, pid: check.core.pids.count == 1 ? check.core.pids.first : nil,
+            name: check.observedInterface)
         let result = Shell.runAsAdmin(script: Env.stopScript)
-        Diagnostics40Trace.current?.returned(call, status: result.status)
+        Diagnostics40Trace.current?.stopped(call, status: result.status, events: Recovery44.stopEvents(result))
         connection44.emit(Recovery44.stopEvents(result))
         if result.status != 0 { connection44.emit([.cleanupUnknown]) }
         let ok = result.status == 0 && readback44()
