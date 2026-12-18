@@ -554,7 +554,7 @@ _UNSET = object()
 
 
 class Env:
-    def __init__(self, name, tun="utun11", proxy="140.235.96.213", default_iface="en0",
+    def __init__(self, name, tun="utun11", proxy="192.0.2.217", default_iface="en0",
                  gateway="192.168.5.1", tun_on_start=_UNSET):
         self.name = name
         self.dir = tempfile.mkdtemp(prefix="cg-mvp-test-")
@@ -747,7 +747,7 @@ class Test:
         return self.failed == 0
 
 
-def scenario_happy(t, e, proxy="140.235.96.213"):
+def scenario_happy(t, e, proxy="192.0.2.217"):
     print("\n== happy path: auto-route takes 0/1, then host routes keep en0")
     r = e.run("start-mihomo.sh")
     e.load()
@@ -831,7 +831,7 @@ def scenario_stop_destroy(t):
                 and e.flush_log().count("killall -HUP mDNSResponder") >= 2)
         t.check("stop log names the restore", "system DNS restored on Wi-Fi: 9.9.9.9" in stop.stderr, stop.stderr[-400:])
         # 0.2.7: the /32 host routes and the ownership record are this session's.
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             t.check("owned host route %s removed by stop" % ip, e.route("host:" + ip) is None,
                     str(e.route("host:" + ip)))
         t.check("routes-owned removed", not os.path.exists(os.path.join(e.runtime, "routes-owned")))
@@ -1075,13 +1075,13 @@ def scenario_air_scoped_targets(t):
     gw = "10.26.0.1"
     for mode in ("on-link", "via"):
         print("\n== Air: ordinary lookup selects IFSCOPE " + mode)
-        e = Env("air-" + mode, tun="utun13", proxy="140.235.96.213", gateway=gw)
+        e = Env("air-" + mode, tun="utun13", proxy="192.0.2.217", gateway=gw)
         e.state.update(auto_route="macos_8prefix", scoped_gateway=gw, air_scope=mode)
         e.save()
         try:
             start = e.run("start-mihomo.sh")
             t.check("passed immediate and delayed checks", start.returncode == 0, start.stderr[-700:])
-            targets = ("223.5.5.5", "119.29.29.29", "140.235.96.213")
+            targets = ("223.5.5.5", "119.29.29.29", "192.0.2.217")
             for ip in targets:
                 for args in ([], ["-ifscope", "en0"]):
                     out = subprocess.run([os.path.join(e.bin, "route"), "-n", "get", *args, ip],
@@ -1102,7 +1102,7 @@ def scenario_on_link_gateway(t):
     gw = "10.26.0.1"
     for mode in ("subnet", "existing", "added"):
         print("\n== 0.2.10: gateway via en0 (%s)" % mode)
-        e = Env("gateway-" + mode, tun="utun13", proxy="140.235.96.213", gateway=gw)
+        e = Env("gateway-" + mode, tun="utun13", proxy="192.0.2.217", gateway=gw)
         e.state["auto_route"] = "macos_8prefix"
         e.state["scoped_gateway"] = gw
         key = "10.26.0.0/24" if mode == "subnet" else "host:" + gw
@@ -1115,7 +1115,7 @@ def scenario_on_link_gateway(t):
             t.check("gateway accepted through delayed verification", r.returncode == 0, r.stderr[-800:])
             added = any("add -host " + gw in line for line in e.route_log())
             t.check("only add when gateway would enter TUN", added == (mode == "added"))
-            for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+            for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
                 for prefix in ("host:", "scoped:"):
                     route = e.route(prefix + ip) or {}
                     t.check(prefix + ip + " remains physical",
@@ -1329,7 +1329,7 @@ def scenario_auto_route_missing(t):
                 "\n".join(log[-8:]))
         t.check("script logged the installed fallback",
                 "fallback route installed: 0.0.0.0/1 -> utun11" in r.stderr, r.stderr[-900:])
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             route = e.route("host:" + ip)
             t.check("host route %s still en0" % ip, route is not None and route.get("iface") == "en0", str(route))
         t.check("host routes survived the fallback", "host routes survived TUN takeover" in r.stderr)
@@ -1603,7 +1603,7 @@ def scenario_stop_foreign_half(t):
         t.check("stop says the 0/1 went with the TUN",
                 "MVP route 0.0.0.0/1 already gone (TUN teardown)" in stop.stderr,
                 stop.stderr[-700:])
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             t.check("owned host route %s removed" % ip, e.route("host:" + ip) is None,
                     str(e.route("host:" + ip)))
         t.check("routes-owned removed", not os.path.exists(os.path.join(e.runtime, "routes-owned")))
@@ -1645,7 +1645,7 @@ def scenario_xnu_lpm_disaster_and_fix(t):
     print("\n== 0.2.9 (XNU LPM): reproduce 0.2.6/0.2.7 disaster vs verify 0.2.9 fix on 8-prefix table")
     # Part A: Prove our XNU LPM stub reproduces the exact Air 0.2.6/0.2.7 disaster
     # when the old `route change -host` sequence runs against mihomo's 8 prefixes.
-    e_old = Env("xnu-lpm-old", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e_old = Env("xnu-lpm-old", tun="utun13", proxy="192.0.2.217", gateway="10.26.0.1")
     prefixes_8 = [
         "1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5",
         "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1",
@@ -1658,7 +1658,7 @@ def scenario_xnu_lpm_disaster_and_fix(t):
         env_old = dict(os.environ)
         env_old["MVP_TEST_STATE"] = e_old.dir
         route_bin = os.path.join(e_old.bin, "route")
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             subprocess.run([route_bin, "change", "-host", ip, "10.26.0.1"],
                            env=env_old, capture_output=True, text=True)
         e_old.load()
@@ -1681,7 +1681,7 @@ def scenario_xnu_lpm_disaster_and_fix(t):
         e_old.cleanup()
 
     # Part B: Run the fixed 0.2.9 start/stop scripts on the exact same 8-prefix XNU env.
-    e = Env("xnu-lpm-new", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e = Env("xnu-lpm-new", tun="utun13", proxy="192.0.2.217", gateway="10.26.0.1")
     e.state["auto_route"] = "macos_8prefix"
     e.save()
     try:
@@ -1704,7 +1704,7 @@ def scenario_xnu_lpm_disaster_and_fix(t):
         t.check("[0.2.9] gateway 10.26.0.1 is pinned as an unscoped /32 on en0",
                 "destination: 10.26.0.1" in gw_out and "interface: en0" in gw_out
                 and "HOST" in gw_out and "STATIC" in gw_out, gw_out.strip())
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             out = subprocess.run([route_bin, "-n", "get", ip],
                                  env=env_new, capture_output=True, text=True).stdout
             t.check("[0.2.9] unscoped lookup for %s is en0 via 10.26.0.1" % ip,
@@ -1726,7 +1726,7 @@ def scenario_xnu_lpm_disaster_and_fix(t):
         t.check("[0.2.9] stop verified 64/2 + 128/1 were intact before teardown",
                 "pre-stop check: 64/2 (64.1.1.1) + 128/1 (128.1.1.1) -> utun13 (intact)" in stop.stderr,
                 stop.stderr[-700:])
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             t.check("[0.2.9] stop explicitly deleted /32 %s" % ip,
                     e.route("host:" + ip) is None, str(e.route("host:" + ip)))
         t.check("[0.2.9] stop deleted the unscoped DNS /32 via exact -host delete",
@@ -1741,7 +1741,7 @@ def scenario_xnu_lpm_disaster_and_fix(t):
 
 def scenario_prefix_escape_rollback(t):
     print("\n== 0.2.9: prefix escapes TUN after host-route install -> fail-closed & rollback /32")
-    e = Env("prefix-escape", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e = Env("prefix-escape", tun="utun13", proxy="192.0.2.217", gateway="10.26.0.1")
     e.state["auto_route"] = "macos_8prefix"
     e.state["leave_tun_on_exit"] = True
     # Simulate 64.0.0.0/2 being corrupted to en0 at host-route install time.
@@ -1757,7 +1757,7 @@ def scenario_prefix_escape_rollback(t):
         t.check("error names escaped 64.1.1.1 -> en0",
                 "key IPv4 prefixes left TUN utun13" in r.stderr and "64.1.1.1 -> en0" in r.stderr,
                 r.stderr[-700:])
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             t.check("rollback removed added /32 host route %s" % ip,
                     e.route("host:" + ip) is None, str(e.route("host:" + ip)))
         t.check("TUN destroyed on rollback", e.iface("utun13") is None)
@@ -1770,7 +1770,7 @@ def scenario_prefix_escape_rollback(t):
 
 def scenario_reject_wascloned_host_route(t):
     print("\n== 0.2.9: host route without STATIC (WASCLONED) is rejected even when interface=en0")
-    e = Env("wascloned", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e = Env("wascloned", tun="utun13", proxy="192.0.2.217", gateway="10.26.0.1")
     e.state["auto_route"] = "macos_8prefix"
     e.state["fake_wascloned_host"] = True
     e.save()
@@ -1788,7 +1788,7 @@ def scenario_reject_wascloned_host_route(t):
 
 def scenario_stop_reports_corrupted_64_2(t):
     print("\n== 0.2.9: stop reports corrupted 64.0.0.0/2 -> en0 (never silent) and cleans /32")
-    e = Env("stop-corrupt-64", tun="utun13", proxy="140.235.96.213", gateway="10.26.0.1")
+    e = Env("stop-corrupt-64", tun="utun13", proxy="192.0.2.217", gateway="10.26.0.1")
     e.state["auto_route"] = "macos_8prefix"
     e.save()
     try:
@@ -1806,7 +1806,7 @@ def scenario_stop_reports_corrupted_64_2(t):
                 stop.stderr[-900:])
         t.check("stop post-check warns residual foreign 64.0.0.0/2 -> en0",
                 "残留外来 64.0.0.0/2 -> en0" in stop.stderr, stop.stderr[-900:])
-        for ip in ("223.5.5.5", "119.29.29.29", "140.235.96.213"):
+        for ip in ("223.5.5.5", "119.29.29.29", "192.0.2.217"):
             t.check("owned scoped /32 %s still removed" % ip,
                     e.route("host:" + ip) is None, str(e.route("host:" + ip)))
     finally:

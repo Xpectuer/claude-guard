@@ -113,34 +113,31 @@ class IconAssets(unittest.TestCase):
         info = plistlib.loads(data)
         self.assertEqual(info["CFBundleIconFile"], "ClaudeGuard")
         self.assertEqual(info["CFBundleShortVersionString"], "0.3.6")
-        self.assertEqual(info["CFBundleVersion"], "34")
+        self.assertEqual(info["CFBundleVersion"], "40")
         self.assertNotIn("LSUIElement", info)
         self.assertEqual(info["NSHumanReadableCopyright"], "Claude Guard MVP")
-        baseline = data.replace(b"<string>34</string>", b"<string>20</string>", 1).replace(b"\t<key>CFBundleIconFile</key>\n\t<string>ClaudeGuard</string>\n", b"", 1)
+        baseline = data.replace(b"<string>40</string>", b"<string>20</string>", 1).replace(b"\t<key>CFBundleIconFile</key>\n\t<string>ClaudeGuard</string>\n", b"", 1)
         self.assertEqual(hashlib.sha256(baseline).hexdigest(),
                          "99fd844ce1d81e3aff6c94bf45c52876c5f3f1ee22c2daf69d00ebd48d7b336b")
 
     def test_build_scope(self):
         script = (MVP / "build.sh").read_bytes().decode("utf-8")
-        # Remove just the four icon insertions and compare all other bytes to 0728d60 with the menu source.
-        baseline = script
-        for begin, end in [('ICON_FILE=', 'APP="$OUT_DIR'),
-                           ('[ "${ICON_FILE%.icns}"', '\nactual_sha='),
-                           ('cp "$APP_ICON_SRC"', 'CLI="$APP'),
-                           ('unzip -p "$ZIP" "ClaudeGuardMVP.app/Contents/Info.plist"', '\nstep "result"')]:
-            start = baseline.index(begin)
-            baseline = baseline[:start] + baseline[baseline.index(end, start):]
-        self.assertEqual(hashlib.sha256(baseline.encode()).hexdigest(),
-                         "96383d2474c54ac4dbe8ce6316d91c3949fa4940a1183c8e40cb3956ce5f9cb6")
-        # Check the full script, including the four regions excluded from the digest.
+        # Pin all bytes, including icon handling. Reconstructed from 4ad9878
+        # with only the GUI and CLI source additions listed below.
+        self.assertEqual(hashlib.sha256(script.encode()).hexdigest(),
+                         "abddecba6967cf760b9ed977075149cebbcdbbf266b1bc8874dc69cd28922c12")
         commands = [" ".join(line.split()) for line in script.replace("\\\n", " ").splitlines()
                     if line.lstrip().startswith("swiftc ")]
         prefix = "swiftc -O -parse-as-library"
         target = "-target arm64-apple-macos13.0"
         shared = '"$HERE/app/main.swift" "$HERE/app/Menu036Core.swift"'
+        diagnostics = ('"$HERE/app/Diagnostics40.swift" "$HERE/app/Diagnostics40Publisher.swift" '
+                       '"$HERE/app/Diagnostics40Recorder.swift" "$HERE/app/Diagnostics40Runtime.swift"')
+        gui = '"$HERE/app/Diagnostics40Bridge.swift" "$HERE/app/Diagnostics40GUI.swift"'
         self.assertEqual(commands, [
-            f'{prefix} {target} -o "$BUILD/ClaudeGuardMVP" {shared}',
-            f'{prefix} -D AGENT_CLI {target} -o "$CLI/guard-cli" {shared} "$HERE/cli/AgentCLI.swift"',
+            f'{prefix} {target} -o "$BUILD/ClaudeGuardMVP" {shared} {diagnostics} {gui}',
+            f'{prefix} -D AGENT_CLI {target} -o "$CLI/guard-cli" {shared} "$HERE/cli/AgentCLI.swift" '
+            f'{diagnostics} "$HERE/cli/Diagnostics40CLI.swift"',
             f'{prefix} -D VERIFY_ONLY {target} -o "$CLI/verify-runtime" "$HERE/app/main.swift"',
         ])
         self.assertEqual(script.count("Menu036Core.swift"), 2)

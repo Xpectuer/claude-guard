@@ -35,13 +35,13 @@ APP="$HOME/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/C
 python3 tests/air_trace_test.py "$APP" --live
 ```
 
-两个地址的 TLS SNI 和 HTTP Host 各 11/11，均为 163.61.199.95 / SG。本机对照测试先复现禁用 UDP 导致的 DIRECT，再验证开启后的 QUIC、两个裸 IP 和两个无关目标。测试把公开地址的默认动作临时换成 REJECT，避免未命中时外发。`--live` 另经真实中转发送 QUIC Initial，检查回包和域名规则，未执行完整 HTTP/3 trace。
+两个地址的 TLS SNI 和 HTTP Host 各 11/11，均为 198.51.100.218 / SG。本机对照测试先复现禁用 UDP 导致的 DIRECT，再验证开启后的 QUIC、两个裸 IP 和两个无关目标。测试把公开地址的默认动作临时换成 REJECT，避免未命中时外发。`--live` 另经真实中转发送 QUIC Initial，检查回包和域名规则，未执行完整 HTTP/3 trace。
 
 **Air 仍待机主验收**。先保留旧证据，获准重测后再执行下方步骤。检查 `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 中实际出现的 TCP/UDP `claude.ai:443` 均走 PROXY。任何 DIRECT 或 CN 都视为失败。失败后在下一次启动覆盖日志前保存该文件及 `last-connect-diagnostics.txt`。后者含路由、scutil DNS/代理、去掉代理凭据段的 runtime.yaml 和最多 2000 行、1 MiB 日志。请检查网络隐私信息后再回传，不发送原始配置。
 
 ### IPv6 验收（待获准后进行）
 
-构建机没有可用的公网 IPv6 默认路由，未获管理员授权启动 TUN。免管理员测试通过 SOCKS5 向 `2607:6bc0::10` 发出 TLS SNI、HTTP Host 和 QUIC Initial。嗅探后经域名代理，两个 trace 均返回 SG / 163.61.199.95，QUIC 收到回包。裸 IPv6 UDP 命中 REJECT。未验证中转直接拨原生 IPv6 地址，当前采用内核拒绝方案，不依赖该能力。
+构建机没有可用的公网 IPv6 默认路由，未获管理员授权启动 TUN。免管理员测试通过 SOCKS5 向 `2607:6bc0::10` 发出 TLS SNI、HTTP Host 和 QUIC Initial。嗅探后经域名代理，两个 trace 均返回 SG / 198.51.100.218，QUIC 收到回包。裸 IPv6 UDP 命中 REJECT。未验证中转直接拨原生 IPv6 地址，当前采用内核拒绝方案，不依赖该能力。
 
 保留 FlClash 和 Tailscale 现状。若旧服务或外来路由冲突，停止验收并记录。获准后分别在连接前、连接期间每 5 秒（至少 60 秒）、断开及退出后采集以下输出。
 
@@ -54,7 +54,7 @@ done
 scutil --proxy
 ```
 
-会话内三个查询均应显示本轮 utun 和 REJECT。另核验当前 Claude AAAA，若走 en0 立即判失败并断开。确认拒绝路由后才做下列探测。IPv4 应返回 SG / 163.61.199.95，IPv6 应明确不可达，单纯超时无法证明拒绝。断开和退出分别测试一次，要求本轮拒绝路由消失、DNS 恢复，原 HTTP/HTTPS/SOCKS 为 ON 7890、PAC 为 OFF 时应全部复原，成功后备份消失。
+会话内三个查询均应显示本轮 utun 和 REJECT。另核验当前 Claude AAAA，若走 en0 立即判失败并断开。确认拒绝路由后才做下列探测。IPv4 应返回 SG / 198.51.100.218，IPv6 应明确不可达，单纯超时无法证明拒绝。断开和退出分别测试一次，要求本轮拒绝路由消失、DNS 恢复，原 HTTP/HTTPS/SOCKS 为 ON 7890、PAC 为 OFF 时应全部复原，成功后备份消失。
 
 ```sh
 curl -q --noproxy '*' -4 --max-time 10 https://claude.ai/cdn-cgi/trace
@@ -74,7 +74,7 @@ curl -q --noproxy '*' -6 --max-time 10 -H 'Host: claude.ai' 'http://[2607:6bc0::
 
 预期：
 - 状态点是灰色，文字「未连接」。
-- teamkey 一行显示 `✓ <成员名> · 出口 163.61.199.95 · 11 个 Claude 域`。
+- teamkey 一行显示 `✓ <成员名> · 出口 198.51.100.218 · 11 个 Claude 域`。
 - 如果本机系统代理是开着的，出现红字「⚠️ 检测到系统代理已开启（…:7890），会绕过 TUN」
   和「关闭系统代理」按钮。
 
@@ -128,12 +128,12 @@ $APP --core-path-check [teamkey 路径]   # 省略参数时用 app 当前选中�
 输出逐步一行：`teamkey: OK` → `mixed config: mode 600, 127.0.0.1:<port>` →
 `mihomo -t: PASS` → `mihomo listening: 127.0.0.1:<port>` → `probe: <host>` →
 `claude trace: https://claude.ai/cdn-cgi/trace` → `exit ip: …` →
-`claude trace: ok (ip=163.61.199.95 loc=SG)` → `PASS`/`FAIL`。端口优先取 17890–17910
+`claude trace: ok (ip=198.51.100.218 loc=SG)` → `PASS`/`FAIL`。端口优先取 17890–17910
 里第一个空闲的，被占用就顺延或改用临时端口；
 临时配置在 `/tmp` 下（目录 700 / 文件 600），成功、失败、Ctrl-C 都会 kill 掉那个 mihomo PID 并删目录。
 
 注意：这条只证明「客户端参数 + 中转 + 落地」这一段；**它不证明 TUN 能起**，真实 TUN 仍需第 3 步。
-本机直连对照（0.2.7 的证据）：`$APP --claude-trace 163.61.199.95` 不经过隧道时应返回
+本机直连对照（0.2.7 的证据）：`$APP --claude-trace 198.51.100.218` 不经过隧道时应返回
 `loc=CN` 并以 1 退出；如果直连也返回 SG，说明探测被系统代理污染了，先关代理再测。
 
 ### 2c. 连接前预检：外来 /1 路由、系统 DNS、Tailscale、旧 ClaudeGuard 服务（0.2.7 起）
@@ -202,8 +202,8 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 
 ```
   PASS  TLS 客户端发的是 IP 目标（SOCKS5 locally resolved）
-  PASS  TLS IP+SNI trace 走团队出口（ip=163.61.199.95 loc=SG）
-  PASS  HTTP IP+Host trace 走团队出口（ip=163.61.199.95 loc=SG）
+  PASS  TLS IP+SNI trace 走团队出口（ip=198.51.100.218 loc=SG）
+  PASS  HTTP IP+Host trace 走团队出口（ip=198.51.100.218 loc=SG）
   PASS  mihomo 日志：TLS SNI → DomainSuffix(claude.ai) using PROXY
   PASS  mihomo 日志：HTTP Host → DomainSuffix(claude.ai) using PROXY
   PASS  mihomo 日志没有落到裸 IP 的 MATCH,DIRECT
@@ -219,8 +219,8 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 点「连接」→ 系统弹窗里输入管理员密码。
 
 预期：
-- 状态先变「连接中…」，60 秒窗口内变成「已连接（出口 163.61.199.95）」，
-  `probeResult` 同时带 `Claude trace ip=163.61.199.95 loc=SG`。
+- 状态先变「连接中…」，60 秒窗口内变成「已连接（出口 198.51.100.218）」，
+  `probeResult` 同时带 `Claude trace ip=198.51.100.218 loc=SG`。
 - 同一时间 `ifconfig | grep utun` 会多一个 utun 接口，`inet` 是 `198.18.0.1`。
 - **默认路由不必变**（0.2.3 起只装 `0.0.0.0/1` + `128.0.0.0/1`，两条合起来覆盖全部 IPv4，
   比 default 更精确；0.2.6 起 `tun.auto-route: true` 由 mihomo 装这两条，脚本轮询
@@ -232,7 +232,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
   route -n get 64.1.1.1  | grep interface:          # 必须是新 utun（64–127 段）
   route -n get 128.1.1.1 | grep interface:          # 必须是新 utun（0.2.2/0.2.6 这里回 en0）
   curl --noproxy '*' -sS https://claude.ai/cdn-cgi/trace | grep -E '^(ip|loc)='
-  # 0.2.9 主判据：必须 ip=163.61.199.95，loc=SG；CN/HK/其它都是泄漏
+  # 0.2.9 主判据：必须 ip=198.51.100.218，loc=SG；CN/HK/其它都是泄漏
   ```
 
   **连接后的 60 秒内持续观察**，`1.1.1.1`、`64.1.1.1` 和 `128.1.1.1` 必须一直选中新 utun。0.2.6 的 Air 是启动日志
@@ -245,7 +245,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 
   ```sh
   # 两种查询都应返回 interface: en0。允许 IFSCOPE、无 gateway 或经物理网关。
-  for ip in 223.5.5.5 119.29.29.29 140.235.96.213; do  # 代理用实际服务器 IP
+  for ip in 223.5.5.5 119.29.29.29 192.0.2.217; do  # 代理用实际服务器 IP
     route -n get "$ip" | grep -E 'gateway|interface|flags'
     route -n get -ifscope en0 "$ip" | grep -E 'gateway|interface|flags'
   done
@@ -304,10 +304,10 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 
 操作：点「打开 iplocation.net」。
 
-预期：浏览器（默认浏览器，走 TUN）打开 `iplocation.net`，页面上的 IP 是 `163.61.199.95`，
-归属新加坡。可再点一次「检查出口」，界面应显示「出口 163.61.199.95（符合预期）」。
+预期：浏览器（默认浏览器，走 TUN）打开 `iplocation.net`，页面上的 IP 是 `198.51.100.218`，
+归属新加坡。可再点一次「检查出口」，界面应显示「出口 198.51.100.218（符合预期）」。
 
-> 若机主的身份还没恢复、临时用 QA teamkey 测试：`ipinfo.io` 能出 `163.61.199.95`，
+> 若机主的身份还没恢复、临时用 QA teamkey 测试：`ipinfo.io` 能出 `198.51.100.218`，
 > 但 `iplocation.net` 会被服务端关闭（QA 身份不在白名单），这是服务端限制，不是客户端问题。
 
 ### 5. 断开与清理
@@ -354,44 +354,44 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | --- | --- |
 | teamkey 验签+解密（机主 / QA 两份） | 已执行，通过 |
 | 生成 TUN 配置 + `mihomo -t` 校验 | 已执行，PASS（机主 59 行 / QA 58 行） |
-| 核心链路（user 模式 mixed 端口，无 TUN 无 root） | 已执行：QA 身份 `https://ipinfo.io/ip` → `163.61.199.95`；`https://claude.ai/login` → 403 + `cf-mitigated: challenge`；机主身份 → 首包后服务端关闭 |
+| 核心链路（user 模式 mixed 端口，无 TUN 无 root） | 已执行：QA 身份 `https://ipinfo.io/ip` → `198.51.100.218`；`https://claude.ai/login` → 403 + `cf-mitigated: challenge`；机主身份 → 首包后服务端关闭 |
 | 系统代理关闭/恢复 | 已执行：`scutil --proxy` 关闭前后 + 恢复后与初始逐字节一致 |
 | App 启动、窗口、UI 渲染 | 已执行：进程存活、CGWindowList 里 380×308 窗口在屏、`--snapshot-ui` 自绘截图 |
 | 真实 TUN 起停（第 3、5 步） | **未执行**：需要管理员密码，本轮无免密 sudo，按约束没有尝试提权 |
-| 免管理员快速自检（按钮 / `--core-path-check`） | 已执行：QA 身份 PASS（`163.61.199.95`），机主身份 FAIL（服务端关闭连接） |
+| 免管理员快速自检（按钮 / `--core-path-check`） | 已执行：QA 身份 PASS（`198.51.100.218`），机主身份 FAIL（服务端关闭连接） |
 | 0.2.3 路由接管逻辑（桩测，不动真路由） | 已执行：22 项全过（0/1 缺失、128/1 scoped、装路由失败退出 16、停止不删别的 VPN 路由） |
-| 0.2.3 sniffer 生效 | 已执行：`mihomo -t` PASS，日志 `Sniffer is loaded and working`（无 `Sniffer is closed`），出口 `163.61.199.95` |
+| 0.2.3 sniffer 生效 | 已执行：`mihomo -t` PASS，日志 `Sniffer is loaded and working`（无 `Sniffer is closed`），出口 `198.51.100.218` |
 | 0.2.3 错误态「断开」可点 | 已执行：假进程 + 无 pid 文件 → 被扫描到，`--snapshot-ui` 里红字状态且「断开」可点 |
 | 0.2.3 真实 TUN 路由接管后的上网 | Air 已执行：路由/sniffer 生效，但 DNS 被 TUN 回环（见 0.2.4） |
 | 0.2.4 host route / 接口绑定（桩） | 已执行：`tests/route_cleanup_test.py` 53 项全过（顺序、解析、exit 16、TUN destroy/down、Tailscale 安全） |
 | 0.2.4 旧系统代理备份不应用 | 已执行：`--proxy-backup-test` 16 项全过；真路径无 session 文件被改名 `.stale`，`scutil --proxy` 不变 |
-| 0.2.4 `--selftest` / `--core-path-check` | 已执行：`mihomo -t` PASS、interface binding PASS；出口 `163.61.199.95` |
-| 0.2.4 接口绑定实测（user 模式 mixed，无 TUN） | 已执行：bound DNS + proxy `interface-name: en0` 起 mixed，`curl https://ipinfo.io/ip` → `163.61.199.95` |
+| 0.2.4 `--selftest` / `--core-path-check` | 已执行：`mihomo -t` PASS、interface binding PASS；出口 `198.51.100.218` |
+| 0.2.4 接口绑定实测（user 模式 mixed，无 TUN） | 已执行：bound DNS + proxy `interface-name: en0` 起 mixed，`curl https://ipinfo.io/ip` → `198.51.100.218` |
 | 0.2.4 真实 TUN + DNS 恢复 | Air 已执行：mihomo 起来但 host-route 验收 exit 16，系统 DNS 仍走 Tailscale（见 0.2.5） |
 | 0.2.5 `-ifscope` / gateway-pin fallback（桩） | 已执行：`route_cleanup_test.py` 111 项全过（`-ifscope` 被拒/被接受但不被查找选中都会 fallback 到 en0） |
 | 0.2.5 DNS session 保存/恢复（桩） | 已执行：原 DNS（含 Empty）保存、set 223.5.5.5+119.29.29.29、stop/abort 恢复并删文件；过期/遗留 session 不应用；start/stop/abort 都 flush |
 | 0.2.5 旧服务/Tailscale 预检（桩） | 已执行：TS 默认 resolver 警告但不阻断、supplemental 不误报；旧 pid/launchd 标签警告、不 kill、start 仍成功 |
 | 0.2.5 失败文案解析 | 已执行：`--failure-message-test` 5 项全过（取脚本 ERROR 行，不显示通用文案） |
 | 0.2.5 resolver 解析 | 已执行：`--preflight-test` 7 项全过（Air 默认 TS / supplemental / scoped / domain / 空输入） |
-| 0.2.5 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、interface binding PASS；出口 `163.61.199.95` |
+| 0.2.5 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、interface binding PASS；出口 `198.51.100.218` |
 | 0.2.5 真实 TUN + 系统 DNS + Air 预检 | Air 已执行：DNS session 与 `-ifscope` host route 成功，但 0/1 + 128/1 没装上且无 ERROR（见 0.2.6） |
 | 0.2.6 auto-route 等待 / fallback（桩） | 已执行：`route_cleanup_test.py` **143 项全过**（full/half/off、10 s 轮询、`route add -net -interface` fallback、静默失败 exit 16、命令输出 ERROR） |
 | 0.2.6 plist-only preflight（内置） | 已执行：`--preflight-test` **10 项全过**，含 “plist present but booted out: no legacy warning” |
-| 0.2.6 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、binding PASS；出口 `163.61.199.95` |
+| 0.2.6 `--selftest` / `--core-path-check` | 已执行：`tun auto-route: PASS`、`mihomo -t: PASS`、binding PASS；出口 `198.51.100.218` |
 | 0.2.6 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务（保留 plist），按第 2c、3、5 步验 |
 | 0.2.7 外来 128/1 fail-closed（桩） | 已执行：`route_cleanup_test.py` **191 项全过**，含 128/1、0/1 外来路由 `exit 17`、启动竞态不删外来路由、stop 只清自有 0/1 + /32 并报告外来 128/1 |
-| 0.2.7 Claude trace 判据 | 已执行：`--claude-trace-test` 12 项、`--connect-guard-test` 8 项全过；`--core-path-check` 返回 `ip=163.61.199.95 loc=SG`；本机直连返回 `loc=CN` 并被判泄漏 |
+| 0.2.7 Claude trace 判据 | 已执行：`--claude-trace-test` 12 项、`--connect-guard-test` 8 项全过；`--core-path-check` 返回 `ip=198.51.100.218 loc=SG`；本机直连返回 `loc=CN` 并被判泄漏 |
 | 0.2.7 代理 session 两条流程 | 已执行：`--proxy-session-flow-test` 17 项全过（全关保持全关、7890 恢复 7890、旧文件不重用） |
 | 0.2.7 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务、清 stale 128/1（或重启），按前置与第 3、5 步验 |
 | 0.2.9 外来 64/2 与全部 /1,/2（桩） | 已执行：`route_cleanup_test.py` **286 passed, 0 failed**，含 64/2、192/2 外来 `exit 17`、0.2.9 的 8 前缀表、gateway /32、双查询校验、延迟漂移失败回滚、DNS fake-ip/回退 |
-| 0.2.9 真实 IP+SNI sniffer 证明 | 已执行：`--sniffer-ip-test` 11 项全过，117.131.35.214 + SNI/Host claude.ai → `DomainSuffix(claude.ai) using PROXY`，trace `ip=163.61.199.95 loc=SG` |
+| 0.2.9 真实 IP+SNI sniffer 证明 | 已执行：`--sniffer-ip-test` 11 项全过，117.131.35.214 + SNI/Host claude.ai → `DomainSuffix(claude.ai) using PROXY`，trace `ip=198.51.100.218 loc=SG` |
 | 0.2.9 DNS fake-ip 兜底（桩） | 已执行：TUN DNS 应答时 Wi-Fi DNS = 198.18.0.1 且 system resolver 拿到 fake-ip；不答时回退 223.5.5.5/119.29.29.29；stop 恢复原 DNS |
 | 0.2.9 真实 TUN + Air 复测 | Air 启动失败，网关选中 en0，但 IFSCOPE 且无 STATIC 触发误判并回滚，未进入出口验证 |
-| 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `163.61.199.95` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
+| 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `198.51.100.218` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 |
 | 0.2.10 路由桩测 | 316 项通过，0 项失败。新增子网直连、复用 Air 邻居、新增后返回同样 flags 共 30 项通过 |
-| 0.2.10 解压包 | 签名、自检、核心链路通过。嗅探 11 项，trace 15 项，连接保护 9 项，代理会话 17 项通过，真实 IP + SNI/Host 均为 163.61.199.95 / SG |
+| 0.2.10 解压包 | 签名、自检、核心链路通过。嗅探 11 项，trace 15 项，连接保护 9 项，代理会话 17 项通过，真实 IP + SNI/Host 均为 198.51.100.218 / SG |
 | 0.2.10 Air 真机 | 16:13:20 两半路由已由 utun13 接管，223.5.5.5 普通查询返回 en0 和 IFSCOPE，脚本误判后立即回滚，未进入 60 秒窗口 |
 | 0.2.11 路由桩测 | 340 项通过，0 项失败。原有 316 项及新增 24 项覆盖 Air 直连和经网关的 IFSCOPE 查询、延迟复查、避免重复添加及断开清理 |
-| 0.2.11 解压包 | 签名、自检、核心链路通过。预检 19 项、嗅探 11 项、trace 15 项、连接保护 9 项、代理会话 17 项全过。117.131.35.214 加 claude.ai SNI/Host 返回 163.61.199.95 / SG |
+| 0.2.11 解压包 | 签名、自检、核心链路通过。预检 19 项、嗅探 11 项、trace 15 项、连接保护 9 项、代理会话 17 项全过。117.131.35.214 加 claude.ai SNI/Host 返回 198.51.100.218 / SG |
 | 0.2.11 Air 真机 | 待机主连接后确认无 scoped only 误报，观察完整 60 秒窗口和 Claude trace SG，再断开核对 DNS、路由和代理恢复 |

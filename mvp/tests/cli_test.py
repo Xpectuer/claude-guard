@@ -240,7 +240,7 @@ iface: en0
 via: 10.26.0.1
 target: 223.5.5.5
 target: 119.29.29.29
-target: 140.235.96.213
+target: 192.0.2.217
 target: 198.51.100.7
 half: 64.0.0.0/2
 half: 128.0.0.0/1
@@ -284,7 +284,7 @@ done
         return "en0"
 ''').replace(
         'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? {',
-        'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? { if AgentCLI.exists(AgentCLI.base.appendingPathComponent("trace_cn")) && urlString.contains("claude.ai") { return "ip=117.131.35.214\\nloc=CN" }; return urlString.contains("claude.ai") ? "ip=163.61.199.95\\nloc=SG" : "163.61.199.95"\n'))
+        'static func fetch(_ urlString: String, timeout: TimeInterval = 8) async -> String? { if AgentCLI.exists(AgentCLI.base.appendingPathComponent("trace_cn")) && urlString.contains("claude.ai") { return "ip=117.131.35.214\\nloc=CN" }; return urlString.contains("claude.ai") ? "ip=198.51.100.218\\nloc=SG" : "198.51.100.218"\n'))
     agent.write_text(agent.read_text().replace(
         'static var running: Int32? {', 'static var running: Int32? { return read("tun.name") == nil ? nil : 1234\n').replace(
         '"/usr/bin/false"', '"' + str(sudo) + '"').replace(
@@ -308,7 +308,10 @@ done
     assert "with administrator privileges" not in bridge and str(stub) in bridge
     agent.write_text(bridge)
     fake = src / "guard-cli"
-    run("swiftc", "-parse-as-library", "-D", "AGENT_CLI", main, source / "app/Menu036Core.swift", agent, "-o", fake)
+    run("swiftc", "-parse-as-library", "-D", "AGENT_CLI", main, source / "app/Menu036Core.swift", agent,
+        source / "app/Diagnostics40.swift", source / "app/Diagnostics40Publisher.swift",
+        source / "app/Diagnostics40Recorder.swift", source / "app/Diagnostics40Runtime.swift",
+        source / "cli/Diagnostics40CLI.swift", "-o", fake)
     log = base / "session/mihomo.log"
     log.parent.mkdir()
     log.write_text("[UDP] private-data --> claude.ai:443 match DomainSuffix(claude.ai) using PROXY\n"
@@ -389,7 +392,7 @@ done
     (session_dir / "dns-session").unlink()
     (root / "disabled").unlink()
     tr_ok = command("claude-trace")
-    assert tr_ok["ip"] == "163.61.199.95" and tr_ok["loc"] == "SG" and tr_ok["verdict"] == "ok" and not tr_ok["leaked"]
+    assert tr_ok["ip"] == "198.51.100.218" and tr_ok["loc"] == "SG" and tr_ok["verdict"] == "ok" and not tr_ok["leaked"]
     (base / "trace_cn").touch()
     tr_cn = command("claude-trace", success=False)
     assert tr_cn["ip"] == "117.131.35.214" and tr_cn["loc"] == "CN" and tr_cn["verdict"] == "leaked" and tr_cn["leaked"]
@@ -461,7 +464,7 @@ done
             started = command("start")
             no_foreign(started)
             assert started["ipv6Monitor"] and started["monitorChecks"] >= 2
-            assert started["claudeTraceSG"] and started["exitIP"] == "163.61.199.95"
+            assert started["claudeTraceSG"] and started["exitIP"] == "198.51.100.218"
             assert started["tun"] == "utun13" and all(started["ipv6Reject"].values())
             assert "10.26.0.1" in started["routes"] and "198.51.100.7" in started["routes"]
             assert started["routesOwned"] is True

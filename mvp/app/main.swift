@@ -272,6 +272,8 @@ enum ConfigBuilder {
         """
     }
 
+    static let extraProxyDomains = ["claude.ai", "ipinfo.io", "iplocation.net", "claude.fedstart.com"]
+
     static func rulesBlock(_ tk: TeamKey) throws -> String {
         // Secondary guard for literal IPv6 destinations reaching the core.
         var lines = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
@@ -282,7 +284,7 @@ enum ConfigBuilder {
                 lines.append("  - DOMAIN-SUFFIX,\(d),PROXY")
             }
         }
-        for extra in ["claude.ai", "ipinfo.io", "iplocation.net"] where seen.insert(extra).inserted {
+        for extra in extraProxyDomains where seen.insert(extra).inserted {
             lines.append("  - DOMAIN-SUFFIX,\(extra),PROXY")
         }
         // Air's trace IP is an egress observation, not a dedicated server.
@@ -942,7 +944,9 @@ enum TunProbe {
     /// command line for our exact runtime.yaml path. The scan keeps detection
     /// honest when the pid file was left behind or could not be written.
     static func runningPIDs() -> [Int32] {
+        let call = Diagnostics40Trace.current?.dispatch(.coreState)
         var pids: [Int32] = []
+        defer { Diagnostics40Trace.current?.core(call, seen: !pids.isEmpty) }
         if let pid = pidFromFile(), pid > 1, pidAlive(pid),
            let cmd = commandLine(pid), cmd.contains("runtime.yaml") {
             pids.append(pid)
@@ -993,9 +997,11 @@ enum TunProbe {
             let fields = line.trimmingCharacters(in: .whitespaces).split(separator: " ")
             guard fields.count >= 2, fields[0] == "inet" else { continue }
             if fields[1] == "198.18.0.1" || fields[1].hasPrefix("198.18.0.1:") {
+                Diagnostics40Trace.current?.tun(current != nil)
                 return current
             }
         }
+        Diagnostics40Trace.current?.tun(false)
         return nil
     }
 
@@ -1030,6 +1036,13 @@ enum TunProbe {
             if t.hasPrefix("interface: ") { return String(t.dropFirst(11)) }
         }
         return nil
+    }
+
+    // Retain the original one-lookup, short-circuit comparison at each caller.
+    static func routeMatches(_ ip: String, _ expected: String) -> Bool {
+        let matched = routeInterface(ip) == expected
+        Diagnostics40Trace.current?.route(matched)
+        return matched
     }
 
     static func routeGateway(_ ip: String) -> String? {
@@ -1119,9 +1132,18 @@ enum TunProbe {
 
     static let ipv6Targets = ["2606:4700::1111", "2607:6bc0::10", "8000::1"]
 
-    static func ipv6Lookup(_ ip: String) -> String {
+    static func ipv6Lookup(_ ip: String, status: (Int32) -> Void = { _ in }) -> String {
         let result = Shell.run("/sbin/route", ["-n", "get", "-inet6", ip])
+        status(result.status)
         return result.status == 0 ? result.output : ""
+    }
+
+    static func ipv6Rejected(_ ip: String, on tun: String, index: Int) -> Bool {
+        var status: Int32?
+        let lookup = ipv6Lookup(ip) { status = $0 }
+        let accepted = rejectsIPv6(lookup, on: tun)
+        Diagnostics40Trace.current?.route(accepted, target: UInt8(exactly: index + 1), status: status)
+        return accepted
     }
 
     static func rejectsIPv6(_ lookup: String, on tun: String) -> Bool {
@@ -1133,7 +1155,7 @@ enum TunProbe {
 
     static func ipv6Failure() -> String? {
         guard let tun = tunInterface() else { return "IPv6 防护缺少 MVP TUN" }
-        for ip in ipv6Targets where !rejectsIPv6(ipv6Lookup(ip), on: tun) {
+        for (index, ip) in ipv6Targets.enumerated() where !ipv6Rejected(ip, on: tun, index: index) {
             return "IPv6 防护失效，\(ip) 未在 \(tun) 上拒绝"
         }
         return nil
@@ -1154,6 +1176,7 @@ enum TunProbe {
             let ip = String(line.split(separator: " ").last ?? "")
             guard inet_addr(ip) != INADDR_NONE else { return "无效的物理路由目标" }
             let actual = routeInterface(ip)
+            Diagnostics40Trace.current?.route(actual == phys)
             if actual != phys { return "\(ip) 经 \(actual ?? "未知接口")，期望 \(phys)" }
         }
         return nil
@@ -1568,7 +1591,7 @@ enum ClaudeTrace {
             return .leaked("Claude trace loc=\(loc)，期望 SG")
         }
         #if AGENT_CLI
-        let expectedIP = expectedIP ?? "163.61.199.95"
+        let expectedIP = expectedIP ?? "198.51.100.218"
         #else
         guard let expectedIP else { return .unavailable("未导入团队密钥，无法核对预期出口") }
         #endif
@@ -1593,6 +1616,11 @@ enum ClaudeTrace {
             }
         }
         let verdict = evaluate(body, expectedIP: expectedIP)
+        switch verdict {
+        case .ok: Diagnostics40Trace.current?.probe(.matched)
+        case .leaked: Diagnostics40Trace.current?.probe(.unmatched)
+        case .unavailable: Diagnostics40Trace.current?.probe(.unavailable)
+        }
         return (body.map(parse), verdict)
     }
 }
@@ -1943,7 +1971,9 @@ enum CorePathCheck {
             try yaml.data(using: .utf8)?.write(to: cfgURL)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
             log("mixed config: mode 600, 127.0.0.1:\(port)（无 TUN、无 root、不改系统代理）")
+            let validation = Diagnostics40Trace.current?.dispatch(.validate)
             let check = Shell.run(Env.mihomoPath.path, ["-t", "-d", dir.path, "-f", cfgURL.path])
+            Diagnostics40Trace.current?.returned(validation, status: check.status)
             log("mihomo -t: \(check.status == 0 ? "PASS" : "FAIL")")
             guard check.status == 0 else {
                 if !check.output.isEmpty { log(check.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -2145,7 +2175,9 @@ enum SnifferRouteTest {
             emit("FAIL: 无法生成 mixed 配置 — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             return 1
         }
+        let validation = Diagnostics40Trace.current?.dispatch(.validate)
         let cfg = Shell.run(Env.mihomoPath.path, ["-t", "-d", dir.path, "-f", cfgURL.path])
+        Diagnostics40Trace.current?.returned(validation, status: cfg.status)
         check("mixed 配置 mihomo -t", cfg.status == 0,
               cfg.output.trimmingCharacters(in: .whitespacesAndNewlines))
         guard cfg.status == 0 else { return 1 }
@@ -2632,6 +2664,7 @@ final class ProxyWatch {
 
 @MainActor
 final class AppModel: ObservableObject {
+    fileprivate var recorder: Diagnostics40Recorder?
     typealias ConnectStage = MenuInputs.ConnectStage
     typealias ConnectFailureKind = MenuInputs.ConnectFailureKind
     typealias Phase = MenuInputs.Phase
@@ -2748,7 +2781,8 @@ final class AppModel: ObservableObject {
     }
 
     #if MENU036_TEST
-    init(simulatedKeyPath: String) {
+    init(simulatedKeyPath: String, recorder: Diagnostics40Recorder? = nil) {
+        self.recorder = recorder
         _teamKeyPath = Published(initialValue: simulatedKeyPath)
         autoRefreshOnAppear = false
     }
@@ -2907,8 +2941,14 @@ final class AppModel: ObservableObject {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        let recorder = recorder
         let snap = await Task.detached(priority: .userInitiated) {
-            Self.collectEnvironment()
+            let observation = Diagnostics40Trace(recorder)
+            return Diagnostics40Trace.$current.withValue(observation) {
+                let snapshot = Self.collectEnvironment()
+                observation?.finish(.ok, coverage: .allBranchesObserved)
+                return snapshot
+            }
         }.value
         applyEnvironment(snap, loadKey: loadKey)
     }
@@ -3000,16 +3040,36 @@ final class AppModel: ObservableObject {
 
     func connect() async {
         guard !phase.isBusy, !phase.isConnected, !cliSessionActive else { return }
+        await Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) {
+            await connectObserved()
+        }
+    }
+
+    private func connectObserved() async {
+        let observation = Diagnostics40Trace.current
+        var outcome = Diagnostics40.Outcome.unknown
+        var coverage = Diagnostics40Recorder.Coverage.unknown
+        defer { observation?.finish(outcome, coverage: coverage) }
+
+        // Before authorization the only dedicated core calls are instrumented
+        // validation and runningPIDs (including conflictingTun and refresh).
+        func earlyFailure(_ kind: Diagnostics40.Kind, _ reason: Diagnostics40.Reason) {
+            observation?.decision(kind, reason)
+            outcome = .fail
+            coverage = .allBranchesObserved
+        }
         transientNotice = nil
         proxyRestoreFailed = false
         probeResult = nil
         if teamKey == nil { loadTeamKey() }
         guard let tk = teamKey, teamKeyStatus.isUsable else {
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
         if TunProbe.cliSessionRunning() {
             cliSessionActive = true
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3018,6 +3078,7 @@ final class AppModel: ObservableObject {
                 stage: "连接前预检",
                 reason: Redactor.sanitizeDiagnostic(TunProbe.foreignPrefixMessage(foreign))
             )
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3026,6 +3087,7 @@ final class AppModel: ObservableObject {
                 stage: "连接前预检",
                 reason: Redactor.sanitizeDiagnostic(conflict)
             )
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3035,6 +3097,7 @@ final class AppModel: ObservableObject {
                 reason: "找不到可用物理默认接口，默认路由可能由其他 VPN 占用"
             )
             tunConflict = "默认路由可能由其他 VPN 占用"
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3053,6 +3116,7 @@ final class AppModel: ObservableObject {
                     stage: "保存代理快照",
                     reason: Redactor.sanitizeDiagnostic(err)
                 )
+                earlyFailure(.preflight, .preflight)
                 refreshEnvironment(loadKey: false)
                 return
             }
@@ -3064,6 +3128,7 @@ final class AppModel: ObservableObject {
         }
         guard let session else {
             lastDiagnosticFailure = DiagnosticFailureSummary(stage: "保存代理快照", reason: "无法保存系统代理备份")
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3072,10 +3137,12 @@ final class AppModel: ObservableObject {
             systemProxy = SystemProxyState.current()
             proxyAnyServiceEnabled = true
             lastDiagnosticFailure = DiagnosticFailureSummary(stage: "连接前预检", reason: "系统代理已开启，需先关闭后再连接")
+            earlyFailure(.preflight, .preflight)
             refreshEnvironment(loadKey: false)
             return
         }
 
+        observation?.result(.preflight, true)
         sessionGeneration &+= 1
         let gen = sessionGeneration
         phase = .connecting(.waitingAuthorization)
@@ -3087,7 +3154,9 @@ final class AppModel: ObservableObject {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
             let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
             try writeRuntime(yaml)
+            observation?.result(.config, true)
         } catch {
+            earlyFailure(.config, .config)
             lastDiagnosticFailure = DiagnosticFailureSummary(
                 stage: "生成配置",
                 reason: Redactor.sanitizeDiagnostic((error as? LocalizedError)?.errorDescription ?? "\(error)")
@@ -3098,11 +3167,14 @@ final class AppModel: ObservableObject {
             return
         }
 
+        let validationCall = observation?.dispatch(.validate)
         let validation = await Task.detached(priority: .userInitiated) {
             Shell.run(Env.mihomoPath.path, ["-t", "-d", Env.validateDir.path, "-f", Env.runtimeYAML.path])
         }.value
+        observation?.returned(validationCall, status: validation.status)
         guard gen == sessionGeneration else { return }
         if validation.status != 0 {
+            earlyFailure(.validate, .validate)
             lastDiagnosticFailure = DiagnosticFailureSummary(stage: "配置校验", reason: "mihomo 配置校验未通过")
             logTail = validation.output
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
@@ -3112,14 +3184,22 @@ final class AppModel: ObservableObject {
             return
         }
 
+        observation?.result(.validate, true)
+        let startCall = observation?.dispatch(.start)
         let started = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.startScript)
         }.value
-        guard gen == sessionGeneration else { return }
+        guard gen == sessionGeneration else {
+            observation?.returned(startCall, status: started.status)
+            return
+        }
         if started.status != 0 {
             let out = started.output
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
             if Self.isAuthorizationCancelled(out) {
+                observation?.returned(startCall, status: started.status, cancelled: true)
+                observation?.decision(.attempt, .authorization, cancelled: true)
+                outcome = .cancelled
                 // Unauthorized: do NOT alter system proxy settings.
                 if createdFreshAllOffSnapshot {
                     discardUnusedAllOffSnapshot(session: session)
@@ -3130,6 +3210,9 @@ final class AppModel: ObservableObject {
                 refreshEnvironment(loadKey: false)
                 return
             }
+            observation?.returned(startCall, status: started.status)
+            observation?.decision(.attempt, .start)
+            outcome = .fail
             let detail = ScriptFailure.detail(from: out)
             lastDiagnosticFailure = DiagnosticFailureSummary(
                 stage: "启动隧道",
@@ -3153,6 +3236,7 @@ final class AppModel: ObservableObject {
             return
         }
 
+        observation?.returned(startCall, status: started.status)
         // Admin authorization succeeded and helper returned; now verify exit & routes.
         phase = .connecting(.verifying)
 
@@ -3160,6 +3244,7 @@ final class AppModel: ObservableObject {
         let expected = tk.constraints.expectedExitIP
         let deadline = Date().addingTimeInterval(60)
         var leakReason: String?
+        var failedCheck: Diagnostics40.Reason = .routeUnconfirmed
         var lastNote = "等待出口探测"
         while Date() < deadline {
             guard gen == sessionGeneration else { return }
@@ -3168,24 +3253,28 @@ final class AppModel: ObservableObject {
             let lower = TunProbe.routeInterface("1.1.1.1")
             let mid = TunProbe.routeInterface("64.1.1.1")
             let upper = TunProbe.routeInterface("128.1.1.1")
+            for value in [lower, mid, upper] { observation?.route(tun.map { value == $0 }) }
             let exitIP = await Prober.firstIP(probes)
+            observation?.probe(exitIP.map { $0 == expected ? .matched : .unmatched } ?? .unavailable)
             guard gen == sessionGeneration else { return }
             let trace = await ClaudeTrace.live(expectedIP: expected)
             guard gen == sessionGeneration else { return }
-            let outcome = ConnectVerifier.evaluate(tun: tun, lower: lower, mid: mid, upper: upper,
-                                                   exitIP: exitIP, expectedIP: expected,
-                                                   trace: trace.verdict)
-            switch outcome {
+            let verification = ConnectVerifier.evaluate(tun: tun, lower: lower, mid: mid, upper: upper,
+                                                        exitIP: exitIP, expectedIP: expected,
+                                                        trace: trace.verdict)
+            switch verification {
             case .connected:
                 if let why = TunProbe.physicalRouteFailure(phys) { leakReason = why; break }
                 let nowTun = TunProbe.tunInterface()
                 guard gen == sessionGeneration else { return }
                 if let nowTun,
-                   TunProbe.routeInterface("1.1.1.1") == nowTun,
-                   TunProbe.routeInterface("64.1.1.1") == nowTun,
-                   TunProbe.routeInterface("128.1.1.1") == nowTun {
+                   TunProbe.routeMatches("1.1.1.1", nowTun),
+                   TunProbe.routeMatches("64.1.1.1", nowTun),
+                   TunProbe.routeMatches("128.1.1.1", nowTun) {
                     let verifiedIP = exitIP ?? expected
                     let region = Self.regionDisplayName(from: trace.snapshot?.loc)
+                    observation?.result(.verify, true)
+                    outcome = .ok
                     phase = .connected(ip: verifiedIP, region: region)
                     lastDiagnosticFailure = nil
                     probeResult = "实测与预期一致（\(Redactor.maskIP(verifiedIP))）· 出口核验通过"
@@ -3194,6 +3283,8 @@ final class AppModel: ObservableObject {
                 }
                 leakReason = "探针期间公网路由离开隧道"
             case .leaked(let why):
+                if tun == nil || tun?.isEmpty == true { failedCheck = .tunUnconfirmed }
+                else if let tun, lower == tun, mid == tun, upper == tun { failedCheck = .probeUnconfirmed }
                 leakReason = why
             case .waiting(let why):
                 lastNote = why
@@ -3204,20 +3295,26 @@ final class AppModel: ObservableObject {
 
         guard gen == sessionGeneration else { return }
 
+        observation?.decision(.verify, leakReason == nil ? .verifyWindow : failedCheck)
+        outcome = .fail
         // Save evidence before rollback.
         let diagnostics = TunProbe.diagnosticReport()
         saveDiagnostics((leakReason ?? lastNote) + "\n" + TunProbe.failureSnapshot(report: diagnostics))
 
         // Immediately withdraw any connected/verifying state and enter rollingBack.
         phase = .rollingBack
+        observation?.begin(.rollback)
+        let stopCall = observation?.dispatch(.stop)
         let stopped = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.stopScript)
         }.value
+        observation?.returned(stopCall, status: stopped.status)
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
         guard gen == sessionGeneration else { return }
 
         let stopOut = stopped.output.trimmingCharacters(in: .whitespacesAndNewlines)
         let clean = stopped.status == 0 && !TunProbe.ourProcessRunning() && TunProbe.residualTun() == nil
+        observation?.result(.rollback, clean)
         logTail = stopOut.isEmpty ? diagnostics : diagnostics + "\n" + stopOut
         lastDiagnosticFailure = DiagnosticFailureSummary(
             stage: leakReason != nil ? "出口核验" : "连接超时",
@@ -3267,11 +3364,14 @@ final class AppModel: ObservableObject {
             hasProxyBackup = SystemProxyControl.hasUsableBackup()
             return nil
         }
+        Diagnostics40Trace.current?.begin(.restore)
         if let err = SystemProxyControl.restore(expectedSession: session) {
+            Diagnostics40Trace.current?.result(.restore, false)
             logTail = logTail.isEmpty ? err : "\(logTail)\n\(err)"
             hasProxyBackup = SystemProxyControl.hasUsableBackup()
             return err
         }
+        Diagnostics40Trace.current?.result(.restore, true)
         proxySession = nil
         proxySnapshotFromThisRun = false
         hasProxyBackup = false
@@ -3296,6 +3396,24 @@ final class AppModel: ObservableObject {
 
     func disconnect(rollbackReason: String? = nil) async {
         guard !phase.isBusy else { return }
+        if rollbackReason != nil {
+            await disconnectObserved(rollbackReason: rollbackReason)
+        } else {
+            await Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) {
+                await disconnectObserved(rollbackReason: nil)
+            }
+        }
+    }
+
+    private func disconnectObserved(rollbackReason: String?) async {
+        let observation = Diagnostics40Trace.current
+        let kind: Diagnostics40.Kind = rollbackReason == nil ? .disconnect : .rollback
+        var resultCode = Diagnostics40.Outcome.ok
+        observation?.begin(kind)
+        defer {
+            observation?.result(kind, resultCode == .ok)
+            if rollbackReason == nil { observation?.finish(resultCode) }
+        }
         let previousPhase = phase
         sessionGeneration &+= 1
         transientNotice = nil
@@ -3310,6 +3428,8 @@ final class AppModel: ObservableObject {
             probeResult = nil
             logTail = ""
             if let err = endProxySession() {
+                resultCode = .fail
+                observation?.decision(.restore, .restore)
                 proxyRestoreFailed = true
                 lastDiagnosticFailure = DiagnosticFailureSummary(
                     stage: "恢复系统代理",
@@ -3321,12 +3441,16 @@ final class AppModel: ObservableObject {
         }
 
         phase = rollbackReason != nil ? .rollingBack : .disconnecting
+        let stopCall = observation?.dispatch(.stop)
         let result = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.stopScript)
         }.value
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
 
         if result.status != 0 && Self.isAuthorizationCancelled(result.output) {
+            observation?.returned(stopCall, status: result.status, cancelled: true)
+            observation?.decision(kind, .authorization, cancelled: true)
+            resultCode = .cancelled
             if rollbackReason == nil && previousPhase.isConnected && TunProbe.ourProcessRunning() {
                 phase = previousPhase
                 transientNotice = "已取消授权。"
@@ -3340,8 +3464,12 @@ final class AppModel: ObservableObject {
             return
         }
 
+        observation?.returned(stopCall, status: result.status)
         let stillRunning = TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil
+        observation?.result(.residual, !stillRunning)
         if result.status != 0 || stillRunning {
+            resultCode = .fail
+            observation?.decision(kind, result.status != 0 ? .stop : .residual)
             phase = .disconnectFailed
             lastDiagnosticFailure = DiagnosticFailureSummary(
                 stage: "断开连接",
@@ -3356,6 +3484,8 @@ final class AppModel: ObservableObject {
         probeResult = nil
         logTail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         if let err = endProxySession() {
+            resultCode = .fail
+            observation?.decision(.restore, .restore)
             proxyRestoreFailed = true
             lastDiagnosticFailure = DiagnosticFailureSummary(
                 stage: "恢复系统代理",
@@ -3389,9 +3519,12 @@ final class AppModel: ObservableObject {
             try? FileManager.default.removeItem(at: Env.runtimeYAML)
             return restoreProxyBeforeQuit()
         }
+        let call = Diagnostics40Trace.current?.dispatch(.stop)
         let result = Shell.runAsAdmin(script: Env.stopScript)
+        Diagnostics40Trace.current?.returned(call, status: result.status)
         try? FileManager.default.removeItem(at: Env.runtimeYAML)
         let ok = result.status == 0 && !TunProbe.ourProcessRunning() && TunProbe.residualTun() == nil
+        Diagnostics40Trace.current?.result(.disconnect, ok)
         if ok {
             _ = endProxySession()
             if proxySession != nil { proxyRestoreFailed = true }
@@ -3403,16 +3536,33 @@ final class AppModel: ObservableObject {
 
     // MARK: actions & diagnostics
 
-    func verifyIPv6Session() async -> Bool {
+    func verifyIPv6Session(underExistingAction: Bool = false) async -> Bool {
         guard phase.isConnected else { return true }
+        if underExistingAction { return await verifyObserved(ownsAction: false) }
+        return await Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) {
+            await verifyObserved()
+        }
+    }
+
+    private func verifyObserved(ownsAction: Bool = true) async -> Bool {
+        let observation = Diagnostics40Trace.current
         let gen = sessionGeneration
-        let failure = await Task.detached { TunProbe.ipv6Failure() }.value
-        guard !Task.isCancelled, gen == sessionGeneration, phase.isConnected else { return false }
-        if let why = failure {
-            saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
-            await disconnect(rollbackReason: why)
+        let failure = await Task.detached {
+            Diagnostics40Trace.$current.withValue(observation) { TunProbe.ipv6Failure() }
+        }.value
+        guard !Task.isCancelled, gen == sessionGeneration, phase.isConnected else {
+            if ownsAction { observation?.finish(.unknown) }
             return false
         }
+        if let why = failure {
+            observation?.decision(.watch, .monitorUnconfirmed)
+            saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
+            await disconnect(rollbackReason: why)
+            if ownsAction { observation?.finish(.fail) }
+            return false
+        }
+        observation?.result(.watch, true)
+        if ownsAction { observation?.finish(.ok, coverage: .allBranchesObserved) }
         return true
     }
 
@@ -3420,17 +3570,28 @@ final class AppModel: ObservableObject {
     /// Never turns the main window into `.connected`.
     func checkExit() async {
         guard !phase.isBusy, !exitCheckBusy else { return }
+        await Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) {
+            await checkExitObserved()
+        }
+    }
+
+    private func checkExitObserved() async {
+        let observation = Diagnostics40Trace.current
+        var result = Diagnostics40.Outcome.unknown
         exitCheckBusy = true
-        defer { exitCheckBusy = false }
+        defer { exitCheckBusy = false; observation?.finish(result) }
         let gen = sessionGeneration
         if phase.isConnected {
-            guard await verifyIPv6Session() else { return }
+            guard await verifyIPv6Session(underExistingAction: true) else { return }
         }
         var urls = teamKey?.constraints.probeURLs ?? []
         if urls.isEmpty { urls = ["https://ipinfo.io/ip"] }
         let expected = teamKey?.constraints.expectedExitIP
         guard let ip = await Prober.firstIP(urls) else {
             guard gen == sessionGeneration else { return }
+            observation?.probe(.unavailable)
+            observation?.decision(.verify, .probeUnconfirmed)
+            result = .fail
             probeResult = "探测失败（无网络或隧道未就绪）"
             return
         }
@@ -3438,6 +3599,7 @@ final class AppModel: ObservableObject {
         let maskedActual = Redactor.maskIP(ip)
         var parts: [String] = []
         if let expected {
+            observation?.probe(ip == expected ? .matched : .unmatched)
             if ip == expected {
                 parts.append("实测与预期一致（\(maskedActual)）")
             } else {
@@ -3450,8 +3612,11 @@ final class AppModel: ObservableObject {
         guard gen == sessionGeneration else { return }
         switch trace.verdict {
         case .ok:
+            if let expected, ip == expected { result = .ok }
             parts.append("Claude 复核通过")
         case .leaked(let why) where TunProbe.ourProcessRunning():
+            observation?.decision(.verify, .probeUnconfirmed)
+            result = .fail
             saveDiagnostics(why + "\n" + TunProbe.failureSnapshot())
             await disconnect(rollbackReason: why)
             return
@@ -3465,8 +3630,11 @@ final class AppModel: ObservableObject {
     /// Never turns the main window into `.connected`.
     func quickCheck() async {
         guard !quickCheckBusy, !phase.isBusy, !phase.isConnected else { return }
+        let observation = Diagnostics40Trace(recorder)
         if teamKey == nil { loadTeamKey() }
         guard teamKey != nil, teamKeyStatus.isUsable else {
+            observation?.decision(.preflight, .preflight)
+            observation?.finish(.fail, coverage: .allBranchesObserved)
             quickCheckResult = "自检失败：团队密钥不可用"
             return
         }
@@ -3474,8 +3642,12 @@ final class AppModel: ObservableObject {
         quickCheckBusy = true
         quickCheckResult = "自检中…"
         let result = await Task.detached(priority: .userInitiated) { () -> CorePathCheck.Result in
-            CorePathCheck.run(teamkeyPath: path) { _ in }
+            Diagnostics40Trace.$current.withValue(observation) {
+                CorePathCheck.run(teamkeyPath: path) { _ in }
+            }
         }.value
+        observation?.result(.verify, result.passed)
+        observation?.finish(result.passed ? .ok : .fail)
         quickCheckBusy = false
         quickCheckResult = Redactor.sanitizeDiagnostic(result.summary)
     }
@@ -3504,6 +3676,12 @@ final class AppModel: ObservableObject {
     }
 
     func disableSystemProxy() {
+        Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) {
+            disableObserved()
+        }
+    }
+
+    private func disableObserved() {
         auxiliaryAction = true
         defer { auxiliaryAction = false }
         transientNotice = nil
@@ -3511,7 +3689,9 @@ final class AppModel: ObservableObject {
         let r = SystemProxyControl.disable(reusing: proxySnapshotFromThisRun ? proxySession : nil)
         proxySession = r.session
         if r.session != nil { proxySnapshotFromThisRun = true }
+        defer { Diagnostics40Trace.current?.finish(r.error == nil ? .ok : .fail, coverage: .allBranchesObserved) }
         if let err = r.error {
+            Diagnostics40Trace.current?.decision(.preflight, .preflight)
             lastDiagnosticFailure = DiagnosticFailureSummary(
                 stage: "关闭系统代理",
                 reason: Redactor.sanitizeDiagnostic(err)
@@ -3521,6 +3701,20 @@ final class AppModel: ObservableObject {
     }
 
     func restoreSystemProxy() {
+        Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) {
+            restoreObserved()
+        }
+    }
+
+    private func restoreObserved() {
+        let observation = Diagnostics40Trace.current
+        observation?.begin(.restore)
+        var restored = false
+        defer {
+            if !restored { observation?.decision(.restore, .restore) }
+            observation?.result(.restore, restored)
+            observation?.finish(restored ? .ok : .fail, coverage: .allBranchesObserved)
+        }
         auxiliaryAction = true
         defer { auxiliaryAction = false }
         guard hasProxyBackup else {
@@ -3538,6 +3732,7 @@ final class AppModel: ObservableObject {
             refreshEnvironment(loadKey: false)
             return
         }
+        restored = true
         proxySession = nil
         proxySnapshotFromThisRun = false
         hasProxyBackup = false
@@ -3732,6 +3927,18 @@ private struct InlineLinkButtonStyle: ButtonStyle {
 }
 
 struct ContentView: View {
+    #if !AGENT_CLI && !MENU036_TEST
+    @EnvironmentObject var exportController: Diagnostics40GUI.Controller
+
+    private var showRecoveryExport: Bool {
+        if model.proxyRestoreFailed { return true }
+        switch model.phase {
+        case .connectFailed, .disconnectFailed, .needsDisconnect: return true
+        case .idle: return model.lastDiagnosticFailure != nil
+        default: return false
+        }
+    }
+    #endif
     @EnvironmentObject var model: AppModel
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
@@ -3831,13 +4038,17 @@ struct ContentView: View {
                     .strokeBorder(WindowTheme.border(highContrast: highContrast), lineWidth: highContrast ? 1.25 : 1)
             )
 
-            // Single primary action at bottom (332×36, 20 pt top margin).
-            // Deliberately no `.keyboardShortcut(.defaultAction)` so Return never cascades from Connect into Disconnect.
-            Button(p.ctaTitle) {
-                model.performPrimaryAction()
+            HStack(spacing: 8) {
+                Button(p.ctaTitle) { model.performPrimaryAction() }
+                    .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast,
+                                                       reduceMotion: reduceMotion))
+                    .disabled(p.ctaDisabled)
+                #if !AGENT_CLI && !MENU036_TEST
+                if showRecoveryExport {
+                    Diagnostics40GUI.ExportButton(controller: exportController, entry: .recovery)
+                }
+                #endif
             }
-            .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast, reduceMotion: reduceMotion))
-            .disabled(p.ctaDisabled)
             .padding(.top, 20)
 
             // Conditional secondary recovery link only when a valid session proxy backup exists.
@@ -3848,6 +4059,9 @@ struct ContentView: View {
                 .buttonStyle(InlineLinkButtonStyle(reduceMotion: reduceMotion))
                 .padding(.top, 6)
             }
+            #if !AGENT_CLI && !MENU036_TEST
+            Diagnostics40GUI.Footer(controller: exportController)
+            #endif
         }
         .padding(.top, 39)
         .padding(.horizontal, 24)
@@ -4387,7 +4601,7 @@ enum CLI {
         case "idle":
             model.phase = .idle
         case "connected":
-            model.phase = .connected(ip: "163.61.199.95", region: "新加坡")
+            model.phase = .connected(ip: "198.51.100.218", region: "新加坡")
         case "connecting":
             model.phase = .connecting(.verifying)
         case "connecting-auth":
@@ -4413,7 +4627,7 @@ enum CLI {
             model.proxyRestoreFailed = true
             model.hasProxyBackup = true
         case "long-warning":
-            model.phase = .connected(ip: "163.61.199.95", region: "新加坡")
+            model.phase = .connected(ip: "198.51.100.218", region: "新加坡")
             model.transientNotice = "已取消授权。若需断开当前连接，请再次点击下方按钮并在系统弹窗中确认管理员密码。"
         case "diagnostics":
             model.phase = .idle
@@ -4514,41 +4728,8 @@ enum CLI {
                 ? "PASS (TLS 443 / HTTP 80 / QUIC 443, force-dns-mapping, parse-pure-ip, override-destination)"
                 : "FAIL (missing " + missingSniffer.joined(separator: ", ") + ")"
             print("sniffer: " + snifferDetail)
-            // 0.2.9: every Claude DOMAIN-SUFFIX rule must sit before MATCH,DIRECT —
-            // a bare `MATCH,DIRECT` first would send a recovered SNI straight out.
-            var rulesOK = false
-            var rulesProblem = "MATCH,DIRECT missing"
-            if let matchRange = yaml.range(of: "MATCH,DIRECT") {
-                rulesOK = true
-                for d in tk.constraints.claudeDomains {
-                    guard let r = yaml.range(of: "DOMAIN-SUFFIX,\(d),PROXY") else {
-                        rulesOK = false
-                        rulesProblem = "missing DOMAIN-SUFFIX,\(d),PROXY"
-                        break
-                    }
-                    if r.lowerBound > matchRange.lowerBound {
-                        rulesOK = false
-                        rulesProblem = "DOMAIN-SUFFIX,\(d),PROXY is after MATCH,DIRECT"
-                        break
-                    }
-                }
-                for extra in ["claude.ai", "ipinfo.io", "iplocation.net"] where rulesOK {
-                    guard let r = yaml.range(of: "DOMAIN-SUFFIX,\(extra),PROXY") else {
-                        rulesOK = false
-                        rulesProblem = "missing DOMAIN-SUFFIX,\(extra),PROXY"
-                        break
-                    }
-                    if r.lowerBound > matchRange.lowerBound {
-                        rulesOK = false
-                        rulesProblem = "DOMAIN-SUFFIX,\(extra),PROXY is after MATCH,DIRECT"
-                        break
-                    }
-                }
-            }
-            let rulesDetail = rulesOK
-                ? "PASS (" + String(tk.constraints.claudeDomains.count) + " Claude domains + probes before MATCH,DIRECT)"
-                : "FAIL (" + rulesProblem + ")"
-            print("rules: " + rulesDetail)
+            let rules = rulesSelftest(yaml, domains: tk.constraints.claudeDomains)
+            print(rules.message)
             try? FileManager.default.removeItem(at: tmp)
             let bound = yaml.contains("interface-name: \"\(phys)\"")
                 && yaml.contains("auto-detect-interface: false")
@@ -4557,7 +4738,7 @@ enum CLI {
             // waits for the lookup, then adds the /32 host routes with -ifscope.
             let autoRouteOn = yaml.range(of: "auto-route: true") != nil
             print("tun auto-route: \(autoRouteOn ? "PASS (mihomo owns 0/1 + 128/1; script checks the gateway, then verifies ordinary and interface-bound DNS/proxy routes)" : "FAIL (auto-route must be true)")")
-            if r.status != 0 || !sniffer || !rulesOK || !bound || !autoRouteOn { exit(1) }
+            if r.status != 0 || !sniffer || !rules.ok || !bound || !autoRouteOn { exit(1) }
         } catch {
             print("teamkey: FAIL — \((error as? LocalizedError)?.errorDescription ?? "\(error)")")
             exit(1)
@@ -4669,6 +4850,30 @@ enum CLI {
 #endif
 
 #if AGENT_CLI || MENU036_TEST
+// Check the generated YAML independently of rulesBlock. The rules list is the final section.
+func rulesSelftest(_ yaml: String, domains: [String]) -> (ok: Bool, message: String) {
+    let lines = yaml.split(separator: "\n")
+    let headers = lines.indices.filter { lines[$0] == "rules:" }
+    guard headers.count == 1, let header = headers.first else {
+        return (false, "rules: FAIL (expected one rules section)")
+    }
+    let actual = lines[(header + 1)...]
+    var seen = Set<String>()
+    let suffixes = (domains + ConfigBuilder.extraProxyDomains).filter { seen.insert($0).inserted }
+    let expected = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
+        + suffixes.map { "  - DOMAIN-SUFFIX,\($0),PROXY" }
+        + ["  - IP-CIDR,160.79.104.0/23,PROXY,no-resolve",
+           "  - AND,((IP-CIDR,117.131.35.214/32,no-resolve),(DST-PORT,80/443),(NOT,((DOMAIN-REGEX,.+)))),PROXY",
+           "  - MATCH,DIRECT"]
+    guard actual.count == expected.count else {
+        return (false, "rules: FAIL (expected \(expected.count) rules, got \(actual.count))")
+    }
+    for (index, pair) in zip(actual, expected).enumerated() where pair.0 != pair.1 {
+        return (false, "rules: FAIL (unexpected rule at position \(index + 1))")
+    }
+    return (true, "rules: PASS (\(suffixes.count) unique suffixes before IPv4 fallbacks and MATCH,DIRECT)")
+}
+
 /// Built-in test for the 0.2.4 session-scoped system-proxy backup. No real
 /// network service is touched: every networksetup call goes to a shell stub that
 /// only records its arguments.
@@ -4829,7 +5034,7 @@ enum ClaudeTraceTest {
             }
         }
 
-        let ipv6 = ClaudeTrace.evaluate("ip=2408:820c::1\nloc=CN\n", expectedIP: "163.61.199.95")
+        let ipv6 = ClaudeTrace.evaluate("ip=2408:820c::1\nloc=CN\n", expectedIP: "198.51.100.218")
         if case .leaked = ipv6 { check("IPv6 CN fails", true) }
         else { check("IPv6 CN fails", false) }
         let lookup = "  interface: utun13\n  flags: <UP,REJECT,STATIC>"
@@ -4839,7 +5044,7 @@ enum ClaudeTraceTest {
         let okBody = """
         fl=abc123
         h=claude.ai
-        ip=163.61.199.95
+        ip=198.51.100.218
         ts=1765700000.000
         visit_scheme=https
         uag=claude-guard-mvp
@@ -4863,42 +5068,42 @@ enum ClaudeTraceTest {
         loc=CN
         colo=HKG
         """
-        check("parse ip and loc", ClaudeTrace.parse(okBody) == ClaudeTrace.Snapshot(ip: "163.61.199.95", loc: "SG"))
+        check("parse ip and loc", ClaudeTrace.parse(okBody) == ClaudeTrace.Snapshot(ip: "198.51.100.218", loc: "SG"))
         check("CRLF and spaces are accepted",
-              ClaudeTrace.parse("ip = 163.61.199.95\r\nloc =sg \r\n")
-              == ClaudeTrace.Snapshot(ip: "163.61.199.95", loc: "sg"))
+              ClaudeTrace.parse("ip = 198.51.100.218\r\nloc =sg \r\n")
+              == ClaudeTrace.Snapshot(ip: "198.51.100.218", loc: "sg"))
         check("missing loc stays nil", ClaudeTrace.parse("ip=1.2.3.4") == ClaudeTrace.Snapshot(ip: "1.2.3.4", loc: nil))
         check("unknown keys are ignored", ClaudeTrace.parse("gateway=off\nwarp=off\n").ip == nil)
 
-        if case .ok = ClaudeTrace.evaluate(okBody, expectedIP: "163.61.199.95") {
+        if case .ok = ClaudeTrace.evaluate(okBody, expectedIP: "198.51.100.218") {
             check("team exit + non-CN passes", true)
         } else {
-            check("team exit + non-CN passes", false, "got \(ClaudeTrace.evaluate(okBody, expectedIP: "163.61.199.95"))")
+            check("team exit + non-CN passes", false, "got \(ClaudeTrace.evaluate(okBody, expectedIP: "198.51.100.218"))")
         }
         check("CN without IP is a leak", ClaudeTrace.evaluate("loc=CN", expectedIP: nil).isLeaked)
-        let airVerdict = ClaudeTrace.evaluate(airBody, expectedIP: "163.61.199.95")
+        let airVerdict = ClaudeTrace.evaluate(airBody, expectedIP: "198.51.100.218")
         if case .leaked(let why) = airVerdict {
             check("Air CN trace is a leak", why.contains("loc=CN") && why.contains("upper-half/Claude 泄漏"), why)
         } else {
             check("Air CN trace is a leak", false, "got \(airVerdict)")
         }
-        let otherExit = ClaudeTrace.evaluate("ip=103.135.100.189\nloc=SG\n", expectedIP: "163.61.199.95")
+        let otherExit = ClaudeTrace.evaluate("ip=103.135.100.189\nloc=SG\n", expectedIP: "198.51.100.218")
         if case .leaked(let why) = otherExit {
             check("system-proxy IP (103.135.100.189) is a leak", why.contains("≠ 期望"), why)
         } else {
             check("system-proxy IP (103.135.100.189) is a leak", false, "got \(otherExit)")
         }
-        if case .unavailable = ClaudeTrace.evaluate(nil, expectedIP: "163.61.199.95") {
+        if case .unavailable = ClaudeTrace.evaluate(nil, expectedIP: "198.51.100.218") {
             check("no response is unavailable", true)
         } else {
             check("no response is unavailable", false)
         }
-        if case .unavailable = ClaudeTrace.evaluate("fl=x\n", expectedIP: "163.61.199.95") {
+        if case .unavailable = ClaudeTrace.evaluate("fl=x\n", expectedIP: "198.51.100.218") {
             check("missing ip is unavailable", true)
         } else {
             check("missing ip is unavailable", false)
         }
-        if case .unavailable = ClaudeTrace.evaluate("ip=163.61.199.95\n", expectedIP: "163.61.199.95") {
+        if case .unavailable = ClaudeTrace.evaluate("ip=198.51.100.218\n", expectedIP: "198.51.100.218") {
             check("missing loc is unavailable", true)
         } else {
             check("missing loc is unavailable", false)
@@ -4908,7 +5113,7 @@ enum ClaudeTraceTest {
         } else {
             check("no expected exit: enforce team IP", false)
         }
-        check("non-SG with correct IP fails", !ClaudeTrace.evaluate("ip=163.61.199.95\nloc=US\n", expectedIP: nil).isOk)
+        check("non-SG with correct IP fails", !ClaudeTrace.evaluate("ip=198.51.100.218\nloc=US\n", expectedIP: nil).isOk)
         // A trace with no expected IP still refuses CN and HK.
         if case .leaked = ClaudeTrace.evaluate(airBody, expectedIP: nil) {
             check("CN is refused without an expected exit", true)
@@ -4921,7 +5126,7 @@ enum ClaudeTraceTest {
         } else {
             check("HK is refused without an expected exit", false)
         }
-        if case .leaked(let why) = ClaudeTrace.evaluate(hkBody, expectedIP: "163.61.199.95") {
+        if case .leaked(let why) = ClaudeTrace.evaluate(hkBody, expectedIP: "198.51.100.218") {
             check("HK exit is a leak with the team exit configured", why.contains("loc=HK"), why)
         } else {
             check("HK exit is a leak with the team exit configured", false)
@@ -4949,7 +5154,7 @@ enum ConnectGuardTest {
             }
         }
 
-        let expected = "163.61.199.95"
+        let expected = "198.51.100.218"
         let connected = ConnectVerifier.evaluate(tun: "utun13", lower: "utun13", mid: "utun13", upper: "utun13",
                                                  exitIP: expected, expectedIP: expected, trace: .ok)
         check("both halves TUN + expected ip + trace → connected", connected == .connected, "\(connected)")
@@ -5437,13 +5642,13 @@ enum UIStateMachineTest {
               && idle.keySecondaryText == "· 有效期未知" && idle.showInlineReplaceKey
               && idle.ctaTitle == "连接" && idle.ctaStyle == .prominent && !idle.showSecondaryRestoreProxy)
 
-        let connSG = resolve(phase: .connected(ip: "163.61.199.95", region: "新加坡"), key: .validUnknownExpiry)
+        let connSG = resolve(phase: .connected(ip: "198.51.100.218", region: "新加坡"), key: .validUnknownExpiry)
         check("connected SG copy matches spec and omits raw IP",
               connSG.icon == .connected && connSG.title == "已连接" && connSG.hint == nil
               && connSG.exitText == "新加坡 · 已验证" && !connSG.exitText.contains("163.61")
               && connSG.showInlineReplaceKey && connSG.ctaTitle == "断开连接" && connSG.ctaStyle == .secondary)
 
-        let connNoRegion = resolve(phase: .connected(ip: "163.61.199.95", region: nil), key: .validUnknownExpiry)
+        let connNoRegion = resolve(phase: .connected(ip: "198.51.100.218", region: nil), key: .validUnknownExpiry)
         check("connected without trusted region shows 已验证",
               connNoRegion.exitText == "已验证")
 
@@ -5482,7 +5687,7 @@ enum UIStateMachineTest {
               && TeamKeyExpiry.evaluate("2026-12-31", now: beforeBoundary) == .validUnknownExpiry)
 
         // 4) Expired/invalid key must NOT steal Disconnect in connected or recovery states.
-        let connExpired = resolve(phase: .connected(ip: "163.61.199.95", region: "新加坡"), key: .expired)
+        let connExpired = resolve(phase: .connected(ip: "198.51.100.218", region: "新加坡"), key: .expired)
         check("expired key during active session keeps 断开连接",
               connExpired.ctaTitle == "断开连接" && connExpired.ctaAction == .disconnect)
         let recExpired = resolve(phase: .disconnectFailed, key: .expired)
@@ -5520,7 +5725,7 @@ enum UIStateMachineTest {
         let cancelIdle = resolve(phase: .idle, notice: "已取消授权。")
         check("cancelled auth returns to idle with 已取消授权。",
               cancelIdle.title == "未连接" && cancelIdle.hint == "已取消授权。" && cancelIdle.ctaTitle == "连接")
-        let cancelConnected = resolve(phase: .connected(ip: "163.61.199.95", region: "新加坡"), notice: "已取消授权。")
+        let cancelConnected = resolve(phase: .connected(ip: "198.51.100.218", region: "新加坡"), notice: "已取消授权。")
         check("cancelled disconnect while connected keeps 断开连接",
               cancelConnected.title == "已连接" && cancelConnected.ctaTitle == "断开连接" && cancelConnected.hint == "已取消授权。")
 
@@ -5556,10 +5761,10 @@ enum UIStateMachineTest {
 
         // 9) Redaction & masking in Diagnostics.
         check("member masking hides full name", Redactor.maskMember("jiaye") == "j***e" && Redactor.maskMember("ab") == "***")
-        check("IP masking hides middle octets", Redactor.maskIP("163.61.199.95") == "163.***.***.95")
-        let sanitized = Redactor.sanitizeDiagnostic("error at ~/Library/test/a.yaml for 163.61.199.95 id 12345678-1234-1234-1234-1234567890ab")
+        check("IP masking hides middle octets", Redactor.maskIP("198.51.100.218") == "163.***.***.95")
+        let sanitized = Redactor.sanitizeDiagnostic("error at ~/Library/test/a.yaml for 198.51.100.218 id 12345678-1234-1234-1234-1234567890ab")
         check("diagnostic sanitization redacts paths, raw IPs and UUIDs",
-              !sanitized.contains("Library/test") && !sanitized.contains("163.61.199.95") && !sanitized.contains("12345678-1234"))
+              !sanitized.contains("Library/test") && !sanitized.contains("198.51.100.218") && !sanitized.contains("12345678-1234"))
 
         print("ui state machine: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1
@@ -5569,6 +5774,13 @@ enum UIStateMachineTest {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    #if !AGENT_CLI && !MENU036_TEST
+    private let recorder = Diagnostics40Runtime.start(.gui)
+    private lazy var exportController = Diagnostics40GUI.Controller(
+        inputs: .init(context: { Diagnostics40Runtime.context() },
+                      recorder: { [recorder] in .live(recorder) }, downloads: { .noSilentBasis }),
+        effects: .desktop())
+    #endif
     private var window: NSWindow?
     private var diagnosticsPanel: EscapeClosingPanel?
     let model = AppModel()
@@ -5627,11 +5839,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard window == nil else { showMainWindow(); return }
+        #if !AGENT_CLI && !MENU036_TEST
+        model.recorder = recorder
+        #endif
         buildMenu()
         #if !MENU036_TEST
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusMenu = StatusBarMenuBinder(model: model, showWindow: { [weak self] in self?.showMainWindow() },
                                          onRender: { [weak self] in self?.renderStatus($0) })
+        #if !AGENT_CLI
+        if let binder = statusMenu {
+            exportController.insertMenuItem(.tray, in: binder.menu, at: binder.menu.index(of: binder.openWindow) + 1)
+        }
+        #endif
         statusItem?.menu = statusMenu?.menu
         #endif
         #if !AGENT_CLI && !MENU036_TEST
@@ -5643,7 +5863,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.resizeMainWindow(toContentHeight: height)
         }).environmentObject(model)
 
+        #if !AGENT_CLI && !MENU036_TEST
+        let host = NSHostingView(rootView: contentView.environmentObject(exportController))
+        #else
         let host = NSHostingView(rootView: contentView)
+        #endif
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 332),
                            styleMask: [.titled, .closable, .miniaturizable],
                            backing: .buffered, defer: false)
@@ -5723,10 +5947,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.quitDialog = true
         defer { model.quitDialog = false }
         statusMenu?.refresh()
-        let reply = confirmBuild20Termination(sender)
+        let observation = Diagnostics40Trace(model.recorder)
+        observation?.begin(.quit)
+        let reply = Diagnostics40Trace.$current.withValue(observation) {
+            confirmBuild20Termination(sender)
+        }
+        observation?.result(.quit, reply == .terminateNow)
+        observation?.finish(reply == .terminateNow ? .ok : .cancelled)
         if reply == .terminateNow {
             model.isTerminating = true
             protection?.cancel()
+            #if !AGENT_CLI && !MENU036_TEST
+            recorder.requestExit()
+            #endif
         }
         return reply
     }
@@ -5742,6 +5975,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
             if !model.cleanupBeforeQuit() {
+                Diagnostics40Trace.current?.decision(.quit, .unknown)
                 let warn = NSAlert()
                 warn.messageText = "断开失败"
                 warn.informativeText = "上次连接可能仍在运行。建议取消并重试断开，或退出后重新打开应用再次断开。"
@@ -5750,6 +5984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return warn.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
             }
         } else if !model.restoreProxyBeforeQuit() {
+            Diagnostics40Trace.current?.decision(.quit, .restore)
             let alert = NSAlert()
             alert.messageText = "连接已断开，系统代理未恢复。"
             alert.informativeText = model.hasProxyBackup
@@ -5779,6 +6014,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let helpItem = NSMenuItem()
         mainMenu.addItem(helpItem)
         let helpMenu = NSMenu(title: "帮助")
+        #if !AGENT_CLI && !MENU036_TEST
+        exportController.insertMenuItem(.help, in: helpMenu, at: 0)
+        #endif
         let diagItem = NSMenuItem(title: "诊断…", action: #selector(openDiagnosticsPanel(_:)), keyEquivalent: "")
         diagItem.target = self
         helpMenu.addItem(diagItem)

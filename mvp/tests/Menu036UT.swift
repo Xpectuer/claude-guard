@@ -141,7 +141,63 @@ enum Menu036UT {
         print("ProxyWatch fixtures passed (flags, mixed services, deadline, coalescing, epochs, windowless poll)")
     }
 
-    static func main() async {
+    static func proxyRulesTests() throws {
+        let legacy = [
+            "claude.ai", "api.anthropic.com", "console.anthropic.com", "auth.anthropic.com",
+            "anthropic.com", "claude.com", "claudeusercontent.com", "statsig.anthropic.com",
+            "servd-anthropic-website.b-cdn.net", "challenges.cloudflare.com", "turnstile.com"
+        ]
+        let fedstart = "claude.fedstart.com"
+        let relay = Relay(server: "example.invalid", port: 443, uuid: "00000000-0000-0000-0000-000000000000",
+                          flow: nil, sni: "example.invalid", fingerprint: nil,
+                          publicKey: String(repeating: "A", count: 43), shortId: nil)
+        for (input, suffixes) in [
+            (legacy, legacy + ["ipinfo.io", "iplocation.net", fedstart]),
+            ([], ["claude.ai", "ipinfo.io", "iplocation.net", fedstart]),
+            ([fedstart, "claude.ai", fedstart, "ipinfo.io"], [fedstart, "claude.ai", "ipinfo.io", "iplocation.net"])
+        ] {
+            let key = TeamKey(schemaVersion: nil, memberName: nil, dnsProfile: nil, expiresAt: nil,
+                              relay: relay, constraints: Constraints(expectedExitIP: "192.0.2.1",
+                                                                    probeURLs: [], claudeDomains: input))
+            let expected = ["  - IP-CIDR6,::/0,REJECT,no-resolve"]
+                + suffixes.map { "  - DOMAIN-SUFFIX,\($0),PROXY" }
+                + ["  - IP-CIDR,160.79.104.0/23,PROXY,no-resolve",
+                   "  - AND,((IP-CIDR,117.131.35.214/32,no-resolve),(DST-PORT,80/443),(NOT,((DOMAIN-REGEX,.+)))),PROXY",
+                   "  - MATCH,DIRECT"]
+            for yaml in [try ConfigBuilder.tunConfig(key, physInterface: "en0"),
+                         try ConfigBuilder.mixedConfig(key, port: 7890)] {
+                let parts = yaml.components(separatedBy: "\nrules:\n")
+                precondition(parts.count == 2 && parts[1].components(separatedBy: "\n") == expected)
+                let result = rulesSelftest(yaml, domains: input)
+                precondition(result.ok && result.message.hasPrefix("rules: PASS"))
+                print(result.message)
+
+                func expectFailure(_ rows: [String]) {
+                    let changed = parts[0] + "\nrules:\n" + rows.joined(separator: "\n")
+                    let failure = rulesSelftest(changed, domains: input)
+                    precondition(!failure.ok && failure.message.hasPrefix("rules: FAIL"))
+                }
+                for i in expected.indices {
+                    var missing = expected
+                    missing.remove(at: i)
+                    expectFailure(missing)
+                    var duplicate = expected
+                    duplicate.insert(expected[i], at: i)
+                    expectFailure(duplicate)
+                    for j in expected.indices where j > i {
+                        var swapped = expected
+                        swapped.swapAt(i, j)
+                        expectFailure(swapped)
+                    }
+                }
+                expectFailure(expected + ["rules:"] + expected)
+            }
+        }
+        print("Proxy rules passed (TUN and mixed, all pair swaps, omissions, duplicates and repeated sections rejected)")
+    }
+
+    static func main() async throws {
+        try proxyRulesTests()
         await proxyWatchTests()
         precondition(UIStateMachineTest.run() == 0)
         let selected = "/private/fake.teamkey"

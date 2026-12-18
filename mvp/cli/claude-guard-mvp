@@ -1,6 +1,37 @@
 #!/bin/bash
 set -eu
 umask 077
+
+# Match Diagnostics40CLI.requested before any application resource lookup.
+export_requested() {
+  local arg before_command=1
+  for arg in "$@"; do
+    case "$arg" in
+      --export-logs|--export-logs=*) return 0 ;;
+      --json) continue ;;
+      --output|--output=*) if (( before_command )); then return 0; fi ;;
+    esac
+    before_command=0
+  done
+  return 1
+}
+
+if export_requested "$@"; then
+  # Swift validates the destination bytes and directory identity.
+  if [[ $1 != --export-logs ]] ||
+     ! [[ $# == 1 || ( $# == 3 && $2 == --output && $3 == /* ) ]]; then
+    echo '用法：claude-guard-mvp --export-logs [--output <目录>]' >&2
+    exit 1
+  fi
+  here="$(CDPATH= cd "$(dirname "$0")" && pwd -P)"
+  app="$here/guard-cli"
+  if [[ -L "$app" || ! -f "$app" || ! -x "$app" ]]; then
+    echo '无法导出诊断日志，未找到可执行的同目录 guard-cli。' >&2
+    exit 1
+  fi
+  exec "$app" --mvp-cli "$@"
+fi
+
 here="$(cd "$(dirname "$0")" && pwd -P)"
 app="$here/guard-cli"
 if [[ ! -x "$app" ]]; then

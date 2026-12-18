@@ -1,0 +1,584 @@
+import Foundation
+
+/// Schema 1. Only canonical Data crosses the persistence boundary.
+enum Diagnostics40 {
+    enum Source: String, Codable, CaseIterable, Sendable { case `guard`, helper, mihomo }
+    enum Client: String, Codable, Sendable { case gui, cli }
+    enum Arch: String, Codable, Sendable { case arm64, x86_64, unknown }
+    enum Kind: String, Codable, Sendable {
+        case runOpen, runEnd, attempt, preflight, config, validate, start, tun, route, probe
+        case verify, watch, disconnect, rollback, stop, residual, restore, quit, coreState, drop
+    }
+    enum Phase: String, Codable, Sendable { case begin, result, decision }
+    enum Outcome: String, Codable, Sendable { case ok, fail, cancelled, unknown, notRun }
+    enum Reason: String, Codable, Sendable {
+        case none, preflight, config, validate, authorization, start, tunUnconfirmed
+        case routeUnconfirmed, probeUnconfirmed, verifyWindow, monitorUnconfirmed
+        case stop, residual, restore, unknown
+    }
+    enum Family: String, Codable, Sendable { case v4, v6, unknown }
+    enum Tun: String, Codable, Sendable { case seen, notSeen, unknown }
+    enum Route: String, Codable, Sendable { case matched, unmatched, nonzero, unknown }
+    enum Probe: String, Codable, Sendable { case matched, unmatched, unavailable, unknown }
+    enum Parse: String, Codable, Sendable { case accepted, rejected, unknown }
+    enum Role: String, Codable, Sendable { case exit, tunnel, core, other, unknown }
+    enum Use: String, Codable, Sendable { case used, unused, unknown }
+    enum Gap: String, Codable, CaseIterable, Sendable {
+        case none, unknown, sourceMissing, noAccess, busy, dropped, writeFailed
+        case incomplete, rotated, clock, timeout, invalid, trimmed
+    }
+
+    static func validVersion(_ value: String) -> Bool {
+        let fields = value.split(separator: ".", omittingEmptySubsequences: false)
+        return fields.count == 3 && fields.allSatisfy {
+            guard let number = UInt16($0) else { return false }
+            return String(number) == $0
+        }
+    }
+
+    static func validUTC(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        let pattern = Array("0000-00-00T00:00:00.000Z".utf8)
+        guard bytes.count == pattern.count,
+              zip(bytes, pattern).allSatisfy({ $1 == 48 ? (48...57).contains($0) : $0 == $1 }) else { return false }
+        func number(_ range: Range<Int>) -> Int {
+            bytes[range].reduce(0) { $0 * 10 + Int($1) - 48 }
+        }
+        let year = number(0..<4), month = number(5..<7)
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let days = [0,31,leap ? 29 : 28,31,30,31,30,31,31,30,31,30,31]
+        return year > 0 && (1...12).contains(month) && (1...days[month]).contains(number(8..<10))
+            && number(11..<13) < 24 && number(14..<16) < 60 && number(17..<19) < 60
+    }
+
+    struct Header: Decodable, Sendable {
+        var v = 1
+        let src: Source
+        let segment, run, firstSeq: UInt64
+        var slot: Int? { segment == 0 ? nil : Int((segment - 1) % 4) }
+
+        func encoded() -> Data? {
+            guard v == 1, segment > 0, run > 0, firstSeq > 0 else { return nil }
+            let line = #"{"v":1,"src":"\#(src.rawValue)","segment":\#(segment),"run":\#(run),"firstSeq":\#(firstSeq)}"#
+            return Data((line + "\n").utf8)
+        }
+
+        static func decode(_ data: Data) -> Self? {
+            guard data.count <= 256, let header = try? JSONDecoder().decode(Self.self, from: data),
+                  header.encoded() == data else { return nil }
+            return header
+        }
+    }
+
+    /// Capture (run, op) at entry and carry it into callbacks. The recorder assigns
+    /// seq before queue admission, then binds segment on the serial writer.
+    /// Guard owns attempt and policy decisions. Only the outer start/stop caller
+    /// emits helper pairs. A known, attributed response is required for its version.
+    /// Only dedicated validation/process observations emit mihomo results.
+    /// Combined CLI watch results stay on guard. Never pass command output here.
+    struct Event: Decodable, Sendable {
+        var v = 1, build = 40, app = "0.3.6"
+        var os: String?, helperVersion: String?
+        var arch: Arch
+        var src: Source
+        var observer = "caller"
+        var client: Client
+        var segment, run, op, seq: UInt64
+        var utc: String
+        var monoMs: UInt64
+        var elapsedMs: UInt32?
+        var code: UInt8?
+        var kind: Kind
+        var phase: Phase
+        var result: Outcome
+        var reason: Reason = .none
+        var family: Family?
+        var target: UInt8?
+        var tun: Tun?
+        var route: Route?
+        var probe: Probe?
+        var parse: Parse?
+        var role: Role?
+        var gap: Gap = .none
+        var count: UInt32 = 0
+        var helperUse: Use = .unknown, coreUse: Use = .unknown
+
+        var critical: Bool {
+            kind == .drop || [.rollback, .stop, .disconnect, .residual, .restore, .quit, .runEnd].contains(kind)
+                || (phase == .decision && (result == .fail || result == .cancelled))
+        }
+
+        // Only these caller observations carry a process termination status.
+        // A core presence check is a Boolean observation, not a process exit.
+        private var acceptsCode: Bool {
+            guard phase == .result && result != .notRun else { return false }
+            switch (src, kind) {
+            case (.helper, .start), (.helper, .stop), (.mihomo, .validate), (.guard, .route): return true
+            default: return false
+            }
+        }
+
+        private var valid: Bool {
+            guard code == nil || acceptsCode,
+                  elapsedMs == nil || (phase == .result && result != .notRun &&
+                      ![.runOpen, .runEnd, .drop].contains(kind)),
+                  v == 1, build == 40, app == "0.3.6", observer == "caller",
+                  segment > 0, run > 0, op > 0, seq > 0, validUTC(utc),
+                  os.map(validVersion) ?? true,
+                  helperVersion.map({ src == .helper && phase == .result && validVersion($0) }) ?? true,
+                  reason == .none || (phase == .decision && (result == .fail || result == .cancelled)),
+                  family == nil || kind == .route || kind == .probe,
+                  role == nil || kind == .route || kind == .probe,
+                  parse == nil || [.route, .probe, .tun, .validate, .config, .coreState].contains(kind),
+                  target.map({ family == .v6 && (1...3).contains($0) }) ?? true,
+                  tun == nil || kind == .tun, route == nil || kind == .route, probe == nil || kind == .probe,
+                  (helperUse == .unknown && coreUse == .unknown)
+                    || (src == .guard && (kind == .attempt || kind == .runEnd) && phase == .result)
+            else { return false }
+            if result == .notRun && (target != nil || tun != nil || route != nil || probe != nil ||
+                family != nil || role != nil || parse != nil || helperVersion != nil || code != nil) { return false }
+            if kind == .drop { return op == 1 && count > 0 && gap == .dropped && helperVersion == nil }
+            guard count == 0 else { return false }
+            switch src {
+            case .helper: return op >= 2 && (kind == .start || kind == .stop) && phase != .decision
+            case .mihomo: return op >= 2 && (kind == .validate || kind == .coreState) && phase != .decision
+            case .guard:
+                switch kind {
+                case .runOpen: return op == 1 && seq == 1 && phase == .begin && result == .ok
+                case .runEnd: return op == 1 && phase == .result
+                case .start, .stop, .coreState: return false
+                default: return op >= 2
+                }
+            }
+        }
+
+        func encoded() -> Data? {
+            guard valid else { return nil }
+            func quote(_ value: String?) -> String { value.map { "\"\($0)\"" } ?? "null" }
+            func number<T: FixedWidthInteger>(_ value: T?) -> String { value.map(String.init) ?? "null" }
+            let line = #"{"v":1,"build":40,"app":"0.3.6","os":\#(quote(os)),"helperVersion":\#(quote(helperVersion)),"#
+                + #""arch":"\#(arch.rawValue)","src":"\#(src.rawValue)","observer":"caller","client":"\#(client.rawValue)","#
+                + #""segment":\#(segment),"run":\#(run),"op":\#(op),"seq":\#(seq),"#
+                + #""utc":"\#(utc)","monoMs":\#(monoMs),"#
+                + #""elapsedMs":\#(number(elapsedMs)),"code":\#(number(code)),"#
+                + #""kind":"\#(kind.rawValue)","phase":"\#(phase.rawValue)","result":"\#(result.rawValue)","#
+                + #""reason":"\#(reason.rawValue)","family":\#(quote(family?.rawValue)),"target":\#(number(target)),"#
+                + #""tun":\#(quote(tun?.rawValue)),"route":\#(quote(route?.rawValue)),"#
+                + #""probe":\#(quote(probe?.rawValue)),"parse":\#(quote(parse?.rawValue)),"#
+                + #""role":\#(quote(role?.rawValue)),"gap":"\#(gap.rawValue)","#
+                + #""count":\#(count),"#
+                + #""helperUse":"\#(helperUse.rawValue)","coreUse":"\#(coreUse.rawValue)"}"#
+            let data = Data((line + "\n").utf8)
+            return data.count <= 1024 ? data : nil
+        }
+
+        static func decode(_ data: Data) -> Self? {
+            guard data.count <= 1024, let event = try? JSONDecoder().decode(Self.self, from: data),
+                  event.encoded() == data else { return nil }
+            return event
+        }
+    }
+}
+
+extension Diagnostics40 {
+    /// Immutable copies accepted by the snapshot owner before its read deadline.
+    struct Segment: Sendable {
+        let source: Source
+        let slot: Int
+        let bytes: Data
+    }
+
+    struct Watermark: Sendable {
+        // Supply only for this process's leased run, with no outstanding actions.
+        let run, allocatedSeq: UInt64
+    }
+
+    /// The reader supplies gaps for inaccessible slots, lease contention and
+    /// timeout. Headers are observations, never authorization to replace a slot.
+    /// Identity, locks and recovery eligibility remain the storage owner's job.
+    struct Snapshot: Sendable {
+        private(set) var events: [Event] = []
+        private(set) var gaps: Set<Gap>
+        private(set) var headers: [Header] = []
+        let watermark: Watermark?
+
+        init(_ segments: [Segment], gaps: Set<Gap> = [], watermark: Watermark? = nil) {
+            self.gaps = gaps.subtracting([.none])
+            self.watermark = watermark
+            for source in Source.allCases {
+                let slots = Dictionary(grouping: segments.filter { $0.source == source }, by: \.slot)
+                var accepted: [(Header, [Event])] = []
+                for (slot, copies) in slots {
+                    guard copies.count == 1, copies[0].bytes.count <= 262144 else {
+                        self.gaps.insert(.invalid)
+                        continue
+                    }
+                    let bytes = copies[0].bytes
+                    guard let end = bytes.firstIndex(of: 10),
+                          let header = Header.decode(bytes[...end]), header.slot == slot, header.src == source else {
+                        self.gaps.insert(.invalid)
+                        continue
+                    }
+                    var rows: [Event] = []
+                    var rest = bytes.dropFirst(bytes.distance(from: bytes.startIndex, to: end) + 1)
+                    var first = true
+                    while let lf = rest.firstIndex(of: 10) {
+                        let line = rest[...lf]
+                        rest = rest[rest.index(after: lf)...]
+                        defer { first = false }
+                        guard let event = Event.decode(line), event.run == header.run,
+                              event.segment == header.segment, event.src == source,
+                              !first || event.seq == header.firstSeq else {
+                            self.gaps.insert(.invalid)
+                            continue
+                        }
+                        rows.append(event)
+                    }
+                    if !rest.isEmpty || rows.isEmpty { self.gaps.insert(.incomplete) }
+                    accepted.append((header, rows))
+                }
+                accepted.sort { $0.0.segment < $1.0.segment }
+                guard let last = accepted.last?.0.segment else { continue }
+                let lower = last > 4 ? last - 3 : 1
+                if accepted.map({ $0.0.segment }) != Array(lower...last) { self.gaps.insert(.sourceMissing) }
+                var previous: Header?
+                var prior: Event?
+                for (header, rows) in accepted where header.segment >= lower {
+                    if let p = previous, p.run > header.run { self.gaps.insert(.invalid) }
+                    previous = header
+                    headers.append(header)
+                    for row in rows {
+                        if let p = prior, (p.run, p.seq) >= (row.run, row.seq) { self.gaps.insert(.invalid) }
+                        prior = row
+                        events.append(row)
+                    }
+                }
+            }
+        }
+    }
+
+    struct Context: Sendable {
+        let generatedUTC: String
+        let os: String?
+        let arch: Arch
+    }
+
+    struct Evidence: Sendable {
+        private(set) var rows: [Event]
+        private(set) var gaps: Set<Gap>
+        private(set) var cause = "noIncident"
+        private(set) var helperVersion = "未知"
+        private(set) var selected: Action?
+        struct Action: Hashable, Sendable {
+            let run, op: UInt64
+            init(_ event: Event) { run = event.run; op = event.op }
+        }
+
+        init(_ snapshot: Snapshot) {
+            self.init(events: snapshot.events, gaps: snapshot.gaps, watermark: snapshot.watermark)
+        }
+
+        // Also used by byte fixtures independently of physical segment coverage.
+        init(events: [Event], gaps: Set<Gap> = [], watermark: Watermark? = nil) {
+            self.gaps = gaps.subtracting([.none])
+            rows = events.sorted { ($0.run, $0.seq) < ($1.run, $1.seq) }
+            var versions = Set<String>()
+            var helperUnknown = false, helperUsed = false
+            let runs = Dictionary(grouping: rows, by: \.run)
+            var priorRun: UInt64?
+            var priorUTC: String?
+            for run in runs.keys.sorted() {
+                guard let group = runs[run], let first = group.first, let last = group.last else { continue }
+                if let priorRun, run == 0 || run - 1 != priorRun { self.gaps.insert(.incomplete) }
+                if let priorUTC, first.utc < priorUTC { self.gaps.insert(.clock) }
+                priorUTC = last.utc
+                priorRun = run
+                let opened = first.kind == .runOpen
+                if !opened { self.gaps.insert(.incomplete) }
+                var previous: Event?
+                var duplicates = Set<UInt64>()
+                for row in group {
+                    if let p = previous {
+                        if row.seq == p.seq { duplicates.insert(row.seq) }
+                        if row.seq == 0 || row.seq - 1 != p.seq { self.gaps.insert(.incomplete) }
+                        if row.monoMs < p.monoMs || row.utc < p.utc { self.gaps.insert(.clock) }
+                    }
+                    previous = row
+                    if row.client != first.client || row.os != first.os || row.arch != first.arch {
+                        self.gaps.insert(.invalid)
+                    }
+                    if row.os == nil || row.arch == .unknown || row.result == .unknown ||
+                        row.reason == .unknown || row.family == .unknown || row.parse == .unknown ||
+                        row.tun == .unknown || row.route == .unknown || row.probe == .unknown ||
+                        row.role == .unknown || (row.family == .v6 && row.target == nil) {
+                        self.gaps.insert(.unknown)
+                    }
+                    if row.gap != .none { self.gaps.insert(row.gap) }
+                    if row.kind == .runEnd && (row.seq != last.seq || row.result != .ok) {
+                        self.gaps.insert(.incomplete)
+                    }
+                }
+                let actions = Dictionary(grouping: group.filter { $0.op >= 2 }, by: \.op)
+                let starts = group.filter { $0.kind == .attempt && $0.phase == .begin }
+                var hasLocal = false, settled = true
+                var usedHelper = false, usedCore = false
+                var seen = Set<UInt64>()
+                var priorOp: UInt64 = 1
+                for start in starts {
+                    if start.op <= priorOp || (priorOp == 1 && start.op != 2) { self.gaps.insert(.invalid) }
+                    priorOp = start.op
+                    guard seen.insert(start.op).inserted, let action = actions[start.op],
+                          action.first?.seq == start.seq,
+                          action.filter({ $0.kind == .attempt && $0.phase == .begin }).count == 1,
+                          !action.contains(where: { duplicates.contains($0.seq) }) else {
+                        self.gaps.insert(.incomplete)
+                        settled = false
+                        cause = "unknown"
+                        helperUnknown = true
+                        selected = nil
+                        continue
+                    }
+                    let ends = action.filter { $0.kind == .attempt && $0.phase == .result }
+                    let end = ends.count == 1 && ends.first?.seq == action.last?.seq ? ends.first : nil
+                    let decision = action.first { $0.phase == .decision && ($0.result == .fail || $0.result == .cancelled) }
+                    let failed = end?.result == .fail || end?.result == .cancelled
+                    let disconnected = action.contains { $0.kind == .disconnect || $0.kind == .rollback }
+                    if end == nil || failed || decision != nil || disconnected {
+                        selected = Action(start)
+                        if let decision, end != nil, decision.reason != .none {
+                            cause = decision.reason.rawValue
+                        } else { cause = "unknown" }
+                    }
+                    if end == nil { settled = false; self.gaps.insert(.incomplete) }
+                    if (failed && decision == nil) || decision?.reason == Reason.none {
+                        self.gaps.insert(.unknown)
+                    }
+                    let helper = action.filter { $0.src == .helper }
+                    let core = action.filter { $0.src == .mihomo }
+                    let h = end?.helperUse ?? .unknown, c = end?.coreUse ?? .unknown
+                    if h == .unknown || c == .unknown { self.gaps.insert(.unknown) }
+                    if h == .unknown { helperUnknown = true }
+                    if (h == .used) != !helper.isEmpty || (c == .used) != !core.isEmpty {
+                        self.gaps.insert(.sourceMissing)
+                    }
+                    usedHelper = usedHelper || h == .used || !helper.isEmpty
+                    usedCore = usedCore || c == .used || !core.isEmpty
+                    hasLocal = hasLocal || (h == .unused && c == .unused && helper.isEmpty && core.isEmpty)
+                    var pending = Set<Kind>()
+                    for call in helper {
+                        if call.phase == .begin {
+                            if !pending.insert(call.kind).inserted { self.gaps.insert(.incomplete); helperUnknown = true }
+                        } else if pending.remove(call.kind) != nil, let version = call.helperVersion,
+                                  call.gap == .none, call.result == .ok || call.result == .fail {
+                            versions.insert(version)
+                        } else {
+                            self.gaps.insert(.sourceMissing)
+                            helperUnknown = true
+                        }
+                    }
+                    if !pending.isEmpty { self.gaps.insert(.incomplete); helperUnknown = true }
+                    if h == .used && helper.isEmpty { helperUnknown = true }
+                    // A dedicated check may emit just its result. Every observed begin
+                    // still needs a corresponding terminal observation.
+                    var outstanding = [Source: [Kind: Int]]()
+                    for item in action where item.src != .helper && item.kind != .attempt {
+                        if item.phase == .begin {
+                            outstanding[item.src, default: [:]][item.kind, default: 0] += 1
+                        } else if item.result != .notRun, (outstanding[item.src]?[item.kind] ?? 0) > 0 {
+                            outstanding[item.src]?[item.kind]? -= 1
+                        }
+                    }
+                    if outstanding.values.contains(where: { $0.values.contains(where: { $0 > 0 }) }) {
+                        self.gaps.insert(.incomplete)
+                    }
+                    if core.contains(where: { $0.result == .notRun }) { self.gaps.insert(.sourceMissing) }
+                    for observation in action where observation.phase == .result && observation.result != .notRun {
+                        if (observation.kind == .tun && observation.tun == nil)
+                            || (observation.kind == .route && (observation.route == nil || observation.family == nil))
+                            || (observation.kind == .probe && (observation.probe == nil || observation.family == nil)) {
+                            self.gaps.insert(.unknown)
+                        }
+                    }
+                }
+                if seen.count != actions.count || !duplicates.isEmpty {
+                    self.gaps.insert(.incomplete)
+                    helperUnknown = true
+                    settled = false
+                }
+                if last.kind == .runEnd {
+                    if last.helperUse == .unknown || last.coreUse == .unknown { self.gaps.insert(.unknown) }
+                    if last.helperUse == .unknown || (last.helperUse == .used) != usedHelper { helperUnknown = true }
+                    if (last.helperUse == .used) != usedHelper || (last.coreUse == .used) != usedCore {
+                        self.gaps.insert(.sourceMissing)
+                    }
+                } else if !(watermark?.run == run && watermark?.allocatedSeq == last.seq
+                              && run == rows.last?.run && settled && hasLocal && opened) {
+                    self.gaps.insert(.incomplete)
+                    helperUnknown = true
+                }
+                helperUsed = helperUsed || usedHelper
+            }
+            if let watermark, rows.last?.run != watermark.run || rows.last?.seq != watermark.allocatedSeq {
+                self.gaps.insert(.incomplete)
+            }
+            if versions.count > 1 { self.gaps.insert(.unknown) }
+            if !helperUnknown {
+                if !helperUsed && self.gaps.isEmpty { helperVersion = "未涉及" }
+                else if versions.count == 1, let version = versions.first { helperVersion = version }
+            }
+        }
+    }
+}
+
+extension Diagnostics40 {
+    enum Status: Int, Sendable { case complete = 0, unavailable = 1, partial = 2 }
+
+    struct Report: Sendable {
+        let bytes: Data
+        let gaps: Set<Gap>
+        let helperVersion: String
+
+        /// The publisher must also verify directory/file identity and the commit deadline.
+        static func status(_ report: Report?, verifiedFile: Data?) -> Status {
+            guard let report, report.bytes == verifiedFile else { return .unavailable }
+            return report.gaps.isEmpty ? .complete : .partial
+        }
+
+        private struct Stage: Hashable {
+            let source: Source
+            let kind: Kind
+            let phase: Phase
+            let family: Family?
+            let target: UInt8?
+            init(_ event: Event) {
+                source = event.src
+                kind = event.kind
+                phase = event.phase
+                family = event.family
+                target = event.target
+            }
+        }
+
+        private static func range(_ src: Source, rows: [Event]) -> String {
+            let source = rows.filter { $0.src == src }
+            guard let a = source.first, let b = source.last else {
+                return "range=\(src.rawValue)|null|null|null|null|0|null"
+            }
+            let loss = source.reduce(UInt64(0)) { $0 + UInt64($1.count) }
+            let count = loss >= UInt32.max ? "null" : String(loss)
+            return "range=\(src.rawValue)|\(a.utc)|\(b.utc)|\(a.run)/\(a.seq)|\(b.run)/\(b.seq)|\(source.count)|\(count)"
+        }
+
+        init?(_ evidence: Evidence, context: Context) {
+            let rows = evidence.rows
+            guard validUTC(context.generatedUTC), context.os.map(validVersion) ?? true,
+                  rows.contains(where: { $0.kind != .drop }), let last = rows.last else { return nil }
+            var gaps = evidence.gaps
+            if context.os == nil || context.arch == .unknown { gaps.insert(.unknown) }
+            var lines = [Data]()
+            var keys = [Int]()
+            var tails = [Source: [Int]]()
+            var required = Set<Int>()
+            // Protect stage boundaries for the selected action independently of
+            // any older critical cleanup of the same kind.
+            var selectedStages = [Stage: [Int]]()
+            var stages = [Stage: [Int]]()
+            for (index, row) in rows.enumerated() {
+                guard let data = row.encoded() else { return nil }
+                lines.append(data)
+                if row.critical || evidence.selected == Evidence.Action(row) {
+                    keys.append(index)
+                    stages[Stage(row), default: []].append(index)
+                    if evidence.selected == Evidence.Action(row) {
+                        selectedStages[Stage(row), default: []].append(index)
+                    }
+                } else {
+                    tails[row.src, default: []].append(index)
+                }
+            }
+            for indices in Array(stages.values) + Array(selectedStages.values) {
+                if let first = indices.first, let last = indices.last {
+                    required.insert(first)
+                    required.insert(last)
+                }
+            }
+            if let decision = keys.first(where: {
+                Evidence.Action(rows[$0]) == evidence.selected && rows[$0].phase == .decision &&
+                    (rows[$0].result == .fail || rows[$0].result == .cancelled)
+            }) { required.insert(decision) }
+
+            var trimmed = [Source: Int]()
+            var body = Data()
+            var keySize = keys.reduce(0) { $0 + 4 + lines[$1].count }
+            if keySize > 294912 {
+                keys.removeAll { index in
+                    guard keySize > 294912, !required.contains(index) else { return false }
+                    keySize -= 4 + lines[index].count
+                    trimmed[rows[index].src, default: 0] += 1
+                    gaps.insert(.trimmed)
+                    return true
+                }
+            }
+            guard keySize <= 294912 else { return nil }
+            for i in keys {
+                body.append(contentsOf: "key=".utf8)
+                body.append(lines[i])
+            }
+            for source in Source.allCases {
+                let indices = tails[source] ?? []
+                var size = 0, kept = 0
+                for index in indices.reversed().prefix(80) {
+                    guard size + 5 + lines[index].count <= 65536 else { break }
+                    size += 5 + lines[index].count
+                    kept += 1
+                }
+                trimmed[source, default: 0] += indices.count - kept
+                for i in indices.suffix(kept) {
+                    body.append(contentsOf: "tail=".utf8)
+                    body.append(lines[i])
+                }
+            }
+            let note = evidence.cause == "noIncident" ? "可读取时段内未见断线或失败记录" : "仅列可证记录"
+            let codes = Gap.allCases.filter(gaps.contains).map(\.rawValue).joined(separator: ",")
+            let counts = Source.allCases.map { String(trimmed[$0] ?? 0) }.joined(separator: ",")
+            var header = [
+                "ClaudeGuard Diagnostics 1", "status=" + (gaps.isEmpty ? "complete" : "partial"),
+                "generatedUTC=" + context.generatedUTC, "app=0.3.6", "build=40",
+                "os=" + (context.os ?? "null"), "arch=" + context.arch.rawValue,
+                "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
+                "coverageNote=" + note, "lastStage=" + last.kind.rawValue
+            ]
+            header += Source.allCases.map { Self.range($0, rows: rows) }
+            header += ["rawLinesRead=0", "rawLinesSkipped=null", "gaps=" + (codes.isEmpty ? "none" : codes),
+                       "trimmed=" + counts]
+            let prefix = Data((header.joined(separator: "\n") + "\n").utf8)
+            guard prefix.count <= 32768, prefix.count + body.count <= 524288 else { return nil }
+            let output = prefix + body
+            guard Self.validate(output, header: header, expectedBody: body) else { return nil }
+            self.bytes = output
+            self.gaps = gaps
+            self.helperVersion = evidence.helperVersion
+        }
+
+        // Compare fixed fields to the typed projection. Reparse every payload through
+        // the closed schema so no untyped input, escapes or extra lines can survive.
+        private static func validate(_ output: Data, header: [String], expectedBody: Data) -> Bool {
+            var rest = output[...]
+            for field in header {
+                guard let lf = rest.firstIndex(of: 10), rest[..<lf].elementsEqual(field.utf8) else { return false }
+                rest = rest[rest.index(after: lf)...]
+            }
+            var replay = Data()
+            while let lf = rest.firstIndex(of: 10) {
+                let line = rest[...lf]
+                let prefix = line.starts(with: "key=".utf8) ? "key=" : "tail="
+                guard line.starts(with: prefix.utf8),
+                      let payload = Event.decode(line.dropFirst(prefix.utf8.count))?.encoded() else { return false }
+                replay.append(contentsOf: prefix.utf8)
+                replay.append(payload)
+                rest = rest[rest.index(after: lf)...]
+            }
+            return rest.isEmpty && replay == expectedBody
+        }
+    }
+}

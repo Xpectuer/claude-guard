@@ -9,7 +9,7 @@
 ```
 本机 mihomo TUN ──VLESS + Reality(TCP 443, xtls-rprx-vision, SNI www.icloud.com)──▶
 DMIT 香港中转(sing-box 1.12+，每人独立 UUID，白名单路由 → out-wg，末尾 reject) ──WireGuard UDP 51820──▶
-新加坡落地（唯一主节点，固定出口 163.61.199.95）
+新加坡落地（唯一主节点，固定出口 198.51.100.218）
 ```
 
 要点：
@@ -74,7 +74,7 @@ DMIT 香港中转(sing-box 1.12+，每人独立 UUID，白名单路由 → out-w
 | 目标 | 机主 teamkey | QA teamkey（qa-A） |
 | --- | --- | --- |
 | REALITY 认证 | 通过（`Authentication: true`） | 通过 |
-| `https://ipinfo.io/ip` | 首包后服务端关闭（curl 35） | **`163.61.199.95`** |
+| `https://ipinfo.io/ip` | 首包后服务端关闭（curl 35） | **`198.51.100.218`** |
 | `https://claude.ai/login` | 首包后关闭 | **403 + `cf-mitigated: challenge`（Cloudflare 挑战页）** |
 | `https://iplocation.net` | 首包后关闭 | 首包后关闭（QA 身份不在白名单） |
 
@@ -141,7 +141,7 @@ dns resolve failed: all DNS requests failed, first error: dial udp ... interface
    没有机会匹配，app 自检自然失败。修法不是改系统 DNS（会碰 Tailscale），而是双保险：
    `dns.interface-name` / `dns.auto-detect-interface: false` + 给 DNS 上游装 /32 host route。
 2. **代理服务器自己也会被 TUN 抓走**。只给 DNS 装 host route 不够：VLESS 出站要连
-   `140.235.96.213:443`，它同样需要 /32 走物理接口，并且 `proxies[].interface-name`
+   `192.0.2.217:443`，它同样需要 /32 走物理接口，并且 `proxies[].interface-name`
    要绑定物理网卡。mihomo v1.19.34 的 `dns.interface-name`、`dns.auto-detect-interface`、
    proxy `interface-name` 都过 `mihomo -t`（本机已验证），可以放心加。
 3. **host route 要在 0/1、128/1 之前装，装完还要复查**。`route -n get` 才是唯一可信的验收；
@@ -164,7 +164,7 @@ dns resolve failed: all DNS requests failed, first error: dial udp ... interface
 `exit 16` 把自己的 mihomo 杀了：
 
 ```
-[start 13:11:02] host routes: 223.5.5.5 119.29.29.29 140.235.96.213 -> en0 via 10.26.0.1
+[start 13:11:02] host routes: 223.5.5.5 119.29.29.29 192.0.2.217 -> en0 via 10.26.0.1
 [start 13:11:05] ERROR: DNS/proxy host route for 223.5.5.5 uses utun13 after TUN takeover, expected en0
 ```
 
@@ -216,7 +216,7 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
 
 - 13:38:13 mihomo 启动，TUN `utun13` up，sniffer loaded。
 - 13:38:17 系统 DNS session 保存并设为 223.5.5.5 / 119.29.29.29；
-  223.5.5.5 / 119.29.29.29 / 140.235.96.213 的 /32 都装成 `-ifscope en0`，日志
+  223.5.5.5 / 119.29.29.29 / 192.0.2.217 的 /32 都装成 `-ifscope en0`，日志
   `survived TUN takeover`。
 - **`0.0.0.0/1` + `128.0.0.0/1` 从未装上**：13:39:06/14/26 的 `route -n get 1.1.1.1` /
   `128.1.1.1` 都返回 en0；mihomo.log 在 host routes 之后既没有 0/1+128/1 成功行，
@@ -249,9 +249,9 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
   13:59:09 曾打印 auto-route 两半都 -> utun13，之后 upper-half 被替换。
 - Claude 实际 IP `160.79.104.10`（128/1 段）-> en0；`https://claude.ai/cdn-cgi/trace`
   返回 `ip=117.131.35.214 loc=CN`（上海直连）。app 只探 `ipinfo.io`（34.117.x，lower-half），
-  拿到 `163.61.199.95`，于是误报。
+  拿到 `198.51.100.218`，于是误报。
 - 连接期间系统代理被打开（HTTP/HTTPS/SOCKS `127.0.0.1:7890`）：
-  no-proxy ipinfo `163.61.199.95`，走系统代理 `103.135.100.189`。
+  no-proxy ipinfo `198.51.100.218`，走系统代理 `103.135.100.189`。
   `system-proxy-backup.json` 14:04:38Z 写入的内容是 `7890 enabled=true`，不是连接前全关。
 - 断开后 mihomo/utun13/DNS/系统代理都恢复了，但 routing table 仍残留
   `128.0/1 -> 10.26.0.1 en0`；它不是 MVP TUN，但下一次连接会继续抢 upper-half。
@@ -267,9 +267,9 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
 2. **lower-half 的出口 IP 不能证明 upper-half**。`ipinfo.io` 在 0–127 段，`160.79.104.x`
    在 128–255 段；两半可以一真一假。0.2.7 连接后 60 秒窗口内同时看
    `route -n get 1.1.1.1` / `128.1.1.1`、ipinfo、以及 `claude.ai/cdn-cgi/trace`；
-   trace 的 `ip` 必须是 `163.61.199.95`，`loc` 不是 CN，CN/HK/其它都 FAIL。
-   直连对照：本机 `--claude-trace 163.61.199.95` 返回 `loc=CN`（rc=1），走 relay 的
-   `--core-path-check` 返回 `ip=163.61.199.95 loc=SG`（rc=0），判据确实能区分。
+   trace 的 `ip` 必须是 `198.51.100.218`，`loc` 不是 CN，CN/HK/其它都 FAIL。
+   直连对照：本机 `--claude-trace 198.51.100.218` 返回 `loc=CN`（rc=1），走 relay 的
+   `--core-path-check` 返回 `ip=198.51.100.218 loc=SG`（rc=0），判据确实能区分。
 3. **代理备份必须是“变更前”的状态，且不能跨 run 复用**。0.2.4 的 session 机制只解决了
    “不应用别的天的文件”，没解决“连接时复用启动时 adopt 的旧文件”。0.2.7 在 connect 的
    第一步就用 `beginSession()` 对所有网络服务做实时快照并覆盖写文件，之后才判断/关闭；
@@ -289,7 +289,7 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
 
 另一次现场中，带 scope 的上游查询通过，两秒后普通查询却指向 198.18.0.1，mihomo 在第九秒退出。0.2.9 在切换 DNS 前先固定网关和上游，要求两种查询立即通过，随后再次检查。桩测让普通路由在首次 scoped 检查时消失，确认第二轮查询会阻止连接并恢复 DNS。
 
-本机 mixed 测试以 117.131.35.214 为 SOCKS5 目标，分别用 TLS SNI 和 HTTP Host 传递 claude.ai。两次日志均命中 DomainSuffix(claude.ai) using PROXY，出口为 163.61.199.95 / SG。该测试覆盖域名恢复和中继链路。Air 的内核路由及真实 TUN 仍需机主验收。
+本机 mixed 测试以 117.131.35.214 为 SOCKS5 目标，分别用 TLS SNI 和 HTTP Host 传递 claude.ai。两次日志均命中 DomainSuffix(claude.ai) using PROXY，出口为 198.51.100.218 / SG。该测试覆盖域名恢复和中继链路。Air 的内核路由及真实 TUN 仍需机主验收。
 
 ## 4i. Air 0.2.9 网关误判（2026-12-14 15:41:25）
 
@@ -322,13 +322,13 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
    FlClash 退出、系统代理关闭。
 3. 打开 0.2.7 app → 先跑 `--env`（foreign half routes / legacy service / routes-owned 应为 none）、
    `--preflight-test`（14 项）、`--dns-check`，再 `--selftest` + `--core-path-check`
-   （后者要有 `claude trace: ok (ip=163.61.199.95 loc=SG)`），最后「连接」→ 输管理员密码。
+   （后者要有 `claude trace: ok (ip=198.51.100.218 loc=SG)`），最后「连接」→ 输管理员密码。
 4. 连接后 60 秒窗口内验证：`route -n get 1.1.1.1` / `128.1.1.1` 的 `interface` 都是新 utun
    （**两半都必须**），`netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'` 两半都在，
    `curl --noproxy '*' -sS https://claude.ai/cdn-cgi/trace` 必须是
-   `ip=163.61.199.95`、`loc=SG`；CN/HK 都算失败。再看
-   `route -n get 223.5.5.5` / `140.235.96.213` 仍是 en0，以及 `dig ipinfo.io` 有无应答。
-5. 绿了以后「打开 iplocation.net」确认 `163.61.199.95`；再点一次「检查出口」复核
+   `ip=198.51.100.218`、`loc=SG`；CN/HK 都算失败。再看
+   `route -n get 223.5.5.5` / `192.0.2.217` 仍是 en0，以及 `dig ipinfo.io` 有无应答。
+5. 绿了以后「打开 iplocation.net」确认 `198.51.100.218`；再点一次「检查出口」复核
    （现在会同时打印 Claude trace 的 ip/loc）。
 6. 「断开」后再看两条 /1 路由是否消失、utun 是否消失（destroy 报 SIOCIFDESTROY 时 down 也算）、
    `tun.name`/`routes-owned`/`runtime.yaml` 是否被删、系统代理是否回到连接前的状态；
@@ -339,7 +339,7 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 ## 0.3.0 CLI（2026-12-14）
 
 - 从 0.2.10 的 34314a3 生成同源起停逻辑，保留 on-link/scoped 网关判断。CLI 版剥离用户目录初始化、chown 和按进程命令行批量停止的兜底逻辑。用户可写的 YAML 单做属主检查不足以作为免密 root 的可信输入，故在 root 隔离目录用签名文件重新生成并比对。
-- 本机旧服务在运行，未停止，也未修改系统代理、DNS、路由或 sudoers。用户态 check 得到 163.61.199.95，Claude trace SG 通过。实际管理员安装、免密起停和网络恢复仍需 Air 验收。
+- 本机旧服务在运行，未停止，也未修改系统代理、DNS、路由或 sudoers。用户态 check 得到 198.51.100.218，Claude trace SG 通过。实际管理员安装、免密起停和网络恢复仍需 Air 验收。
 - macOS 自带 Bash 的 set -e 对独立的双括号条件没有可靠退出行为。关键授权判断显式退出，安装桩在最终校验失败时复核旧规则、旧 helper 和首次安装清理。真实 visudo 可用普通用户检查临时规则。
 - 路由桩测并行复跑 38 个场景，316 项断言通过。CLI 测试同时覆盖真实 visudo 语法检查、安装/卸载拒绝时的 JSON、签名配置一致性和篡改拒绝。权限位在临时目录验证，真实 root 所有权和普通用户不可写性仍以 Air 验收为准。
 - 交付包 ClaudeGuardMVP-0.3.0.zip 的 SHA-256 为 `f8dfdba19fe9d532bcb8d33114bc367b2d18c797e8f28e31adc1e22ac105a722`。
@@ -355,7 +355,7 @@ Air 在 16:13:20 报 `expected en0 via 10.26.0.1 (unscoped; scoped only)`。当�
 
 - 合并 0.2.11 的 407566c。构建号 14，`ClaudeGuardMVP-0.3.1.zip` 的 SHA-256 为 `6bf97d0474d9ab5fe406c0c7b5272d7b79911f63faa5b93a974b9315be9837df`。
 - 39 个路由场景共 340 项断言全过。另取解压包中的 start-body 和 stop-body，替换为临时目录、测试用户属主检查及模拟网络工具，复跑 Air 直连和经网关两种 IFSCOPE 场景，24 项均通过。CLI 测试比对四个路由函数与源码，防止旧 helper 混入。
-- ZIP 解压、文档比对、签名、CLI 自检、安装回滚桩测通过。用户态 check 返回 163.61.199.95，Claude trace SG 通过。尚未实际安装 helper，等待 Air 完成 0.2.11 真机验收。
+- ZIP 解压、文档比对、签名、CLI 自检、安装回滚桩测通过。用户态 check 返回 198.51.100.218，Claude trace SG 通过。尚未实际安装 helper，等待 Air 完成 0.2.11 真机验收。
 
 ## 0.2.12 · 已识别域名的 QUIC 仍可能直连
 
@@ -369,7 +369,7 @@ TUN 日志改为 debug。系统日志中的 `Claude trace window` 只表示探�
 
 - 合并 0.2.12 的 7f72f6e，构建号 16。交付包 `ClaudeGuardMVP-0.3.2.zip` 的 SHA-256 为 `018fbe1c28f982a4ddc29c7dea4c5ed2090e4bb30eb1ec8c1d4cdf4cbb396240`。
 - 解压后签名、文档、CLI 桩测通过。独立验签程序接受新配置并拒绝改回 UDP 关闭的配置。CLI 探针使用 session 日志，脱敏测试确认保留 TCP、UDP、DomainSuffix 和 PROXY/DIRECT，省略原文。路由 340/340、预检 19/19、代理会话 17/17、trace 16/16、连接保护 9/9、两组 SNI/Host 各 11/11。
-- 用户态 check 出口为 163.61.199.95，Claude trace SG 通过。QUIC 对照先复现 UDP 关闭时的 DIRECT，再用真实中转收到 1200 字节回包，日志命中 `DomainSuffix(claude.ai) using PROXY`。该测试仅检查 QUIC Initial 回包和分流，未完成 HTTP/3 trace。未执行真实安装，仍等 Air 0.2.12 验收。
+- 用户态 check 出口为 198.51.100.218，Claude trace SG 通过。QUIC 对照先复现 UDP 关闭时的 DIRECT，再用真实中转收到 1200 字节回包，日志命中 `DomainSuffix(claude.ai) using PROXY`。该测试仅检查 QUIC Initial 回包和分流，未完成 HTTP/3 trace。未执行真实安装，仍等 Air 0.2.12 验收。
 
 ## 0.2.13 · IPv4 验收遗漏双栈流量
 
@@ -384,12 +384,12 @@ Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN�
 - 合并 0.2.13 的 f31e8b3，构建号 17。交付包 `ClaudeGuardMVP-0.3.3.zip` 的 SHA-256 为 `c0011dd21474729aa0334693b52d20559600aac2d22b86826852cf69c923ff9f`。
 - CLI 在返回连接成功前核验本轮 utun 的三个 IPv6 拒绝查询，启动随会话结束的普通用户复核进程。每五秒复查一次，异常时取得 CLI 锁并再对会话编号，避免停止新会话。安装目录中的起停逻辑和验签程序必须与当前包一致，旧 helper 需在获准后更新。
 - 路由 40 个场景共 352 项通过。解压包起停脚本在桩环境中另跑 IPv6 冲突、接口逃逸、缺 REJECT 和正常起停，55 项通过。CLI 隔离测试覆盖健康一轮后撤销 REJECT、自动请求 stop、代理端口回读不符保留备份及重试。签名、文档、自检、预检 19 项、代理备份 17 项、代理会话 18 项、trace 20 项、连接保护 9 项、报错 5 项、两组 SNI/Host 各 11 项通过。
-- 真实用户态 check 和 mixed IPv6 目标的 HTTP Host、TLS SNI 均返回 163.61.199.95 / SG，两次 QUIC Initial 各收到 1200 字节，裸 IPv6 UDP 命中 REJECT。未测完整 HTTP/3 或真实 root TUN，等待 Air 0.2.13 验收后再安装。
+- 真实用户态 check 和 mixed IPv6 目标的 HTTP Host、TLS SNI 均返回 198.51.100.218 / SG，两次 QUIC Initial 各收到 1200 字节，裸 IPv6 UDP 命中 REJECT。未测完整 HTTP/3 或真实 root TUN，等待 Air 0.2.13 验收后再安装。
 
 ## 0.3.4 CLI（2026-12-14）
 
 - Air 上的 0.3.3 两次安装均在 1–2 秒内返回通用错误，未出现系统授权框。原代码只调用 sudo -k，未配置 TTY 或图形授权机制，并且丢弃了命令错误。现改为同步调用 osascript，安装和卸载使用系统授权，脚本参数逐一引用。改用调用者 UID 核对控制台身份，提权后不再假设存在 SUDO_UID。start 和 stop 仍用 sudo -n。
-- 验收包 `ClaudeGuardMVP-0.3.4.zip` 构建号 18，SHA-256 为 `a802d98a74ff0aeb2c280d49e3b6fb585ac15d239dc9385dd3f6e7384288c9fa`。解压签名、文档和 CLI 自检通过，用户态 check 为 163.61.199.95 / SG。
+- 验收包 `ClaudeGuardMVP-0.3.4.zip` 构建号 18，SHA-256 为 `a802d98a74ff0aeb2c280d49e3b6fb585ac15d239dc9385dd3f6e7384288c9fa`。解压签名、文档和 CLI 自检通过，用户态 check 为 198.51.100.218 / SG。
 - 生产授权脚本通过 osacompile。临时测试副本移除实际提权，关闭标准输入，用真实 osascript 验证路径引用、等待、取消、安装和卸载。真实 visudo 校验临时规则，桩测覆盖 UID 不符、helper 和规则权限不符、可写性检查失败、全局配置校验失败及回滚。生产安装器在提交前还会以控制台用户检查实际写权限。未在本机或 Air 执行真实管理员安装，密码框和真实安装结果由机主验收。
 
 ## 0.3.5 CLI（2026-12-14）
@@ -397,7 +397,7 @@ Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN�
 - Air 上 0.3.4 的 CLI 复用了 GUI 的路由归属判断，读错了会话目录。现在只排除运行中 CLI 会话在 routes-owned 登记、且与活动 TUN 匹配的前缀。另一个接口上的同一前缀和同一接口上未登记的前缀仍报警。启动前存在冲突时仍拦截。
 - 旧版复用 app 主程序派生复核进程，只检查过瞬时存活。代码在初始化 NSApplication 前分派 CLI，未发现显式打开旧版 GUI 的调用。缺少现场 PID 79369 的父进程、路径和启动参数，无法确认 0.2.13 GUI 的来源或旧复核进程消失的原因。
 - 独立 guard-cli 通过当前用户的 launchd 登录会话运行每 5 秒一次的复核。启动要等两轮成功，状态核对会话、进程、命令行和心跳时效。隔离桩测使用真实的临时用户任务，模拟提权、网络与路由，覆盖安装、启动、独立 status、脱敏日志、手动停止、撤销 REJECT 后自动恢复和卸载。启动退出后 2 秒监控仍在，下一轮计数增长，GUI 进程集合未变，停止后无测试任务残留。
-- 构建号 19 的 ClaudeGuardMVP-0.3.5.zip SHA-256 为 fe87900b9edd875a08017e6b1829ee22ea0cdf0d7b9da13c6fb1c176c276bf85。解压签名、文档一致性、自检通过，用户态 check 返回 163.61.199.95 / SG。真实管理员安装、TUN 及 Air 桌面会话仍待机主验收。
+- 构建号 19 的 ClaudeGuardMVP-0.3.5.zip SHA-256 为 fe87900b9edd875a08017e6b1829ee22ea0cdf0d7b9da13c6fb1c176c276bf85。解压签名、文档一致性、自检通过，用户态 check 返回 198.51.100.218 / SG。真实管理员安装、TUN 及 Air 桌面会话仍待机主验收。
 
 ## 2.x 冻结与 3.x 跨版本迁移收口（2026-12-14）
 

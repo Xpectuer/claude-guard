@@ -77,7 +77,10 @@ mkdir -p "$BUILD"
 swiftc -O -parse-as-library \
   -target arm64-apple-macos13.0 \
   -o "$BUILD/ClaudeGuardMVP" \
-  "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift"
+  "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" \
+  "$HERE/app/Diagnostics40.swift" "$HERE/app/Diagnostics40Publisher.swift" \
+  "$HERE/app/Diagnostics40Recorder.swift" "$HERE/app/Diagnostics40Runtime.swift" \
+  "$HERE/app/Diagnostics40Bridge.swift" "$HERE/app/Diagnostics40GUI.swift"
 
 step "assemble bundle"
 rm -rf "$APP"
@@ -104,7 +107,9 @@ done
 CLI="$APP/Contents/Resources/cli"
 mkdir "$CLI"
 swiftc -O -parse-as-library -D AGENT_CLI -target arm64-apple-macos13.0 \
-  -o "$CLI/guard-cli" "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" "$HERE/cli/AgentCLI.swift"
+  -o "$CLI/guard-cli" "$HERE/app/main.swift" "$HERE/app/Menu036Core.swift" "$HERE/cli/AgentCLI.swift" \
+  "$HERE/app/Diagnostics40.swift" "$HERE/app/Diagnostics40Publisher.swift" \
+  "$HERE/app/Diagnostics40Recorder.swift" "$HERE/app/Diagnostics40Runtime.swift" "$HERE/cli/Diagnostics40CLI.swift"
 swiftc -O -parse-as-library -D VERIFY_ONLY -target arm64-apple-macos13.0 \
   -o "$CLI/verify-runtime" "$HERE/app/main.swift"
 cp "$HERE/cli/"{claude-guard-mvp,session.sh,install.sh} "$CLI/"

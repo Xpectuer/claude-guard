@@ -21,7 +21,15 @@ enum AgentCLI {
       sniffer-ip-test [TRAP_IP] [--teamkey PATH]
       env | preflight | logs [--tail N]
       import-teamkey PATH                 验签并保存路径
+    \(Diagnostics40CLI.help)
     """
+    // Lazy so the export-only path never starts a writer or competes for its lease.
+    private static let recorder = Diagnostics40Runtime.start(.cli)
+    private static func finishCommand(_ ok: Bool) {
+        Diagnostics40Trace.current?.finish(ok ? .ok : .fail)
+        recorder.requestExit()
+    }
+
     static var json: Bool { CommandLine.arguments.contains("--json") }
     static func done(_ ok: Bool, _ fields: Object = [:], code: Int32 = 1) -> Never {
         var data = fields
@@ -29,6 +37,7 @@ enum AgentCLI {
         let options: JSONSerialization.WritingOptions = json ? [.sortedKeys] : [.sortedKeys, .prettyPrinted]
         let output = try! JSONSerialization.data(withJSONObject: data, options: options)
         print(String(decoding: output, as: UTF8.self))
+        finishCommand(ok)
         exit(ok ? 0 : code)
     }
     static func fail(_ why: String) -> Never { done(false, ["error": why]) }
@@ -38,9 +47,14 @@ enum AgentCLI {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
     static var running: Int32? {
+        let call = Diagnostics40Trace.current?.dispatch(.coreState)
         guard let pid = Int32(read("mihomo.pid") ?? ""), pid > 1, TunProbe.pidAlive(pid),
               TunProbe.commandLine(pid)?.contains(state.appendingPathComponent("runtime.yaml").path) == true
-        else { return nil }
+        else {
+            Diagnostics40Trace.current?.core(call, seen: false)
+            return nil
+        }
+        Diagnostics40Trace.current?.core(call, seen: true)
         return pid
     }
     static func helper(_ action: String) -> CommandResult {
@@ -111,32 +125,53 @@ enum AgentCLI {
         return false
     }
 
+    // Keep the short-circuit checks, failure snapshot and original stop
+    // inside one task-local scope, including any inherited child tasks.
+    static func watchRound<T>(_ writer: Diagnostics40Recorder, running: () -> Bool,
+                              tunMatches: () -> Bool, ipv6: () -> Bool,
+                              then: (Bool) -> T) -> T {
+        withCommand(writer) {
+            let observation = Diagnostics40Trace.current
+            observation?.begin(.watch)
+            let healthy = running() && tunMatches() && ipv6()
+            observation?.result(.watch, healthy)
+            return then(healthy)
+        }
+    }
+
     static func monitor(_ session: String) -> Never {
-        guard sessionID == session else { exit(1) }
+        guard sessionID == session else { recorder.requestExit(); exit(1) }
         umask(0o077)
         var checks = 0
         while sessionID == session {
-            let healthy = running != nil && read("tun.name") == TunProbe.tunInterface()
-                && TunProbe.ipv6Failure() == nil
-            if healthy {
-                checks += 1
-                let beat = Pulse(session: session, pid: getpid(), checks: checks,
-                                 uptime: ProcessInfo.processInfo.systemUptime)
-                if let data = try? JSONEncoder().encode(beat),
-                   (try? data.write(to: monitorFile, options: .atomic)) != nil {
-                    sleep(5)
-                    continue
+            let again: Bool = watchRound(recorder, running: { running != nil },
+                tunMatches: { read("tun.name") == TunProbe.tunInterface() },
+                ipv6: { TunProbe.ipv6Failure() == nil }) { healthy in
+                let observation = Diagnostics40Trace.current
+                if healthy {
+                    checks += 1
+                    let beat = Pulse(session: session, pid: getpid(), checks: checks,
+                                     uptime: ProcessInfo.processInfo.systemUptime)
+                    if let data = try? JSONEncoder().encode(beat),
+                       (try? data.write(to: monitorFile, options: .atomic)) != nil {
+                        observation?.finish(.ok)
+                        sleep(5)
+                        return true
+                    }
                 }
+                guard sessionID == session else { observation?.finish(.unknown); return false }
+                let why = "CLI 会话进程、IPv6 拒绝路由或复核记录失效，已请求断开，请检查代理和 DNS"
+                saveFailureDiagnostics(why)
+                try? Data(why.utf8).write(to: failureFile, options: .atomic)
+                // During startup the parent holds the lock and acts on the error.
+                guard acquireLock() else { observation?.finish(.fail); sleep(1); return true }
+                guard sessionID == session else { observation?.finish(.unknown); return false }
+                observation?.decision(.watch, .monitorUnconfirmed)
+                stop(why, fromMonitor: true)
             }
-            guard sessionID == session else { break }
-            let why = "CLI 会话进程、IPv6 拒绝路由或复核记录失效，已请求断开，请检查代理和 DNS"
-            saveFailureDiagnostics(why)
-            try? Data(why.utf8).write(to: failureFile, options: .atomic)
-            // During startup the parent holds the lock and acts on the error.
-            guard acquireLock() else { sleep(1); continue }
-            guard sessionID == session else { break }
-            stop(why, fromMonitor: true)
+            if !again { break }
         }
+        recorder.requestExit()
         exit(0)
     }
 
@@ -201,7 +236,7 @@ enum AgentCLI {
         return result
     }
     static func routeProbeTargets() -> [String] {
-        var targets = ["default", "1.1.1.1", "64.1.1.1", "128.1.1.1", "223.5.5.5", "119.29.29.29", "140.235.96.213"]
+        var targets = ["default", "1.1.1.1", "64.1.1.1", "128.1.1.1", "223.5.5.5", "119.29.29.29", "192.0.2.217"]
         if let record = read("routes-owned") {
             for line in record.components(separatedBy: .newlines)
                 where line.hasPrefix("target: ") || line.hasPrefix("via: ") {
@@ -221,8 +256,8 @@ enum AgentCLI {
         let pid = running
         let tun = read("tun.name")
         var rejected = [String: Bool]()
-        for ip in TunProbe.ipv6Targets {
-            rejected[ip] = tun.map { TunProbe.rejectsIPv6(TunProbe.ipv6Lookup(ip), on: $0) } ?? false
+        for (index, ip) in TunProbe.ipv6Targets.enumerated() {
+            rejected[ip] = tun.map { TunProbe.ipv6Rejected(ip, on: $0, index: index) } ?? false
         }
         let current = pulse
         return ["ipv6Reject": rejected, "ipv6Monitor": current != nil,
@@ -385,7 +420,9 @@ enum AgentCLI {
     }
 
     static func run(_ args: [String]) -> Never {
+        if Diagnostics40CLI.requested(args) { Diagnostics40CLI.run(downloads: .noSilentBasis) }
         umask(0o077)
+        _ = recorder
         var argv = args.filter { $0 != "--json" }
         let cmd = argv.isEmpty ? "--help" : argv.removeFirst()
         if cmd == "__monitor", argv.count == 1, getuid() != 0 { monitor(argv[0]) }
@@ -422,10 +459,37 @@ enum AgentCLI {
         }
         guard argv.isEmpty else { done(false, ["error": help], code: 2) }
         let path = URL(fileURLWithPath: key).standardizedFileURL
+        withCommand(recorder) {
+            execute(cmd, path: path, n: n, expectedTraceIP: expectedTraceIP, trapIP: trapIP)
+        }
+    }
+
+    static func withCommand<T>(_ writer: Diagnostics40Recorder, _ body: () -> T) -> T {
+        Diagnostics40Trace.$current.withValue(Diagnostics40Trace(writer), operation: body)
+    }
+
+    // Evaluate the existing checks lazily and in order. No helper or core
+    // dispatch can precede a rejection here.
+    static func rejection(uid: () -> Bool, console: () -> Bool, helper: () -> Bool,
+                          runtime: () throws -> Void, lock: () -> Bool) -> String? {
+        func reject(_ message: String) -> String {
+            Diagnostics40Trace.current?.decision(.preflight, .preflight)
+            Diagnostics40Trace.current?.finish(.fail, coverage: .allBranchesObserved)
+            return message
+        }
+        guard uid(), console(), helper() else { return reject(auth) }
+        do { try runtime() } catch { return reject("无法创建运行目录") }
+        guard lock() else { return reject("正在执行其他操作") }
+        return nil
+    }
+
+    private static func execute(_ cmd: String, path: URL, n: Int,
+                                expectedTraceIP: String?, trapIP: String) -> Never {
         switch cmd {
         case "--help", "-h", "help":
             if json { done(true, ["help": help]) }
             print(help)
+            finishCommand(true)
             exit(0)
         case "install-helper", "uninstall-helper":
             administer(cmd)
@@ -445,6 +509,7 @@ enum AgentCLI {
             if json {
                 done(rc == 0, ["trapIP": trapIP, "snifferPassed": rc == 0], code: rc == 0 ? 0 : 1)
             }
+            finishCommand(rc == 0)
             exit(rc)
         case "logs": done(true, logs(n))
         case "selftest":
@@ -459,12 +524,19 @@ enum AgentCLI {
             preferences.set(path.path, forKey: "teamKeyPath")
             done(preferences.synchronize(), ["verified": true])
         case "start", "stop":
-            guard getuid() != 0, Shell.run("/usr/bin/stat", ["-f","%u","/dev/console"]).output.trimmingCharacters(in: .whitespacesAndNewlines) == String(getuid()),
-                  exists(base.appendingPathComponent("helper/\(cmd)-helper")) else { fail(auth) }
-            do { try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true) }
-            catch { fail("无法创建运行目录") }
-            guard acquireLock() else { fail("正在执行其他操作") }
+            if let message = rejection(
+                uid: { getuid() != 0 },
+                console: { Shell.run("/usr/bin/stat", ["-f","%u","/dev/console"]).output
+                    .trimmingCharacters(in: .whitespacesAndNewlines) == String(getuid()) },
+                helper: { exists(base.appendingPathComponent("helper/\(cmd)-helper")) },
+                runtime: { try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true) },
+                lock: acquireLock
+            ) {
+                // Already settled at the gate. Keep the original output and exit path.
+                return Diagnostics40Trace.$current.withValue(nil) { () -> Never in fail(message) }
+            }
             if cmd == "stop" { stop() }
+            // Task inherits the command's immutable task-local action.
             Task { await start(path) }
             dispatchMain()
         default: done(false, ["error": help], code: 2)
@@ -519,21 +591,28 @@ enum AgentCLI {
     }
 
     static func stop(_ failure: String? = nil, fromMonitor: Bool = false) -> Never {
+        let observation = Diagnostics40Trace.current
+        let stage: Diagnostics40.Kind = failure == nil ? .disconnect : .rollback
+        observation?.begin(stage)
         let session = sessionID
+        let call = observation?.dispatch(.stop)
         let r = helper("stop")
+        observation?.returned(call, status: r.status)
+        if r.status != 0 { observation?.decision(stage, .stop) }
         if r.status == 1 { fail(auth) }
         if r.status == 18 { fail("helper 正忙") }
         if r.status == 15 { fail(auth) }
         if r.status == 0 { try? FileManager.default.removeItem(at: monitorFile) }
         let restoreOutcome = restoreDetailed()
         let restored = restoreOutcome == .restored
+        observation?.result(.restore, restored)
         let quarantined = restoreOutcome == .quarantinedStale
         if let session, r.status == 0 || sessionID != session {
             // A monitor removing its own job can be terminated by launchd.
             // Complete restoration first and do not rely on a reply from it.
             retire(session)
         }
-        if fromMonitor { exit(1) }
+        if fromMonitor { finishCommand(false); exit(1) }
         var result = status()
         result["proxyRestored"] = restored
         if quarantined {
@@ -544,39 +623,56 @@ enum AgentCLI {
         }
         let backupCleared = restored || quarantined
         let clean = r.status == 0 && backupCleared && running == nil && !exists(state.appendingPathComponent("dns-session"))
+        observation?.result(stage, clean)
+        if !clean && r.status == 0 { observation?.decision(stage, .unknown) }
         if let failure { result["error"] = failure }
         else if !clean { result["error"] = "请检查进程、路由、DNS 和代理备份" }
         done(clean && failure == nil, result)
     }
     static func start(_ path: URL) async -> Never {
-        guard running == nil, !TunProbe.ourProcessRunning(), !exists(backup) else { fail("已有会话，请先断开") }
+        let observation = Diagnostics40Trace.current
+        guard running == nil, !TunProbe.ourProcessRunning(), !exists(backup) else {
+            observation?.decision(.preflight, .preflight)
+            fail("已有会话，请先断开")
+        }
         for file in ["start-body", "stop-body", "verify-runtime"] {
             let installed = base.appendingPathComponent("helper/" + file)
             let bundled = Env.resources.appendingPathComponent("cli/" + file)
             guard FileManager.default.contentsEqual(atPath: installed.path, andPath: bundled.path) else {
+                observation?.decision(.preflight, .preflight)
                 fail("helper 版本不匹配，请先用当前版本 install-helper")
             }
         }
         guard TunProbe.explicitHalfRoutes().isEmpty, conflictingTun() == nil,
               let phys = ConfigBuilder.validInterface(TunProbe.defaultInterface()) else {
+            observation?.decision(.preflight, .preflight)
             done(false, ["error": "物理路由或 TUN 冲突", "warnings": warnings()])
         }
         guard let raw = try? Data(contentsOf: path), let tk = try? TeamKeyReader.decode(raw),
-              let yaml = try? ConfigBuilder.tunConfig(tk, physInterface: phys) else { fail("文件不可读或验签、配置生成失败") }
+              let yaml = try? ConfigBuilder.tunConfig(tk, physInterface: phys) else {
+            observation?.decision(.config, .unknown)
+            fail("文件不可读或验签、配置生成失败")
+        }
         guard let switches = ProxySwitches.snapshot() else { fail("无法读取系统代理") }
         do {
             try writePrivate(try JSONEncoder().encode(switches), to: backup)
             try writePrivate(raw, to: input)
             try writePrivate(Data(yaml.utf8), to: Env.runtimeYAML)
         } catch {
+            observation?.decision(.config, .config)
             done(false, ["error": "无法写入运行配置", "proxyRestored": restore()])
         }
         if !switches.apply(enabled: false) || SystemProxyState.current().isEnabled || SystemProxyControl.anyEnabled() {
+            observation?.decision(.preflight, .preflight)
             done(false, ["error": "无法关闭系统代理", "proxyRestored": restore()])
         }
+        observation?.result(.config, true)
+        let startCall = observation?.dispatch(.start)
         let r = helper("start")
+        observation?.returned(startCall, status: r.status)
         try? FileManager.default.removeItem(at: input)
         guard r.status == 0 else {
+            observation?.decision(.attempt, .start)
             let mapped = startHelperFailure(r.status)
             saveFailureDiagnostics("helper start exit \(r.status) (\(mapped.0))")
             let restored = restore()
@@ -588,22 +684,30 @@ enum AgentCLI {
         let until = Date().addingTimeInterval(60)
         repeat {
             if let why = TunProbe.ipv6Failure() {
+                observation?.decision(.verify, .routeUnconfirmed)
                 saveFailureDiagnostics(why)
                 stop(why)
             }
             let ip = await Prober.firstIP(tk.constraints.probeURLs)
+            observation?.probe(ip.map { $0 == tk.constraints.expectedExitIP ? .matched : .unmatched } ?? .unavailable)
             let trace = await ClaudeTrace.live(expectedIP: tk.constraints.expectedExitIP,
                                                logURL: state.appendingPathComponent("mihomo.log"))
             guard running != nil, TunProbe.physicalRouteFailure(phys, recordURL: state.appendingPathComponent("routes-owned")) == nil
             else {
+                observation?.decision(.verify, .unknown)
                 saveFailureDiagnostics("进程、IPv6 或物理路由校验失败")
                 stop("进程、IPv6 或物理路由校验失败")
             }
-            switch ConnectVerifier.evaluate(tun: TunProbe.tunInterface(), lower: TunProbe.routeInterface("1.1.1.1"),
-                mid: TunProbe.routeInterface("64.1.1.1"), upper: TunProbe.routeInterface("128.1.1.1"),
+            let tun = TunProbe.tunInterface()
+            let lower = TunProbe.routeInterface("1.1.1.1")
+            let mid = TunProbe.routeInterface("64.1.1.1")
+            let upper = TunProbe.routeInterface("128.1.1.1")
+            for value in [lower, mid, upper] { observation?.route(tun.map { value == $0 }) }
+            switch ConnectVerifier.evaluate(tun: tun, lower: lower, mid: mid, upper: upper,
                 exitIP: ip, expectedIP: tk.constraints.expectedExitIP, trace: trace.verdict) {
             case .connected:
                 guard read("tun.name") == TunProbe.tunInterface(), launchMonitor() else {
+                    observation?.decision(.verify, .monitorUnconfirmed)
                     saveFailureDiagnostics("IPv6 复核未就绪")
                     stop("IPv6 复核未就绪，请检查当前用户的 launchd 登录会话和 guard-cli 执行权限")
                 }
@@ -612,9 +716,10 @@ enum AgentCLI {
                       let activeTun = read("tun.name"), activeTun == TunProbe.tunInterface(),
                       TunProbe.physicalRouteFailure(phys, recordURL: state.appendingPathComponent("routes-owned")) == nil,
                       foreignRoutes().isEmpty,
-                      TunProbe.routeInterface("1.1.1.1") == activeTun,
-                      TunProbe.routeInterface("64.1.1.1") == activeTun,
-                      TunProbe.routeInterface("128.1.1.1") == activeTun else {
+                      TunProbe.routeMatches("1.1.1.1", activeTun),
+                      TunProbe.routeMatches("64.1.1.1", activeTun),
+                      TunProbe.routeMatches("128.1.1.1", activeTun) else {
+                    observation?.decision(.verify, .unknown)
                     saveFailureDiagnostics("监控就绪复查期间路由、物理出口或 IPv6 漂移")
                     stop("检测到监控就绪期间路由、物理出口或 IPv6 漂移")
                 }
@@ -622,18 +727,26 @@ enum AgentCLI {
                 guard result["ipv6Monitor"] as? Bool == true,
                       let rejected = result["ipv6Reject"] as? [String: Bool],
                       rejected.values.allSatisfy({ $0 }) else {
+                    observation?.decision(.verify, .monitorUnconfirmed)
                     saveFailureDiagnostics("IPv6 复核失败")
                     stop("IPv6 复核失败")
                 }
+                observation?.result(.verify, true)
                 result["exitIP"] = ip
                 result["claudeTraceSG"] = true
                 done(true, result)
             case .leaked(let why):
+                let cause: Diagnostics40.Reason
+                if tun == nil || tun?.isEmpty == true { cause = .tunUnconfirmed }
+                else if let tun, lower == tun, mid == tun, upper == tun { cause = .probeUnconfirmed }
+                else { cause = .routeUnconfirmed }
+                observation?.decision(.verify, cause)
                 saveFailureDiagnostics(why)
                 stop("检测到路由或 Claude 出口泄漏")
             case .waiting: try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         } while Date() < until
+        observation?.decision(.verify, .verifyWindow)
         saveFailureDiagnostics("出口或 Claude trace 验证超时")
         stop("出口或 Claude trace 验证超时")
     }

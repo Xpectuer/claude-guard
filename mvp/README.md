@@ -139,8 +139,8 @@ ClaudeGuardMVP.app/Contents/
 2. 确认 teamkey 一行是绿色提示：`✓ <成员> · 出口 <IP> · 11 个 Claude 域`。
    用「导入 .teamkey…」可以换成其它文件（默认指向机主的 `.teamkey`）。
 3. 点「连接」，在系统弹窗里输入管理员密码（**每次连接/断开各一次**，MVP 不做常驻 root 服务）。
-4. 等到状态变成「已连接（出口 163.61.199.95）」，点「打开 iplocation.net」，
-   页面显示的 IP 应是 `163.61.199.95`（新加坡固定出口）。
+4. 等到状态变成「已连接（出口 198.51.100.218）」，点「打开 iplocation.net」，
+   页面显示的 IP 应是 `198.51.100.218`（新加坡固定出口）。
 5. 用完点「断开」：会再次要密码，停掉 mihomo、删除 `runtime.yaml`、状态回到「未连接」。
 
 详细判据见 [VERIFY.md](VERIFY.md)。
@@ -230,7 +230,7 @@ Air 上普通查询已选中 en0，0.2.10 却因返回值带 `IFSCOPE` 立即回
 网关复用、两半路由、64/2、60 秒出口检查、Claude trace 和代理会话恢复沿用原逻辑。真机复测见 [VERIFY.md](VERIFY.md)。
 
 - 发布包 `ClaudeGuardMVP-0.2.11.zip`，构建号 13，SHA-256 为 `7865ae854dcff58d0c72d533b8b265f927e0c92678e8e834e6ef19919607f391`。
-- 路由桩测 340 项全过，含新增 24 项。解压包的真实 IP + SNI/Host 测试 11 项全过，出口为 `163.61.199.95 / SG`。
+- 路由桩测 340 项全过，含新增 24 项。解压包的真实 IP + SNI/Host 测试 11 项全过，出口为 `198.51.100.218 / SG`。
 
 ## 0.2.10（2026-12-14）复用物理接口上的直连网关
 
@@ -239,7 +239,7 @@ TUN 接管后，脚本用普通 `route -n get` 查询物理网关。若已选中
 两台 DNS 和运行时代理仍逐一验证普通查询与 `-ifscope` 查询，要求精确静态主机路由经物理网关出站。切换 DNS 后两秒再次检查。两半路由、64/2、60 秒出口检查和断开时的代理恢复保持原有逻辑。
 
 - 发布包 `ClaudeGuardMVP-0.2.10.zip`，构建号 12，SHA-256 为 `3c1d5abe6686428aa2b61c0401949ef2d78e0a4102ab323e77f35ad246b96d3d`。
-- 路由桩测 316 项全部通过，含三种网关场景新增的 30 项断言。本机真实 IP + SNI/Host 测试 11 项通过，出口为 `163.61.199.95 / SG`。Air 真机由机主按 [VERIFY.md](VERIFY.md) 验收。
+- 路由桩测 316 项全部通过，含三种网关场景新增的 30 项断言。本机真实 IP + SNI/Host 测试 11 项通过，出口为 `198.51.100.218 / SG`。Air 真机由机主按 [VERIFY.md](VERIFY.md) 验收。
 
 ## 0.2.9（2026-12-14）物理网关、Claude 域名识别与路由归属
 
@@ -247,7 +247,7 @@ Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scop
 
 - 启动前记录物理接口和 IPv4 网关，遇到外部 `/1` 或 `/2` 就停止。TUN 接管后先给网关添加直连主机路由，再为解析器和代理添加经该网关的 scoped 主机路由，按需补充 unscoped 路由。两种查询都要选中物理接口。DNS 设置完成后再等两秒复查，应用在出口探测前和变绿前复查普通查询。
 - 已有的正确路由直接复用。冲突时拒绝连接，避免 `route change -host` 误改覆盖目标的父网段。只登记成功新增的主机路由，回滚与断开时核对接口、scope 和下一跳，最后移除本次新增的网关路由。
-- TUN 和 mixed 共用 TLS、HTTP 和 QUIC 嗅探配置。用 `--sniffer-ip-test 117.131.35.214` 验证 SOCKS5 目标为 IP，TLS SNI 和 HTTP Host 仍为 claude.ai。日志须命中 `match DomainSuffix(claude.ai) using PROXY`，trace 须返回 `ip=163.61.199.95 loc=SG`。
+- TUN 和 mixed 共用 TLS、HTTP 和 QUIC 嗅探配置。用 `--sniffer-ip-test 117.131.35.214` 验证 SOCKS5 目标为 IP，TLS SNI 和 HTTP Host 仍为 claude.ai。日志须命中 `match DomainSuffix(claude.ai) using PROXY`，trace 须返回 `ip=198.51.100.218 loc=SG`。
 - 系统 DNS 仅在探测到 fake-ip 应答时使用 TUN 地址，系统解析复核失败则回退到两台上游。断开恢复本次 DNS 和代理快照。
 
 ### 本机验证与交付物
@@ -257,7 +257,7 @@ Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scop
 | 路由与 DNS 桩测 | 286 项通过，覆盖 scoped 单独成功、延迟漂移、外来路由和清理 |
 | `--selftest`、`mihomo -t`、签名验证 | 通过 |
 | 代理备份、代理流程、trace、连接判定、预检、报错 | 分别通过 16、17、15、9、19、5 项 |
-| `--core-path-check`、`--sniffer-ip-test` | 均为 163.61.199.95 / SG，嗅探 11 项通过 |
+| `--core-path-check`、`--sniffer-ip-test` | 均为 198.51.100.218 / SG，嗅探 11 项通过 |
 | Air 真机 TUN | 待机主按 [VERIFY.md](VERIFY.md) 验收 |
 
 ```
@@ -275,9 +275,9 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
   都 -> utun13，之后 upper-half 被换成了 en0。
 - Claude 实际 IP `160.79.104.10`（128/1 段）-> en0；`claude.ai/cdn-cgi/trace` 返回
   `ip=117.131.35.214 loc=CN`（上海直连）。app 自检只测 `ipinfo.io`（34.117.x，lower-half），
-  返回 `163.61.199.95`，于是误报「已连接」。
+  返回 `198.51.100.218`，于是误报「已连接」。
 - 连接期间系统代理被打开（HTTP/HTTPS/SOCKS `127.0.0.1:7890`）：
-  `no-proxy ipinfo=163.61.199.95`，走系统代理=`103.135.100.189`；app 后来才弹
+  `no-proxy ipinfo=198.51.100.218`，走系统代理=`103.135.100.189`；app 后来才弹
   「系统代理会绕过 TUN」。`system-proxy-backup.json` 14:04:38Z 写入的内容是
   `7890 enabled=true`，不是连接前的全关状态。
 - 断开（第二次密码）后 mihomo 消失、utun13 消失、DNS 恢复、系统代理关；但 stop 后仍残留
@@ -312,7 +312,7 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
 ### 2) 自检必须覆盖 Claude / upper-half
 
 - app 的出口自检不只看 `ipinfo.io`：新增 `https://claude.ai/cdn-cgi/trace`，必须能解析并
-  返回；`ip` 必须等于 `expected_exit_ip`（`163.61.199.95`），`loc` 不能是 `CN`。
+  返回；`ip` 必须等于 `expected_exit_ip`（`198.51.100.218`），`loc` 不能是 `CN`。
   返回 CN/本地 IP 判 FAIL，文案是「upper-half/Claude 泄漏」；HK/其它非 SG 出口同样 FAIL。
 - 所有自检请求都走 `URLSessionConfiguration.ephemeral` + `connectionProxyDictionary = [:]`，
   系统代理开着也不会污染结果；同时 `refreshEnvironment` 用
@@ -364,8 +364,8 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
 | preflight 解析/旧服务 | `--preflight-test` | **14 项全过**（10 项 resolver/旧服务 + 4 项 netstat /1 归一化） |
 | 失败文案解析 | `--failure-message-test` | 5 项全过 |
 | 旧代理备份 | `--proxy-backup-test` | 16 项全过（无 session/过期/别的 session 不应用） |
-| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95`，`claude trace: ok (ip=163.61.199.95 loc=SG)` |
-| 直连对照（无 TUN） | `--claude-trace 163.61.199.95` | 本机直连返回 `loc=CN`、`ip=220.196.228.242`，被正确判为泄漏（rc=1）；说明 trace 判据确实区分「走 SG」和「直连」 |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218`，`claude trace: ok (ip=198.51.100.218 loc=SG)` |
+| 直连对照（无 TUN） | `--claude-trace 198.51.100.218` | 本机直连返回 `loc=CN`、`ip=220.196.228.242`，被正确判为泄漏（rc=1）；说明 trace 判据确实区分「走 SG」和「直连」 |
 | 签名 / bundle 路径 | `codesign --verify --deep --strict` / build grep | valid on disk；无 `/Users/<name>/`、无构建机 `$HOME` |
 | 真实 root 起停 TUN / Air | — | **未在本机执行**（需密码且会改本机路由/DNS）；由机主在清理后的 Air 上验 |
 
@@ -390,11 +390,11 @@ zip sha256         71b7df2d68a8f96ac40869906cf54b993a4b2ebf8b7c51b781fbcffca6a04
 2. `$APP --env`：`explicit half routes:` 应为 none（或只有 MVP 自己的 utun）；
    `foreign half routes: none`；`legacy service: none`；`routes-owned: none`。
 3. `$APP --selftest`、`$APP --core-path-check`；后者应打印
-   `claude trace: ok (ip=163.61.199.95 loc=SG)`，退出码 0。
+   `claude trace: ok (ip=198.51.100.218 loc=SG)`，退出码 0。
 4. 点「连接」前如果系统代理开着，app 必须报
    「系统代理会绕过 TUN（…）；请先点「关闭系统代理」再连接」并且**不弹密码**；
    点「关闭系统代理」后重试。连接后 60 秒窗口内应显示
-   「已连接（出口 163.61.199.95）」，`probeResult` 带 `Claude trace ip=… loc=SG`。
+   「已连接（出口 198.51.100.218）」，`probeResult` 带 `Claude trace ip=… loc=SG`。
 5. 连接后立刻（并在 60 秒窗口内反复）验证：
 
    ```sh
@@ -402,7 +402,7 @@ zip sha256         71b7df2d68a8f96ac40869906cf54b993a4b2ebf8b7c51b781fbcffca6a04
    route -n get 128.1.1.1 | grep interface:   # 新 utun（0.2.6 这里变成 en0）
    netstat -rn -f inet | grep -E '^(0/1|128\.0/1)'   # 两半都在，Netif 都是新 utun
    curl --noproxy '*' -sS https://claude.ai/cdn-cgi/trace | grep -E '^(ip|loc)='
-   # 必须 ip=163.61.199.95, loc=SG（CN/HK 都算失败）
+   # 必须 ip=198.51.100.218, loc=SG（CN/HK 都算失败）
    ```
 
    `mihomo.log` 应有 `preflight lookups: …`、`auto-route took …`、
@@ -419,7 +419,7 @@ zip sha256         71b7df2d68a8f96ac40869906cf54b993a4b2ebf8b7c51b781fbcffca6a04
 
 - 13:38:13 mihomo 启动，TUN `utun13` up，sniffer loaded。
 - 13:38:17 系统 DNS session 保存并设为 223.5.5.5 / 119.29.29.29；
-  223.5.5.5 / 119.29.29.29 / 140.235.96.213 的 host route 都装了 `-ifscope en0`，
+  223.5.5.5 / 119.29.29.29 / 192.0.2.217 的 host route 都装了 `-ifscope en0`，
   日志有 `survived TUN takeover`。
 - **`0.0.0.0/1` + `128.0.0.0/1` 从未装上**：13:39:06/14/26 的 `route -n get 1.1.1.1` 和
   `128.1.1.1` 都返回 en0；mihomo.log 在 host routes 之后既没有 0/1+128/1 成功行，也没有 ERROR 行。
@@ -467,7 +467,7 @@ zip sha256         71b7df2d68a8f96ac40869906cf54b993a4b2ebf8b7c51b781fbcffca6a04
 | 0.2.6 桩测 | `python3 tests/route_cleanup_test.py` | **143 项全过**：auto-route full/half/off、10 s 等待、fallback add、静默失败 exit 16、命令输出 ERROR、booted-out plist 不警告，以及原有 `-ifscope` / DNS session / TUN 清理场景 |
 | `mihomo -t` | 生成的 runtime.yaml | PASS（77 行，`auto-route: true`） |
 | 配置/绑定/`mihomo -t` | `--selftest` | PASS：`tun auto-route: PASS (mihomo owns 0/1 + 128/1; script waits, then adds -ifscope host routes)`、`mihomo -t: PASS`、interface binding PASS |
-| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95` |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218` |
 | preflight 解析/旧服务 | `--preflight-test` | **10 项全过**（7 个 resolver + 3 个旧服务状态，含 plist-only 不警告） |
 | 失败文案解析 | `--failure-message-test` | 5 项全过 |
 | 签名 / bundle 无构建机路径 | `codesign --verify` / `build.sh` 内 grep | valid on disk；0 命中 |
@@ -492,8 +492,8 @@ zip sha256         4e235078da2a800ab4f7c24388c188baff5ebc2ac09c97f26361724d16122
 2. 系统 DNS 正常即可（0.2.5 的 `--dns-check` 已显示 Tailscale 只是 supplemental，不用关）。
 3. `$APP --preflight-test` 应 10/10；`$APP --dns-check` 的 `legacy service:` 应为 none。
 4. 点「连接」输密码。先验 `route -n get 1.1.1.1` / `128.1.1.1` 是新 utun；再验
-   `route -n get 223.5.5.5` / `119.29.29.29` / `140.235.96.213` 是 en0，`dig ipinfo.io`、
-   `curl --noproxy '*' -sS https://ipinfo.io/ip` 正常，出口 `163.61.199.95`。
+   `route -n get 223.5.5.5` / `119.29.29.29` / `192.0.2.217` 是 en0，`dig ipinfo.io`、
+   `curl --noproxy '*' -sS https://ipinfo.io/ip` 正常，出口 `198.51.100.218`。
    mihomo.log 应有 `auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> utunN`，或
    `WARN: auto-route did not take both halves after 10s` 后跟 `fallback route installed`。
 5. 「断开」后 DNS/route/TUN 恢复；把 mihomo.log 里上面那几行和 `last-connect-diagnostics.txt`
@@ -512,7 +512,7 @@ app 报「启动 mihomo 失败」，但 mihomo 其实已经起来，被启动脚
 
 ```
 [start 13:11:02] physical default: en0 via 10.26.0.1
-[start 13:11:02] host routes: 223.5.5.5 119.29.29.29 140.235.96.213 -> en0 via 10.26.0.1
+[start 13:11:02] host routes: 223.5.5.5 119.29.29.29 192.0.2.217 -> en0 via 10.26.0.1
 Sniffer is loaded and working
 [TUN] Tun adapter listening at: utun13([198.18.0.1/30]) ...
 [start 13:11:05] TUN utun13 up, recorded in tun.name
@@ -592,7 +592,7 @@ Tailscale 的上游 `192.168.24.132` / `10.18.6.254` 还是旧网段，当前 Wi
 | 失败文案解析 | `--failure-message-test` | **5 项全过**：osascript 前缀/退出码、多行取 ERROR、无 ERROR 前缀、空输出 |
 | Tailscale resolver 解析 | `--preflight-test` | **7 项全过**：Air 默认 TS 形状 → override；supplemental/scoped/domain 形状 → 不 override |
 | 配置/绑定/`mihomo -t` | `--selftest` | PASS，新增 `tun auto-route: PASS (script owns 0/1 + 128/1 + /32 host routes)` |
-| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95` |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218` |
 | 真实 DNS 自检（本机） | `--dns-check` | `Wi-Fi` 服务/en0 可映射；默认 resolver 223.5.5.5/223.6.6.6；`resolve ipinfo.io: 34.117.59.81`；本机 Tailscale 只是 supplemental，故 `override: NO`；旧服务 pid 624 被提示 |
 | 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies its Designated Requirement |
 | bundle 无构建机路径 | `grep -R -a '/Users/<name>/' ClaudeGuardMVP.app` | 0 命中 |
@@ -631,13 +631,13 @@ zip sha256         a9b7b60d2a6654436a993137b9ed35bae908d8f76cefae2600ef1548712f6
    `curl --noproxy '*' -sS https://ipinfo.io/ip` 都要正常（不报 Could not resolve host），
    且 `--dns-check` 退出码 0。`--env` 里不应出现 `Tailscale DNS override: YES`。
 4. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`，跑 `$APP --selftest`
-   （`tun auto-route: PASS`）和 `$APP --core-path-check`（应 PASS，出口 `163.61.199.95`）。
+   （`tun auto-route: PASS`）和 `$APP --core-path-check`（应 PASS，出口 `198.51.100.218`）。
 5. 点「连接」输密码。成功判据：
-   - `route -n get 223.5.5.5` / `119.29.29.29` / `140.235.96.213` 的 `interface:` 仍是 `en0`
+   - `route -n get 223.5.5.5` / `119.29.29.29` / `192.0.2.217` 的 `interface:` 仍是 `en0`
      （若出现 IFSCOPE 也行，只要查找结果是 en0）；
    - `route -n get 1.1.1.1` / `128.1.1.1` 是新 utun；
    - `dig ipinfo.io`、`curl --noproxy '*' -sS https://ipinfo.io/ip` 正常；
-   - 出口 `163.61.199.95`；窗口状态「已连接」。
+   - 出口 `198.51.100.218`；窗口状态「已连接」。
 6. 「断开」：utun 消失/已 down、两条 /1 消失、`dig ipinfo.io` 仍正常、
    `networksetup -getdnsservers Wi-Fi` 回到连接前的值、`dns-session` 被删除。
    Air 若在连接前把 Wi-Fi DNS 改成 223.5.5.5，恢复后应还是 223.5.5.5。
@@ -750,8 +750,8 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
 | 旧备份不应用（单元） | `--proxy-backup-test` | **16 项全过**：无 session/过期/session 不匹配都拒绝且 0 次 networksetup 调用；当前 session 应用后删文件；全关也写快照；遗留文件改名 `.stale` |
 | 启动时不应用 12-13 旧备份（真路径） | 造一份无 session 的 `system-proxy-backup.json` → `--snapshot-ui` | 原文件被改名为 `.stale`，`scutil --proxy` 前后不变 |
 | 配置/绑定/`mihomo -t` | `--selftest` | teamkey OK；72 行；`mihomo -t: PASS`；`sniffer: PASS`；`dns/proxy interface binding: PASS (en0)` |
-| 接口绑定真的能出网（user 模式 mixed，无 TUN） | 给 mixed 配置加 `dns.interface-name: en0` + `auto-detect-interface: false` + proxy `interface-name: en0`，`curl -x 127.0.0.1:17911 https://ipinfo.io/ip` | `163.61.199.95`，mihomo.log 无 interface/DNS 报错 |
-| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95` |
+| 接口绑定真的能出网（user 模式 mixed，无 TUN） | 给 mixed 配置加 `dns.interface-name: en0` + `auto-detect-interface: false` + proxy `interface-name: en0`，`curl -x 127.0.0.1:17911 https://ipinfo.io/ip` | `198.51.100.218`，mihomo.log 无 interface/DNS 报错 |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218` |
 | 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies its Designated Requirement |
 | bundle 无构建机路径 | `grep -R -a '/Users/<name>/' ClaudeGuardMVP.app` | 0 命中 |
 | 真实 root 起停 TUN / Air 的 DNS | — | **未在本机执行**（需密码且会改本机路由）；由机主在 Air 上验 |
@@ -774,10 +774,10 @@ zip sha256  e239317afc4217efa22bf7a6410aefe96d5e5e86426a8f4c8b1ea496ed9ae6ca
    以 sha256 为准。
 2. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`，先跑
    `$APP --selftest`（看 `dns/proxy interface binding: PASS`）和
-   `$APP --core-path-check`（应 PASS，出口 `163.61.199.95`）。
+   `$APP --core-path-check`（应 PASS，出口 `198.51.100.218`）。
 3. 点「连接」输密码。成功后立刻验证 DNS 回来了，而不是只看绿灯：
    `dig ipinfo.io` 有应答（198.18.x.x 或真实 IP 都行）、`curl -s https://ipinfo.io/ip`
-   无 `Could not resolve host`；再看 `route -n get 223.5.5.5` 和 `route -n get 140.235.96.213`
+   无 `Could not resolve host`；再看 `route -n get 223.5.5.5` 和 `route -n get 192.0.2.217`
    的 `interface:` 必须是 en0（**不是 utun**）；`route -n get 1.1.1.1` / `128.1.1.1` 必须是新 utun。
    `mihomo.log` 里应有
    `physical default: en0 via <网关>`、`host routes: … -> en0`、
@@ -877,8 +877,8 @@ sniffer:
 | 真实 `stop-mihomo.sh`（无 TUN、无 mihomo） | 直接运行 | `stopped (console user zhengjiaye), no MVP route left`，退出 0 |
 | 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies its Designated Requirement |
 | 验签 + 配置 + `mihomo -t` | `--selftest` | teamkey OK，69 行配置，`mihomo -t: PASS`，`sniffer: PASS` |
-| sniffer 真的生效 | user 模式 mixed + 同一段 sniffer 起 mihomo，走 `ipinfo.io` | 日志 `Sniffer is loaded and working`、无 `Sniffer is closed`，出口 `163.61.199.95` |
-| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 163.61.199.95`（启动到断言 < 5 s） |
+| sniffer 真的生效 | user 模式 mixed + 同一段 sniffer 起 mihomo，走 `ipinfo.io` | 日志 `Sniffer is loaded and working`、无 `Sniffer is closed`，出口 `198.51.100.218` |
+| 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218`（启动到断言 < 5 s） |
 | bundle 无构建机路径 | `grep -R -a '/Users/<name>/' ClaudeGuardMVP.app` | 0 命中（构建脚本内断言也执行了） |
 | 错误态「断开」可点 | 无 pid 文件、用假进程命令行含 `runtime.yaml` 触发 `--snapshot-ui` | 窗口红字「检测到 mihomo 仍在运行，请点「断开」清理」，「断开」正常可点（`--env` 也扫到该 pid） |
 
@@ -902,8 +902,8 @@ sha256 a7cd997f3a2830fbe40b3933b26f860d4745fb02cf1cb6bc2f7b1e5342b3b6aa
 1. Taildrop 收到 `ClaudeGuardMVP-0.2.3.zip`（**不要再传 teamkey**，Air 上已有）；
    sha256 应为上面的 `a7cd997f…b3b6aa`，`CFBundleShortVersionString` 应为 `0.2.3`。
 2. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`；先跑 `$APP --selftest`（应看到
-   `sniffer: PASS`）和 `$APP --core-path-check`（应 PASS 且出口 `163.61.199.95`）。
-3. 点「连接」输密码。成功应看到「已连接（出口 163.61.199.95）」；此时终端里应能验证：
+   `sniffer: PASS`）和 `$APP --core-path-check`（应 PASS 且出口 `198.51.100.218`）。
+3. 点「连接」输密码。成功应看到「已连接（出口 198.51.100.218）」；此时终端里应能验证：
    `netstat -rn -f inet | grep -E '^0/1|^128'` 两条都在，且
    `route -n get 1.1.1.1`、`route -n get 128.1.1.1` 的 `interface:` 都是新 utun；
    `~/Library/Application Support/ClaudeGuardMVP/mihomo.log` 里应有
@@ -971,9 +971,9 @@ sha256 43d966d7ea31a0ac3545ecf26958918a1e1e389523d6467e4d6d2a1c18f1b131
 1. Taildrop 收到 `ClaudeGuardMVP-0.2.2.zip`（**不要再传 teamkey**，Air 上已有）；
    `sha256` 应为上面的 `43d966d7…18f1b131`，`CFBundleShortVersionString` 应为 `0.2.2`。
 2. `APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`；先跑 `$APP --selftest`、
-   `$APP --core-path-check`，都应 PASS 且出口 `163.61.199.95`。
+   `$APP --core-path-check`，都应 PASS 且出口 `198.51.100.218`。
 3. 点「连接」输密码：**不应再出现 `nohup: can't detach from console`**；成功则
-   「已连接（出口 163.61.199.95）」，失败则窗口里应能看到 `mihomo.log` 尾部。
+   「已连接（出口 198.51.100.218）」，失败则窗口里应能看到 `mihomo.log` 尾部。
 4. 点「断开」，确认 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 消失、无残留 mihomo。
 
 ## 0.2.1（2026-12-14）：跨用户路径修复
@@ -998,7 +998,7 @@ sha256 2ed86f623b635ae920fdc40c17d6cb7f30c9da7a3f3ae3a8c148f2bc6e462e63
 | --- | --- | --- |
 | 签名 | `codesign --verify --deep --strict --verbose=2` | valid on disk / satisfies Designated Requirement |
 | 验签+解密+TUN 配置+`mihomo -t` | `--selftest <机主 teamkey>` | teamkey OK（jiaye，dns_profile cn，11 个 Claude 域，59 行配置），`mihomo -t: PASS` |
-| 免管理员核心链路 | `--core-path-check <机主 teamkey>` | PASS，`127.0.0.1:17890` mixed → `ipinfo.io` → `163.61.199.95`，退出 0 |
+| 免管理员核心链路 | `--core-path-check <机主 teamkey>` | PASS，`127.0.0.1:17890` mixed → `ipinfo.io` → `198.51.100.218`，退出 0 |
 | bundle 内构建机路径 | `grep -R -a '/Users/<builder>' ClaudeGuardMVP.app` | 0 命中（构建脚本里同类断言已在装配阶段执行） |
 | helper 脚本真实执行 | 用 `--gen-test-config` 生成 mixed 配置放进运行时目录，再跑 bundle 里的两个脚本 | `started pid …` → 幂等 `already running` → `stopped`；`mihomo.pid` 为 644，`engine/`、`runtime.yaml`、`mihomo.log` 清理干净 |
 | 跨用户模拟 | 把脚本里的控制台用户置为 `zhengjy`/`root`/`a b` | 分别 `runtime.yaml missing (looked in /Users/<console-user>/…)` 退出 12、`cannot determine console user` 退出 10 |
@@ -1011,9 +1011,9 @@ sha256 2ed86f623b635ae920fdc40c17d6cb7f30c9da7a3f3ae3a8c148f2bc6e462e63
 1. Taildrop 收到 `ClaudeGuardMVP-0.2.1.zip`（**不要再传 teamkey**，Air 上已有）。
 2. 解压到 `~/Downloads`，`sha256` 应为上面的 `2ed86f62…6e462e63`；首次打开若被拦，右键「打开」。
 3. 先跑两条免管理员检查（`APP=…/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP`）：
-   `$APP --selftest`、`$APP --core-path-check`，都应 PASS 且出口 `163.61.199.95`。
+   `$APP --selftest`、`$APP --core-path-check`，都应 PASS 且出口 `198.51.100.218`。
 4. 点「连接」输密码：修复后应不再出现 `runtime.yaml missing (12)`；成功时状态是
-   「已连接（出口 163.61.199.95）」，失败时窗口里应有可读的 `mihomo.log` 尾部。
+   「已连接（出口 198.51.100.218）」，失败时窗口里应有可读的 `mihomo.log` 尾部。
 5. 点「断开」，确认 `~/Library/Application Support/ClaudeGuardMVP/runtime.yaml` 消失。
 
 ## 支持用 CLI（排障用）
@@ -1037,7 +1037,7 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
 ## 已知限制（2026-12-13 实测，2026-12-14 复核）
 
 1. ~~机主自己的 UUID 目前不被服务器接受~~ **2026-12-14 复核已恢复**：同一台 DMIT、同一 Reality
-   公钥下，`--core-path-check` 用机主 teamkey 实测 `exit ip: 163.61.199.95`（PASS，小于 2 s）。
+   公钥下，`--core-path-check` 用机主 teamkey 实测 `exit ip: 198.51.100.218`（PASS，小于 2 s）。
    之前（2026-12-13）是 REALITY 认证通过、VLESS 首包后服务端直接关闭；服务端侧已修。
    仍缺的是**真实 TUN 形态的端到端复测**，留在 Air 上做。
 2. **`iplocation.net` 对 QA 身份不在白名单**：经同一隧道访问在首包后被服务端关闭；

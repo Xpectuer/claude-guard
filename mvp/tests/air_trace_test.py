@@ -102,8 +102,8 @@ def run(enabled, live=False):
                         assert b"2607:6bc0::10" in result.stderr and b"locally resolved" in result.stderr
                         body = result.stdout.splitlines()
                         assert b"h=claude.ai" in body
-                        assert result.returncode == 0 and b"ip=163.61.199.95" in body and b"loc=SG" in body
-                        print("PASS IPv6 mixed", target, "-> 163.61.199.95 SG")
+                        assert result.returncode == 0 and b"ip=198.51.100.218" in body and b"loc=SG" in body
+                        print("PASS IPv6 mixed", target, "-> 198.51.100.218 SG")
                     send(port, v6, initial(), live=True)
                 else:
                     send(port, "127.0.0.2", initial())

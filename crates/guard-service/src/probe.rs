@@ -682,7 +682,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 
     async fn reply(protocol: &str, bytes: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -950,22 +950,52 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn https_probe_records_system_addresses_and_the_selected_socket_for_mismatch_and_match() {
-        // Public test-only certificate and key. Trust is added solely to this loopback client.
-        let cert = include_bytes!("../tests/fixtures/probe-localhost-test-cert.der").as_slice();
-        let key = include_bytes!("../tests/fixtures/probe-localhost-test-key.der").as_slice();
+    fn localhost_tls() -> (tokio_rustls::TlsAcceptor, reqwest::Certificate) {
+        // With no default_keyfile or -keyout, req writes both PEM objects to stdout.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("localhost.cnf"),
+            "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n\
+             [dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost\n\
+             basicConstraints=critical,CA:FALSE\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new("openssl")
+            .current_dir(dir.path())
+            .args([
+                "req",
+                "-config",
+                "localhost.cnf",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+            ])
+            .output()
+            .expect("openssl is required for loopback TLS tests");
+        let pem = zeroize::Zeroizing::new(output.stdout);
+        assert!(
+            output.status.success(),
+            "failed to generate localhost certificate"
+        );
+        let cert = CertificateDer::from_pem_slice(&pem).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(&pem).unwrap();
+        let root = reqwest::Certificate::from_der(cert.as_ref()).unwrap();
         let server = tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert)],
-                PrivatePkcs8KeyDer::from(key).into(),
-            )
+            .with_single_cert(vec![cert], key)
             .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        (tokio_rustls::TlsAcceptor::from(Arc::new(server)), root)
+    }
+
+    #[tokio::test]
+    async fn https_probe_records_system_addresses_and_the_selected_socket_for_mismatch_and_match() {
+        let (acceptor, cert) = localhost_tls();
         let client = HttpExitProbeRunner::new(Duration::from_secs(5))
             .client_builder()
-            .add_root_certificate(reqwest::Certificate::from_der(cert).unwrap())
+            .add_root_certificate(cert)
             .build()
             .unwrap();
         let expected = Ipv4Addr::new(192, 0, 2, 1);
@@ -1021,16 +1051,7 @@ mod tests {
             }
         }
 
-        let cert = include_bytes!("../tests/fixtures/probe-localhost-test-cert.der").as_slice();
-        let key = include_bytes!("../tests/fixtures/probe-localhost-test-key.der").as_slice();
-        let server = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert)],
-                PrivatePkcs8KeyDer::from(key).into(),
-            )
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (acceptor, cert) = localhost_tls();
         let expected = Ipv4Addr::new(192, 0, 2, 1);
         for (host, dns_state) in [
             ("probe.example.test", "unknown"),
@@ -1046,7 +1067,7 @@ mod tests {
             });
             let builder = HttpExitProbeRunner::new(Duration::from_secs(3))
                 .client_builder()
-                .add_root_certificate(reqwest::Certificate::from_der(cert).unwrap());
+                .add_root_certificate(cert.clone());
             let client = match dns_state {
                 "unknown" => builder.resolve(host, address),
                 "returned" => builder.dns_resolver(Arc::new(LocalhostDns)),
