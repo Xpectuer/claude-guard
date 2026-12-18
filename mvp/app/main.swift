@@ -3443,20 +3443,17 @@ enum WindowTheme {
 private struct SpinningArcView: View {
     let color: Color
     let reduceMotion: Bool
-    @State private var angle: Double = 0
-
+    // Keep the one-second rotation local. A repeating layout transaction can
+    // survive the switch from checking to a taller, multi-line status.
     var body: some View {
-        Circle()
-            .trim(from: 0.0, to: 0.72)
-            .stroke(color, style: StrokeStyle(lineWidth: 2.35, lineCap: .round))
-            .frame(width: 28, height: 28)
-            .rotationEffect(.degrees(reduceMotion ? -90 : angle))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
-                    angle = 360
-                }
-            }
+        TimelineView(.animation(paused: reduceMotion)) { tick in
+            let turn = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+            Circle()
+                .trim(from: 0.0, to: 0.72)
+                .stroke(color, style: StrokeStyle(lineWidth: 2.35, lineCap: .round))
+                .frame(width: 28, height: 28)
+                .rotationEffect(.degrees(reduceMotion ? -90 : turn * 360))
+        }
     }
 }
 
@@ -3630,9 +3627,6 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.bottom, 24)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: p.icon)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: p.title)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: p.hint)
 
             // Grouped info card: 2 rows (出口 / 团队密钥), 10 pt radius, 14 pt horizontal padding.
             VStack(spacing: 0) {
@@ -3684,21 +3678,14 @@ struct ContentView: View {
                     .strokeBorder(WindowTheme.border(highContrast: highContrast), lineWidth: highContrast ? 1.25 : 1)
             )
 
-            HStack(spacing: 8) {
-                Button(p.ctaTitle) { model.performPrimaryAction(p.ctaAction) }
-                    .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast,
-                                                       reduceMotion: reduceMotion))
-                    .disabled(p.ctaDisabled)
-                #if !AGENT_CLI && !MENU036_TEST
-                if showRecoveryExport {
-                    Diagnostics40GUI.ExportButton(controller: exportController, entry: .recovery)
-                }
-                #endif
-            }
-            .padding(.top, 20)
+            Button(p.ctaTitle) { model.performPrimaryAction(p.ctaAction) }
+                .buttonStyle(PrimaryCTAButtonStyle(variant: p.ctaStyle, highContrast: highContrast,
+                                                   reduceMotion: reduceMotion))
+                .disabled(p.ctaDisabled)
+                .padding(.top, 20)
 
             #if !AGENT_CLI && !MENU036_TEST
-            Diagnostics40GUI.Footer(controller: exportController)
+            Diagnostics40GUI.Footer(controller: exportController, entry: showRecoveryExport ? .recovery : .footer)
             #endif
         }
         .padding(.top, 39)

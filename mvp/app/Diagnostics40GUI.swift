@@ -533,10 +533,11 @@ enum Diagnostics40GUI {
 
     @MainActor struct Footer: View {
         @ObservedObject var controller: Controller
+        let entry: Entry
 
         var body: some View {
             VStack(spacing: 6) {
-                ExportButton(controller: controller, entry: .footer)
+                ExportButton(controller: controller, entry: entry)
                 if controller.busy { Text(waiting).font(.callout) }
                 Text(scope).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
