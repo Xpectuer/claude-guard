@@ -7,11 +7,11 @@ RES="$base/helper"
 # deny-only ACLs. Do not trust the helper directory before checking its chain.
 secure_path() {
   local acl mode
-  [[ ! -L "$1" && "$(stat -f %u "$1")" == 0 ]] || exit 15
-  mode=$(stat -f %Lp "$1") || exit 15
-  (( (8#$mode & 0022) == 0 )) || exit 15
-  acl=$(ls -lden "$1") || exit 15
-  [[ "$acl" != *" allow "* ]] || exit 15
+  [[ ! -L "$1" && "$(stat -f %u "$1")" == 0 ]] || return 15
+  mode=$(stat -f %Lp "$1") || return 15
+  (( (8#$mode & 0022) == 0 )) || return 15
+  acl=$(ls -lden "$1") || return 15
+  [[ "$acl" != *" allow "* ]] || return 15
 }
 for path in / /Library '/Library/Application Support' "$base" "$RES"; do
   [[ -d "$path" ]] || exit 15
@@ -128,7 +128,7 @@ ticket_matches() {
   local key inode
   [[ -f "$ticket" && ! -L "$ticket" &&
      "$(stat -f '%u:%g:%Lp:%l:%z' "$ticket")" == 0:0:644:1:37 ]] || return 1
-  secure_path "$ticket"
+  secure_path "$ticket" || return 1
   IFS= read -r key <"$ticket" || return 1
   [[ "$key" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || return 1
   inode=$(stat -f %i "$ticket") || return 1

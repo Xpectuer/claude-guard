@@ -21,12 +21,22 @@ sed -e '/\/usr\/bin\/perl .*alarm 10/c\
     -e 's|= 0:1:644|= "$UID48:1:644"|' -e 's|chmod -N |true |' -e 's|chmod +a |true |' \
     -e 's|chown(0,0,$g)==1|1|' -e 's|opened($dst,0)|opened($dst,$uid)|' "$d/f" > "$d/mock"
 ! grep -Eq '/(ps|launchctl|pgrep) |^enter48 \|\||^prepare48 \|\|' "$d/mock" || exit 1
+# Replay actual GUI teardown branches with synthetic network functions only.
+sed -n '/^restore_dns_session() {$/,/^}$/p' "$r/stop-mihomo.sh" >"$d/dns"
+sed -n '/^unload48 "\$requested48"/,$p' "$r/stop-mihomo.sh" | sed 's|/sbin/route |fake_route |g' >"$d/stop"
+sed -n '/^rememberTun48()/,/^abort_start() {/p' "$r/start-mihomo.sh" | sed '$d' >"$d/ready"
+sed -n '/^abort_start() {$/,/^}$/p' "$r/start-mihomo.sh" >"$d/abort"
+sed -n '/^rollback_host_routes() {$/,/^}$/p' "$r/start-mihomo.sh" | sed 's|/sbin/route |fake_route |g' >>"$d/abort"
+! grep -E '/(sbin|usr/sbin)/|launchctl ' "$d/stop" "$d/ready" "$d/dns" "$d/abort" || exit 1
+test -s "$d/stop" && test -s "$d/ready" || exit 1
 . "$d/mock"
 cd "$d"
 mkdir meta run user bundle
 BASE48="$d"; RUN48="$d/run"; META48="$d/meta"; RES="$d/bundle"; UID48=$(id -u)
 LABEL48=com.claudeguard.mvp.core
 RUNTIME_DIR="$d/user"; PIDF="$RUNTIME_DIR/mihomo.pid"
+TUN_NAME_FILE="$RUNTIME_DIR/tun.name"; DNS_SESSION="$RUNTIME_DIR/dns-session"
+ROUTES_OWNED="$RUNTIME_DIR/routes-owned"
 MARK48="$META48/config.present"; MIHOMO="$META48/mihomo"
 CFG="$RUN48/runtime.yaml"; ENGINE="$RUN48/engine"; LOG="$META48/mihomo.log"
 # FD kernel lock: contention, non-unlinking release, inherited holder and reacquisition.
@@ -126,9 +136,12 @@ reset48() {
   mode=$1
 }
 clear48() {
-  dispose48 "$issued48"
+  unload48 "$issued48"
+  matches48 "$issued48" && [ -f "$CFG" ] || exit 1
+  rm -f "$PIDF"
+  finalize48 "$issued48"
   [ ! -e "$CFG" ] && [ ! -e "$MARK48" ] && [ ! -e "$plist48" ] || exit 1
-  denied dispose48 "$issued48"
+  denied unload48 "$issued48"
   [ "$(tr '\n' ' ' <calls)" = "$1" ] || exit 1
 }
 fake_pgrep() { return 1; }
@@ -153,16 +166,17 @@ assert p['RunAtLoad'] and not p['KeepAlive'] and not p['EnablePressuredExit']
 assert 'ProcessType' not in p and 'synthetic' not in str(p)
 assert p['ProgramArguments'][0] == p['Program'] and p['ProgramArguments'][-1].endswith('/run/runtime.yaml')
 PY
-dispose48 "$issued48"
+unload48 "$issued48"
+finalize48 "$issued48"
 echo 'synthetic handoff, duplicate start, plist, pre-bootstrap abort passed'
 reset48 success
 launch48
 ready48
 birth=reused
-denied dispose48 "$issued48"
+denied unload48 "$issued48"
 birth=first
 for s in unreadable denied replaced; do
-  echo "$s" >state; denied dispose48 "$issued48"
+  echo "$s" >state; denied unload48 "$issued48"
   [ -f "$MARK48" ] && [ -f "$CFG" ] && [ "$(cat calls)" = bootstrap ] || exit 1
 done
 echo running >state
@@ -179,18 +193,18 @@ launch48
 registering48=0
 B=$issued48
 [ "$B" != "$A" ] || exit 1
-denied dispose48
-denied dispose48 "$A"
-denied dispose48 unknown
-denied dispose48 "$B" extra
+denied unload48
+denied unload48 "$A"
+denied unload48 unknown
+denied unload48 "$B" extra
 # Recreate the marker with identical bytes but another inode, then put it back.
 mv "$MARK48" held
 cp held "$MARK48"
-denied dispose48 "$B"
+denied unload48 "$B"
 mv held "$MARK48"
 # A changed identity with the same PID is not the originally observed instance.
 birth=reused
-denied dispose48 "$B"
+denied unload48 "$B"
 birth=generationB
 [ "$(cat calls)" = bootstrap ] && [ "$(cat state)" = running ] &&
   [ -f "$CFG" ] && [ -f "$plist48" ] && matches48 "$B" || exit 1
@@ -205,10 +219,78 @@ for m in fail lost early mismatch; do
     *) clear48 'bootstrap bootout ';;
   esac
 done
+(
+  . ./dns
+  . ./abort
+  say() { :; }
+  flush_dns() { :; }
+  dns_session_field() { case "$1" in created) date +%s;; service) echo fixture;; empty) echo 1;; esac; }
+  dns_session_servers() { :; }
+  NETSETUP=fake_dns
+  fake_dns() { [[ "$fault" != *dns* ]]; }
+  fake_route() { [[ "$fault" != *route* ]] && rm -f live-route; }
+  half_route_entry() { :; }
+  same_host() { [ -f live-route ]; }
+  owned_field() { echo gateway; }
+  owned_list() { if [ "$1" = host-scoped ]; then echo fixture; fi; }
+  load_routes_owned() {
+    ROUTES_OWNED_VALID=0; OWNED_IFACE=mock; OWNED_GW=""; OWNED_TUN=utun42
+    if [ -f "$ROUTES_OWNED" ]; then ROUTES_OWNED_VALID=1; fi
+  }
+  tun_iface() { if [ -f live-tun ]; then echo utun42; fi; }
+  destroy_tun() { if [[ "$fault" != *tun* ]]; then rm -f live-tun; fi; }
+  tunGone48() { [ ! -f live-tun ]; }
+  write_routes_owned() { touch "$ROUTES_OWNED"; }
+  rollback_net_routes() { :; }
+  CORRUPTED_PREFIXES=""; OWN_TUN=1; TUN=utun42; PRE_TUN=""
+  DNS_SESSION_OURS=1; GW_HOST_ADDED=0; PHYS_GW=gateway; PHYS_IF=mock
+  ADDED_NET_ROUTES=""; ADDED_SCOPED_HOSTS=fixture; ADDED_UNSCOPED_HOSTS=""
+  for scenario in normal route dns route-dns tun interrupted abort-route abort-dns abort-tun ready-tun; do
+    fault=$scenario
+    reset48 success
+    mkdir "$ENGINE"
+    launch48
+    requested48=$issued48
+    touch live-tun
+    if [ "$scenario" != ready-tun ]; then
+      touch "$DNS_SESSION" live-route
+      echo utun42 >"$TUN_NAME_FILE"
+      [[ "$scenario" = abort-* ]] || touch "$ROUTES_OWNED"
+    fi
+    rc=0
+    case "$scenario" in
+      normal) (set +e; . ./stop) || exit 1;;
+      interrupted) (unload48 "$issued48" && exit 92) || rc=$?; [ "$rc" = 92 ] || exit 1;;
+      ready-*) (set +e; ready48() { return 1; }; . ./ready) || rc=$?; [ "$rc" = 21 ] || exit 1;;
+      abort-*) (set +e; . ./ready; abort_start test) || rc=$?; [ "$rc" = 21 ] || exit 1;;
+      *) (set +e; . ./stop) || rc=$?; [ "$rc" = 23 ] || exit 1;;
+    esac
+    if [ "$scenario" != normal ]; then
+      [ -f "$CFG" ] && [ -d "$ENGINE" ] && [ -f "$RUN48/identity" ] &&
+        [ -f "$plist48" ] && matches48 "$issued48" && [ "$(cat state)" = absent ] || exit 1
+      case "$fault" in *route*) test -f "$ROUTES_OWNED" || exit 1;; esac
+      case "$fault" in *dns*) test -f "$DNS_SESSION" || exit 1;; esac
+      case "$fault" in *tun*) test -f "$TUN_NAME_FILE" || exit 1;; esac
+      denied prepare48
+      denied unload48 "$A"
+      denied unload48 ""
+      denied finalize48 "$A"
+      denied finalize48 "$issued48"
+      matches48 "$issued48" && [ -f "$CFG" ] || exit 1
+      fault=none
+      (set +e; . ./stop) || exit 1
+    fi
+    for path in "$CFG" "$MARK48" "$ENGINE" "$plist48" "$RUN48/identity" "$ROUTES_OWNED" "$DNS_SESSION" "$TUN_NAME_FILE" live-route live-tun; do
+      [ ! -e "$path" ] || exit 1
+    done
+    [ "$(tr '\n' ' ' <calls)" = 'bootstrap bootout ' ] || exit 1
+    echo "$scenario passed, one bootout"
+  done
+)
 for m in stuck orphan; do
   reset48 "$m"
   launch48
-  denied dispose48 "$issued48"
+  denied unload48 "$issued48"
   [ -f "$MARK48" ] && [ -f "$CFG" ] && [ -f "$plist48" ] || exit 1
   [ "$(tr '\n' ' ' <calls)" = 'bootstrap bootout ' ] || exit 1
 done

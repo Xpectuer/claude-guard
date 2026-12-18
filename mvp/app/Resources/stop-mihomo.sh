@@ -46,7 +46,7 @@ finish48() {
   local status=$?
   trap - EXIT
   if [ "$rollback48" = 1 ]; then
-    dispose48 "$issued48" || { echo 'ERROR: incomplete GUI cleanup' >&2; status=21; }
+    unload48 "$issued48" && finalize48 "$issued48" || { echo 'ERROR: incomplete GUI cleanup' >&2; status=21; }
   fi
   /bin/rmdir "$BASE48/lock" || status=18
   exec 9>&-
@@ -164,7 +164,7 @@ ready48() {
 matches48() {
   [ "$#" = 1 ] && ticket48 && [ "$ticketValue48" = "$1" ]
 }
-dispose48() {
+unload48() {
   local first n
   rollback48=0
   [ "$#" = 1 ] && matches48 "$1" && inspect48 || return 1
@@ -179,12 +179,32 @@ dispose48() {
     if [ -z "$info48" ] && quiet48; then break; fi
     n=$((n+1)); sleep 0.2
   done
-  [ "$n" -lt 40 ] && matches48 "$1" || return 1
+  [ "$n" -lt 40 ] && matches48 "$1"
+}
+# No destructive finalization on a failed or interrupted network rollback.
+# An unloaded job can re-enter unload48 with the original ticket.
+finalize48() {
+  local f
+  [ "$#" = 1 ] && matches48 "$1" && [ -z "${ROUTE_PROBLEM:-}" ] &&
+    [ "${rollbackProblem48:-0}" = 0 ] || return 1
+  for f in "$PIDF" "$TUN_NAME_FILE" "$ROUTES_OWNED" "$DNS_SESSION"; do
+    absent48 "$f" || return 1
+  done
+  query48 "$LABEL48" && [ -z "$info48" ] && quiet48 && matches48 "$1" || return 1
+  if ! absent48 "$RUN48/identity"; then file48 "$RUN48/identity" 600 || return 1; fi
   if ! absent48 "$CFG"; then file48 "$CFG" 600 || return 1; fi
   if ! absent48 "$plist48"; then file48 "$plist48" 644 || return 1; fi
   if ! absent48 "$ENGINE"; then dir48 "$ENGINE" 700 && rm -rf "$ENGINE" || return 1; fi
   rm -f "$CFG" "$plist48" "$RUN48/identity" &&
-    absent48 "$CFG" && absent48 "$plist48" && matches48 "$1" && rm "$MARK48" && absent48 "$MARK48"
+    absent48 "$CFG" && absent48 "$ENGINE" && absent48 "$RUN48/identity" &&
+    absent48 "$plist48" && matches48 "$1" && rm "$MARK48" && absent48 "$MARK48"
+}
+# A failed interface lookup alone does not prove removal.
+tunGone48() {
+  local names
+  [ -n "$1" ] || return 0
+  names=$(/sbin/ifconfig -l) && [ -n "$names" ] || return 1
+  case " $names " in *" $1 "*) return 1;; esac
 }
 if [ "${0##*/}" = start-mihomo.sh ]; then return 0; fi
 # GUI_ONLY_END
@@ -310,6 +330,9 @@ load_routes_owned() {
   now="$(/bin/date +%s)"
   age=$((now - created))
   if [ "${proto:-}" != "1" ] || [ "$created" -eq 0 ] || [ "$age" -gt 43200 ] || [ "$age" -lt -300 ]; then
+# GUI_ONLY_BEGIN
+    return 1
+# GUI_ONLY_END
     mv -f "$ROUTES_OWNED" "$ROUTES_OWNED_STALE" 2>/dev/null || rm -f "$ROUTES_OWNED"
     say "WARN: ignored stale routes-owned (protocol ${proto:-none}, ${age}s old); only provable MVP routes are removed"
     return 0
@@ -349,6 +372,9 @@ restore_dns_session() {
   esac
   age=$((now - created))
   if [ -z "$svc" ] || [ "$created" -eq 0 ] || [ "$age" -gt 43200 ] || [ "$age" -lt -300 ]; then
+# GUI_ONLY_BEGIN
+    return 1
+# GUI_ONLY_END
     mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
     say "WARN: ignored stale DNS session (service: ${svc:-unknown}, ${age}s old); it was not applied"
     flush_dns
@@ -494,7 +520,7 @@ for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "$CFG" | grep -v grep | a
 done
 # GUI_ONLY_BEGIN
 CLI_ONLY_267
-dispose48 "$requested48" || { echo "ERROR: GUI ownership or unload unconfirmed" >&2; exit 21; }
+unload48 "$requested48" || { echo "ERROR: GUI ownership or unload unconfirmed" >&2; exit 21; }
 rm -f "$PIDF"
 flush_dns
 # GUI_ONLY_END
@@ -502,6 +528,9 @@ flush_dns
 # 0.2.7: read what start installed before touching the routing table. A file
 # from another day is renamed .stale and never used for deletion.
 load_routes_owned
+# GUI_ONLY_BEGIN
+if [ "$?" != 0 ]; then invalidRoutes48=1; fi
+# GUI_ONLY_END
 
 # ---- 0.2.4: remove the MVP TUN, prove it is ours --------------------------
 # Killing mihomo normally destroys utun and macOS drops its routes with it.
@@ -525,7 +554,15 @@ case "${TUN:-}" in
   '') ;;
   *) say "not destroying ${TUN}: not a utun interface" ;;
 esac
+# GUI_ONLY_BEGIN
+if tunGone48 "$TUN"; then
+# GUI_ONLY_END
 rm -f "$TUN_NAME_FILE"
+# GUI_ONLY_BEGIN
+else
+  rollbackProblem48=1
+fi
+# GUI_ONLY_END
 
 # ---- 0.2.3/0.2.7: undo the IPv4 takeover without touching anyone else's ----
 # Only a route that still provably belongs to the MVP tunnel — the interface is
@@ -600,6 +637,9 @@ if [ "$ROUTES_OWNED_VALID" = "1" ] && [ -n "$OWNED_IFACE" ]; then
         /sbin/route -n delete -host "$ip" >/dev/null 2>&1
       fi
       if [ "$?" = 0 ]; then
+# GUI_ONLY_BEGIN
+        if same_host "$ip" "$mode" "$OWNED_IFACE" "$via"; then ROUTE_PROBLEM="host route remained"; fi
+# GUI_ONLY_END
         HOSTS_REMOVED="$HOSTS_REMOVED $ip"
       else
         ROUTE_PROBLEM="failed to remove $mode host route $ip"
@@ -612,6 +652,9 @@ if [ "$ROUTES_OWNED_VALID" = "1" ] && [ -n "$OWNED_IFACE" ]; then
     if ! same_host "$OWNED_GW" unscoped "$OWNED_IFACE" ""; then
       say "gateway host route $OWNED_GW missing or changed; left alone"
     elif /sbin/route -n delete -host "$OWNED_GW" >/dev/null 2>&1; then
+# GUI_ONLY_BEGIN
+      if same_host "$OWNED_GW" unscoped "$OWNED_IFACE" ""; then ROUTE_PROBLEM="gateway route remained"; fi
+# GUI_ONLY_END
       say "removed owned gateway host route: $OWNED_GW"
     else
       ROUTE_PROBLEM="failed to remove gateway host route $OWNED_GW"
@@ -627,6 +670,10 @@ if [ -n "$FOREIGN_HALVES" ]; then
 fi
 
 if [ -f "$ROUTES_OWNED" ]; then
+# GUI_ONLY_BEGIN
+  if [ "${invalidRoutes48:-0}" = 1 ]; then ROUTE_PROBLEM="unverified route record"; fi
+  if [ "${rollbackProblem48:-0}" != 0 ]; then ROUTE_PROBLEM="TUN cleanup unconfirmed"; fi
+# GUI_ONLY_END
   if [ -n "$ROUTE_PROBLEM" ]; then
     say "WARN: keeping routes-owned for a retry (an MVP half route is still present)"
   else
@@ -667,6 +714,9 @@ if [ -n "$ROUTE_PROBLEM" ]; then
   exit 23
 fi
 
+# GUI_ONLY_BEGIN
+finalize48 "$requested48" || { echo "ERROR: GUI cleanup pending" >&2; exit 23; }
+# GUI_ONLY_END
 if [ -n "$FOREIGN_HALVES" ]; then
   echo "WARN: foreign 0/1 or 128/1 route left in place (not MVP-owned; check 64/2 and 128/1 in log)" >&2
 elif [ -n "$CORRUPTED_PREFIXES" ]; then

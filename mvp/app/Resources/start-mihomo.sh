@@ -279,6 +279,9 @@ restore_dns_session() {
   esac
   age=$((now - created))
   if [ -z "$svc" ] || [ "$created" -eq 0 ] || [ "$age" -gt 43200 ] || [ "$age" -lt -300 ]; then
+# GUI_ONLY_BEGIN
+    return 1
+# GUI_ONLY_END
     mv -f "$DNS_SESSION" "$DNS_SESSION_STALE" 2>/dev/null || rm -f "$DNS_SESSION"
     say "WARN: ignored stale DNS session (service: ${svc:-unknown}, ${age}s old); it was not applied"
     flush_dns
@@ -648,7 +651,7 @@ prepare48() {
   /usr/bin/pgrep -f 'claude-guard-service' >/dev/null 2>&1
   [ "$?" = 1 ] || return 1
   query48 "$LABEL48" && [ -z "$info48" ] && quiet48 || return 1
-  for p in "$META48/"*.plist "$MARK48" "$CFG" "$RUN48/identity" "$PIDF"; do absent48 "$p" || return 1; done
+  for p in "$META48/"*.plist "$MARK48" "$CFG" "$RUN48/identity" "$PIDF" "$ROUTES_OWNED" "$DNS_SESSION" "$TUN_NAME_FILE"; do absent48 "$p" || return 1; done
   for p in "$CONSOLE_HOME" "$CONSOLE_HOME/Library" "$CONSOLE_HOME/Library/Application Support" "$RUNTIME_DIR"; do
     [ -d "$p" ] && [ ! -L "$p" ] || return 1
   done
@@ -932,18 +935,48 @@ same_host() {
 rollback_host_routes() {
   rb=""
   for ip in $ADDED_SCOPED_HOSTS; do
+# GUI_ONLY_BEGIN
+    if same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW"; then
+      /sbin/route -n delete -host "$ip" -ifscope "$PHYS_IF" >/dev/null 2>&1 || rollbackProblem48=1
+      same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW" && rollbackProblem48=1
+    fi
+    : <<'CLI_HOST_scoped'
+# GUI_ONLY_END
     same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW" &&
       /sbin/route -n delete -host "$ip" -ifscope "$PHYS_IF" >/dev/null 2>&1 || true
+# GUI_ONLY_BEGIN
+CLI_HOST_scoped
+# GUI_ONLY_END
     rb="${rb:+$rb }${ip}(ifscope:$PHYS_IF)"
   done
   for ip in $ADDED_UNSCOPED_HOSTS; do
+# GUI_ONLY_BEGIN
+    if same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW"; then
+      /sbin/route -n delete -host "$ip" >/dev/null 2>&1 || rollbackProblem48=1
+      same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW" && rollbackProblem48=1
+    fi
+    : <<'CLI_HOST_unscoped'
+# GUI_ONLY_END
     same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW" &&
       /sbin/route -n delete -host "$ip" >/dev/null 2>&1 || true
+# GUI_ONLY_BEGIN
+CLI_HOST_unscoped
+# GUI_ONLY_END
     rb="${rb:+$rb }${ip}"
   done
   if [ "$GW_HOST_ADDED" = "1" ] && [ -n "$PHYS_GW" ]; then
+# GUI_ONLY_BEGIN
+    if same_host "$PHYS_GW" unscoped "$PHYS_IF" ""; then
+      /sbin/route -n delete -host "$PHYS_GW" >/dev/null 2>&1 || rollbackProblem48=1
+      same_host "$PHYS_GW" unscoped "$PHYS_IF" "" && rollbackProblem48=1
+    fi
+    : <<'CLI_HOST_gateway'
+# GUI_ONLY_END
     same_host "$PHYS_GW" unscoped "$PHYS_IF" "" &&
       /sbin/route -n delete -host "$PHYS_GW" >/dev/null 2>&1 || true
+# GUI_ONLY_BEGIN
+CLI_HOST_gateway
+# GUI_ONLY_END
     rb="${rb:+$rb }${PHYS_GW}(gateway)"
     GW_HOST_ADDED=0
   fi
@@ -961,6 +994,10 @@ rollback_net_routes() {
     e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
     if [ -n "$TUN" ] && [ "${e_iface:-}" = "$TUN" ]; then
       /sbin/route delete -net "$net" -interface "$TUN" >/dev/null 2>&1 || true
+# GUI_ONLY_BEGIN
+      entry=$(half_route_entry "$net") || rollbackProblem48=1
+      if [ "${entry%% *}" = "$TUN" ]; then rollbackProblem48=1; fi
+# GUI_ONLY_END
       say "rolled back fallback net route: $net"
     fi
   done
@@ -1006,8 +1043,23 @@ if ! kill -0 "$NEWPID" 2>/dev/null; then
   tail -n 20 "$LOG" >&2 2>/dev/null || true
 # GUI_ONLY_BEGIN
 CLI_ONLY_876
+# Record a newly observed interface before attempting teardown. Never
+# adopt an interface that was present at launch.
+rememberTun48() {
+  cleanupTun48=$(tun_iface)
+  if [ "$OWN_TUN" = 1 ]; then cleanupTun48=$TUN
+  elif [ "$cleanupTun48" = "$PRE_TUN" ]; then cleanupTun48=""; fi
+  [ -n "$cleanupTun48" ] || return 0
+  case "$cleanupTun48" in utun[0-9]*) ;; *) return 1;; esac
+  if absent48 "$TUN_NAME_FILE"; then
+    (umask 022; set -C; printf '%s\n' "$cleanupTun48" >"$TUN_NAME_FILE") || return 1
+  fi
+  [ -f "$TUN_NAME_FILE" ] && [ ! -L "$TUN_NAME_FILE" ] &&
+    [ "$(cat "$TUN_NAME_FILE")" = "$cleanupTun48" ]
+}
 if ! ready48; then
-  dispose48 "$issued48" || exit 21
+  rememberTun48 || rollbackProblem48=1
+  unload48 "$issued48" || exit 21
   echo "ERROR: mihomo exited during startup" >&2
 # GUI_ONLY_END
   rm -f "$PIDF"
@@ -1017,8 +1069,14 @@ if ! ready48; then
   elif [ -n "$STALE_TUN" ]; then
     say "not destroying $STALE_TUN: it existed before this launch"
   fi
+# GUI_ONLY_BEGIN
+  [ "${rollbackProblem48:-0}" = 0 ] && tunGone48 "$cleanupTun48" || exit 21
+# GUI_ONLY_END
   rm -f "$TUN_NAME_FILE"
   flush_dns
+# GUI_ONLY_BEGIN
+  finalize48 "$issued48" || exit 21
+# GUI_ONLY_END
   exit 20
 fi
 
@@ -1040,7 +1098,11 @@ abort_start() {
   kill -KILL "$NEWPID" 2>/dev/null || true
 # GUI_ONLY_BEGIN
 CLI_ONLY_896
-  dispose48 "$issued48" || exit 21
+  rememberTun48 || rollbackProblem48=1
+  if [ -n "$ADDED_NET_ROUTES$ADDED_SCOPED_HOSTS$ADDED_UNSCOPED_HOSTS" ] || [ "$GW_HOST_ADDED" = 1 ]; then
+    if absent48 "$ROUTES_OWNED"; then write_routes_owned || rollbackProblem48=1; fi
+  fi
+  unload48 "$issued48" || exit 21
 # GUI_ONLY_END
   rm -f "$PIDF"
   rollback_net_routes
@@ -1054,14 +1116,27 @@ CLI_ONLY_896
       destroy_tun "$FAILED_TUN"
     fi
   fi
+# GUI_ONLY_BEGIN
+  if [ "${rollbackProblem48:-0}" = 0 ] && tunGone48 "$cleanupTun48"; then
+# GUI_ONLY_END
   rm -f "$TUN_NAME_FILE"
+# GUI_ONLY_BEGIN
+  else rollbackProblem48=1; fi
+# GUI_ONLY_END
   rollback_host_routes
+# GUI_ONLY_BEGIN
+  if [ "${rollbackProblem48:-0}" = 0 ]; then
+# GUI_ONLY_END
   rm -f "$ROUTES_OWNED"
+# GUI_ONLY_BEGIN
+  fi
+# GUI_ONLY_END
   if [ "$DNS_SESSION_OURS" = "1" ]; then
     restore_dns_session "start aborted"
   fi
   flush_dns
 # GUI_ONLY_BEGIN
+  finalize48 "$issued48" || exit 21
 : <<'CLI_ONLY_923'
 # GUI_ONLY_END
   tail -n 20 "$LOG" >&2 2>/dev/null || true

@@ -172,6 +172,15 @@ class Session(unittest.TestCase):
         self.assertNotIn('sudo ', suffix)
         self.assertNotIn('/bin/launchctl', prefix + suffix)
         self.assertNotIn('route -n', suffix)
+        prefix = prefix.replace('ls() {', """ls() {
+  if [[ "$2" == */stop.ticket && -e "$FAKE_BASE/fault" ]]; then
+    case "$(cat "$FAKE_BASE/fault")" in
+      acl) echo '0: everyone allow write'; return;;
+      path) return 1;;
+      late) if [[ -e "$FAKE_BASE/seen" ]]; then echo '0: everyone allow write'; return; fi; touch "$FAKE_BASE/seen";;
+    esac
+  fi
+""")
         self.script.write_text(prefix + suffix)
         session = self.base / 'session'
         ticket = session / 'stop.ticket'
@@ -227,6 +236,14 @@ class Session(unittest.TestCase):
             self.assertEqual(key(), b)
             self.assertTrue(cfg.exists())
             self.assertFalse(sentinel.exists())
+        fault = self.base / 'fault'
+        for failure in ('acl', 'path', 'late'):
+            fault.write_text(failure)
+            run('stop', b, 18)
+            self.assertFalse((self.base / 'lock').exists())
+            self.assertEqual(key(), b)
+            self.assertTrue(cfg.exists())
+        fault.unlink()
         run('stop', b, 0)
         self.assertFalse(cfg.exists() or ticket.exists())
         run('stop', b, 18)
