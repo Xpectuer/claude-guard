@@ -313,6 +313,18 @@ restore_dns_session() {
 # entry that provably resolves into the MVP TUN). The file is line based:
 #   protocol/ session/ created/ tun/ iface/ half: <net>/ host: <ip>
 write_routes_owned() {
+# GUI_ONLY_BEGIN
+  local prefixes48
+  # For abort, journal only confirmed successful additions, before any
+  # rollback lookup. A failed observation must never manufacture ownership.
+  if [ "${1:-}" = abort ]; then
+    prefixes48=""
+    for net48 in $ADDED_NET_ROUTES; do prefixes48="$prefixes48$net48 $TUN
+"; done
+  else
+    prefixes48=$(short_prefix_entries) || return 1
+  fi
+# GUI_ONLY_END
   tmp="$ROUTES_OWNED.tmp.$$"
   {
     printf '# Claude Guard MVP owned routes — stop removes only what is listed here.\n'
@@ -326,7 +338,14 @@ write_routes_owned() {
     fi
     printf 'via: %s\n' "$PHYS_GW"
     for ip in $HOST_ROUTE_IPS; do printf 'target: %s\n' "$ip"; done
+# GUI_ONLY_BEGIN
+    printf '%s\n' "$prefixes48" | /usr/bin/awk -v tun="$TUN" '$2 == tun { print "half: " $1 }' || return 1
+    : <<'CLI_HALF_RECORD'
+# GUI_ONLY_END
     short_prefix_entries | /usr/bin/awk -v tun="$TUN" '$2 == tun { print "half: " $1 }'
+# GUI_ONLY_BEGIN
+CLI_HALF_RECORD
+# GUI_ONLY_END
     for ip in $ADDED_SCOPED_HOSTS; do
       printf 'host: %s\n' "$ip"
       printf 'host-scoped: %s\n' "$ip"
@@ -555,12 +574,19 @@ destroy_tun() {
   # unscoped reject routes while both MVP addresses still identify it.
   if /sbin/ifconfig "$gone" | grep -Fq 'inet6 fdca:6a75:6172::1 '; then
     for half6 in ::/1 8000::/1; do
+# GUI_ONLY_BEGIN
+      releaseReject48 "$half6" "$gone" || { rollbackProblem48=1; return 1; }
+      : <<'CLI_REJECT_46'
+# GUI_ONLY_END
       if /usr/sbin/netstat -rn -f inet6 | /usr/bin/awk -v p="$half6" -v dev="$gone" '
         $1==p && $3 ~ /R/ && $3 !~ /I/ && $4==dev { found=1 }
         END { exit !found }'; then
         /sbin/route -n delete -inet6 "$half6" -interface "$gone" ||
           say "WARN: could not remove IPv6 reject $half6 on $gone"
       fi
+# GUI_ONLY_BEGIN
+CLI_REJECT_46
+# GUI_ONLY_END
     done
     /sbin/ifconfig "$gone" inet6 fdca:6a75:6172::1 -alias || say "WARN: IPv6 alias cleanup failed"
   fi
@@ -936,10 +962,7 @@ rollback_host_routes() {
   rb=""
   for ip in $ADDED_SCOPED_HOSTS; do
 # GUI_ONLY_BEGIN
-    if same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW"; then
-      /sbin/route -n delete -host "$ip" -ifscope "$PHYS_IF" >/dev/null 2>&1 || rollbackProblem48=1
-      same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW" && rollbackProblem48=1
-    fi
+    releaseHost48 "$ip" scoped "$PHYS_IF" "$PHYS_GW" || rollbackProblem48=1
     : <<'CLI_HOST_scoped'
 # GUI_ONLY_END
     same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW" &&
@@ -951,10 +974,7 @@ CLI_HOST_scoped
   done
   for ip in $ADDED_UNSCOPED_HOSTS; do
 # GUI_ONLY_BEGIN
-    if same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW"; then
-      /sbin/route -n delete -host "$ip" >/dev/null 2>&1 || rollbackProblem48=1
-      same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW" && rollbackProblem48=1
-    fi
+    releaseHost48 "$ip" unscoped "$PHYS_IF" "$PHYS_GW" || rollbackProblem48=1
     : <<'CLI_HOST_unscoped'
 # GUI_ONLY_END
     same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW" &&
@@ -966,10 +986,7 @@ CLI_HOST_unscoped
   done
   if [ "$GW_HOST_ADDED" = "1" ] && [ -n "$PHYS_GW" ]; then
 # GUI_ONLY_BEGIN
-    if same_host "$PHYS_GW" unscoped "$PHYS_IF" ""; then
-      /sbin/route -n delete -host "$PHYS_GW" >/dev/null 2>&1 || rollbackProblem48=1
-      same_host "$PHYS_GW" unscoped "$PHYS_IF" "" && rollbackProblem48=1
-    fi
+    releaseHost48 "$PHYS_GW" unscoped "$PHYS_IF" "" || rollbackProblem48=1
     : <<'CLI_HOST_gateway'
 # GUI_ONLY_END
     same_host "$PHYS_GW" unscoped "$PHYS_IF" "" &&
@@ -989,17 +1006,20 @@ CLI_HOST_gateway
 
 rollback_net_routes() {
   for net in $ADDED_NET_ROUTES; do
+# GUI_ONLY_BEGIN
+    releaseHalf48 "$net" "$TUN" yes "" || rollbackProblem48=1
+    : <<'CLI_NET_46'
+# GUI_ONLY_END
     entry="$(half_route_entry "$net")"
     [ -n "$entry" ] || continue
     e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
     if [ -n "$TUN" ] && [ "${e_iface:-}" = "$TUN" ]; then
       /sbin/route delete -net "$net" -interface "$TUN" >/dev/null 2>&1 || true
-# GUI_ONLY_BEGIN
-      entry=$(half_route_entry "$net") || rollbackProblem48=1
-      if [ "${entry%% *}" = "$TUN" ]; then rollbackProblem48=1; fi
-# GUI_ONLY_END
       say "rolled back fallback net route: $net"
     fi
+# GUI_ONLY_BEGIN
+CLI_NET_46
+# GUI_ONLY_END
   done
   ADDED_NET_ROUTES=""
 }
@@ -1100,7 +1120,7 @@ abort_start() {
 CLI_ONLY_896
   rememberTun48 || rollbackProblem48=1
   if [ -n "$ADDED_NET_ROUTES$ADDED_SCOPED_HOSTS$ADDED_UNSCOPED_HOSTS" ] || [ "$GW_HOST_ADDED" = 1 ]; then
-    if absent48 "$ROUTES_OWNED"; then write_routes_owned || rollbackProblem48=1; fi
+    if absent48 "$ROUTES_OWNED"; then write_routes_owned abort || rollbackProblem48=1; fi
   fi
   unload48 "$issued48" || exit 21
 # GUI_ONLY_END

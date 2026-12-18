@@ -1,4 +1,5 @@
 """Offline only. Run with /usr/bin/python3 on macOS. Never build or run a product."""
+from Fence import check as fence, selftest
 import fcntl
 import hashlib
 from pathlib import Path
@@ -40,6 +41,7 @@ class Derivation(unittest.TestCase):
                 (root / target).mkdir()
 
             def derive(target, code):
+                fence(code)
                 return subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", code],
                                       env=dict(HERE=tmp, CLI=str(root / target), BUILD=tmp,
                                                APP=str(root / "pkg"), PATH="/usr/bin:/bin"),
@@ -81,15 +83,15 @@ stat() {
 }
 ls() { echo "${ACL_TEST:-ok}"; }
 id() { echo 501; }
-dscl() { echo "NFSHomeDirectory: $FAKE_HOME"; }
-kill() { echo "kill $*" >> "$TRACE"; exit 99; }
-launchctl() {
+fake_dscl() { echo "NFSHomeDirectory: $FAKE_HOME"; }
+fake_kill() { echo "kill $*" >> "$TRACE"; exit 99; }
+fake_launchctl() {
   echo "launchctl $*" >> "$TRACE"
   [[ -d "$base/lock" ]] || exit 99
   echo "${REPLY_TEST:-Could not find service \"com.claudeguard.mvp.core\" in domain for system}" >&2
   return "${JOB_TEST:-113}"
 }
-ps() {
+fake_ps() {
   echo "ps $*" >> "$TRACE"
   if [[ -n "${LATE:-}" ]]; then : > "$input/gui-start.pending"; fi
   echo "${PS_TEST:-synthetic}"
@@ -122,7 +124,9 @@ class Session(unittest.TestCase):
         src = (MVP / "cli/session.sh").read_text().split('RUNTIME_DIR="$base/session"')[0]
         src = src.replace("base='/Library/Application Support/ClaudeGuardMVP'", STUBS + '\nbase="$FAKE_BASE"')
         src = src.replace("for path in / /Library '/Library/Application Support'", "for path in")
-        src = src.replace("/bin/launchctl", "launchctl")
+        src = src.replace("/bin/launchctl", "fake_launchctl").replace("$(dscl ", "$(fake_dscl ").replace("\nps -axww", "\nfake_ps -axww")
+        selftest()
+        fence(src)
         self.assertNotIn("/Library/Application Support/ClaudeGuardMVP'", src)
         self.assertNotIn("sudo ", src)
         self.assertNotIn("/bin/launchctl", src)
@@ -181,6 +185,7 @@ class Session(unittest.TestCase):
     esac
   fi
 """)
+        fence(prefix + suffix)
         self.script.write_text(prefix + suffix)
         session = self.base / 'session'
         ticket = session / 'stop.ticket'

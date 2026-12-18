@@ -16,19 +16,30 @@ done
 sed -n '/^absent48()/,/^if .*0##/p' "$r/stop-mihomo.sh" | sed '$d' > "$d/f"
 sed -n '/^migrate48()/,/^prepare48 ||/p' "$r/start-mihomo.sh" | sed '$d' >> "$d/f"
 sed -e '/\/usr\/bin\/perl .*alarm 10/c\
-  fake_launch "$@"' -e 's|/bin/ps |fake_ps |g' \
+  fake_launch "$@"' -e '/^enter48() {$/,/^}$/d' -e '/^ensure48() {$/,/^}$/d' \
+    -e 's|/usr/sbin/netstat |fake_netstat |g' -e 's|/sbin/route |fake_route |g' \
+    -e 's|/sbin/ifconfig |fake_ifconfig |g' -e 's|/bin/ps |fake_ps |g' \
     -e 's|/usr/bin/pgrep |fake_pgrep |g' -e 's|/dev/console|mock_console|g' \
     -e 's|= 0:1:644|= "$UID48:1:644"|' -e 's|chmod -N |true |' -e 's|chmod +a |true |' \
     -e 's|chown(0,0,$g)==1|1|' -e 's|opened($dst,0)|opened($dst,$uid)|' "$d/f" > "$d/mock"
 ! grep -Eq '/(ps|launchctl|pgrep) |^enter48 \|\||^prepare48 \|\|' "$d/mock" || exit 1
 # Replay actual GUI teardown branches with synthetic network functions only.
-sed -n '/^restore_dns_session() {$/,/^}$/p' "$r/stop-mihomo.sh" >"$d/dns"
-sed -n '/^unload48 "\$requested48"/,$p' "$r/stop-mihomo.sh" | sed 's|/sbin/route |fake_route |g' >"$d/stop"
+sed -n '/^restore_dns_session() {$/,/^}$/p' "$r/stop-mihomo.sh" | sed 's/(networksetup failed)/(mock failure)/g' >"$d/dns"
+sed -n '/^unload48 "\$requested48"/,$p' "$r/stop-mihomo.sh" | sed 's|/sbin/route |fake_route |g' | sed "/^: <<'CLI_ONLY_437'$/,/^CLI_ONLY_437$/d" >"$d/stop"
 sed -n '/^rememberTun48()/,/^abort_start() {/p' "$r/start-mihomo.sh" | sed '$d' >"$d/ready"
-sed -n '/^abort_start() {$/,/^}$/p' "$r/start-mihomo.sh" >"$d/abort"
+sed -n '/^abort_start() {$/,/^}$/p' "$r/start-mihomo.sh" | sed "/^: <<'CLI_ONLY_896'$/,/^CLI_ONLY_896$/d" >"$d/abort"
+sed -n '/^owned_field()/,/^# Negative DNS/p' "$r/stop-mihomo.sh" >"$d/records"
+sed -n '/^rollback_net_routes() {$/,/^}$/p' "$r/start-mihomo.sh" | sed 's|/sbin/route |fake_route |g' >>"$d/abort"
 sed -n '/^rollback_host_routes() {$/,/^}$/p' "$r/start-mihomo.sh" | sed 's|/sbin/route |fake_route |g' >>"$d/abort"
 ! grep -E '/(sbin|usr/sbin)/|launchctl ' "$d/stop" "$d/ready" "$d/dns" "$d/abort" || exit 1
 test -s "$d/stop" && test -s "$d/ready" || exit 1
+python3 -B mvp/tests/build48/Fence.py "$d"/{mock,ready,abort,dns,stop,records} || exit 1
+[ "${1:-}" != --check-only ] || exit 0
+# Bare names (including the shell builtin kill) cannot fall back to the host.
+for name in netstat route ifconfig launchctl kill killall pkill ps pgrep networksetup scutil dscacheutil sudo osascript dscl pfctl; do
+  eval "$name() { echo forbidden >\"\$d/blocked\"; exit 99; }"
+done
+trap 'if [ -e "$d/blocked" ]; then rm -rf "$d"; exit 99; fi; rm -rf "$d"' EXIT
 . "$d/mock"
 cd "$d"
 mkdir meta run user bundle
@@ -228,23 +239,23 @@ done
   dns_session_servers() { :; }
   NETSETUP=fake_dns
   fake_dns() { [[ "$fault" != *dns* ]]; }
-  fake_route() { [[ "$fault" != *route* ]] && rm -f live-route; }
-  half_route_entry() { :; }
-  same_host() { [ -f live-route ]; }
-  owned_field() { echo gateway; }
-  owned_list() { if [ "$1" = host-scoped ]; then echo fixture; fi; }
-  load_routes_owned() {
-    ROUTES_OWNED_VALID=0; OWNED_IFACE=mock; OWNED_GW=""; OWNED_TUN=utun42
-    if [ -f "$ROUTES_OWNED" ]; then ROUTES_OWNED_VALID=1; fi
+  fake_netstat() {
+    echo 'Destination Gateway Flags Netif'
+    echo 'default 192.0.2.1 UGSc mock'
+    if [ -f live-route ]; then echo '192.0.2.2 192.0.2.1 UHSI mock'; fi
   }
+  fake_route() { [[ "$fault" != *route* ]] && rm -f live-route; }
+  . ./records
+  ROUTES_OWNED_VALID=0; OWNED_TUN=""; OWNED_IFACE=""; OWNED_GW=""
   tun_iface() { if [ -f live-tun ]; then echo utun42; fi; }
   destroy_tun() { if [[ "$fault" != *tun* ]]; then rm -f live-tun; fi; }
   tunGone48() { [ ! -f live-tun ]; }
-  write_routes_owned() { touch "$ROUTES_OWNED"; }
-  rollback_net_routes() { :; }
+  write_routes_owned() {
+    printf 'protocol: 1\ncreated: %s\ntun: utun42\niface: mock\nvia: 192.0.2.1\nhost-scoped: 192.0.2.2\n' "$(date +%s)" >"$ROUTES_OWNED"
+  }
   CORRUPTED_PREFIXES=""; OWN_TUN=1; TUN=utun42; PRE_TUN=""
-  DNS_SESSION_OURS=1; GW_HOST_ADDED=0; PHYS_GW=gateway; PHYS_IF=mock
-  ADDED_NET_ROUTES=""; ADDED_SCOPED_HOSTS=fixture; ADDED_UNSCOPED_HOSTS=""
+  DNS_SESSION_OURS=1; GW_HOST_ADDED=0; PHYS_GW=192.0.2.1; PHYS_IF=mock
+  ADDED_NET_ROUTES=""; ADDED_SCOPED_HOSTS=192.0.2.2; ADDED_UNSCOPED_HOSTS=""
   for scenario in normal route dns route-dns tun interrupted abort-route abort-dns abort-tun ready-tun; do
     fault=$scenario
     reset48 success
@@ -255,14 +266,14 @@ done
     if [ "$scenario" != ready-tun ]; then
       touch "$DNS_SESSION" live-route
       echo utun42 >"$TUN_NAME_FILE"
-      [[ "$scenario" = abort-* ]] || touch "$ROUTES_OWNED"
+      [[ "$scenario" = abort-* ]] || write_routes_owned
     fi
     rc=0
     case "$scenario" in
       normal) (set +e; . ./stop) || exit 1;;
       interrupted) (unload48 "$issued48" && exit 92) || rc=$?; [ "$rc" = 92 ] || exit 1;;
       ready-*) (set +e; ready48() { return 1; }; . ./ready) || rc=$?; [ "$rc" = 21 ] || exit 1;;
-      abort-*) (set +e; . ./ready; abort_start test) || rc=$?; [ "$rc" = 21 ] || exit 1;;
+      abort-*) (set +e; ready48() { return 0; }; . ./ready; abort_start test) || rc=$?; [ "$rc" = 21 ] || exit 1;;
       *) (set +e; . ./stop) || rc=$?; [ "$rc" = 23 ] || exit 1;;
     esac
     if [ "$scenario" != normal ]; then
@@ -286,6 +297,113 @@ done
     [ "$(tr '\n' ' ' <calls)" = 'bootstrap bootout ' ] || exit 1
     echo "$scenario passed, one bootout"
   done
+
+  # Use the real record parser and GUI lookup/release code. Failures after
+  # a delete can leave the route live despite an acknowledgement.
+  fake_netstat() {
+    case "$fault" in
+      empty) return 0;;
+      malformed) echo 'not a table'; return 0;;
+      initial) return 1;;
+      targeted)
+        # Reach the actual host/gateway probe after all six half checks.
+        if [ "${2:-}" = -f ]; then
+          echo x >>reads
+          if [ "$(wc -l <reads)" -gt 6 ]; then return 1; fi
+        fi;;
+      post) [ ! -e deleted ] || return 1;;
+    esac
+    echo 'Destination Gateway Flags Netif'
+    echo 'default 192.0.2.1 UGSc mock'
+    if [ -f live-route ]; then
+      case "$kind" in
+        scoped) echo '192.0.2.2 192.0.2.1 UHSI mock';;
+        unscoped) echo '192.0.2.2 192.0.2.1 UHS mock';;
+        gateway) echo '192.0.2.1 link#2 UHS mock';;
+        low) echo '0/1 link#4 UCS utun42';;
+        high) echo '128.0/1 link#4 UCS utun42';;
+        foreign) echo '128.0/1 link#4 UCS other';;
+      esac
+    fi
+    [ "$fault" != partial ]
+  }
+  fake_route() {
+    if [[ "$*" == "-n get "* ]]; then
+      [ "$fault" != get ] || return 1
+      echo 'interface: mock'
+      return
+    fi
+    echo delete >>deletes
+    [ "$fault" != route ] || return 1
+    touch deleted
+    case "$fault" in post|remains) return 0;; esac
+    rm -f live-route
+  }
+  for kind in scoped unscoped gateway low high; do
+    ADDED_NET_ROUTES=""; ADDED_SCOPED_HOSTS=""; ADDED_UNSCOPED_HOSTS=""; GW_HOST_ADDED=0
+    case "$kind" in
+      scoped) ADDED_SCOPED_HOSTS=192.0.2.2; record='host-scoped: 192.0.2.2';;
+      unscoped) ADDED_UNSCOPED_HOSTS=192.0.2.2; record='host-unscoped: 192.0.2.2';;
+      gateway) GW_HOST_ADDED=1; record='gateway: 192.0.2.1';;
+      low) ADDED_NET_ROUTES=0.0.0.0/1; record="half: $ADDED_NET_ROUTES";;
+      high) ADDED_NET_ROUTES=128.0.0.0/1; record="half: $ADDED_NET_ROUTES";;
+    esac
+    for origin in stop abort; do
+      reset48 success
+      mkdir "$ENGINE"
+      launch48
+      requested48=$issued48
+      touch live-route; echo utun42 >"$TUN_NAME_FILE"
+      printf 'protocol: 1\ncreated: %s\ntun: utun42\niface: mock\nvia: 192.0.2.1\n%s\n' "$(date +%s)" "$record" >"$ROUTES_OWNED"
+      cp "$ROUTES_OWNED" expected
+      for fault in route initial targeted empty malformed partial post remains get none; do
+        case "$origin:$kind:$fault" in stop:low:get|stop:high:get) ;; *:get) continue;; esac
+        case "$origin:$kind:$fault" in stop:scoped:targeted|stop:unscoped:targeted|stop:gateway:targeted) ;; *:targeted) continue;; esac
+        : >reads; : >deletes; rm -f deleted; rc=0
+        if [ "$origin" = abort ] && [ "$fault" != none ]; then
+          (set +e; ready48() { return 0; }; . ./ready; abort_start test) || rc=$?
+          expectedRC=21
+        else
+          (set +e; . ./stop) || rc=$?
+          expectedRC=23
+        fi
+        if [ "$fault" = none ]; then
+          [ "$rc" = 0 ] && [ ! -e live-route ] && [ ! -e "$MARK48" ] && [ ! -e "$CFG" ] || exit 1
+          break
+        fi
+        [ "$rc" = "$expectedRC" ] && matches48 "$issued48" && [ -f "$CFG" ] &&
+          cmp expected "$ROUTES_OWNED" || { echo "failed: $kind $origin $fault $rc"; exit 1; }
+        case "$fault" in
+          initial|targeted|empty|malformed|partial) [ ! -s deletes ] || exit 1;;
+          post|remains) [ -s deletes ] && [ -e live-route ] || exit 1;;
+        esac
+        echo "$origin $kind $fault retained"
+      done
+      [ "$(tr '\n' ' ' <calls)" = 'bootstrap bootout ' ] || exit 1
+      echo "$origin $kind readable retry passed"
+    done
+  done
+  kind=foreign; fault=none
+  : >deletes; touch live-route
+  releaseHalf48 128.0.0.0/1 utun42 yes 128.1.1.1
+  [ ! -s deletes ] && [ -f live-route ] || exit 1
+  echo 'foreign half untouched'
+  fake_netstat() {
+    [ "$3" = inet6 ] || return 1
+    [ "$fault" != initial ] || return 1
+    if [ "$fault" = post ] && [ -e deleted ]; then return 1; fi
+    echo 'Destination Gateway Flags Netif'
+    if [ -f live-route ]; then echo '::/1 link#4 URS utun42'; fi
+  }
+  for fault in initial post remains; do
+    rm -f deleted
+    denied releaseReject48 ::/1 utun42
+    test -f live-route || exit 1
+  done
+  fault=none
+  releaseReject48 ::/1 utun42 || exit 1
+  [ ! -e live-route ] || exit 1
+  echo 'IPv6 reject lookup, postcheck and retry passed'
 )
 for m in stuck orphan; do
   reset48 "$m"

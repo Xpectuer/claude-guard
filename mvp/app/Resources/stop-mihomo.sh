@@ -206,6 +206,91 @@ tunGone48() {
   names=$(/sbin/ifconfig -l) && [ -n "$names" ] || return 1
   case " $names " in *" $1 "*) return 1;; esac
 }
+# GUI cleanup only. Never interpret failed netstat, parser failure or a
+# truncated/ambiguous table as a negative match. Capture before parsing:
+# the shell's pipeline status would otherwise hide the producer's failure.
+lookup48() {
+  local table family
+  family=inet
+  if [ "$2" = reject6 ]; then family=inet6; fi
+  table=$(/usr/sbin/netstat -rn -f "$family" 2>/dev/null) || return 2
+  printf '%s\n' "$table" | /usr/bin/awk -v dst="$1" -v scope="$2" -v dev="$3" -v via="$4" '
+    function canon(d, parts, count, oct, i) {
+      if (split(d, parts, "/") != 2 || parts[2] !~ /^[12]$/) return ""
+      count=split(parts[1], oct, "[.]")
+      for (i=count; i<4; i++) parts[1]=parts[1] ".0"
+      return parts[1] "/" parts[2]
+    }
+    !NF { next }
+    !header && ($0=="Routing tables" || $0==(scope=="reject6" ? "Internet6:" : "Internet:")) { next }
+    $1=="Destination" && $2=="Gateway" && $3=="Flags" && $4=="Netif" {
+      if (header) bad=1
+      header=1; next
+    }
+    !header || NF<4 || $3 !~ /^[A-Za-z0-9!]+$/ || $4 !~ /^[A-Za-z0-9_.-]+$/ ||
+      (scope!="reject6" && $1!="default" && $1 !~ /^[0-9]+([.][0-9]+)*(\/[0-9]+)?$/) { bad=1; next }
+    {
+      if (scope=="reject6") {
+        if ($1!=dst || $4!=dev || $3!~/R/ || $3~/I/) next
+        if (++hits>1) bad=1
+        matchOwn=1
+      } else if (scope=="half") {
+        if (canon($1)!=dst) next
+        if (++hits>1) bad=1
+        if ($4==dev && $3 !~ /I/) matchOwn=1
+        else foreign=1
+      } else if (($1==dst || $1==dst "/32") && $4==dev && $3~/H/ && $3~/S/ &&
+          (($3~/I/)==(scope=="scoped")) &&
+          ((via!="" && $2==via) || (via=="" && $2~/^link#/))) {
+        if (++hits>1) bad=1
+        matchOwn=1
+      }
+    }
+    END {
+      if (!header || bad) exit 2
+      print matchOwn ? "owned" : (foreign ? "foreign" : "absent")
+    }'
+}
+releaseReject48() {
+  local state
+  state=$(lookup48 "$1" reject6 "$2" "") || return 1
+  case "$state" in absent) return 0;; owned) ;; *) return 1;; esac
+  /sbin/route -n delete -inet6 "$1" -interface "$2" >/dev/null 2>&1 || return 1
+  state=$(lookup48 "$1" reject6 "$2" "") && [ "$state" = absent ]
+}
+releaseHost48() {
+  local state
+  state=$(lookup48 "$@") || return 1
+  case "$state" in absent) return 0;; owned) ;; *) return 1;; esac
+  if [ "$2" = scoped ]; then
+    /sbin/route -n delete -host "$1" -ifscope "$3" >/dev/null 2>&1 || return 1
+  else
+    /sbin/route -n delete -host "$1" >/dev/null 2>&1 || return 1
+  fi
+  state=$(lookup48 "$@") && [ "$state" = absent ]
+}
+releaseHalf48() {
+  local state result
+  state=$(lookup48 "$1" half "$2" "") || return 1
+  case "$state" in
+    absent) [ "$3" = yes ] || return 0;;
+    foreign) FOREIGN_HALVES="${FOREIGN_HALVES:-}$1 -> foreign
+"; return 0;;
+    owned) [ -n "$2" ] && [ "$3" = yes ] || return 1;;
+    *) return 1;;
+  esac
+  if [ "$state" = owned ]; then
+    /sbin/route delete -net "$1" -interface "$2" >/dev/null 2>&1 || return 1
+    state=$(lookup48 "$1" half "$2" "") && [ "$state" = absent ] || return 1
+  fi
+  if [ -n "$4" ]; then
+    result=$(/sbin/route -n get "$4" 2>/dev/null) || return 1
+    printf '%s\n' "$result" | /usr/bin/awk -v dev="$2" '
+      $1=="gateway:" && $2=="198.18.0.1" { bad=1 }
+      $1=="interface:" && NF==2 { seen++; if ($2==dev) bad=1 }
+      END { exit (bad || seen!=1) }' || return 1
+  fi
+}
 if [ "${0##*/}" = start-mihomo.sh ]; then return 0; fi
 # GUI_ONLY_END
 # Claude Guard MVP — stop mihomo with root privileges.
@@ -277,6 +362,9 @@ owns_mvp_v4() {
     END { exit found ? 0 : 1 }'
 }
 
+# GUI_ONLY_BEGIN
+: <<'CLI_READERS_46'
+# GUI_ONLY_END
 route_iface() {
   /sbin/route -n get "$1" 2>/dev/null | /usr/bin/awk '/interface:/{print $2; exit}'
 }
@@ -307,6 +395,9 @@ same_host() {
     END { exit !found }'
 }
 
+# GUI_ONLY_BEGIN
+CLI_READERS_46
+# GUI_ONLY_END
 # The routes-owned file is line based: protocol/ session/ created/ tun/ iface/
 # gateway: <ip>/ half: <net>/ host: <ip>/ host-scoped:/host-unscoped: <ip>.
 # Only a fresh, well-formed file may drive deletion.
@@ -341,6 +432,9 @@ load_routes_owned() {
   OWNED_TUN="$(owned_field tun)"
   OWNED_IFACE="$(owned_field iface)"
   OWNED_GW="$(owned_field gateway)"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] && [ -n "$OWNED_TUN" ] && [ -n "$OWNED_IFACE" ] || { ROUTES_OWNED_VALID=0; return 1; }
+# GUI_ONLY_END
   say "owned routes from start: tun ${OWNED_TUN:-unknown}, iface ${OWNED_IFACE:-unknown}, gateway ${OWNED_GW:-none}, halves $(owned_list half | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//'), hosts $(owned_list host | /usr/bin/tr '\n' ' ' | /usr/bin/sed 's/ *$//')"
 }
 
@@ -423,12 +517,19 @@ destroy_tun() {
   # unscoped reject routes while both MVP addresses still identify it.
   if /sbin/ifconfig "$gone" | grep -Fq 'inet6 fdca:6a75:6172::1 '; then
     for half6 in ::/1 8000::/1; do
+# GUI_ONLY_BEGIN
+      releaseReject48 "$half6" "$gone" || { rollbackProblem48=1; return 1; }
+      : <<'CLI_REJECT_46'
+# GUI_ONLY_END
       if /usr/sbin/netstat -rn -f inet6 | /usr/bin/awk -v p="$half6" -v dev="$gone" '
         $1==p && $3 ~ /R/ && $3 !~ /I/ && $4==dev { found=1 }
         END { exit !found }'; then
         /sbin/route -n delete -inet6 "$half6" -interface "$gone" ||
           say "WARN: could not remove IPv6 reject $half6 on $gone"
       fi
+# GUI_ONLY_BEGIN
+CLI_REJECT_46
+# GUI_ONLY_END
     done
     /sbin/ifconfig "$gone" inet6 fdca:6a75:6172::1 -alias || say "WARN: IPv6 alias cleanup failed"
   fi
@@ -473,8 +574,21 @@ enter48 && matches48 "$requested48" || { echo "ERROR: GUI session unavailable" >
 CORRUPTED_PREFIXES=""
 PRE_STOP_TUN="$(tun_iface)"
 if [ -n "$PRE_STOP_TUN" ] && owns_mvp_v4 "$PRE_STOP_TUN"; then
+# GUI_ONLY_BEGIN
+  checkIface48() {
+    local result
+    result=$(/sbin/route -n get "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$result" | /usr/bin/awk '$1=="interface:" && NF==2 { seen++; print $2 } END { exit seen!=1 }'
+  }
+  pre64=$(checkIface48 64.1.1.1) || invalidRoutes48=1
+  pre128=$(checkIface48 128.1.1.1) || invalidRoutes48=1
+  : <<'CLI_PRE_46'
+# GUI_ONLY_END
   pre64="$(route_iface 64.1.1.1)"
   pre128="$(route_iface 128.1.1.1)"
+# GUI_ONLY_BEGIN
+CLI_PRE_46
+# GUI_ONLY_END
   if [ "$pre64" != "$PRE_STOP_TUN" ]; then
     say "WARN: pre-stop check: 64.0.0.0/2 (64.1.1.1) pointed to ${pre64:-none} instead of TUN $PRE_STOP_TUN (prefix corrupted/hijacked during session)"
     CORRUPTED_PREFIXES="${CORRUPTED_PREFIXES}64.0.0.0/2 (64.1.1.1 -> ${pre64:-none}, expected $PRE_STOP_TUN)
@@ -573,6 +687,37 @@ fi
 # 0.2.7 adds the foreign-route report. The Air kept `128.0.0.0/1 -> 10.26.0.1
 # en0` after stop; it is not ours, so it is not deleted, but leaving it silent
 # would hand the next session the exact upper-half leak 0.2.7 exists to stop.
+# GUI_ONLY_BEGIN
+cleanupRoutes48() {
+  local halves pair net permit mode hosts ip via
+  [ "$ROUTES_OWNED_VALID" = 1 ] || { absent48 "$ROUTES_OWNED"; return; }
+  [ -n "$OWNED_IFACE" ] || return 1
+  halves=$(owned_list half) && via=$(owned_field via) || return 1
+  for pair in "0.0.0.0/2:1.1.1.1" "128.0.0.0/2:128.1.1.1" "192.0.0.0/2:192.1.1.1" "0.0.0.0/1:1.1.1.1" "64.0.0.0/2:64.1.1.1" "128.0.0.0/1:128.1.1.1"; do
+    net="${pair%%:*}"
+    permit=no
+    case "
+$halves
+" in *"
+$net
+"*) permit=yes;; esac
+    releaseHalf48 "$net" "$OWNED_TUN" "$permit" "${pair##*:}" || return 1
+  done
+  for mode in scoped unscoped; do
+    hosts=$(owned_list "host-$mode") || return 1
+    for ip in $hosts; do
+      [ -n "$via" ] && releaseHost48 "$ip" "$mode" "$OWNED_IFACE" "$via" || return 1
+    done
+  done
+  if [ -n "$OWNED_GW" ]; then
+    releaseHost48 "$OWNED_GW" unscoped "$OWNED_IFACE" "" || return 1
+  fi
+}
+ROUTE_PROBLEM=""
+FOREIGN_HALVES=""
+[ "${invalidRoutes48:-0}" = 0 ] && cleanupRoutes48 || ROUTE_PROBLEM="route removal or readback unconfirmed"
+: <<'CLI_ROUTES_46'
+# GUI_ONLY_END
 route_is_mvp() {
   [ "$ROUTES_OWNED_VALID" = 1 ] && [ -n "$OWNED_TUN" ] &&
     [ "${entry%% *}" = "$OWNED_TUN" ] && owned_list half | grep -Fxq "$2"
@@ -637,9 +782,6 @@ if [ "$ROUTES_OWNED_VALID" = "1" ] && [ -n "$OWNED_IFACE" ]; then
         /sbin/route -n delete -host "$ip" >/dev/null 2>&1
       fi
       if [ "$?" = 0 ]; then
-# GUI_ONLY_BEGIN
-        if same_host "$ip" "$mode" "$OWNED_IFACE" "$via"; then ROUTE_PROBLEM="host route remained"; fi
-# GUI_ONLY_END
         HOSTS_REMOVED="$HOSTS_REMOVED $ip"
       else
         ROUTE_PROBLEM="failed to remove $mode host route $ip"
@@ -652,9 +794,6 @@ if [ "$ROUTES_OWNED_VALID" = "1" ] && [ -n "$OWNED_IFACE" ]; then
     if ! same_host "$OWNED_GW" unscoped "$OWNED_IFACE" ""; then
       say "gateway host route $OWNED_GW missing or changed; left alone"
     elif /sbin/route -n delete -host "$OWNED_GW" >/dev/null 2>&1; then
-# GUI_ONLY_BEGIN
-      if same_host "$OWNED_GW" unscoped "$OWNED_IFACE" ""; then ROUTE_PROBLEM="gateway route remained"; fi
-# GUI_ONLY_END
       say "removed owned gateway host route: $OWNED_GW"
     else
       ROUTE_PROBLEM="failed to remove gateway host route $OWNED_GW"
@@ -662,6 +801,9 @@ if [ "$ROUTES_OWNED_VALID" = "1" ] && [ -n "$OWNED_IFACE" ]; then
   fi
 fi
 
+# GUI_ONLY_BEGIN
+CLI_ROUTES_46
+# GUI_ONLY_END
 if [ -n "$FOREIGN_HALVES" ]; then
   printf '%s' "$FOREIGN_HALVES" | while IFS= read -r item; do
     [ -n "$item" ] || continue
