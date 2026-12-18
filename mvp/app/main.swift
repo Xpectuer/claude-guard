@@ -738,6 +738,129 @@ enum RuntimeConfigProbe {
     }
 }
 
+enum Probe44 {
+    enum State: Equatable { case exec, parse, missing, noAddress, match }
+
+    // Both commands emit newline-terminated records. Shell merges stderr into stdout.
+    private static func records(_ output: String) -> [Substring]? {
+        guard output.hasSuffix("\n"), !output.contains("\u{fffd}"),
+              !output.unicodeScalars.contains(where: { $0.value < 32 && $0 != "\n" && $0 != "\t" })
+        else { return nil }
+        let lines = output.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.isEmpty || lines.contains(where: { $0.isEmpty }) ? nil : lines
+    }
+
+    private static func ipv4(_ field: Substring) -> Bool {
+        let parts = field.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { part in
+            guard let byte = UInt8(part) else { return false }
+            return String(byte) == part
+        }
+    }
+
+    // Darwin may list gif0 and stf0 with only a header.
+    private static func headerOnly(_ name: String?) -> Bool {
+        name == "gif0" || name == "stf0"
+    }
+
+    private static func otherDetail(_ detail: String, fields: [Substring]) -> Bool {
+        guard let key = fields.first, !fields.contains("inet"),
+              !fields.contains("198.18.0.1") else { return false }
+        switch key {
+        case "inet6":
+            return fields.count >= 4 && fields[1].contains(":") &&
+                fields[2] == "prefixlen" && UInt8(fields[3]).map { $0 <= 128 } == true
+        case "Configuration:": return true
+        case "ether", "lladdr", "media:", "status:", "nd6", "member:", "id", "root",
+             "priority", "ifmaxaddr", "maxage", "ipfilter", "agent", "desc:", "description:",
+             "vlan:", "tunnel", "groups:", "netif:", "flowswitch:", "generation", "link":
+            return fields.count > 1
+        default:
+            return detail.range(of: #"^(options|flags|capabilities|hwassist|eflags|xflags)=.+"#,
+                                options: .regularExpression) != nil
+        }
+    }
+
+    static func tun(_ result: CommandResult, expected: String?) -> (state: State, name: String?) {
+        guard result.status == 0 else { return (.exec, nil) }
+        guard let lines = records(result.output) else { return (.parse, nil) }
+        var names = Set<String>()
+        var current: String?
+        var owner: String?
+        var hasDetail = false
+        for line in lines {
+            if !line.hasPrefix("\t") && !line.hasPrefix(" ") {
+                guard current == nil || hasDetail || headerOnly(current),
+                      line.range(of: #"^[a-zA-Z][a-zA-Z0-9_.-]*: flags=[0-9a-fA-F]+<[^<>]*> (?:metric [0-9]+ )?mtu [0-9]+ *$"#,
+                                 options: .regularExpression) != nil,
+                      let name = line.split(separator: ":").first.map(String.init),
+                      names.insert(name).inserted else { return (.parse, nil) }
+                current = name
+                hasDetail = false
+                continue
+            }
+            let detail = line.trimmingCharacters(in: .whitespaces)
+            guard let name = current, !detail.isEmpty else { return (.parse, nil) }
+            hasDetail = true
+            let fields = detail.split(separator: " ")
+            // Keep the original literal-space boundary. A different address layout
+            // cannot establish absence, even if another row looked like a match.
+            guard fields.first == "inet" else {
+                guard otherDetail(detail, fields: fields) else { return (.parse, nil) }
+                continue
+            }
+            guard fields.count >= 4 else { return (.parse, nil) }
+            let local = fields[1]
+            let address = local.last == ":" ? local.dropLast() : local
+            let mask = fields[2] == "-->" ? 4 : 2
+            guard ipv4(address), fields.count >= mask + 2,
+                  mask == 2 || ipv4(fields[3]), fields[mask] == "netmask",
+                  fields[mask + 1].range(of: #"^0x(?:0|[0-9a-fA-F]{8})$"#, options: .regularExpression) != nil,
+                  fields.count == mask + 2 ||
+                    (fields.count == mask + 4 && fields[mask + 2] == "broadcast" && ipv4(fields[mask + 3]))
+            else { return (.parse, nil) }
+            if address == "198.18.0.1" {
+                guard owner == nil else { return (.parse, nil) }
+                owner = name
+            }
+        }
+        guard hasDetail || headerOnly(current) else { return (.parse, nil) }
+        if let owner { return (.match, owner) }
+        if let expected, names.contains(expected) { return (.noAddress, expected) }
+        return (.missing, nil)
+    }
+
+    static func core(_ result: CommandResult, path: String) -> (state: State, pids: [Int32]) {
+        guard result.status == 0 else { return (.exec, []) }
+        guard path.hasPrefix("/"), path.count > 1, let lines = records(result.output)
+        else { return (.parse, []) }
+        var seen = Set<Int32>()
+        var matches = [Int32]()
+        for line in lines {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            guard let space = text.firstIndex(of: " "),
+                  let pid = Int32(text[..<space]), pid >= 0, String(pid) == text[..<space],
+                  seen.insert(pid).inserted else { return (.parse, []) }
+            let command = text[space...]
+            guard let range = command.range(of: path) else {
+                // A line ending inside the expected filename is inconclusive.
+                if let slash = path.lastIndex(of: "/"),
+                   let directory = command.range(of: path[...slash], options: .backwards),
+                   path[slash...].dropFirst().hasPrefix(command[directory.upperBound...]) {
+                    return (.parse, [])
+                }
+                continue
+            }
+            guard pid > 1, matches.isEmpty,
+                  command[range.upperBound...].first?.isWhitespace ?? true,
+                  command[..<range.lowerBound].last?.isWhitespace == true
+            else { return (.parse, []) }
+            matches.append(pid)
+        }
+        return (matches.isEmpty ? .missing : .match, matches)
+    }
+}
+
 enum TunProbe {
     /// Name of the interface that currently carries the IPv4 default route.
     static func defaultInterface() -> String? {
