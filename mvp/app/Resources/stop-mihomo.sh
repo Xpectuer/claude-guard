@@ -209,47 +209,157 @@ tunGone48() {
 # GUI cleanup only. Never interpret failed netstat, parser failure or a
 # truncated/ambiguous table as a negative match. Capture before parsing:
 # the shell's pipeline status would otherwise hide the producer's failure.
+# Parse the captured bytes only. No resolver calls. A syntactically valid
+# header alone is not evidence that a route is absent.
+parseRoute48() {
+  /usr/bin/perl -MSocket=AF_INET,AF_INET6,inet_pton,inet_ntop -e '
+    use strict;
+    my ($dst,$scope,$dev,$via)=@ARGV;
+    my $v6=$scope eq "reject6";
+    my $af=$v6 ? AF_INET6 : AF_INET;
+    sub iface { return $_[0] =~ /\A[A-Za-z][A-Za-z0-9_.-]{0,14}\z/ }
+    sub address {
+      my ($a,$if)=@_;
+      if ($v6 && $a =~ s/%([^%]+)$//) {
+        my $zone=$1;
+        exit 2 unless iface($zone) && $zone eq $if;
+      }
+      my $bin=inet_pton($af,$a);
+      exit 2 unless defined $bin;
+      return inet_ntop($af,$bin);
+    }
+    sub gateway {
+      my ($g,$if)=@_;
+      return $g if $g =~ /\Alink#[1-9][0-9]{0,8}\z/ ||
+        $g =~ /\A(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}\z/;
+      return address($g,$if);
+    }
+    sub destination {
+      my ($d,$if)=@_;
+      return $d if $d eq "default";
+      my ($a,$bits)=split m{/},$d,-1;
+      exit 2 if $d =~ m{/.*?/};
+      if (defined $bits) {
+        exit 2 unless $bits =~ /\A(?:0|[1-9][0-9]{0,2})\z/ && $bits<=($v6 ? 128 : 32);
+      }
+      if (!$v6) {
+        my @oct=split /\./,$a,-1;
+        exit 2 if !@oct || @oct>4 || grep { !/\A(?:0|[1-9][0-9]{0,2})\z/ || $_>255 } @oct;
+        if (@oct<4) {
+          $bits=8*@oct unless defined $bits;
+          exit 2 if $bits>8*@oct;
+          $a.=".0" x (4-@oct);
+        }
+      }
+      $a=address($a,$if);
+      return $a unless defined $bits;
+      my $binary=unpack("B*",inet_pton($af,$a));
+      exit 2 if substr($binary,$bits) =~ /1/;
+      return "$a/$bits";
+    }
+    if ($scope eq "get") {
+      my ($if,$gw,$flags);
+      while (<STDIN>) {
+        exit 2 unless chomp;
+        my @f=split;
+        next unless @f;
+        if ($f[0] eq "interface:") {
+          exit 2 if defined $if || @f!=2 || !iface($f[1]);
+          $if=$f[1];
+        } elsif ($f[0] eq "gateway:") {
+          exit 2 if defined $gw || @f!=2;
+          $gw=$f[1];
+        } elsif ($f[0] eq "destination:") {
+          exit 2 unless @f==2;
+          destination($f[1],"");
+        } elsif ($f[0] eq "route" && ($f[1] // "") eq "to:") {
+          exit 2 unless @f==3 && ($dst eq "default" ? ($f[2] eq "default" || $f[2] eq "0.0.0.0") : address($f[2],"") eq $dst);
+        } elsif ($f[0] eq "flags:") {
+          exit 2 if defined $flags || @f!=2 || $f[1] !~ /\A<[A-Z0-9_,]+>\z/;
+          $flags=$f[1];
+        } elsif ($f[0] eq "mask:") {
+          exit 2 unless @f==2;
+          address($f[1],"");
+        } elsif ($f[0] =~ /^(?:gateway|interface)/i) {
+          exit 2;
+        }
+      }
+      exit 2 unless defined $if && defined $gw;
+      {
+        $gw=gateway($gw,$if);
+        exit 2 if length($dev) && $gw eq "198.18.0.1";
+      }
+      exit 2 if $if eq $dev;
+      if ($via eq "default") { print "$if $gw\n" }
+      elsif ($via eq "host") {
+        exit 2 unless defined $flags;
+        print ($flags =~ /WASCLONED/ && $flags !~ /IFSCOPE|STATIC/ ? "cloned\n" : "$if\n");
+      } else { print "$if\n" }
+      exit 0;
+    }
+    my (@entries,%seen);
+    my ($header,$rows,$hits,$state)=(0,0,0,"absent");
+    while (<STDIN>) {
+      exit 2 unless chomp;
+      next if /^\s*$/;
+      next if !$header && ($_ eq "Routing tables" || $_ eq ($v6 ? "Internet6:" : "Internet:"));
+      my @f=split;
+      if (!$header && @f>=4 && join(" ",@f[0..3]) eq "Destination Gateway Flags Netif") {
+        exit 2 unless @f==4 || (@f==5 && $f[4] eq "Expire");
+        $header=1; next;
+      }
+      exit 2 unless $header && (@f==4 || (@f==5 && $f[4]=~/\A(?:[0-9]+|!)\z/));
+      my ($d,$g,$flags,$if)=@f;
+      exit 2 unless iface($if) && $flags =~ /\AU[GHDRMCLXS12cWImbpirglY!]*\z/;
+      $d=destination($d,$if);
+      $g=gateway($g,$if);
+      $rows++;
+      if ($scope eq "prefixes") {
+        next unless $d =~ m{/[12]$};
+        exit 2 if $seen{$d}++;
+        push @entries, "$d $if $g";
+        next;
+      }
+      if ($scope eq "exact") {
+        next unless $d eq $dst || $d eq "$dst/32";
+        exit 2 if @entries || ($dst =~ m{/} && $flags =~ /I/);
+        push @entries, "$if $g";
+        next;
+      }
+      if ($scope eq "reject6") {
+        next unless $d eq $dst && $if eq $dev && $flags !~ /I/;
+        exit 2 if ++$seen{"candidate"}>1;
+        next unless $flags =~ /R/;
+      } elsif ($scope eq "half") {
+        next unless $d eq $dst;
+        if ($if ne $dev || $flags =~ /I/) { exit 2 if ++$hits>1; $state="foreign"; next }
+      } else {
+        next unless ($d eq $dst || $d eq "$dst/32") && $if eq $dev &&
+          (($flags =~ /I/ ? 1 : 0)==($scope eq "scoped" ? 1 : 0));
+        exit 2 if ++$seen{"candidate"}>1;
+        next unless $flags =~ /H/ && $flags =~ /S/ && (length($via) ? $g eq $via : $g =~ /^link#/);
+      }
+      exit 2 if ++$hits>1;
+      $state="owned";
+    }
+    exit 2 unless $header && $rows;
+    if ($scope eq "prefixes" || $scope eq "exact") {
+      print "$_\n" for @entries;
+    } else { print "$state\n" }
+  ' -- "$@"
+}
 lookup48() {
   local table family
   family=inet
   if [ "$2" = reject6 ]; then family=inet6; fi
-  table=$(/usr/sbin/netstat -rn -f "$family" 2>/dev/null) || return 2
-  printf '%s\n' "$table" | /usr/bin/awk -v dst="$1" -v scope="$2" -v dev="$3" -v via="$4" '
-    function canon(d, parts, count, oct, i) {
-      if (split(d, parts, "/") != 2 || parts[2] !~ /^[12]$/) return ""
-      count=split(parts[1], oct, "[.]")
-      for (i=count; i<4; i++) parts[1]=parts[1] ".0"
-      return parts[1] "/" parts[2]
-    }
-    !NF { next }
-    !header && ($0=="Routing tables" || $0==(scope=="reject6" ? "Internet6:" : "Internet:")) { next }
-    $1=="Destination" && $2=="Gateway" && $3=="Flags" && $4=="Netif" {
-      if (header) bad=1
-      header=1; next
-    }
-    !header || NF<4 || $3 !~ /^[A-Za-z0-9!]+$/ || $4 !~ /^[A-Za-z0-9_.-]+$/ ||
-      (scope!="reject6" && $1!="default" && $1 !~ /^[0-9]+([.][0-9]+)*(\/[0-9]+)?$/) { bad=1; next }
-    {
-      if (scope=="reject6") {
-        if ($1!=dst || $4!=dev || $3!~/R/ || $3~/I/) next
-        if (++hits>1) bad=1
-        matchOwn=1
-      } else if (scope=="half") {
-        if (canon($1)!=dst) next
-        if (++hits>1) bad=1
-        if ($4==dev && $3 !~ /I/) matchOwn=1
-        else foreign=1
-      } else if (($1==dst || $1==dst "/32") && $4==dev && $3~/H/ && $3~/S/ &&
-          (($3~/I/)==(scope=="scoped")) &&
-          ((via!="" && $2==via) || (via=="" && $2~/^link#/))) {
-        if (++hits>1) bad=1
-        matchOwn=1
-      }
-    }
-    END {
-      if (!header || bad) exit 2
-      print matchOwn ? "owned" : (foreign ? "foreign" : "absent")
-    }'
+  # Preserve the final newline through shell command substitution.
+  table=$(/usr/sbin/netstat -rn -f "$family" 2>/dev/null && printf .) || return 2
+  printf '%s' "${table%.}" | parseRoute48 "$@"
+}
+checkIface48() {
+  local result
+  result=$(/sbin/route -n get "$1" 2>/dev/null && printf .) || return 2
+  printf '%s' "${result%.}" | parseRoute48 "$1" get "${2:-}" "${3:-}"
 }
 releaseReject48() {
   local state
@@ -270,7 +380,7 @@ releaseHost48() {
   state=$(lookup48 "$@") && [ "$state" = absent ]
 }
 releaseHalf48() {
-  local state result
+  local state
   state=$(lookup48 "$1" half "$2" "") || return 1
   case "$state" in
     absent) [ "$3" = yes ] || return 0;;
@@ -284,11 +394,7 @@ releaseHalf48() {
     state=$(lookup48 "$1" half "$2" "") && [ "$state" = absent ] || return 1
   fi
   if [ -n "$4" ]; then
-    result=$(/sbin/route -n get "$4" 2>/dev/null) || return 1
-    printf '%s\n' "$result" | /usr/bin/awk -v dev="$2" '
-      $1=="gateway:" && $2=="198.18.0.1" { bad=1 }
-      $1=="interface:" && NF==2 { seen++; if ($2==dev) bad=1 }
-      END { exit (bad || seen!=1) }' || return 1
+    checkIface48 "$4" "$2" >/dev/null || return 1
   fi
 }
 if [ "${0##*/}" = start-mihomo.sh ]; then return 0; fi
@@ -575,11 +681,6 @@ CORRUPTED_PREFIXES=""
 PRE_STOP_TUN="$(tun_iface)"
 if [ -n "$PRE_STOP_TUN" ] && owns_mvp_v4 "$PRE_STOP_TUN"; then
 # GUI_ONLY_BEGIN
-  checkIface48() {
-    local result
-    result=$(/sbin/route -n get "$1" 2>/dev/null) || return 1
-    printf '%s\n' "$result" | /usr/bin/awk '$1=="interface:" && NF==2 { seen++; print $2 } END { exit seen!=1 }'
-  }
   pre64=$(checkIface48 64.1.1.1) || invalidRoutes48=1
   pre128=$(checkIface48 128.1.1.1) || invalidRoutes48=1
   : <<'CLI_PRE_46'
@@ -663,13 +764,17 @@ fi
 if [ -z "$TUN" ] && [ "$ROUTES_OWNED_VALID" = "1" ]; then
   TUN="$OWNED_TUN"
 fi
+# GUI_ONLY_BEGIN
+if [ "${invalidRoutes48:-0}" = 0 ]; then
+# GUI_ONLY_END
 case "${TUN:-}" in
   utun[0-9]*) destroy_tun "$TUN" ;;
   '') ;;
   *) say "not destroying ${TUN}: not a utun interface" ;;
 esac
 # GUI_ONLY_BEGIN
-if tunGone48 "$TUN"; then
+fi
+if [ "${invalidRoutes48:-0}" = 0 ] && tunGone48 "$TUN"; then
 # GUI_ONLY_END
 rm -f "$TUN_NAME_FILE"
 # GUI_ONLY_BEGIN

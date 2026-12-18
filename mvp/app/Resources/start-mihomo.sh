@@ -645,6 +645,27 @@ CORE_SHA48="a55a9073f9b7b1fa596a82c034d2dae3407ec34732102b6e42c5513ce3033f34"
 . "$RES/stop-mihomo.sh" || exit 18
 enter48 || { echo 'ERROR: GUI session unavailable' >&2; exit 18; }
 
+# GUI_READERS_BEGIN
+# These replace the CLI-compatible readers before the first GUI route probe.
+route_iface() { checkIface48 "$1"; }
+short_prefix_entries() { lookup48 "" prefixes "" ""; }
+half_route_entry() { lookup48 "$1" exact "" ""; }
+host_route_entry() { lookup48 "$1" exact "" ""; }
+host_route_check() {
+  local result picked
+  if [ "$2" = scoped ]; then
+    result=$(/sbin/route -n get -ifscope "$PHYS_IF" "$1" 2>/dev/null && printf .) || return 2
+  else
+    result=$(/sbin/route -n get "$1" 2>/dev/null && printf .) || return 2
+  fi
+  picked=$(printf '%s' "${result%.}" | parseRoute48 "$1" get "" host) || return 2
+  [ "$picked" = "$PHYS_IF" ]
+}
+routeUnknown48() {
+  rollbackProblem48=1
+  abort_start "route ownership or selection unconfirmed"
+}
+# GUI_READERS_END
 migrate48() {
   # No copy fallback. Destination is in a private directory, under both locks.
   /usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
@@ -789,9 +810,19 @@ CLI_ONLY_639
 # DNS died before any domain rule could match. Pin the physical interface in the
 # config (dns.interface-name / proxies[].interface-name) *and* install /32 host
 # routes, so even unbound dialers keep going out of en0.
+# GUI_ONLY_BEGIN
+DEFAULT_ROUTE=$(checkIface48 default "" default) || exit 16
+PHYS_IF="${DEFAULT_ROUTE%% *}"
+PHYS_GW="${DEFAULT_ROUTE#* }"
+is_ipv4 "$PHYS_GW" || exit 16
+: <<'CLI_DEFAULT_46'
+# GUI_ONLY_END
 DEFAULT_ROUTE="$(/sbin/route -n get default 2>/dev/null || true)"
 PHYS_IF="$(printf '%s\n' "$DEFAULT_ROUTE" | /usr/bin/awk '/interface:/{print $2; exit}')"
 PHYS_GW="$(printf '%s\n' "$DEFAULT_ROUTE" | /usr/bin/awk '/gateway:/{print $2; exit}')"
+# GUI_ONLY_BEGIN
+CLI_DEFAULT_46
+# GUI_ONLY_END
 if [ -z "$PHYS_IF" ]; then
   echo "ERROR: no physical default interface" >&2
   exit 16
@@ -808,8 +839,16 @@ say "physical default: $PHYS_IF${PHYS_GW:+ via $PHYS_GW}"
 # route outside the MVP TUN is a leak that the start script cannot safely
 # repair (deleting it would delete somebody else's route). The lookups are
 # logged for the record; the explicit entries are what fail closed.
+# GUI_ONLY_BEGIN
+pre_a=$(route_iface 1.1.1.1) || exit 17
+pre_b=$(route_iface 128.1.1.1) || exit 17
+: <<'CLI_PRE_46'
+# GUI_ONLY_END
 pre_a="$(route_iface 1.1.1.1)"
 pre_b="$(route_iface 128.1.1.1)"
+# GUI_ONLY_BEGIN
+CLI_PRE_46
+# GUI_ONLY_END
 say "preflight lookups: 1.1.1.1 -> ${pre_a:-none}, 128.1.1.1 -> ${pre_b:-none} (default-route answers are normal here)"
 preflight_foreign_halves
 
@@ -872,6 +911,24 @@ add_tracked_net() {
 # pre-existing entry. Only successful adds belong to this session.
 install_host_route() {
   route_ip="$1"
+# GUI_ONLY_BEGIN
+  local state rc
+  state=$(lookup48 "$route_ip" scoped "$PHYS_IF" "$PHYS_GW") || routeUnknown48
+  if [ "$state" = absent ] &&
+     /sbin/route -n add -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1; then
+    ADDED_SCOPED_HOSTS="$ADDED_SCOPED_HOSTS $route_ip"
+  fi
+  rc=0
+  host_route_check "$route_ip" unscoped || rc=$?
+  case "$rc" in
+    0) ;;
+    1) if /sbin/route -n add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1; then
+         ADDED_UNSCOPED_HOSTS="$ADDED_UNSCOPED_HOSTS $route_ip"
+       fi;;
+    *) routeUnknown48;;
+  esac
+: <<'CLI_HOST_ADD_46'
+# GUI_ONLY_END
   if ! same_host "$route_ip" scoped "$PHYS_IF" "$PHYS_GW" &&
      /sbin/route -n add -host "$route_ip" "$PHYS_GW" -ifscope "$PHYS_IF" >/dev/null 2>&1; then
     ADDED_SCOPED_HOSTS="$ADDED_SCOPED_HOSTS $route_ip"
@@ -880,6 +937,9 @@ install_host_route() {
      /sbin/route -n add -host "$route_ip" "$PHYS_GW" >/dev/null 2>&1; then
     ADDED_UNSCOPED_HOSTS="$ADDED_UNSCOPED_HOSTS $route_ip"
   fi
+# GUI_ONLY_BEGIN
+CLI_HOST_ADD_46
+# GUI_ONLY_END
 }
 
 # On-link gateways can appear as IFSCOPE/WASCLONED even for an ordinary
@@ -887,11 +947,17 @@ install_host_route() {
 ensure_gateway_route() {
   is_ipv4 "$PHYS_GW" || abort_start "missing physical IPv4 gateway on $PHYS_IF"
   gw_selected="$(route_iface "$PHYS_GW")"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
   if [ "$gw_selected" = "$PHYS_IF" ]; then
     say "gateway route: $PHYS_GW -> $PHYS_IF (existing)"
     return 0
   fi
   gw_entry="$(host_route_entry "$PHYS_GW")"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
   if [ -n "$gw_entry" ]; then
     gw_if="$(printf '%s\n' "$gw_entry" | /usr/bin/awk '{print $1}')"
     if [ "$gw_if" != "$PHYS_IF" ]; then
@@ -905,6 +971,9 @@ ensure_gateway_route() {
     GW_HOST_ADDED=1
   fi
   gw_selected="$(route_iface "$PHYS_GW")"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
   if [ "$gw_selected" != "$PHYS_IF" ]; then
     abort_start "gateway $PHYS_GW uses ${gw_selected:-none}, expected $PHYS_IF (add exit $gw_rc: ${gw_out:-no output})"
   fi
@@ -915,13 +984,27 @@ ensure_gateway_route() {
 verify_host_routes() {
   stage="$1"
   gw_selected="$(route_iface "$PHYS_GW")"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
   if [ "$gw_selected" != "$PHYS_IF" ]; then
     abort_start "gateway $PHYS_GW uses ${gw_selected:-none} $stage, expected $PHYS_IF"
   fi
   for ip in $HOST_ROUTE_IPS; do
     for mode in unscoped scoped; do
+# GUI_ONLY_BEGIN
+      if check_err=$(host_route_check "$ip" "$mode"); then continue; else
+        [ "$?" = 1 ] || routeUnknown48
+      : <<'CLI_CHECK_46'
+# GUI_ONLY_END
       if ! check_err="$(host_route_check "$ip" "$mode")"; then
+# GUI_ONLY_BEGIN
+CLI_CHECK_46
+# GUI_ONLY_END
         picked="$(route_iface "$ip")"
+# GUI_ONLY_BEGIN
+        [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
         abort_start "DNS/proxy host route for $ip uses ${picked:-none} $stage, expected $PHYS_IF ($mode; ${check_err:-lookup failed})"
       fi
     done
@@ -940,6 +1023,9 @@ verify_tun_prefixes() {
       *" $probe "*) continue ;;
     esac
     got="$(route_iface "$probe")"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
     if [ "$got" != "$TUN" ]; then
       bad="${bad:+$bad, }$probe -> ${got:-none}"
     fi
@@ -962,7 +1048,7 @@ rollback_host_routes() {
   rb=""
   for ip in $ADDED_SCOPED_HOSTS; do
 # GUI_ONLY_BEGIN
-    releaseHost48 "$ip" scoped "$PHYS_IF" "$PHYS_GW" || rollbackProblem48=1
+    releaseHost48 "$ip" scoped "$PHYS_IF" "$PHYS_GW" || { rollbackProblem48=1; return 1; }
     : <<'CLI_HOST_scoped'
 # GUI_ONLY_END
     same_host "$ip" scoped "$PHYS_IF" "$PHYS_GW" &&
@@ -974,7 +1060,7 @@ CLI_HOST_scoped
   done
   for ip in $ADDED_UNSCOPED_HOSTS; do
 # GUI_ONLY_BEGIN
-    releaseHost48 "$ip" unscoped "$PHYS_IF" "$PHYS_GW" || rollbackProblem48=1
+    releaseHost48 "$ip" unscoped "$PHYS_IF" "$PHYS_GW" || { rollbackProblem48=1; return 1; }
     : <<'CLI_HOST_unscoped'
 # GUI_ONLY_END
     same_host "$ip" unscoped "$PHYS_IF" "$PHYS_GW" &&
@@ -986,7 +1072,7 @@ CLI_HOST_unscoped
   done
   if [ "$GW_HOST_ADDED" = "1" ] && [ -n "$PHYS_GW" ]; then
 # GUI_ONLY_BEGIN
-    releaseHost48 "$PHYS_GW" unscoped "$PHYS_IF" "" || rollbackProblem48=1
+    releaseHost48 "$PHYS_GW" unscoped "$PHYS_IF" "" || { rollbackProblem48=1; return 1; }
     : <<'CLI_HOST_gateway'
 # GUI_ONLY_END
     same_host "$PHYS_GW" unscoped "$PHYS_IF" "" &&
@@ -1007,7 +1093,7 @@ CLI_HOST_gateway
 rollback_net_routes() {
   for net in $ADDED_NET_ROUTES; do
 # GUI_ONLY_BEGIN
-    releaseHalf48 "$net" "$TUN" yes "" || rollbackProblem48=1
+    releaseHalf48 "$net" "$TUN" yes "" || { rollbackProblem48=1; return 1; }
     : <<'CLI_NET_46'
 # GUI_ONLY_END
     entry="$(half_route_entry "$net")"
@@ -1125,7 +1211,14 @@ CLI_ONLY_896
   unload48 "$issued48" || exit 21
 # GUI_ONLY_END
   rm -f "$PIDF"
+# GUI_ONLY_BEGIN
+  if [ "${rollbackProblem48:-0}" = 0 ]; then
+# GUI_ONLY_END
   rollback_net_routes
+# GUI_ONLY_BEGIN
+  fi
+  if [ "${rollbackProblem48:-0}" = 0 ]; then
+# GUI_ONLY_END
   # 0.2.4: a failed start must not leave its own utun behind (0.2.3 did, and the
   # routeless interface stayed as the default route).
   if [ "$OWN_TUN" = "1" ] && [ -n "$TUN" ]; then
@@ -1137,14 +1230,17 @@ CLI_ONLY_896
     fi
   fi
 # GUI_ONLY_BEGIN
+  fi
   if [ "${rollbackProblem48:-0}" = 0 ] && tunGone48 "$cleanupTun48"; then
 # GUI_ONLY_END
   rm -f "$TUN_NAME_FILE"
 # GUI_ONLY_BEGIN
   else rollbackProblem48=1; fi
+  if [ "${rollbackProblem48:-0}" = 0 ]; then
 # GUI_ONLY_END
   rollback_host_routes
 # GUI_ONLY_BEGIN
+  fi
   if [ "${rollbackProblem48:-0}" = 0 ]; then
 # GUI_ONLY_END
   rm -f "$ROUTES_OWNED"
@@ -1226,7 +1322,17 @@ verify_ipv6
 # only authority for what traffic actually selects, and require both halves
 # before touching the /32 routes.
 auto_route_ready() {
+# GUI_ONLY_BEGIN
+  local first second
+  first=$(route_iface 1.1.1.1) && second=$(route_iface 128.1.1.1) || routeUnknown48
+  [ "$first" = "$TUN" ] && [ "$second" = "$TUN" ]
+  return $?
+: <<'CLI_AUTO_46'
+# GUI_ONLY_END
   [ "$(route_iface 1.1.1.1)" = "$TUN" ] && [ "$(route_iface 128.1.1.1)" = "$TUN" ]
+# GUI_ONLY_BEGIN
+CLI_AUTO_46
+# GUI_ONLY_END
 }
 
 say "waiting for auto-route: 0.0.0.0/1 + 128.0.0.0/1 -> $TUN (max 10s)"
@@ -1241,18 +1347,35 @@ if auto_route_ready; then
   say "auto-route took 0.0.0.0/1 + 128.0.0.0/1 -> $TUN"
 else
   got_a="$(route_iface 1.1.1.1)"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
   got_b="$(route_iface 128.1.1.1)"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
   say "WARN: auto-route did not take both halves after 10s (1.1.1.1 -> ${got_a:-none}, 128.1.1.1 -> ${got_b:-none}); installing them with route add"
   for pair in "0.0.0.0/1:1.1.1.1" "128.0.0.0/1:128.1.1.1"; do
     net="${pair%%:*}"
     probe="${pair##*:}"
+# GUI_ONLY_BEGIN
+    selected48=$(route_iface "$probe") || routeUnknown48
+    [ "$selected48" = "$TUN" ] && continue
+: <<'CLI_PROBE_46'
+# GUI_ONLY_END
     [ "$(route_iface "$probe")" = "$TUN" ] && continue
+# GUI_ONLY_BEGIN
+CLI_PROBE_46
+# GUI_ONLY_END
     out="$(/sbin/route add -net "$net" -interface "$TUN" 2>&1)"
     rc=$?
     if [ "$rc" -ne 0 ]; then
       # 0.2.7: a foreign daemon may have replaced this half after the preflight.
       # Only a route that is provably on our TUN may be deleted and re-added.
       entry="$(half_route_entry "$net")"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
       if [ -n "$entry" ]; then
         e_iface="$(printf '%s\n' "$entry" | /usr/bin/awk '{print $1}')"
         if [ "${e_iface:-}" != "$TUN" ]; then
@@ -1284,7 +1407,13 @@ else
   done
   if ! auto_route_ready; then
     got_a="$(route_iface 1.1.1.1)"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
     got_b="$(route_iface 128.1.1.1)"
+# GUI_ONLY_BEGIN
+  [ "$?" = 0 ] || routeUnknown48
+# GUI_ONLY_END
     abort_start "IPv4 takeover failed after the auto-route fallback: 1.1.1.1 -> ${got_a:-none}, 128.1.1.1 -> ${got_b:-none}, expected $TUN"
   fi
   say "fallback routes verified: 0.0.0.0/1 + 128.0.0.0/1 -> $TUN"
@@ -1394,11 +1523,21 @@ say "host routes survived TUN takeover: $HOST_ROUTE_IPS -> $PHYS_IF"
 # every route/DNS/TUN change from this run.
 verify_tun_prefixes "after host route install"
 verify_ipv6
+# GUI_ONLY_BEGIN
+foreign=$(short_prefix_entries) || routeUnknown48
+: <<'CLI_FINAL_46'
+# GUI_ONLY_END
 foreign="$(short_prefix_entries)" || abort_start "cannot read IPv4 routes after takeover"
+# GUI_ONLY_BEGIN
+CLI_FINAL_46
+# GUI_ONLY_END
 foreign="$(printf '%s\n' "$foreign" | /usr/bin/awk -v tun="$TUN" 'NF && $2 != tun { print $1 " -> " $2 }')"
 [ -z "$foreign" ] || abort_start "foreign prefix after takeover: $foreign"
 say "final lookup check: 1.1.1.1 + 128.1.1.1 -> $TUN (all key prefixes verified: $TUN_VERIFY_PROBES)"
 if ! write_routes_owned; then
+# GUI_ONLY_BEGIN
+  rollbackProblem48=1
+# GUI_ONLY_END
   abort_start "cannot record routes-owned; refusing to leave a tunnel whose routes stop cannot prove it owns"
 fi
 say "owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> $PHYS_IF (stop removes only these)"

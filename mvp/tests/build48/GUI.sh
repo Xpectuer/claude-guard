@@ -33,7 +33,18 @@ sed -n '/^rollback_net_routes() {$/,/^}$/p' "$r/start-mihomo.sh" | sed 's|/sbin/
 sed -n '/^rollback_host_routes() {$/,/^}$/p' "$r/start-mihomo.sh" | sed 's|/sbin/route |fake_route |g' >>"$d/abort"
 ! grep -E '/(sbin|usr/sbin)/|launchctl ' "$d/stop" "$d/ready" "$d/dns" "$d/abort" || exit 1
 test -s "$d/stop" && test -s "$d/ready" || exit 1
-python3 -B mvp/tests/build48/Fence.py "$d"/{mock,ready,abort,dns,stop,records} || exit 1
+sed -n '/^CORRUPTED_PREFIXES=""/,/^: <<.CLI_ONLY_267./p' "$r/stop-mihomo.sh" |
+  sed '$d' >"$d/pre"
+sed -n -e '/^# GUI_READERS_BEGIN$/,/^# GUI_READERS_END$/p' \
+  -e '/^auto_route_ready() {$/,/^}$/p' -e '/^install_host_route() {$/,/^}$/p' \
+  -e '/^ensure_gateway_route() {$/,/^}$/p' -e '/^preflight_foreign_halves() {$/,/^}$/p' \
+  -e '/^write_routes_owned() {$/,/^}$/p' "$r/start-mihomo.sh" |
+  sed -e '/^      echo "ERROR: .*not deleting it /s/(sudo route delete -net /(mock /g' -e 's|/sbin/route |fake_route |g' -e 's|  chown |  fake_chown |g' >"$d/startread"
+# Remove only the unexecuted derivation inputs. Every remaining file must
+# pass syntax and tool checks before the first source, including new fragments.
+rm "$d/body" "$d/f"
+for file in "$d"/*; do bash -n "$file" || exit 1; done
+python3 -B mvp/tests/build48/Fence.py "$d"/* || exit 1
 [ "${1:-}" != --check-only ] || exit 0
 # Bare names (including the shell builtin kill) cannot fall back to the host.
 for name in netstat route ifconfig launchctl kill killall pkill ps pgrep networksetup scutil dscacheutil sudo osascript dscl pfctl; do
@@ -314,7 +325,20 @@ done
       post) [ ! -e deleted ] || return 1;;
     esac
     echo 'Destination Gateway Flags Netif'
+    case "$fault" in
+      header) return 0;;
+      postheader) if [ -e deleted ]; then return 0; fi;;
+    esac
     echo 'default 192.0.2.1 UGSc mock'
+    case "$fault" in
+      cut) printf '192.0.2.2 192.0.2.1 UHSI moc'; return;;
+      missing) echo '192.0.2.2 192.0.2.1 UHSI'; return;;
+      badvia) echo '192.0.2.2 ??? UHSI mock'; return;;
+      badmask) echo '192.0.2.2/99 192.0.2.1 UHSI mock'; return;;
+      badip) echo '192.0.2.256 192.0.2.1 UHSI mock'; return;;
+      badhalf) echo '128.0/99 link#4 UCS utun42'; return;;
+      badlink) echo '0/1 link#x UCS utun42'; return;;
+    esac
     if [ -f live-route ]; then
       case "$kind" in
         scoped) echo '192.0.2.2 192.0.2.1 UHSI mock';;
@@ -330,13 +354,19 @@ done
   fake_route() {
     if [[ "$*" == "-n get "* ]]; then
       [ "$fault" != get ] || return 1
+      case "$fault" in
+        badif) echo 'interface: ???'; return;;
+        badgw) echo 'gateway: 999.0.0.1';;
+        dupif) echo 'interface: en1';;
+      esac
+      echo 'gateway: 192.0.2.1'
       echo 'interface: mock'
       return
     fi
     echo delete >>deletes
     [ "$fault" != route ] || return 1
     touch deleted
-    case "$fault" in post|remains) return 0;; esac
+    case "$fault" in post|postheader|remains) return 0;; esac
     rm -f live-route
   }
   for kind in scoped unscoped gateway low high; do
@@ -356,7 +386,14 @@ done
       touch live-route; echo utun42 >"$TUN_NAME_FILE"
       printf 'protocol: 1\ncreated: %s\ntun: utun42\niface: mock\nvia: 192.0.2.1\n%s\n' "$(date +%s)" "$record" >"$ROUTES_OWNED"
       cp "$ROUTES_OWNED" expected
-      for fault in route initial targeted empty malformed partial post remains get none; do
+      extra=""
+      case "$kind" in
+        scoped) extra="header badvia badmask badip postheader cut missing";;
+        low) extra="badlink postheader";;
+        high) extra="badhalf postheader";;
+      esac
+      case "$origin:$kind" in stop:low|stop:high) extra="$extra badif badgw dupif";; esac
+      for fault in route initial targeted empty malformed partial post remains $extra get none; do
         case "$origin:$kind:$fault" in stop:low:get|stop:high:get) ;; *:get) continue;; esac
         case "$origin:$kind:$fault" in stop:scoped:targeted|stop:unscoped:targeted|stop:gateway:targeted) ;; *:targeted) continue;; esac
         : >reads; : >deletes; rm -f deleted; rc=0
@@ -374,8 +411,8 @@ done
         [ "$rc" = "$expectedRC" ] && matches48 "$issued48" && [ -f "$CFG" ] &&
           cmp expected "$ROUTES_OWNED" || { echo "failed: $kind $origin $fault $rc"; exit 1; }
         case "$fault" in
-          initial|targeted|empty|malformed|partial) [ ! -s deletes ] || exit 1;;
-          post|remains) [ -s deletes ] && [ -e live-route ] || exit 1;;
+          initial|targeted|empty|malformed|partial|header|cut|missing|badvia|badmask|badip|badlink|badhalf) [ ! -s deletes ] || exit 1;;
+          post|postheader|remains) [ -s deletes ] && [ -e live-route ] || exit 1;;
         esac
         echo "$origin $kind $fault retained"
       done
@@ -393,17 +430,109 @@ done
     [ "$fault" != initial ] || return 1
     if [ "$fault" = post ] && [ -e deleted ]; then return 1; fi
     echo 'Destination Gateway Flags Netif'
+    [ "$fault" != header ] || return 0
+    if [ "$fault" = postheader ] && [ -e deleted ]; then return 0; fi
+    echo 'fe80::%en0/64 link#4 UCS en0'
+    case "$fault" in
+      badmask) echo '::/129 link#4 URS utun42'; return;;
+      badip) echo '2001:db8:::1 link#4 URS utun42'; return;;
+      badvia) echo '::/1 ??? URS utun42'; return;;
+      zone) echo 'fe80::%en7/64 link#3 UCS en0'; return;;
+    esac
     if [ -f live-route ]; then echo '::/1 link#4 URS utun42'; fi
   }
-  for fault in initial post remains; do
+  for fault in initial post remains header postheader badmask badip badvia zone; do
     rm -f deleted
+    : >deletes
     denied releaseReject48 ::/1 utun42
+    case "$fault" in post|remains|postheader) test -s deletes || exit 1;; *) test ! -s deletes || exit 1;; esac
     test -f live-route || exit 1
   done
   fault=none
   releaseReject48 ::/1 utun42 || exit 1
   [ ! -e live-route ] || exit 1
   echo 'IPv6 reject lookup, postcheck and retry passed'
+  # Parser controls independent of the fixture state above.
+  printf 'route to: 192.0.2.3\ndestination: default\ngateway: 192.0.2.1\ninterface: en0\n' |
+    parseRoute48 192.0.2.3 get utun42 "" | grep -qx en0
+  for invalid in 'interface: en0 extra' 'interface: ???' 'destination: 192.0.2.3/99' 'gateway: ???' 'route to: 192.0.2.4'; do
+    if printf '%s\ninterface: en0\n' "$invalid" | parseRoute48 192.0.2.3 get utun42 ""; then exit 1; fi
+  done
+  if printf 'interface: en' | parseRoute48 192.0.2.3 get utun42 ""; then exit 1; fi
+  echo 'route get valid selection and malformed/truncated input controls passed'
+  . ./startread
+  fake_chown() { return 1; }
+  fake_netstat() {
+    if [ "$fault" = failure ]; then return 1; fi
+    echo 'Destination Gateway Flags Netif'
+    if [ "$fault" = header ]; then return 0; fi
+    echo 'default 192.0.2.1 UGSc mock'
+    case "$fault" in
+      malformed) echo '128.0/99 link#3 UCS utun42';;
+      duplicate) echo 'Destination Gateway Flags Netif';;
+      conflict)
+        echo '0/1 link#3 UCS utun42'; echo '0/1 link#4 UCS other'
+        echo '192.0.2.1 link#3 UHS mock'; echo '192.0.2.1 link#4 UHS other';;
+      prefix) echo '128.0/1 link#3 UCS utun42';;
+    esac
+  }
+  fake_route() {
+    [[ "$*" == "-n get "* ]] || { touch mutation; return 1; }
+    case "$fault" in
+      failure) return 1;;
+      header) echo 'Routing tables'; return;;
+      badif) echo 'interface: ???'; return;;
+      missinggw) echo 'interface: en0'; return;;
+      missingif) echo 'gateway: 192.0.2.1'; return;;
+      duplicate) echo 'interface: en0';;
+      dupgw) echo 'gateway: 192.0.2.2';;
+      badgw) echo 'gateway: ???'; return;;
+    esac
+    echo 'gateway: 192.0.2.1'
+    echo 'interface: utun42'
+    echo 'flags: <UP,GATEWAY,DONE,STATIC>'
+  }
+  owns_mvp_v4() { return 0; }
+  is_ipv4() { return 0; }
+  fault=prefix
+  [ "$(short_prefix_entries)" = '128.0.0.0/1 utun42 link#3' ] || exit 1
+  [ "$(half_route_entry 128.0.0.0/1)" = 'utun42 link#3' ] || exit 1
+  [ -z "$(host_route_entry 192.0.2.1)" ] || exit 1
+  auto_route_ready || exit 1
+  for fault in failure header malformed duplicate conflict; do
+    denied short_prefix_entries
+    denied half_route_entry 0.0.0.0/1
+    denied host_route_entry 192.0.2.1
+    denied write_routes_owned
+    test ! -e "$ROUTES_OWNED" || exit 1
+    rc=0; (set +e; preflight_foreign_halves) >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 17 ] || exit 1
+    echo "start $fault rejected before recording"
+  done
+  for fault in failure header badif missinggw missingif duplicate dupgw badgw; do
+    reset48 success; mkdir "$ENGINE"; launch48; requested48=$issued48
+    touch live-tun
+    echo utun42 >"$TUN_NAME_FILE"
+    printf 'protocol: 1\ncreated: %s\ntun: utun42\niface: mock\nvia: 192.0.2.1\n' "$(date +%s)" >"$ROUTES_OWNED"
+    cp "$ROUTES_OWNED" expected
+    rc=0; (set +e; . ./pre; . ./stop) || rc=$?
+    [ "$rc" = 23 ] && matches48 "$issued48" && [ -e "$CFG" ] &&
+      [ -f live-tun ] && cmp expected "$ROUTES_OWNED" || exit 1
+    for reader in auto_route_ready ensure_gateway_route; do
+      rc=0
+      (set +e; abort_start() { [ "$rollbackProblem48" = 1 ] && exit 81; exit 82; }; "$reader") || rc=$?
+      [ "$rc" = 81 ] || exit 1
+    done
+    echo "pre-stop and start $fault rejected"
+    fault=none
+    (set +e; . ./pre; . ./stop) || exit 1
+    [ ! -e "$MARK48" ] && [ "$(tr '\n' ' ' <calls)" = 'bootstrap bootout ' ] || exit 1
+  done
+  fault=failure
+  rc=0
+  (set +e; abort_start() { [ "$rollbackProblem48" = 1 ] && exit 81; exit 82; }; install_host_route 192.0.2.2) || rc=$?
+  [ "$rc" = 81 ] && [ ! -e mutation ] || exit 1
+  echo 'pre-stop and GUI start route failures retained; no unproven writes'
 )
 for m in stuck orphan; do
   reset48 "$m"
