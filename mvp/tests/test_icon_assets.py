@@ -113,30 +113,34 @@ class IconAssets(unittest.TestCase):
         info = plistlib.loads(data)
         self.assertEqual(info["CFBundleIconFile"], "ClaudeGuard")
         self.assertEqual(info["CFBundleShortVersionString"], "0.3.6")
-        self.assertEqual(info["CFBundleVersion"], "40")
+        self.assertEqual(info["CFBundleVersion"], "43")
         self.assertNotIn("LSUIElement", info)
         self.assertEqual(info["NSHumanReadableCopyright"], "Claude Guard MVP")
-        baseline = data.replace(b"<string>40</string>", b"<string>20</string>", 1).replace(b"\t<key>CFBundleIconFile</key>\n\t<string>ClaudeGuard</string>\n", b"", 1)
+        baseline = data.replace(b"<string>43</string>", b"<string>20</string>", 1).replace(b"\t<key>CFBundleIconFile</key>\n\t<string>ClaudeGuard</string>\n", b"", 1)
         self.assertEqual(hashlib.sha256(baseline).hexdigest(),
                          "99fd844ce1d81e3aff6c94bf45c52876c5f3f1ee22c2daf69d00ebd48d7b336b")
 
     def test_build_scope(self):
         script = (MVP / "build.sh").read_bytes().decode("utf-8")
-        # Pin all bytes, including icon handling. Reconstructed from 4ad9878
-        # with only the GUI and CLI source additions listed below.
+        # Pin all bytes, including icon handling. Build 43 embeds the frozen
+        # packaging plist in both diagnostics producers, never in VERIFY_ONLY.
         self.assertEqual(hashlib.sha256(script.encode()).hexdigest(),
-                         "abddecba6967cf760b9ed977075149cebbcdbbf266b1bc8874dc69cd28922c12")
+                         "fccecb22018b51dfe889666a433664e1789d1e4e7a1504a4de669e8d695122bb")
         commands = [" ".join(line.split()) for line in script.replace("\\\n", " ").splitlines()
                     if line.lstrip().startswith("swiftc ")]
         prefix = "swiftc -O -parse-as-library"
         target = "-target arm64-apple-macos13.0"
+        metadata = '"${DIAG_INFO[@]}"'
+        self.assertIn('cp "$PLIST" "$BUILD/Info.plist"', script)
+        self.assertIn('cp "$BUILD/Info.plist" "$APP/Contents/Info.plist"', script)
+        self.assertIn('DIAG_INFO=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __cg_info -Xlinker "$BUILD/Info.plist")', script)
         shared = '"$HERE/app/main.swift" "$HERE/app/Menu036Core.swift"'
         diagnostics = ('"$HERE/app/Diagnostics40.swift" "$HERE/app/Diagnostics40Publisher.swift" '
                        '"$HERE/app/Diagnostics40Recorder.swift" "$HERE/app/Diagnostics40Runtime.swift"')
         gui = '"$HERE/app/Diagnostics40Bridge.swift" "$HERE/app/Diagnostics40GUI.swift"'
         self.assertEqual(commands, [
-            f'{prefix} {target} -o "$BUILD/ClaudeGuardMVP" {shared} {diagnostics} {gui}',
-            f'{prefix} -D AGENT_CLI {target} -o "$CLI/guard-cli" {shared} "$HERE/cli/AgentCLI.swift" '
+            f'{prefix} {target} {metadata} -o "$BUILD/ClaudeGuardMVP" {shared} {diagnostics} {gui}',
+            f'{prefix} -D AGENT_CLI {target} {metadata} -o "$CLI/guard-cli" {shared} "$HERE/cli/AgentCLI.swift" '
             f'{diagnostics} "$HERE/cli/Diagnostics40CLI.swift"',
             f'{prefix} -D VERIFY_ONLY {target} -o "$CLI/verify-runtime" "$HERE/app/main.swift"',
         ])
