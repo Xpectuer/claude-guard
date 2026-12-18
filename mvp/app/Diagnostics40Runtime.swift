@@ -69,14 +69,22 @@ struct Diagnostics40Trace: Sendable {
                           code: code, gap: code == nil ? .unknown : .none)
     }
 
-    func core(_ call: R.Call?, seen: Bool) {
-        guard let call else { return }
-        recorder.returned(call, result: seen ? .ok : .fail)
+    func evidence(_ event: D.Evidence44, generation: UInt64) {
+        recorder.observe44(action, event, generation: generation)
     }
 
-    func tun(_ seen: Bool) {
-        recorder.observe(action, .init(kind: .tun, phase: .result, result: seen ? .ok : .fail,
-                                       tun: seen ? .seen : .notSeen))
+    func result(_ kind: D.Kind, outcome: D.Outcome) {
+        recorder.observe(action, .init(kind: kind, phase: .result, result: outcome))
+    }
+
+    func core(_ call: R.Call?, seen: Bool, certain: Bool = true) {
+        guard let call else { return }
+        recorder.returned(call, result: certain ? (seen ? .ok : .fail) : .unknown)
+    }
+
+    func tun(_ seen: Bool, certain: Bool = true) {
+        recorder.observe(action, .init(kind: .tun, phase: .result, result: certain ? (seen ? .ok : .fail) : .unknown,
+                                       tun: certain ? (seen ? .seen : .notSeen) : .unknown))
     }
 
     func route(_ matched: Bool?, target: UInt8? = nil, status: Int32? = nil) {

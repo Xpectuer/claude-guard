@@ -118,6 +118,10 @@ enum CodecUT {
         let text = report(mixed)
         for row in mixed.rows { precondition(text.contains(String(decoding: row.encoded()!, as: UTF8.self))) }
         var conflict = rows
+        conflict[2].generation = 10
+        let inconsistent = D.Evidence(events: conflict)
+        precondition(inconsistent.gaps.contains(.invalid) && inconsistent.cause == "unknown")
+        conflict = rows
         conflict[0].build = 43
         precondition(D.Evidence(events: conflict).gaps.contains(.invalid))
     }

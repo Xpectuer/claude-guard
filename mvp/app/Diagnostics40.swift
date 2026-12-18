@@ -468,8 +468,18 @@ extension Diagnostics40 {
                     // Never infer that decision from a cancelled prompt or a missing process.
                     if start.build == 44, action.allSatisfy({ $0.build == 44 && $0.client == .gui }) {
                         let request = action.first { $0.evidence44?.column == .request }
-                        if request != nil { latestStop44 = Action(start) }
-                        if let loss = action.first(where: { $0.reason == .monitorUnconfirmed }) {
+                        if request != nil || action.contains(where: { $0.kind == .disconnect }) {
+                            latestStop44 = Action(start)
+                        }
+                        // An unrelated later failure must not inherit an older incident.
+                        if !disconnected && (failed || decision != nil) { monitor44 = nil }
+                        if Set(action.compactMap(\.generation)).count > 1 {
+                            self.gaps.insert(.invalid)
+                            monitor44 = nil
+                            cause = "unknown"
+                        } else if let loss = action.first(where: {
+                            $0.kind == .watch && $0.phase == .decision && $0.reason == .monitorUnconfirmed
+                        }) {
                             monitor44 = (Action(start), loss.reason.rawValue)
                         } else if request?.evidence44 == .stopMonitor {
                             monitor44 = (Action(start), "unknown")
@@ -693,7 +703,7 @@ extension Diagnostics40 {
             ]
             if exporter.build == 44 {
                 header += ["coreExitReason=unknown", "externalSender=unknown",
-                           "evidenceNote=仅列本方观测和请求。优先列出最近一次监护失证操作，各项首条按值@记录序号/代次列示。代次 0 未绑定。待核标记或其消失均不能证明网络恢复。"]
+                           "evidenceNote=仅列本方观测和请求。优先列出最近一次监护失证操作，各项首条按值@记录序号/代次列示。代次 0 未绑定。匹配仅指采样特征相同，不能确认进程身份。stopOK 仅指停止调用返回成功，authTimeout 仅指调用超时。待核标记或其消失均不能证明网络恢复。"]
                 // Project only retained key rows. Each observation carries its own
                 // sequence and generation, including unbound and concurrent samples.
                 for (label, stages) in [("incident", selectedStages), ("latestStop", stopStages)] {
