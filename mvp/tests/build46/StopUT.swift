@@ -11,6 +11,51 @@ import Foundation
         precondition(report.bytes.count <= 524288)
         return String(decoding: report.bytes, as: UTF8.self)
     }
+    static func order(_ full: [D.Event]) {
+        let helper = full.filter { $0.src == .helper }
+        let local = full.filter { $0.src == .guard }
+        func segment(_ events: [D.Event], _ n: UInt64 = 1) -> D.Segment {
+            let head = D.Header(src: events[0].src, segment: n, run: 1, firstSeq: events[0].seq)
+            var data = head.encoded()!
+            for var event in events {
+                event.segment = n
+                data.append(event.encoded()!)
+            }
+            return .init(source: head.src, slot: head.slot!, bytes: data)
+        }
+        func check(_ parts: [D.Segment], _ rejected: UInt64?, _ reason: D.Gap = .invalid) {
+            let snap = D.Snapshot(parts)
+            // Publisher passes these two fields separately.
+            let proof = D.Evidence(events: snap.events, gaps: snap.gaps)
+            let text = output(snap.events, gaps: snap.gaps)
+            if let op = rejected {
+                let key = D.Evidence.Action(full.first { $0.op == op }!)
+                precondition(proof.gaps.contains(reason) && proof.stops46[key] == nil)
+                precondition(!text.contains("stop46.1.\(op)=paired"))
+                precondition(!text.contains("\nincident=1/\(op)\n") && !text.contains("\nlatestStop=1/\(op)\n"))
+            }
+            precondition(text.contains("incident.call46=monitor@") == (rejected != 2))
+            precondition(text.contains("latestStop.call46=manual@") == (rejected != 3))
+        }
+        // Reverse input slot order and group by source; only intra-source order matters.
+        check([segment([helper[3]],2),segment(local),segment(Array(helper.prefix(3)))],nil)
+        var swapped = helper
+        swapped.swapAt(2,3)
+        check([segment(local),segment(swapped)],3)
+        check([segment(local),segment(Array(swapped.prefix(3))),segment([swapped[3]],2)],3)
+        var guardRows = local
+        guardRows.swapAt(6,7)
+        check([segment(guardRows),segment(helper)],2)
+        var backward = helper
+        backward[0].monoMs = 10
+        check([segment(local),segment(backward)],2,.clock)
+        var crossed = helper
+        crossed.swapAt(1,2)
+        let snap = D.Snapshot([segment(local),segment(crossed)])
+        precondition(!output(snap.events,gaps:snap.gaps).contains(".call46="))
+        print("same/split segments, guard and helper inversions, monotonic clock, cross-source and unrelated controls passed")
+    }
+
     static func identity() {
         let base = I.Features(pid: 773311, seconds: 9219342, micros: 101, name: "utun155", index: 71)
         let reused = I.Features(pid: base.pid, seconds: base.seconds, micros: 102, name: base.name, index: 71)
@@ -74,7 +119,9 @@ import Foundation
         retry.evidence(.noResidual,generation: 1)
         retry.finish(.ok)
         let full = try rows()
+        order(full)
         let text = output(full)
+        precondition(text.contains("可能早于停止脚本启动"))
         precondition(text.contains("incident.call46=monitor@7/1->cancelled@8"))
         precondition(text.contains("latestStop.call46=manual@") && text.contains("cause=monitorUnconfirmed"))
         precondition(text.contains("sameFeatures") && !text.contains("773311") && !text.contains("utun155") && !text.contains("9219342"))
@@ -149,6 +196,35 @@ import Foundation
             let bytes = legacy.encoded()!
             precondition(D.Event.decode(bytes)?.encoded() == bytes)
         }
+        let live = Diagnostics40Trace(recorder)!
+        live.evidence(.stopManual,generation: 3)
+        let ticket = live.stopping(.manual,generation: 3)!
+        let pending = try rows()
+        let old = recorder.reading(snapshotRun: 1, maxSeq: pending.last!.seq)
+        live.evidence(.pendingRoutes,generation: 3)
+        let other = Diagnostics40Trace(recorder)!
+        other.finish(.ok)
+        let moved = try rows()
+        let fresh = recorder.reading(snapshotRun: 1,maxSeq: moved.last!.seq)
+        precondition(!output(moved,gaps: old.gaps).contains("noReturnAtCut"))
+        precondition(output(moved,gaps: fresh.gaps).contains("noReturnAtCut"))
+        precondition(!output(moved,gaps: [.pending46]).contains("noReturnAtCut"))
+        precondition(!output(moved,gaps: [.pending(run: 1,op: 2,request: pending.last!.seq,cut: moved.last!.seq)]).contains("noReturnAtCut"))
+        precondition(!output(moved,gaps: recorder.reading(snapshotRun: 1,maxSeq: id).gaps).contains("noReturnAtCut"))
+        recorder.discard(.helper)
+        let dropped = try rows()
+        let afterDrop = recorder.reading(snapshotRun: 1,maxSeq: dropped.last!.seq)
+        precondition(dropped.last?.kind == .drop && afterDrop.gaps.contains(.dropped))
+        precondition(output(dropped,gaps: afterDrop.gaps).contains("noReturnAtCut"))
+        var injected = dropped[0]
+        injected.gap = .pending(run: 1,op: 2,request: 7,cut: 7)
+        precondition(injected.encoded() == nil)
+        live.stopped(ticket,status: 0,events: [.stopOK])
+        live.evidence(.stopOK,generation: 3)
+        live.finish(.ok)
+        let closed = try rows()
+        precondition(!output(closed,gaps: fresh.gaps).contains("noReturnAtCut"))
+        print("in-flight stop after unrelated append, stale cut, wrong operation, completed stop passed")
         try full[end].encoded()!.write(to: URL(fileURLWithPath:home+"/new"))
         try full[0].encoded()!.write(to: URL(fileURLWithPath:home+"/ordinary"))
         print("46 stop pairing, live cut, lost rows, invalid joins, feature reuse, stalled reader, historical labels passed")

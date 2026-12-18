@@ -411,9 +411,13 @@ final class Diagnostics40Recorder: @unchecked Sendable {
             || run != snapshotRun || seq != maxSeq { reasons.insert(.incomplete) }
         // A request-specific partial snapshot, never a completeness watermark.
         if context.client == .gui, D.Release.current?.build == 46, run > 0,
-           snapshotRun == run, seq == maxSeq, !writing, buffers.values.allSatisfy({ $0.rows.isEmpty }),
-           actions.values.contains(where: { $0.pending[seq] == .stop }) {
-            reasons.insert(.pending46)
+           snapshotRun == run, seq == maxSeq, !writing, buffers.values.allSatisfy({ $0.rows.isEmpty }) {
+            for (op, usage) in actions where usage.helper == .used {
+                for (request, kind) in usage.pending where kind == .stop {
+                    reasons.insert(.pending46)
+                    reasons.insert(.pending(run: run, op: op, request: request, cut: seq))
+                }
+            }
         }
         let eligible = reasons.isEmpty && hasLocal && !finished && exitRequest.value == 0
         return Reading(watermark: eligible ? .init(run: run, allocatedSeq: seq) : nil, gaps: reasons)

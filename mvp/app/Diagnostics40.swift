@@ -66,9 +66,45 @@ enum Diagnostics40 {
     enum Parse: String, Codable, Sendable { case accepted, rejected, unknown }
     enum Role: String, Codable, Sendable { case exit, tunnel, core, other, unknown }
     enum Use: String, Codable, Sendable { case used, unused, unknown }
-    enum Gap: String, Codable, CaseIterable, Sendable {
-        case none, unknown, sourceMissing, noAccess, busy, dropped, writeFailed
-        case incomplete, rotated, clock, timeout, invalid, trimmed, pending46
+    // The snapshot bridge carries a set of gaps. A pending ticket travels
+    // only in memory, never through the event codec or a completeness watermark.
+    struct Gap: Hashable, Decodable, CaseIterable, Sendable {
+        private enum Code: String, CaseIterable, Codable, Sendable {
+            case none, unknown, sourceMissing, noAccess, busy, dropped, writeFailed
+            case incomplete, rotated, clock, timeout, invalid, trimmed, pending46
+        }
+        private struct Ticket: Hashable, Sendable {
+            let run, op, request, cut: UInt64
+        }
+        private let code: Code
+        private let ticket: Ticket?
+        private init(_ code: Code, _ ticket: Ticket? = nil) {
+            self.code = code
+            self.ticket = ticket
+        }
+        init(from decoder: Decoder) throws {
+            self.init(try Code(from: decoder))
+        }
+        var rawValue: String { code.rawValue }
+        var transient: Bool { code == .pending46 }
+        static let allCases = Code.allCases.map { Gap($0) }
+        static func pending(run: UInt64, op: UInt64, request: UInt64, cut: UInt64) -> Gap {
+            Gap(.pending46, Ticket(run: run, op: op, request: request, cut: cut))
+        }
+        static let none = Gap(.none)
+        static let unknown = Gap(.unknown)
+        static let sourceMissing = Gap(.sourceMissing)
+        static let noAccess = Gap(.noAccess)
+        static let busy = Gap(.busy)
+        static let dropped = Gap(.dropped)
+        static let writeFailed = Gap(.writeFailed)
+        static let incomplete = Gap(.incomplete)
+        static let rotated = Gap(.rotated)
+        static let clock = Gap(.clock)
+        static let timeout = Gap(.timeout)
+        static let invalid = Gap(.invalid)
+        static let trimmed = Gap(.trimmed)
+        static let pending46 = Gap(.pending46)
     }
 
     struct Release: Equatable, Sendable {
@@ -239,7 +275,7 @@ enum Diagnostics40 {
         }
 
         private var valid: Bool {
-            guard gap != .pending46, code == nil || acceptsCode,
+            guard !gap.transient, code == nil || acceptsCode,
                   elapsedMs == nil || (phase == .result && result != .notRun &&
                       ![.runOpen, .runEnd, .drop].contains(kind)),
                   v == 1, Release.accepts(app: app, build: build), observer == "caller",
@@ -444,7 +480,10 @@ extension Diagnostics40 {
                   begin.request46 == begin.seq, intents.count == 1, let intent = intents.first,
                   intent.evidence44 == site.request, intent.seq < begin.seq else { return "unpaired" }
             guard calls.count == 2 else {
-                if atCut && outcomes.isEmpty && auth.isEmpty && rows.last?.seq == begin.seq { return "noReturnAtCut" }
+                if atCut && outcomes.isEmpty && auth.isEmpty &&
+                    !rows.contains(where: { $0.kind == .attempt && $0.phase == .result }) {
+                    return "noReturnAtCut"
+                }
                 return "missingReturn"
             }
             let end = calls[1]
@@ -477,7 +516,25 @@ extension Diagnostics40 {
 
         // Also used by byte fixtures independently of physical segment coverage.
         init(events: [Event], gaps: Set<Gap> = [], watermark: Watermark? = nil) {
-            self.gaps = gaps.subtracting([.none])
+            self.gaps = gaps.subtracting([.none]).filter { !$0.transient }
+            // Snapshot supplies physical order within each source, including
+            // across rotation. Mark both sides of every inversion before sorting.
+            // Prefix maxima and suffix minima also catch nonadjacent crossings.
+            var high = [Source: (UInt64, UInt64)]()
+            for row in events {
+                let key = (row.run, row.seq)
+                if let seen = high[row.src], seen >= key {
+                    excluded46.insert(Action(row))
+                    self.gaps.insert(.invalid)
+                } else { high[row.src] = key }
+            }
+            var low = [Source: (UInt64, UInt64)]()
+            for row in events.reversed() {
+                let key = (row.run, row.seq)
+                if let seen = low[row.src], seen <= key {
+                    excluded46.insert(Action(row))
+                } else { low[row.src] = key }
+            }
             rows = events.sorted { ($0.run, $0.seq) < ($1.run, $1.seq) }
             var versions = Set<String>()
             var helperUnknown = false, helperUsed = false
@@ -499,6 +556,12 @@ extension Diagnostics40 {
                     if let p = previous {
                         if row.seq == p.seq { duplicates.insert(row.seq) }
                         if row.seq == 0 || row.seq - 1 != p.seq { self.gaps.insert(.incomplete) }
+                        // monoMs is shared across sources within a run. A wall
+                        // clock adjustment alone does not reverse dispatch order.
+                        if row.monoMs < p.monoMs {
+                            excluded46.insert(Action(p))
+                            excluded46.insert(Action(row))
+                        }
                         if row.monoMs < p.monoMs || row.utc < p.utc { self.gaps.insert(.clock) }
                     }
                     previous = row
@@ -553,10 +616,18 @@ extension Diagnostics40 {
                     let ends = action.filter { $0.kind == .attempt && $0.phase == .result }
                     let end = ends.count == 1 && ends.first?.seq == action.last?.seq ? ends.first : nil
                     let key = Action(start)
-                    let atCut = gaps.contains(.pending46) && action.last?.seq == last.seq &&
-                        rows.last?.run == run && duplicates.isEmpty &&
-                        self.gaps.isDisjoint(with: [.dropped, .invalid, .rotated, .writeFailed, .trimmed, .busy, .noAccess])
-                    if let state = Self.stopState(action, atCut: atCut) {
+                    // Foreign actions can interleave between the two clock
+                    // readings. Check the operation's own timeline as well.
+                    if zip(action, action.dropFirst()).contains(where: { $0.monoMs > $1.monoMs }) {
+                        excluded46.insert(key)
+                        self.gaps.insert(.clock)
+                    }
+                    let atCut = rows.last?.run == run && action.contains { row in
+                        row.request46 == row.seq && row.phase == .begin &&
+                            gaps.contains(.pending(run: run, op: row.op, request: row.seq, cut: last.seq))
+                    }
+                    if !excluded46.contains(key), let state = Self.stopState(action, atCut: atCut) {
+                        if state == "noReturnAtCut" { self.gaps.insert(.pending46) }
                         stops46[key] = state == "paired" && end == nil ? "incompleteOperation" : state
                         if stops46[key] != "paired" { self.gaps.insert(.incomplete) }
                     }
@@ -573,7 +644,12 @@ extension Diagnostics40 {
                     }
                     // An explicit monitor decision survives later cleanup attempts.
                     // Never infer that decision from a cancelled prompt or a missing process.
-                    if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
+                    if excluded46.contains(key) {
+                        if action.contains(where: { $0.reason == .monitorUnconfirmed }) {
+                            monitor44 = (key, "unknown")
+                        }
+                        cause = "unknown"
+                    } else if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
                         Set(action.compactMap(\.generation)).count > 1 {
                         self.gaps.insert(.invalid)
                         if action.contains(where: { $0.build == 46 }) {
@@ -817,7 +893,7 @@ extension Diagnostics40 {
             if exporter.build == 46 {
                 header += ["shutdownBranch=unknown", "signal=unknown", "cleanupStart=unknown",
                            "cleanupEnd=unknown", "exitOrExec=unknown",
-                           "stopNote=请求键为版本/客户端/run/op/非零代次/request46。仅列本方派发与返回。baseline 仅在本 run/代次内标记连接基准。返回行比较派发至返回间异步取得的特征，不能排除同 PID exec 或索引复用。缺行不推定未派发或超时。"]
+                           "stopNote=请求键为版本/客户端/run/op/非零代次/request46。仅列本方派发与返回。baseline 仅在本 run/代次内标记连接基准。返回行携带派发记录后至返回记录前的异步观测，可能早于停止脚本启动。仅比较特征，不能证明停后状态、同一实例或排除同 PID exec、索引复用。noReturnAtCut 仅指该截点记录器仍待回执，不证明脚本还在运行。缺行不推定未派发或超时。"]
             }
             if Release.supportsEvidence44(exporter.build) {
                 header += ["coreExitReason=unknown", "externalSender=unknown",
