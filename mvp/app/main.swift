@@ -2332,13 +2332,29 @@ import SystemConfiguration
 // Read only the effective proxy flags and service metadata. Never collect
 // the environment, adopt/quarantine a backup or retain endpoints/PAC URLs.
 enum ProxyObservation {
-    static let patterns = ["State:/Network/Global/(Proxies|IPv4|IPv6)",
-                           "(State|Setup):/Network/Service/[^/]+/Proxies"]
+    static let patterns = ["^State:/Network/Global/(Proxies|IPv4|IPv6)$",
+                           "^(State|Setup):/Network/Service/[^/]+/Proxies$"]
+    static let notifications = patterns + ["^Setup:/$", "^Setup:/Network/Global/(IPv4|IPv6)$"]
     static func read() -> LiveProxy {
         guard let current = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return .unknown }
         if enabled(current) == true { return .enabled }
         let records = SCDynamicStoreCopyMultiple(nil, nil, patterns as CFArray) as? [String: Any]
-        return classify(current, records)
+        return classify(current, records, services: serviceStates())
+    }
+
+    // Match stable IDs in the current location only. Never infer service
+    // enablement from a display name or from the presence of a proxy record.
+    private static func serviceStates() -> [String: Bool]? {
+        guard let prefs = SCPreferencesCreate(nil, "Claude Guard proxy observation" as CFString, nil),
+              let location = SCNetworkSetCopyCurrent(prefs),
+              let services = SCNetworkSetCopyServices(location) as? [SCNetworkService] else { return nil }
+        var states = [String: Bool]()
+        for service in services {
+            guard let id = SCNetworkServiceGetServiceID(service) as String?,
+                  !id.isEmpty, states[id] == nil else { return nil }
+            states[id] = SCNetworkServiceGetEnabled(service)
+        }
+        return states
     }
 
     private static func enabled(_ dictionary: [String: Any]) -> Bool? {
@@ -2353,21 +2369,34 @@ enum ProxyObservation {
         return valid ? false : nil
     }
 
-    static func classify(_ current: [String: Any]?, _ records: [String: Any]?) -> LiveProxy {
+    static func classify(_ current: [String: Any]?, _ records: [String: Any]?,
+                         services: [String: Bool]?) -> LiveProxy {
         guard let current, let active = enabled(current) else { return .unknown }
         if active { return .enabled }
-        guard let records else { return .unknown }
-        let primary = ["IPv4", "IPv6"].compactMap {
-            (records["State:/Network/Global/" + $0] as? [String: Any])?["PrimaryService"] as? String
+        guard let records, let services else { return .unknown }
+        var primary = Set<String>()
+        for family in ["IPv4", "IPv6"] {
+            guard let raw = records["State:/Network/Global/" + family] else { continue }
+            guard let record = raw as? [String: Any], let id = record["PrimaryService"] as? String,
+                  !id.isEmpty, services[id] == true else { return .unknown }
+            primary.insert(id)
         }
+        guard !primary.isEmpty else { return .unknown }
         var other = false
         for (key, value) in records where key.hasSuffix("/Proxies") {
+            if key == "State:/Network/Global/Proxies" {
+                guard let flags = value as? [String: Any], enabled(flags) == false else { return .unknown }
+                continue
+            }
+            let parts = key.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 5, parts[0] == "State:" || parts[0] == "Setup:",
+                  parts[1] == "Network", parts[2] == "Service", !parts[3].isEmpty else { return .unknown }
+            let id = String(parts[3])
+            guard let isEnabled = services[id] else { return .unknown }
+            if !isEnabled { continue }
             guard let flags = value as? [String: Any], let on = enabled(flags) else { return .unknown }
             if on {
-                let parts = key.split(separator: "/")
-                guard parts.count == 5, !primary.isEmpty, !primary.contains(String(parts[3])) else {
-                    return .unknown // conflicting effective and primary snapshots
-                }
+                guard !primary.contains(id) else { return .unknown }
                 other = true
             }
         }
@@ -2390,7 +2419,7 @@ final class ProxyWatch {
     private var epoch = 0
     // The physical read holds its slot until completion, even after timeout.
     // Cancellation alone cannot retract a deadline already queued on MainActor.
-    private final class Attempt {}
+    private final class Attempt { var superseded = false }
     private var activeRead: Attempt?
     #if MENU036_TEST
     private(set) var queuedTimeout: (@MainActor () -> Void)?
@@ -2419,7 +2448,7 @@ final class ProxyWatch {
             { _, _, _ in
                 Task { @MainActor in (NSApp.delegate as? AppDelegate)?.proxyChanged() }
             }, nil),
-              SCDynamicStoreSetNotificationKeys(store, nil, ProxyObservation.patterns as CFArray),
+              SCDynamicStoreSetNotificationKeys(store, nil, ProxyObservation.notifications as CFArray),
               SCDynamicStoreSetDispatchQueue(store, .main) else { return } // polling remains available
         self.store = store
     }
@@ -2442,6 +2471,15 @@ final class ProxyWatch {
                 self.request()
             }
         }
+        request()
+    }
+
+    // A network change invalidates any in-flight sample. Keep its slot until
+    // completion so notification bursts still produce only one follow-up read.
+    func networkChanged() {
+        guard model?.phase.isConnected == true else { return }
+        activeRead?.superseded = true
+        publish(.unknown)
         request()
     }
 
@@ -2476,7 +2514,7 @@ final class ProxyWatch {
             self.activeRead = nil
             self.deadline?.cancel()
             self.deadline = nil
-            if self.epoch == token, generation == self.model?.sessionGeneration {
+            if !attempt.superseded, self.epoch == token, generation == self.model?.sessionGeneration {
                 self.publish(inTime ? result : .unknown)
             }
             if self.pending {
@@ -4895,7 +4933,7 @@ enum UIStateMachineTest {
                 hasConflictingTun: conflict,
                 hasLegacyServiceWarning: legacy,
                 hasTailscaleDNSWarning: tsDNS,
-                transientNotice: notice
+                transientNotice: notice, liveProxy: .off
             )
         }
 
@@ -4915,12 +4953,12 @@ enum UIStateMachineTest {
         let connSG = resolve(phase: .connected(ip: "198.51.100.218", region: "新加坡"), key: .validUnknownExpiry)
         check("connected SG copy matches spec and omits raw IP",
               connSG.icon == .connected && connSG.title == "已连接" && connSG.hint == nil
-              && connSG.exitText == "新加坡 · 已验证" && !connSG.exitText.contains("163.61")
+              && connSG.exitText == "新加坡 · 连接时已验证" && !connSG.exitText.contains("163.61")
               && connSG.showInlineReplaceKey && connSG.ctaTitle == "断开连接" && connSG.ctaStyle == .secondary)
 
         let connNoRegion = resolve(phase: .connected(ip: "198.51.100.218", region: nil), key: .validUnknownExpiry)
         check("connected without trusted region shows 已验证",
-              connNoRegion.exitText == "已验证")
+              connNoRegion.exitText == "连接时已验证")
 
         // 3) TeamKey states: missing, invalid, unknown expiry, validUntil timezone boundary, expired.
         let missing = resolve(key: .missing)
@@ -5078,8 +5116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     #if !AGENT_CLI
-    fileprivate func proxyChanged() { model.proxyWatch?.request() }
-    func applicationDidBecomeActive(_ notification: Notification) { proxyChanged() }
+    fileprivate func proxyChanged() { model.proxyWatch?.networkChanged() }
+    func applicationDidBecomeActive(_ notification: Notification) { model.proxyWatch?.request() }
     #endif
 
     private func observeProtection() {

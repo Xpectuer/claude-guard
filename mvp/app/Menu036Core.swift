@@ -547,8 +547,7 @@ struct MenuInputs: Equatable {
                 if disconnect { action = .disconnect }
             } else if case .connected(_, let region) = phase {
                 // Only the known display name from regionDisplayName may appear in the menu.
-                let exit = MainWindowPresentation.verifiedExit(region: region == "新加坡" ? region : nil)
-                title = "已连接 · 出口" + exit
+                title = region == "新加坡" ? "已连接 · 新加坡出口在连接时已验证" : "已连接 · 出口在连接时已验证"
                 let observed = liveProxy ?? .unknown
                 if let notice = observed.notice {
                     icon = observed == .enabled ? .warning : .unconfirmed

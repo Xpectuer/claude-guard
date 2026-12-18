@@ -33,17 +33,38 @@ enum Menu036UT {
         let on = ["HTTPSEnable": 1]
         let off = ["HTTPSEnable": 0]
         let routes = [primary: ["PrimaryService": "current"]]
+        let services = ["current": true, "other": true, "disabled": false]
+        let v6 = "State:/Network/Global/IPv6"
+        func classify(_ current: [String: Any]?, _ records: [String: Any]?) -> LiveProxy {
+            ProxyObservation.classify(current, records, services: services)
+        }
         for flag in ["HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable",
                      "ProxyAutoDiscoveryEnable", "FTPEnable", "RTSPEnable"] {
-            precondition(ProxyObservation.classify([flag: 1], nil) == .enabled)
+            precondition(ProxyObservation.classify([flag: 1], nil, services: nil) == .enabled)
+            for source in ["Setup:", "State:"] {
+                let prefix = source + "/Network/Service/"
+                func sample(_ id: String) -> LiveProxy {
+                    classify(off, [primary: routes[primary]!, prefix + id + "/Proxies": [flag: 1]])
+                }
+                precondition(sample("disabled") == .off)
+                precondition(sample("current") == .unknown)
+                precondition(sample("other") == .otherService)
+                precondition(sample("absent") == .unknown)
+            }
         }
-        precondition(ProxyObservation.classify(nil, routes) == .unknown)
-        precondition(ProxyObservation.classify(off, nil) == .unknown)
-        precondition(ProxyObservation.classify(["HTTPEnable": "bad"], routes) == .unknown)
-        precondition(ProxyObservation.classify(off, routes) == .off)
-        precondition(ProxyObservation.classify(off, [other: on]) == .unknown)
-        precondition(ProxyObservation.classify(off, [primary: routes[primary]!, other: on]) == .otherService)
-        precondition(ProxyObservation.classify(off, [primary: routes[primary]!, current: on]) == .unknown)
+        precondition(classify(nil, routes) == .unknown)
+        precondition(classify(off, nil) == .unknown)
+        precondition(ProxyObservation.classify(off, routes, services: nil) == .unknown)
+        precondition(classify(["HTTPEnable": "bad"], routes) == .unknown)
+        precondition(classify(off, routes) == .off)
+        precondition(classify(off, [other: on]) == .unknown)
+        precondition(classify(off, [v6: ["PrimaryService": "current"], other: on]) == .otherService)
+        precondition(classify(off, [primary: routes[primary]!, v6: ["PrimaryService": "other"]]) == .off)
+        precondition(classify(off, [primary: routes[primary]!, v6: ["PrimaryService": "other"], other: on]) == .unknown)
+        precondition(classify(off, [primary: routes[primary]!, v6: [:], other: on]) == .unknown)
+        precondition(classify(off, [primary: ["PrimaryService": "disabled"]]) == .unknown)
+        precondition(classify(off, [primary: routes[primary]!, "State:/Network/Global/Proxies": on]) == .unknown)
+        precondition(classify(off, [primary: routes[primary]!, current: on, other: on]) == .unknown)
 
         let model = AppModel(simulatedKeyPath: "")
         model.proxyState = .off
@@ -69,9 +90,18 @@ enum Menu036UT {
         precondition(reads.isEmpty)
         model.phase = connected
         finish(.off)
+        watch.request()
+        let stale = reads[0]
+        for _ in 0..<8 { watch.networkChanged() }
+        precondition(model.presentation.hint == LiveProxy.unknown.notice)
+        finish(.enabled)
+        precondition(alerts == 0 && reads.count == 1 && model.presentation.hint == LiveProxy.unknown.notice)
+        finish(.otherService)
+        stale(.off)
+        precondition(model.presentation.hint == LiveProxy.otherService.notice && reads.isEmpty)
         sample(.enabled)
         precondition(model.presentation.icon == .warning && model.statusBarPresentation().icon == .warning)
-        precondition(model.presentation.exitText == "应用路径待确认")
+        precondition(model.presentation.exitText == "连接时已验证")
         let epoch = model.actionEpoch
         for _ in 0..<20 { watch.request() }
         finish(.enabled)
@@ -213,6 +243,8 @@ enum Menu036UT {
         precondition(empty.teamKeyStatus == .missing && empty.teamKeyError == nil)
         // Only synthetic model fields. Neither the production init nor a real action runs.
         let model = AppModel(simulatedKeyPath: "/private/fake.teamkey")
+        var live = LiveProxy.off
+        model.proxyWatch = ProxyWatch(model: model, read: { $0(live) }, attention: {})
         let clock = FakeClock()
         var calls: [Action] = []
         var renders = 0
@@ -279,11 +311,14 @@ enum Menu036UT {
         model.proxyState = .on
         precondition(model.presentation.ctaAction == .disableSystemProxy)
         check(.warning, nil)
+        live = .enabled
         model.phase = connected
         model.teamKeyStatus = .expired
         precondition(model.presentation.ctaAction == .disconnect && model.presentation.icon == .warning)
         check(.warning, .disconnect)
         model.proxyState = .off
+        live = .off
+        model.proxyWatch?.request()
         check(.connected, .disconnect)
         for phase in [AppModel.Phase.needsDisconnect, .disconnectFailed] {
             model.phase = phase
@@ -316,9 +351,12 @@ enum Menu036UT {
             model.hasForeignHalfRoute = false
             model.proxyState = .on
             check(.warning, nil)
+            live = .enabled
             model.phase = connected
             check(.warning, .disconnect)
             model.proxyState = .off
+            live = .off
+            model.proxyWatch?.request()
             check(.connected, .disconnect)
             model.phase = .idle
         }

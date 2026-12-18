@@ -9,7 +9,7 @@ enum Menu036CoreUT {
     typealias Action = StatusBarPresentation.Action
 
     static let enabledNotice = "系统代理已开启，应用路径待确认。"
-    static let verifiedTitle = "已连接 · 出口连接时已验证"
+    static let verifiedTitle = "已连接 · 出口在连接时已验证"
     static let connected = Phase.connected(ip: "#192.0.2.1", region: "#region")
     static let ready = MenuInputs(phase: .idle, teamKeyStatus: .validUntil("#expiry"), proxyState: .off,
         cliSessionActive: false, hasForeignHalfRoute: false,
@@ -282,7 +282,7 @@ enum Menu036CoreUT {
                     precondition(main.icon == (live == .off ? .connected : .warning))
                     precondition(main.ctaAction == .disconnect && !main.ctaDisabled)
                     precondition(x.allowsPrimary(MenuState().project(x)))
-                    expect(x, icon, "已连接 · 出口" + exit, "断开连接", .disconnect, reason: notice)
+                    expect(x, icon, region == nil ? verifiedTitle : "已连接 · 新加坡出口在连接时已验证", "断开连接", .disconnect, reason: notice)
                 }
                 for phase in [Phase.idle, .checkingStatus, .connecting(.verifying), .rollingBack,
                               .disconnecting, .needsDisconnect, .disconnectFailed, .connectFailed(.timeout)] {
