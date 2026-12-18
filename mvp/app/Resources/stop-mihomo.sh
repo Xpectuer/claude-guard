@@ -232,6 +232,8 @@ parseRoute48() {
       my ($g,$if)=@_;
       return $g if $g =~ /\Alink#[1-9][0-9]{0,8}\z/ ||
         $g =~ /\A(?:[0-9a-fA-F]{1,2}:){5}[0-9a-fA-F]{1,2}\z/;
+      # Darwin may render an IPv6 interface route with the Netif as gateway.
+      return $g if $v6 && $g eq $if && iface($if) && $if =~ /\A[A-Za-z]+[0-9]+\z/;
       return address($g,$if);
     }
     sub destination {
@@ -258,7 +260,11 @@ parseRoute48() {
       return "$a/$bits";
     }
     if ($scope eq "get") {
-      my ($if,$gw,$flags);
+      my ($if,$gw,$flags,$to,$dest,$mask);
+      my %known=map { $_ => 1 } qw(UP GATEWAY HOST REJECT DYNAMIC MODIFIED DONE
+        DELCLONE CLONING XRESOLVE LLINFO STATIC BLACKHOLE NOIFREF PROTO1 PROTO2
+        PROTO3 PRCLONING WASCLONED PINNED LOCAL BROADCAST MULTICAST IFSCOPE
+        CONDEMNED IFREF PROXY ROUTER DEAD GLOBAL);
       while (<STDIN>) {
         exit 2 unless chomp;
         my @f=split;
@@ -270,21 +276,43 @@ parseRoute48() {
           exit 2 if defined $gw || @f!=2;
           $gw=$f[1];
         } elsif ($f[0] eq "destination:") {
-          exit 2 unless @f==2;
-          destination($f[1],"");
+          exit 2 if defined $dest || @f!=2;
+          $dest=destination($f[1],"");
         } elsif ($f[0] eq "route" && ($f[1] // "") eq "to:") {
-          exit 2 unless @f==3 && ($dst eq "default" ? ($f[2] eq "default" || $f[2] eq "0.0.0.0") : address($f[2],"") eq $dst);
+          exit 2 if defined $to || @f!=3;
+          $to=$f[2] eq "default" ? "0.0.0.0" : address($f[2],"");
+          exit 2 unless $to eq ($dst eq "default" ? "0.0.0.0" : $dst);
         } elsif ($f[0] eq "flags:") {
-          exit 2 if defined $flags || @f!=2 || $f[1] !~ /\A<[A-Z0-9_,]+>\z/;
+          exit 2 if defined $flags || @f!=2 || $f[1] !~ /\A<([A-Z0-9_]+(?:,[A-Z0-9_]+)*)>\z/;
+          my %seen;
+          for my $flag (split /,/, $1) {
+            exit 2 unless $known{$flag} && !$seen{$flag}++;
+          }
+          exit 2 unless $seen{UP};
           $flags=$f[1];
         } elsif ($f[0] eq "mask:") {
-          exit 2 unless @f==2;
-          address($f[1],"");
-        } elsif ($f[0] =~ /^(?:gateway|interface)/i) {
+          exit 2 if defined $mask || @f!=2;
+          $mask=$f[1] eq "default" ? "0.0.0.0" : address($f[1],"");
+        } elsif ($f[0] =~ /^(?:route|destination|mask|gateway|interface|flags)/i) {
           exit 2;
         }
       }
-      exit 2 unless defined $if && defined $gw;
+      exit 2 unless defined $if && defined $gw && defined $to && defined $dest;
+      # A numeric probe may select the default, a subnet or an exact host.
+      # A default query must explicitly identify the zero mask.
+      my ($network,$bits)=split m{/},($dest eq "default" ? "0.0.0.0/0" : $dest);
+      if (defined $mask) {
+        my $binary=unpack("B*",inet_pton(AF_INET,$mask));
+        exit 2 unless $binary =~ /\A(1*)0*\z/;
+        my $width=length($1);
+        exit 2 if defined $bits && $bits!=$width;
+        $bits=$width;
+      }
+      $bits=32 unless defined $bits;
+      exit 2 if $dst eq "default" && (!defined $mask || $bits!=0);
+      my $query=unpack("B*",inet_pton(AF_INET,$to));
+      my $selected=unpack("B*",inet_pton(AF_INET,$network));
+      exit 2 unless $selected eq (substr($query,0,$bits).("0" x (32-$bits)));
       {
         $gw=gateway($gw,$if);
         exit 2 if length($dev) && $gw eq "198.18.0.1";

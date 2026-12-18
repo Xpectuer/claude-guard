@@ -354,6 +354,15 @@ done
   fake_route() {
     if [[ "$*" == "-n get "* ]]; then
       [ "$fault" != get ] || return 1
+      echo "route to: $3"
+      echo 'destination: default'
+      echo 'mask: default'
+      case "$fault" in
+        dupdest) echo 'destination: 192.0.2.4';;
+        badto) echo 'route to:???';;
+        badflags) echo 'flags: <NOT_REAL>';;
+        badgetmask) echo 'mask: ???';;
+      esac
       case "$fault" in
         badif) echo 'interface: ???'; return;;
         badgw) echo 'gateway: 999.0.0.1';;
@@ -392,7 +401,7 @@ done
         low) extra="badlink postheader";;
         high) extra="badhalf postheader";;
       esac
-      case "$origin:$kind" in stop:low|stop:high) extra="$extra badif badgw dupif";; esac
+      case "$origin:$kind" in stop:low|stop:high) extra="$extra badif badgw dupif dupdest badto badflags badgetmask";; esac
       for fault in route initial targeted empty malformed partial post remains $extra get none; do
         case "$origin:$kind:$fault" in stop:low:get|stop:high:get) ;; *:get) continue;; esac
         case "$origin:$kind:$fault" in stop:scoped:targeted|stop:unscoped:targeted|stop:gateway:targeted) ;; *:targeted) continue;; esac
@@ -420,6 +429,18 @@ done
       echo "$origin $kind readable retry passed"
     done
   done
+  # Reset the synthetic route before each fault, so each bad get follows
+  # a successful delete and netstat readback in this very invocation.
+  kind=low
+  for fault in dupdest badto badflags badgetmask none; do
+    touch live-route
+    : >deletes
+    rc=0
+    releaseHalf48 0.0.0.0/1 utun42 yes 64.1.1.1 || rc=$?
+    [ ! -e live-route ] && [ "$(cat deletes)" = delete ] || exit 1
+    if [ "$fault" = none ]; then [ "$rc" = 0 ] || exit 1; else [ "$rc" = 1 ] || exit 1; fi
+    echo "post-delete selection $fault rc=$rc"
+  done
   kind=foreign; fault=none
   : >deletes; touch live-route
   releaseHalf48 128.0.0.0/1 utun42 yes 128.1.1.1
@@ -439,7 +460,15 @@ done
       badvia) echo '::/1 ??? URS utun42'; return;;
       zone) echo 'fe80::%en7/64 link#3 UCS en0'; return;;
     esac
-    if [ -f live-route ]; then echo '::/1 link#4 URS utun42'; fi
+    echo 'default fe80::1%en0 UGcg en0'
+    if [ -f live-route ]; then
+      if [ "$fault" = darwin ]; then
+        echo "::/1 $via6 URScg utun13"
+        echo "8000::/1 $via6 URSc utun13"
+      else
+        echo '::/1 link#4 URS utun42'
+      fi
+    fi
   }
   for fault in initial post remains header postheader badmask badip badvia zone; do
     rm -f deleted
@@ -452,7 +481,44 @@ done
   releaseReject48 ::/1 utun42 || exit 1
   [ ! -e live-route ] || exit 1
   echo 'IPv6 reject lookup, postcheck and retry passed'
+  fault=darwin
+  for net6 in ::/1 8000::/1; do
+    touch live-route
+    : >deletes
+    for via6 in utun14 '???' 'utun13!'; do
+      denied releaseReject48 "$net6" utun13
+      [ ! -s deletes ] && [ -f live-route ] || exit 1
+    done
+    for via6 in utun13 link#4 fe80::1%utun13; do
+      touch live-route
+      : >deletes
+      releaseReject48 "$net6" utun13 || exit 1
+      [ ! -e live-route ] && [ "$(cat deletes)" = delete ] || exit 1
+    done
+  done
+  echo 'Darwin IPv6 reject interface gateway and both halves passed'
   # Parser controls independent of the fixture state above.
+  reply='   route to: default
+destination: default
+       mask: default
+    gateway: 192.0.2.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+ recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire
+       0         0         0         0         0         0      1500         0'
+  printf '%s\n' "$reply" | parseRoute48 default get "" default | grep -qx 'en0 192.0.2.1'
+  for edit in 's/mask: default/mask: ???/' 's/mask: default/mask: 255.255.0.0/' \
+    's/mask: default/mask: 255.0.255.0/' '/mask:/d' 's/destination: default/destination: 192.0.2.4/' \
+    's/to: default/to: 192.0.2.4/' 's/UP,GATEWAY/UP,NOT_REAL/' 's/UP,GATEWAY/UP,UP/'; do
+    if printf '%s\n' "$reply" | sed "$edit" | parseRoute48 default get "" default; then exit 1; fi
+  done
+  for extra in 'destination: default' 'route to: default' 'route to:???' 'mask: default' 'flags: <UP>'; do
+    if printf '%s\n%s\n' "$reply" "$extra" | parseRoute48 default get "" default; then exit 1; fi
+  done
+  printf 'route to: 192.0.2.3\ndestination: 128.0.0.0\nmask: 128.0.0.0\ngateway: 192.0.2.1\ninterface: en0\n' |
+    parseRoute48 192.0.2.3 get "" "" | grep -qx en0
+  printf 'route to: 192.0.2.3\ndestination: 192.0.2.3\ngateway: 192.0.2.1\ninterface: en0\nflags: <UP,HOST,STATIC>\n' |
+    parseRoute48 192.0.2.3 get "" host | grep -qx en0
   printf 'route to: 192.0.2.3\ndestination: default\ngateway: 192.0.2.1\ninterface: en0\n' |
     parseRoute48 192.0.2.3 get utun42 "" | grep -qx en0
   for invalid in 'interface: en0 extra' 'interface: ???' 'destination: 192.0.2.3/99' 'gateway: ???' 'route to: 192.0.2.4'; do
@@ -478,9 +544,15 @@ done
   }
   fake_route() {
     [[ "$*" == "-n get "* ]] || { touch mutation; return 1; }
+    if [ "$fault" = failure ]; then return 1; fi
+    if [ "$fault" = header ]; then echo 'Routing tables'; return; fi
+    echo "route to: ${!#}"
+    echo 'destination: default'
+    if [ "$fault" = badgetmask ]; then echo 'mask: ???'; else echo 'mask: default'; fi
     case "$fault" in
-      failure) return 1;;
-      header) echo 'Routing tables'; return;;
+      dupdest) echo 'destination: 192.0.2.4';;
+      badto) echo 'route to:???';;
+      badflags) echo 'flags: <NOT_REAL>'; echo 'gateway: 192.0.2.1'; echo 'interface: utun42'; return;;
       badif) echo 'interface: ???'; return;;
       missinggw) echo 'interface: en0'; return;;
       missingif) echo 'gateway: 192.0.2.1'; return;;
@@ -495,6 +567,7 @@ done
   owns_mvp_v4() { return 0; }
   is_ipv4() { return 0; }
   fault=prefix
+  [ "$(checkIface48 default "" default)" = 'utun42 192.0.2.1' ] || exit 1
   [ "$(short_prefix_entries)" = '128.0.0.0/1 utun42 link#3' ] || exit 1
   [ "$(half_route_entry 128.0.0.0/1)" = 'utun42 link#3' ] || exit 1
   [ -z "$(host_route_entry 192.0.2.1)" ] || exit 1
@@ -509,7 +582,8 @@ done
     [ "$rc" = 17 ] || exit 1
     echo "start $fault rejected before recording"
   done
-  for fault in failure header badif missinggw missingif duplicate dupgw badgw; do
+  for fault in failure header badif missinggw missingif duplicate dupgw badgw dupdest badto badflags badgetmask; do
+    denied checkIface48 default "" default
     reset48 success; mkdir "$ENGINE"; launch48; requested48=$issued48
     touch live-tun
     echo utun42 >"$TUN_NAME_FILE"
