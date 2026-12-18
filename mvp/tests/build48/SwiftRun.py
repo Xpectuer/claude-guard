@@ -20,14 +20,16 @@ ordered(app, "lock = Handoff48.acquire()", "guard lock != nil, Handoff48.check(c
         "try Handoff48.Reservation()", "Handoff48.check(cli: false, reservation: token)",
         "Handoff48.removePrivate(Env.runtimeYAML.path)", "source = try Handoff48.create(",
         "try? token.publish(source)", "Shell.runAsAdmin(script: Env.startScript)",
-        "if gen == sessionGeneration { token.settle(", "if let fd = lock { close(fd) }")
+        "let issued = gen == sessionGeneration ? token.settle(", "if let fd = lock { close(fd) }", "guard let issued else", "connection44.issuedTicket = issued", "phase = .connecting(.verifying)")
 assert "removeItem(at: Env.runtimeYAML)" not in app
 ordered(cli, "static func stop(", "Handoff48.check(cli: true, stopping: true)",
-        'helper("stop")', "let coreClean = r.status == 0 && Handoff48.check(cli: true)",
+        'helper("stop", control: expected)', "let coreClean = r.status == 0 && Handoff48.check(cli: true)",
         "let monitorRemoved = coreClean &&", "let configRemoved = coreClean && clearConfig()",
         "if let session, coreClean")
 ordered(cli, "static func start(_ path:", "Handoff48.check(cli: true)", "guard clearConfig()",
-        "Handoff48.create(raw", "Handoff48.create(Data(yaml.utf8)")
+        "Handoff48.create(raw", "SHA256.hash(data: Data(yaml.utf8))", 'helper("start", control: digest)')
+assert "Handoff48.create(Data(yaml.utf8)" not in cli
+assert app.count("Shell.stopAsAdmin(") == 3 and "runAsAdmin(script: Env.stopScript)" not in app
 code = "\n".join(extract(name) for name in ("struct CommandResult", "enum Probe44", "enum Handoff48"))
 # Redirect fixed paths and model uid 0 in a private tree, never chown or invoke commands.
 code = code.replace('"/Library/Application Support/ClaudeGuardMVP', 'Env.root + "/base')

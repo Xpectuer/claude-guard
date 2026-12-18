@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 enum AgentCLI {
     typealias Object = [String: Any]
@@ -57,8 +58,8 @@ enum AgentCLI {
         Diagnostics40Trace.current?.core(call, seen: true)
         return pid
     }
-    static func helper(_ action: String) -> CommandResult {
-        Shell.run("/usr/bin/sudo", ["-n", "--", base.appendingPathComponent("helper/\(action)-helper").path])
+    static func helper(_ action: String, control: String) -> CommandResult {
+        Shell.run("/usr/bin/sudo", ["-n", "--", base.appendingPathComponent("helper/\(action)-helper").path], control: control)
     }
     static let monitorFile = Env.runtimeDir.appendingPathComponent("cli-monitor.json")
     static let failureFile = Env.runtimeDir.appendingPathComponent("cli-monitor-error.txt")
@@ -135,7 +136,7 @@ enum AgentCLI {
     }
 
     static func monitor(_ session: String) -> Never {
-        guard sessionID == session else { recorder.requestExit(); exit(1) }
+        guard let monitorTicket = Handoff48.stopTicket(cli: true), sessionID == session else { recorder.requestExit(); exit(1) }
         umask(0o077)
         var checks = 0
         while sessionID == session {
@@ -162,7 +163,7 @@ enum AgentCLI {
                 guard acquireLock() else { observation?.finish(.fail); sleep(1); return true }
                 guard sessionID == session else { observation?.finish(.unknown); return false }
                 observation?.decision(.watch, .monitorUnconfirmed)
-                stop(why, fromMonitor: true)
+                stop(why, fromMonitor: true, expected: monitorTicket)
             }
             if !again { break }
         }
@@ -563,7 +564,7 @@ enum AgentCLI {
         }
     }
 
-    static func stop(_ failure: String? = nil, fromMonitor: Bool = false) -> Never {
+    static func stop(_ failure: String? = nil, fromMonitor: Bool = false, expected: String? = Handoff48.stopTicket(cli: true)) -> Never {
         let observation = Diagnostics40Trace.current
         let stage: Diagnostics40.Kind = failure == nil ? .disconnect : .rollback
         observation?.begin(stage)
@@ -571,9 +572,23 @@ enum AgentCLI {
             observation?.decision(stage, .stop)
             fail("无法核实 GUI 授权状态或 helper 版本，请检查会话及安装版本")
         }
+        if expected == nil, failure == nil, !fromMonitor, Handoff48.check(cli: true),
+           Handoff48.absent(input.path), Handoff48.absent(Env.runtimeYAML.path), Handoff48.absent(monitorFile.path) {
+            var result = status()
+            result["coreClean"] = true
+            result["configRemoved"] = true
+            result["proxyRestored"] = false
+            let clean = result["proxyState"] as? String == SystemProxyControl.State.off.rawValue
+            observation?.result(stage, clean)
+            done(clean, result)
+        }
+        guard let expected, expected == Handoff48.stopTicket(cli: true) else {
+            observation?.decision(stage, .stop)
+            fail("无法确认停止请求所属会话")
+        }
         let session = sessionID
         let call = observation?.dispatch(.stop)
-        let r = helper("stop")
+        let r = helper("stop", control: expected)
         observation?.returned(call, status: r.status)
         if r.status != 0 { observation?.decision(stage, .stop) }
         if r.status == 1 { fail(auth) }
@@ -629,13 +644,11 @@ enum AgentCLI {
             done(false, ["error": message, "proxyState": proxy.rawValue])
         }
         let envelope: stat
-        let source: stat
         do {
             guard clearConfig() else { throw Handoff48.Failure.unsafe }
             envelope = try Handoff48.create(raw, at: input.path)
-            source = try Handoff48.create(Data(yaml.utf8), at: Env.runtimeYAML.path)
             guard Handoff48.check(cli: true), Handoff48.matches(input.path, envelope),
-                  Handoff48.matches(Env.runtimeYAML.path, source) else { throw Handoff48.Failure.unsafe }
+                  Handoff48.absent(Env.runtimeYAML.path) else { throw Handoff48.Failure.unsafe }
         } catch {
             observation?.decision(.config, .config)
             done(false, ["error": "无法写入运行配置", "configRemoved": false,
@@ -643,24 +656,26 @@ enum AgentCLI {
         }
         observation?.result(.config, true)
         let startCall = observation?.dispatch(.start)
-        let r = helper("start")
+        // Keep canonical YAML in memory. Only the installed verifier writes it.
+        let digest = SHA256.hash(data: Data(yaml.utf8)).map { String(format: "%02x", $0) }.joined()
+        let r = helper("start", control: digest)
         observation?.returned(startCall, status: r.status)
         guard r.status == 0 else {
             observation?.decision(.attempt, .start)
             let mapped = startHelperFailure(r.status)
             saveFailureDiagnostics("helper start exit \(r.status) (\(mapped.0))")
             let removed = Handoff48.check(cli: true) &&
-                Handoff48.removePrivate(input.path, expected: envelope) &&
-                Handoff48.removePrivate(Env.runtimeYAML.path, expected: source)
+                Handoff48.removePrivate(input.path, expected: envelope)
             done(false, ["stage": mapped.0, "error": mapped.1,
                          "code": r.status, "proxyRestored": false, "configRemoved": removed,
                          "proxyState": SystemProxyControl.inspect().rawValue,
                          "diagnosticsSaved": exists(diagnosticsFile), "warnings": warnings()])
         }
-        guard Handoff48.check(cli: true, stopping: true),
+        let startedTicket = Handoff48.stopTicket(cli: true)
+        guard startedTicket != nil, Handoff48.absent(Env.runtimeYAML.path), Handoff48.check(cli: true, stopping: true),
               Handoff48.removePrivate(input.path, expected: envelope) else {
             observation?.decision(.config, .config)
-            stop("无法清理运行输入文件")
+            stop("无法清理运行输入文件", expected: startedTicket)
         }
         try? FileManager.default.removeItem(at: failureFile)
         let until = Date().addingTimeInterval(60)
@@ -668,7 +683,7 @@ enum AgentCLI {
             if let why = TunProbe.ipv6Failure() {
                 observation?.decision(.verify, .routeUnconfirmed)
                 saveFailureDiagnostics(why)
-                stop(why)
+                stop(why, expected: startedTicket)
             }
             let ip = await Prober.firstIP(tk.constraints.probeURLs)
             observation?.probe(ip.map { $0 == tk.constraints.expectedExitIP ? .matched : .unmatched } ?? .unavailable)
@@ -678,7 +693,7 @@ enum AgentCLI {
             else {
                 observation?.decision(.verify, .unknown)
                 saveFailureDiagnostics("进程、IPv6 或物理路由校验失败")
-                stop("进程、IPv6 或物理路由校验失败")
+                stop("进程、IPv6 或物理路由校验失败", expected: startedTicket)
             }
             let tun = TunProbe.tunInterface()
             let lower = TunProbe.routeInterface("1.1.1.1")
@@ -691,7 +706,7 @@ enum AgentCLI {
                 guard read("tun.name") == TunProbe.tunInterface(), launchMonitor() else {
                     observation?.decision(.verify, .monitorUnconfirmed)
                     saveFailureDiagnostics("IPv6 复核未就绪")
-                    stop("IPv6 复核未就绪，请检查当前用户的 launchd 登录会话和 guard-cli 执行权限")
+                    stop("IPv6 复核未就绪，请检查当前用户的 launchd 登录会话和 guard-cli 执行权限", expected: startedTicket)
                 }
                 // Reuse the monitor startup window for a final pre-green check (no extra sleep).
                 guard running != nil,
@@ -703,7 +718,7 @@ enum AgentCLI {
                       TunProbe.routeMatches("128.1.1.1", activeTun) else {
                     observation?.decision(.verify, .unknown)
                     saveFailureDiagnostics("监控就绪复查期间路由、物理出口或 IPv6 漂移")
-                    stop("检测到监控就绪期间路由、物理出口或 IPv6 漂移")
+                    stop("检测到监控就绪期间路由、物理出口或 IPv6 漂移", expected: startedTicket)
                 }
                 var result = status()
                 guard result["ipv6Monitor"] as? Bool == true,
@@ -711,11 +726,11 @@ enum AgentCLI {
                       rejected.values.allSatisfy({ $0 }) else {
                     observation?.decision(.verify, .monitorUnconfirmed)
                     saveFailureDiagnostics("IPv6 复核失败")
-                    stop("IPv6 复核失败")
+                    stop("IPv6 复核失败", expected: startedTicket)
                 }
                 guard result["proxyState"] as? String == SystemProxyControl.State.off.rawValue else {
                     observation?.decision(.verify, .unknown)
-                    stop("连接期间系统代理已开启或状态无法核实，请检查系统设置")
+                    stop("连接期间系统代理已开启或状态无法核实，请检查系统设置", expected: startedTicket)
                 }
                 observation?.result(.verify, true)
                 result["exitIP"] = ip
@@ -728,12 +743,12 @@ enum AgentCLI {
                 else { cause = .routeUnconfirmed }
                 observation?.decision(.verify, cause)
                 saveFailureDiagnostics(why)
-                stop("检测到路由或 Claude 出口泄漏")
+                stop("检测到路由或 Claude 出口泄漏", expected: startedTicket)
             case .waiting: try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         } while Date() < until
         observation?.decision(.verify, .verifyWindow)
         saveFailureDiagnostics("出口或 Claude trace 验证超时")
-        stop("出口或 Claude trace 验证超时")
+        stop("出口或 Claude trace 验证超时", expected: startedTicket)
     }
 }

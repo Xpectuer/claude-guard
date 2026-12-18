@@ -121,19 +121,53 @@ set +o pipefail
 check_console "$2"
 gui_clear
 RUNTIME_DIR="$base/session"
-[[ ! -L "$RUNTIME_DIR" ]] || exit 15
-mkdir -p "$RUNTIME_DIR"
-[[ "$(stat -f %u "$RUNTIME_DIR")" == 0 ]] || exit 15
-# State and credentials are root-only. Only expose selected diagnostics.
-chmod 711 "$RUNTIME_DIR"
+ticket="$RUNTIME_DIR/stop.ticket"
+# The immutable helper accepts no arguments. Read one bounded control line from
+# its inherited input, inside both locks, before any session mutation or trap.
+ticket_matches() {
+  local key inode
+  [[ -f "$ticket" && ! -L "$ticket" &&
+     "$(stat -f '%u:%g:%Lp:%l:%z' "$ticket")" == 0:0:644:1:37 ]] || return 1
+  secure_path "$ticket"
+  IFS= read -r key <"$ticket" || return 1
+  [[ "$key" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || return 1
+  inode=$(stat -f %i "$ticket") || return 1
+  [[ "$control" == "$key.$inode" ]]
+}
+IFS= read -r -t 2 -n 129 control || exit 18
+if ! absent "$RUNTIME_DIR"; then
+  [[ -d "$RUNTIME_DIR" && "$(stat -f %g "$RUNTIME_DIR")" == 0 ]] || exit 15
+  secure_path "$RUNTIME_DIR"
+fi
+case "$1" in
+  start)
+    [[ "$control" =~ ^[0-9a-f]{64}$ ]] || exit 18
+    absent "$input/runtime.yaml" || exit 18
+    for file in mihomo.pid routes-owned dns-session tun.name runtime.yaml runtime.tmp stop.ticket; do
+      absent "$RUNTIME_DIR/$file" || exit 18
+    done
+    mkdir -p "$RUNTIME_DIR"
+    chmod 711 "$RUNTIME_DIR"
+    ;;
+  stop)
+    ticket_matches && absent "$RUNTIME_DIR/runtime.tmp" || exit 18
+    ;;
+  *) exit 64 ;;
+esac
 finish() {
   local status=$?
+  if [[ "$action" == stop ]] && ! ticket_matches; then
+    rmdir "$base/lock" || exit 18
+    exit 18
+  fi
   if [[ "$action" == stop && "$status" != 0 ]]; then
     rmdir "$base/lock" || exit 18
     exit "$status"
   fi
   rm -f "$RUNTIME_DIR/runtime.tmp"
-  if [[ ! -e "$RUNTIME_DIR/mihomo.pid" ]]; then rm -f "$RUNTIME_DIR/runtime.yaml"; fi
+  if absent "$RUNTIME_DIR/mihomo.pid" "$RUNTIME_DIR/routes-owned" "$RUNTIME_DIR/dns-session" "$RUNTIME_DIR/tun.name"; then
+    rm -f "$RUNTIME_DIR/runtime.yaml" && rm -f "$ticket" || exit 18
+  fi
   for file in mihomo.log routes-owned; do
     if [[ -f "$RUNTIME_DIR/$file" ]]; then
       chmod -N "$RUNTIME_DIR/$file" 2>/dev/null || :
@@ -146,7 +180,7 @@ action=$1
 trap finish EXIT
 case "$1" in
   start)
-    for file in "$input" "$input/runtime.yaml" "$input/cli-input.teamkey"; do
+    for file in "$input" "$input/cli-input.teamkey"; do
       [[ ! -L "$file" && "$(stat -f %u "$file")" == "$2" ]] || exit 15
     done
     for file in mihomo.pid routes-owned dns-session tun.name runtime.yaml; do
@@ -158,7 +192,9 @@ case "$1" in
     set -o pipefail
     sudo -n -u "$CONSOLE_USER" -- /usr/bin/head -c 1048576 "$input/cli-input.teamkey" |
       ./verify-runtime "$phys" > "$RUNTIME_DIR/runtime.tmp" || exit 15
-    sudo -n -u "$CONSOLE_USER" -- /usr/bin/cmp -s "$input/runtime.yaml" - < "$RUNTIME_DIR/runtime.tmp" || exit 15
+    digest=$(/usr/bin/shasum -a 256 <"$RUNTIME_DIR/runtime.tmp") || exit 15
+    [[ "${digest%% *}" == "$control" ]] && absent "$input/runtime.yaml" || exit 15
+    (umask 022; set -C; /usr/bin/uuidgen >"$ticket") || exit 18
     mv "$RUNTIME_DIR/runtime.tmp" "$RUNTIME_DIR/runtime.yaml"
     set +o pipefail
     trap '' HUP
@@ -168,6 +204,7 @@ case "$1" in
     ;;
   stop)
     set +e
+    ticket_matches || exit 18
     ( . ./stop-body ) 9>&-
     ;;
   *) exit 64 ;;

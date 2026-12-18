@@ -120,14 +120,15 @@ reset48() {
   : >calls
   /usr/bin/uuidgen >"$MARK48"
   ticket48
+  issued48=$ticketValue48
   : >"$plist48"; : >"$CFG"
   registering48=0
   mode=$1
 }
 clear48() {
-  dispose48
+  dispose48 "$issued48"
   [ ! -e "$CFG" ] && [ ! -e "$MARK48" ] && [ ! -e "$plist48" ] || exit 1
-  dispose48
+  denied dispose48 "$issued48"
   [ "$(tr '\n' ' ' <calls)" = "$1" ] || exit 1
 }
 fake_pgrep() { return 1; }
@@ -152,20 +153,49 @@ assert p['RunAtLoad'] and not p['KeepAlive'] and not p['EnablePressuredExit']
 assert 'ProcessType' not in p and 'synthetic' not in str(p)
 assert p['ProgramArguments'][0] == p['Program'] and p['ProgramArguments'][-1].endswith('/run/runtime.yaml')
 PY
-dispose48
+dispose48 "$issued48"
 echo 'synthetic handoff, duplicate start, plist, pre-bootstrap abort passed'
 reset48 success
 launch48
 ready48
 birth=reused
-denied dispose48
+denied dispose48 "$issued48"
 birth=first
 for s in unreadable denied replaced; do
-  echo "$s" >state; denied dispose48
+  echo "$s" >state; denied dispose48 "$issued48"
   [ -f "$MARK48" ] && [ -f "$CFG" ] && [ "$(cat calls)" = bootstrap ] || exit 1
 done
 echo running >state
 clear48 'bootstrap bootout '
+# A is cleaned by a second caller while the first authorization is delayed.
+reset48 success
+launch48
+registering48=0
+A=$issued48
+clear48 'bootstrap bootout '
+reset48 success
+birth=generationB
+launch48
+registering48=0
+B=$issued48
+[ "$B" != "$A" ] || exit 1
+denied dispose48
+denied dispose48 "$A"
+denied dispose48 unknown
+denied dispose48 "$B" extra
+# Recreate the marker with identical bytes but another inode, then put it back.
+mv "$MARK48" held
+cp held "$MARK48"
+denied dispose48 "$B"
+mv held "$MARK48"
+# A changed identity with the same PID is not the originally observed instance.
+birth=reused
+denied dispose48 "$B"
+birth=generationB
+[ "$(cat calls)" = bootstrap ] && [ "$(cat state)" = running ] &&
+  [ -f "$CFG" ] && [ -f "$plist48" ] && matches48 "$B" || exit 1
+clear48 'bootstrap bootout '
+echo 'stale same-UID stop, no ticket, ABA and PID reuse rejected without cleanup'
 for m in fail lost early mismatch; do
   reset48 "$m"
   denied launch48
@@ -178,7 +208,7 @@ done
 for m in stuck orphan; do
   reset48 "$m"
   launch48
-  denied dispose48
+  denied dispose48 "$issued48"
   [ -f "$MARK48" ] && [ -f "$CFG" ] && [ -f "$plist48" ] || exit 1
   [ "$(tr '\n' ' ' <calls)" = 'bootstrap bootout ' ] || exit 1
 done

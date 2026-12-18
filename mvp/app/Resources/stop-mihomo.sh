@@ -46,7 +46,7 @@ finish48() {
   local status=$?
   trap - EXIT
   if [ "$rollback48" = 1 ]; then
-    dispose48 || { echo 'ERROR: incomplete GUI cleanup' >&2; status=21; }
+    dispose48 "$issued48" || { echo 'ERROR: incomplete GUI cleanup' >&2; status=21; }
   fi
   /bin/rmdir "$BASE48/lock" || status=18
   exec 9>&-
@@ -77,7 +77,7 @@ enter48() {
   fi
   if ! absent48 "$BASE48/session"; then
     dir48 "$BASE48/session" 711 || return 1
-    for p in mihomo.pid routes-owned dns-session tun.name runtime.yaml runtime.tmp; do
+    for p in mihomo.pid routes-owned dns-session tun.name runtime.yaml runtime.tmp stop.ticket; do
       absent48 "$BASE48/session/$p" || return 1
     done
   fi
@@ -128,8 +128,10 @@ identity48() {
 }
 ticket48() {
   file48 "$MARK48" 644 || return 1
-  token48=$(cat "$MARK48") && printf '%s\n' "$token48" | /usr/bin/grep -Eq '^[0-9A-Fa-f-]{36}$' &&
+  token48=$(cat "$MARK48") && printf '%s\n' "$token48" | /usr/bin/grep -Eq '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' &&
     [ "$(stat -f %z "$MARK48")" = 37 ] || return 1
+  inode48=$(stat -f %i "$MARK48") || return 1
+  ticketValue48="$token48.$inode48"
   plist48="$META48/$token48.plist"
 }
 inspect48() {
@@ -144,7 +146,7 @@ inspect48() {
     running)
       pid48=$(field48 pid) && fingerprint48=$(identity48 "$pid48") || return 1
       if ! absent48 "$RUN48/identity"; then
-        file48 "$RUN48/identity" 600 && [ "$(cat "$RUN48/identity")" = "$fingerprint48" ] || return 1
+        file48 "$RUN48/identity" 600 && [ "$(cat "$RUN48/identity")" = "$ticketValue48 $fingerprint48" ] || return 1
       else
         [ "$registering48" = 1 ] || return 1
       fi;;
@@ -157,19 +159,18 @@ inspect48() {
 ready48() {
   inspect48 && [ -n "$fingerprint48" ] && [ "$pid48" = "$NEWPID" ] && file48 "$RUN48/identity" 600
 }
+# The caller supplies a snapshot taken BEFORE the authorization delay.
+# Never infer the intended generation from the current occupant of the label.
+matches48() {
+  [ "$#" = 1 ] && ticket48 && [ "$ticketValue48" = "$1" ]
+}
 dispose48() {
-  local first n previous
+  local first n
   rollback48=0
-  if absent48 "$MARK48"; then
-    for n in "$META48/"*.plist; do absent48 "$n" || return 1; done
-    absent48 "$CFG" && absent48 "$RUN48/identity" && query48 "$LABEL48" && [ -z "$info48" ] && quiet48
-    return
-  fi
-  ticket48 && inspect48 || return 1
+  [ "$#" = 1 ] && matches48 "$1" && inspect48 || return 1
   if [ -n "$info48" ]; then
     first=$fingerprint48
-    previous=$plist48
-    ticket48 && [ "$plist48" = "$previous" ] && inspect48 && [ -n "$info48" ] && [ "$first" = "$fingerprint48" ] || return 1
+    matches48 "$1" && inspect48 && [ -n "$info48" ] && [ "$first" = "$fingerprint48" ] || return 1
     ctl48 bootout "system/$LABEL48" >/dev/null 2>&1 || return 1
   fi
   n=0
@@ -178,12 +179,12 @@ dispose48() {
     if [ -z "$info48" ] && quiet48; then break; fi
     n=$((n+1)); sleep 0.2
   done
-  [ "$n" -lt 40 ] && [ "$(cat "$MARK48")" = "$token48" ] || return 1
+  [ "$n" -lt 40 ] && matches48 "$1" || return 1
   if ! absent48 "$CFG"; then file48 "$CFG" 600 || return 1; fi
   if ! absent48 "$plist48"; then file48 "$plist48" 644 || return 1; fi
   if ! absent48 "$ENGINE"; then dir48 "$ENGINE" 700 && rm -rf "$ENGINE" || return 1; fi
   rm -f "$CFG" "$plist48" "$RUN48/identity" &&
-    absent48 "$CFG" && absent48 "$plist48" && rm "$MARK48" && absent48 "$MARK48"
+    absent48 "$CFG" && absent48 "$plist48" && matches48 "$1" && rm "$MARK48" && absent48 "$MARK48"
 }
 if [ "${0##*/}" = start-mihomo.sh ]; then return 0; fi
 # GUI_ONLY_END
@@ -433,8 +434,11 @@ kill_wait() {
 }
 # GUI_ONLY_BEGIN
 CLI_ONLY_229
+# GUI stop takes exactly one opaque generation. Legacy CLI sees no GUI blocks.
+[ "$#" = 1 ] || exit 18
+readonly requested48="$1"
 RES="$(cd "$(dirname "$0")" && pwd)" || exit 18
-enter48 || { echo "ERROR: GUI session unavailable" >&2; exit 18; }
+enter48 && matches48 "$requested48" || { echo "ERROR: GUI session unavailable" >&2; exit 18; }
 # GUI_ONLY_END
 
 # 0.2.9: before killing mihomo (while the MVP TUN is still up), check whether
@@ -490,7 +494,7 @@ for p in $(ps -axo pid=,command= 2>/dev/null | grep -F "$CFG" | grep -v grep | a
 done
 # GUI_ONLY_BEGIN
 CLI_ONLY_267
-dispose48 || { echo "ERROR: GUI ownership or unload unconfirmed" >&2; exit 21; }
+dispose48 "$requested48" || { echo "ERROR: GUI ownership or unload unconfirmed" >&2; exit 21; }
 rm -f "$PIDF"
 flush_dns
 # GUI_ONLY_END

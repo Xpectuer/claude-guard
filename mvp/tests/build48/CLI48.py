@@ -157,6 +157,80 @@ class Session(unittest.TestCase):
         self.assertEqual(inode, (self.base / "root.lock").stat().st_ino)
         self.assertFalse((self.base / "lock").exists())
 
+    def test_transaction(self):
+        # Run the whole session, including the stdin handoff across exec, with
+        # synthetic body/verifier and a caller-owned temp tree only.
+        source = (MVP / 'cli/session.sh').read_text()
+        suffix = source[source.index('RUNTIME_DIR="$base/session"'):]
+        prefix = self.script.read_text().split("echo reached")[0]
+        prefix = prefix.replace('if [[ "$3" == /dev/console ]]', 'if [[ "$3" == /dev/console || "$3" == "$FAKE_HOME/"* ]]')
+        prefix = prefix.replace('    *) exit 99 ;;', '''    %i) /usr/bin/stat -f %i "$3" ;;
+    %u:%g:%Lp:%l:%z) echo 0:0:644:1:37 ;;
+    *) exit 99 ;;''')
+        suffix = suffix.replace("sudo -n -u \"$CONSOLE_USER\" -- /usr/bin/head", "/usr/bin/head")
+        suffix = suffix.replace("route -n get default", "echo 'interface: fake'")
+        self.assertNotIn('sudo ', suffix)
+        self.assertNotIn('/bin/launchctl', prefix + suffix)
+        self.assertNotIn('route -n', suffix)
+        self.script.write_text(prefix + suffix)
+        session = self.base / 'session'
+        ticket = session / 'stop.ticket'
+        cfg = session / 'runtime.yaml'
+        scratch = session / 'runtime.tmp'
+        sentinel = self.user / 'runtime.yaml'
+        envelope = self.user / 'cli-input.teamkey'
+        envelope.write_bytes(b'test')
+        digest = hashlib.sha256(envelope.read_bytes()).hexdigest()
+        verifier = self.helper / 'verify-runtime'
+        verifier.write_text('#!/bin/sh\ncat\n')
+        verifier.chmod(0o700)
+        (self.helper / 'start-body').write_text(
+            '[[ -f "$RUNTIME_DIR/runtime.yaml" && ! -e "$input/runtime.yaml" ]] || exit 91\n'
+            'echo start >>"$TRACE"\necho 456 >"$RUNTIME_DIR/mihomo.pid"\n')
+        (self.helper / 'stop-body').write_text(
+            'echo stop >>"$TRACE"\nrm "$RUNTIME_DIR/mihomo.pid"\n')
+
+        def run(action, line, expected):
+            self.trace.write_text("")
+            result = subprocess.run(["/bin/bash", "-p", self.script, action, "501"],
+                                    env=dict(PATH="/usr/bin:/bin", FAKE_HOME=str(self.home),
+                                             FAKE_BASE=str(self.base), TRACE=str(self.trace)),
+                                    input=(line + "\n").encode(), capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            calls = self.trace.read_text().splitlines()
+            self.assertEqual([s for s in calls if s in ('start', 'stop')], [action] if not expected else [])
+
+        def key():
+            return ticket.read_text().strip() + '.' + str(ticket.stat().st_ino)
+
+        run('stop', '', 18)
+        self.assertFalse(session.exists())
+        sentinel.touch()
+        run('start', digest, 18)
+        self.assertTrue(sentinel.exists())
+        sentinel.unlink()
+        run('start', '0' * 64, 15)
+        self.assertFalse(cfg.exists() or ticket.exists())
+        scratch.write_text('preserve')
+        run('start', digest, 18)
+        self.assertEqual(scratch.read_text(), 'preserve')
+        scratch.unlink()
+        run('start', digest, 0)
+        a = key()
+        run('stop', a, 0)
+        self.assertFalse(cfg.exists() or ticket.exists())
+        run('start', digest, 0)
+        b = key()
+        self.assertNotEqual(a, b)
+        for stale in [a, '', 'unknown', b + 'x']:
+            run('stop', stale, 18)
+            self.assertEqual(key(), b)
+            self.assertTrue(cfg.exists())
+            self.assertFalse(sentinel.exists())
+        run('stop', b, 0)
+        self.assertFalse(cfg.exists() or ticket.exists())
+        run('stop', b, 18)
+
     def test_interlock(self):
         self.check(15, SWAP="1")
         self.check(15, UID_TEST="502")

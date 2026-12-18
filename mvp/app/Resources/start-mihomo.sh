@@ -665,6 +665,7 @@ prepare48() {
   [ "$(stat -f %u /dev/console)" = "$UID48" ] && absent48 "$ENGINE" || return 1
   token48=$(/usr/bin/uuidgen) && (umask 022; set -C; printf '%s\n' "$token48" >"$MARK48") &&
     ticket48 && absent48 "$plist48" || return 1
+  issued48="$ticketValue48"
   rollback48=1
   ensure48 "$ENGINE" 700 && migrate48 && file48 "$CFG" 600 && absent48 "$RUNTIME_DIR/runtime.yaml" || return 1
   (umask 022; set -C; cat >"$plist48" <<PLIST48
@@ -697,7 +698,7 @@ launch48() {
   while [ "$n" -lt 20 ]; do
     if inspect48 && [ -n "$fingerprint48" ]; then
       NEWPID=$pid48
-      (umask 077; set -C; printf '%s\n' "$fingerprint48" >"$RUN48/identity") &&
+      (umask 077; set -C; printf '%s %s\n' "$issued48" "$fingerprint48" >"$RUN48/identity") &&
       ready48 && digest48 "$RES/mihomo" &&
       # User-directory group inheritance varies. The hint never authorizes a stop.
       (umask 022; set -C; printf '%s\n' "$NEWPID" >"$PIDF") &&
@@ -1006,7 +1007,7 @@ if ! kill -0 "$NEWPID" 2>/dev/null; then
 # GUI_ONLY_BEGIN
 CLI_ONLY_876
 if ! ready48; then
-  dispose48 || exit 21
+  dispose48 "$issued48" || exit 21
   echo "ERROR: mihomo exited during startup" >&2
 # GUI_ONLY_END
   rm -f "$PIDF"
@@ -1039,7 +1040,7 @@ abort_start() {
   kill -KILL "$NEWPID" 2>/dev/null || true
 # GUI_ONLY_BEGIN
 CLI_ONLY_896
-  dispose48 || exit 21
+  dispose48 "$issued48" || exit 21
 # GUI_ONLY_END
   rm -f "$PIDF"
   rollback_net_routes

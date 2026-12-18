@@ -448,10 +448,19 @@ struct CommandResult {
 }
 
 enum Shell {
-    static func run(_ path: String, _ args: [String]) -> CommandResult {
+    static func run(_ path: String, _ args: [String], control: String? = nil) -> CommandResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
+        if let control {
+            guard control.utf8.count <= 128, !control.contains("\n") else {
+                return CommandResult(status: 18, output: "")
+            }
+            let input = Pipe()
+            input.fileHandleForWriting.write(Data((control + "\n").utf8))
+            input.fileHandleForWriting.closeFile()
+            p.standardInput = input
+        }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -469,6 +478,17 @@ enum Shell {
         let escaped = script.path.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let source = "do shell script \"\(escaped)\" with administrator privileges"
+        return run("/usr/bin/osascript", ["-e", source])
+    }
+
+    // Only a canonical UUID and unsigned inode can cross the authorization boundary.
+    static func stopAsAdmin(_ expected: String?) -> CommandResult {
+        guard let expected, Handoff48.validTicket(expected) else {
+            return CommandResult(status: 18, output: "GUI session unavailable")
+        }
+        let path = Env.stopScript.path.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script (quoted form of \"\(path)\" & \" \(expected)\") with administrator privileges"
         return run("/usr/bin/osascript", ["-e", source])
     }
 
@@ -929,7 +949,8 @@ enum Handoff48 {
     static let pending = Env.runtimeDir.path + "/gui-start.pending"
     static let lockPath = Env.runtimeDir.path + "/cli.lock"
     static let label = "com.claudeguard.mvp.core"
-    static let residues = ["mihomo.pid", "routes-owned", "dns-session", "tun.name", "runtime.yaml"]
+    static let localResidues = ["mihomo.pid", "routes-owned", "dns-session", "tun.name"]
+    static let residues = localResidues + ["runtime.yaml", "runtime.tmp", "stop.ticket"]
     enum Failure: LocalizedError {
         case unsafe
         var errorDescription: String? { "无法确认会话已清理或 helper 版本匹配，请检查授权状态及安装版本" }
@@ -1030,6 +1051,31 @@ enum Handoff48 {
         return result.status == 113 && (out == message || out == "Bad request.\n" + message)
     }
 
+    static func validTicket(_ value: String) -> Bool {
+        let fields = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 2, let id = UUID(uuidString: String(fields[0])),
+              id.uuidString == fields[0].uppercased(), let ino = UInt64(fields[1]), ino > 0 else { return false }
+        return String(ino) == fields[1]
+    }
+
+    static func stopTicket(cli: Bool = false) -> String? {
+        let dir = base + (cli ? "/session" : "/gui-meta")
+        let marker = cli ? dir + "/stop.ticket" : self.marker
+        let fd = open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard let info = regular(marker, owner: 0, mode: 0o644, fd: fd), info.st_size == 37,
+              parents(), trusted(dir), console() else { return nil }
+        let acl = Shell.run("/bin/ls", ["-lde", marker])
+        guard acl.status == 0, acl.output.split(separator: "\n").count == 1 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 38)
+        guard read(fd, &bytes, 38) == 37, bytes[36] == 10,
+              regular(marker, owner: 0, mode: 0o644, fd: fd) != nil,
+              let nonce = String(bytes: bytes.prefix(36), encoding: .ascii) else { return nil }
+        let ticket = "\(nonce).\(info.st_ino)"
+        return validTicket(ticket) ? ticket : nil
+    }
+
     static func sessionEmpty() -> Bool {
         let dir = base + "/session"
         return absent(dir) || (trusted(dir) && residues.allSatisfy { absent(dir + "/" + $0) })
@@ -1042,8 +1088,8 @@ enum Handoff48 {
         guard parents(), free(), installed(required: cli),
               absent(base + "/gui-meta") || trusted(base + "/gui-meta"),
               missingJob(label), missingJob("com.claudeguard.service"),
-              residues.dropLast().allSatisfy({ absent(Env.runtimeDir.path + "/" + $0) }),
-              stopping || sessionEmpty() else { return false }
+              localResidues.allSatisfy({ absent(Env.runtimeDir.path + "/" + $0) }),
+              absent(base + "/session/runtime.tmp"), stopping || sessionEmpty() else { return false }
         let ps = Shell.run("/bin/ps", ["-axww", "-o", "pid=,command="])
         return !ps.output.contains("claude-guard-service") &&
             [gui, Env.runtimeYAML.path].allSatisfy { Probe44.core(ps, path: $0).state == .missing } &&
@@ -1074,13 +1120,14 @@ enum Handoff48 {
             _ = unlink(pending)
         }
 
-        func settle(_ result: CommandResult, source: stat) {
+        @discardableResult func settle(_ result: CommandResult, source: stat) -> String? {
             guard console(), current,
                   (try? Data(contentsOf: URL(fileURLWithPath: pending))) == Data("\(source.st_ino)\n".utf8)
-            else { return }
+            else { return nil }
             if result.status == 0 {
-                guard absent(Env.runtimeYAML.path), parents(), trusted(base + "/gui-meta"),
-                      regular(marker, owner: 0, mode: 0o644) != nil else { return }
+                guard absent(Env.runtimeYAML.path), let issued = stopTicket(),
+                      current, console(), unlink(pending) == 0, absent(pending) else { return nil }
+                return issued
             } else {
                 // An explicit cancellation ends authorization. Timeouts, signals
                 // and ambiguous script errors must leave the reservation intact.
@@ -1088,9 +1135,10 @@ enum Handoff48 {
                 guard result.status == 1, !line.contains("\n"),
                       line.range(of: #"^[0-9]+:[0-9]+: .+ \(-128\)$"#, options: .regularExpression) != nil,
                       matches(Env.runtimeYAML.path, source), check(cli: false, reservation: self),
-                      removePrivate(Env.runtimeYAML.path, expected: source) else { return }
+                      removePrivate(Env.runtimeYAML.path, expected: source) else { return nil }
             }
             withdraw()
+            return nil
         }
     }
 
@@ -2721,6 +2769,7 @@ struct Recovery44 {
     let generation: UInt64
     var interface: String?
     var pid: Int32?
+    var issuedTicket: String?
     var baseline46: Identity46?
 
     static func tun(_ raw: CommandResult, legacy: String?, expected: String?) -> Tun {
@@ -2751,7 +2800,13 @@ struct Recovery44 {
 
     static func assessment(_ core: Core, _ tun: Residual, dns: Marker, routes: Marker) -> [Event] {
         var pending = [Event]()
-        if !core.pids.isEmpty { pending.append(.pendingCore) }
+        let marker = Marker.read(URL(fileURLWithPath: Probe44.guiMarker))
+        let trusted = marker == .pending && Handoff48.stopTicket() != nil
+        // pendingCore denotes outstanding core cleanup, even after the PID exits.
+        if !core.pids.isEmpty || trusted { pending.append(.pendingCore) }
+        if marker != .absent && !trusted || marker == .absent && !Handoff48.absent(Handoff48.pending) {
+            pending.append(.cleanupUnknown)
+        }
         if tun.name != nil { pending.append(.pendingTun) }
         if dns == .pending { pending.append(.pendingDNS) }
         if routes == .pending { pending.append(.pendingRoutes) }
@@ -3530,7 +3585,7 @@ final class AppModel: ObservableObject {
         let started = await Task.detached(priority: .userInitiated) {
             Shell.runAsAdmin(script: Env.startScript)
         }.value
-        if gen == sessionGeneration { token.settle(started, source: source) }
+        let issued = gen == sessionGeneration ? token.settle(started, source: source) : nil
         if let fd = lock { close(fd) }
         lock = nil
         guard gen == sessionGeneration else {
@@ -3566,6 +3621,14 @@ final class AppModel: ObservableObject {
         }
 
         observation?.returned(startCall, status: started.status)
+        guard let issued else {
+            observation?.decision(.attempt, .start)
+            outcome = .fail
+            phase = .disconnectFailed
+            refreshEnvironment(loadKey: false)
+            return
+        }
+        connection44.issuedTicket = issued
         // Admin authorization succeeded and helper returned; now verify exit & routes.
         phase = .connecting(.verifying)
 
@@ -3643,9 +3706,10 @@ final class AppModel: ObservableObject {
         phase = .rollingBack
         observation?.begin(.rollback)
         connection44.emit([.stopOther])
+        let expectedTicket = connection44.issuedTicket
         let stopCall = observation?.stopping(.startupRollback, generation: connection44.generation)
         let stopped = await Task.detached(priority: .userInitiated) {
-            Shell.runAsAdmin(script: Env.stopScript)
+            Shell.stopAsAdmin(expectedTicket)
         }.value
         observation?.stopped(stopCall, status: stopped.status, events: Recovery44.stopEvents(stopped))
         guard gen == sessionGeneration else { return }
@@ -3687,10 +3751,7 @@ final class AppModel: ObservableObject {
         let core = TunProbe.coreSample()
         let tun = core.pids.isEmpty ? TunProbe.residualSample() :
             Recovery44.Residual(name: nil, known: false, cli: false)
-        var events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
-        if events == [.noResidual], Recovery44.Marker.read(URL(fileURLWithPath: Probe44.guiMarker)) != .absent {
-            events = [.cleanupUnknown]
-        }
+        let events = Recovery44.assessment(core, tun, dns: .read(Env.dnsSession), routes: .read(Env.routesOwned))
         connection44.emit([connection44.coreEvent(core)] + events)
         return events == [.noResidual]
     }
@@ -3711,6 +3772,7 @@ final class AppModel: ObservableObject {
         let kind: Diagnostics40.Kind = rollbackReason == nil ? .disconnect : .rollback
         var resultCode = Diagnostics40.Outcome.ok
         let token = connection44
+        let expected = token.issuedTicket ?? Handoff48.stopTicket()
         observation?.begin(kind)
         defer {
             if resultCode == .ok && lastResidual44 != [.noResidual] { resultCode = .unknown }
@@ -3759,7 +3821,7 @@ final class AppModel: ObservableObject {
                                              pid: check.core.pids.count == 1 ? check.core.pids.first : nil,
                                              name: check.observedInterface)
         let result = await Task.detached(priority: .userInitiated) {
-            Shell.runAsAdmin(script: Env.stopScript)
+            Shell.stopAsAdmin(expected)
         }.value
         let stop = Recovery44.stopEvents(result)
         let cancelled = stop.contains(.authCancelled)
@@ -3823,13 +3885,15 @@ final class AppModel: ObservableObject {
     }
 
     /// Best-effort synchronous cleanup used when the app terminates.
-    func cleanupBeforeQuit() -> Bool {
+    func cleanupBeforeQuit(expected: String? = Handoff48.stopTicket()) -> Bool {
+        guard expected == Handoff48.stopTicket(),
+              connection44.issuedTicket == nil || connection44.issuedTicket == expected else { return false }
         let check = TunProbe.quitAssessment()
         guard check.eligible else {
             connection44.emit([connection44.coreEvent(check.core)] + check.events)
             return false
         }
-        if check.events == [.noResidual] && Recovery44.Marker.read(URL(fileURLWithPath: Probe44.guiMarker)) == .absent {
+        if check.events == [.noResidual] {
             connection44.emit(check.events)
             return true
         }
@@ -3837,7 +3901,7 @@ final class AppModel: ObservableObject {
         let call = Diagnostics40Trace.current?.stopping(.quit, generation: connection44.generation,
             baseline: connection44.baseline46, pid: check.core.pids.count == 1 ? check.core.pids.first : nil,
             name: check.observedInterface)
-        let result = Shell.runAsAdmin(script: Env.stopScript)
+        let result = Shell.stopAsAdmin(expected)
         Diagnostics40Trace.current?.stopped(call, status: result.status, events: Recovery44.stopEvents(result))
         connection44.emit(Recovery44.stopEvents(result))
         if result.status != 0 { connection44.emit([.cleanupUnknown]) }
@@ -5862,6 +5926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func confirmBuild20Termination(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let expected = Handoff48.stopTicket()
         let check = TunProbe.quitAssessment()
         if check.events != [.noResidual] {
             if check.eligible {
@@ -5872,7 +5937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.addButton(withTitle: "取消")
                 guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
             }
-            if !check.eligible || !model.cleanupBeforeQuit() {
+            if !check.eligible || !model.cleanupBeforeQuit(expected: expected) {
                 Diagnostics40Trace.current?.decision(.quit, .unknown)
                 let warn = NSAlert()
                 warn.messageText = check.cliActive ? "检测到终端会话" : "未确认断开"
