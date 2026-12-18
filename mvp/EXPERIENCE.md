@@ -1,5 +1,10 @@
 # 经验总结：已有链路、踩过的坑、本轮实测
 
+## build42 系统代理处理
+
+旧快照不能证明当前意图。GUI 主窗、菜单和 CLI `start` 都在连接前只读复核，开启或未知时拒连。未知时先核对设置。只有点击「关闭系统代理」或使用包内 `guard-cli --proxy-off` 才会关闭已证开启项，读回全关后方可重试连接。关闭后不会自动恢复。如需开启，请前往系统设置或对应软件。
+
+启动失败、保护回滚、断开和退出均不写代理。旧件一律忽略，也不做隔离移动。以下历史观察不代表当前操作步骤。
 > 说明：原始那份「TUN 转发方案」附件在本轮不可用（任务里明确写了拿不到）。
 > 下面的设计依据是仓库 `SPEC.md` §0/§5/§6 + `docs/qa/` 既有记录 + 本轮在本机的实测，
 > 不把附件里的结论当事实。
@@ -152,8 +157,7 @@ dns resolve failed: all DNS requests failed, first error: dial udp ... interface
 同一轮还暴露了两个尾巴：
 
 - stop/失败时应用了 **12-13 的 `system-proxy-backup.json`**（没有 session 字段），
-  把系统代理 HTTP/HTTPS/SOCKS `127.0.0.1:7890` 重新打开。修法：备份带 session + createdAt，
-  只恢复本轮，旧文件启动时改名 `.stale`，永远不再应用。
+  把系统代理 HTTP/HTTPS/SOCKS `127.0.0.1:7890` 重新打开。build42 不再读取旧件。
 - mihomo 退出后 **utun11 残留**。修法：start 写 `tun.name`，stop / 失败路径按名字
   destroy（只认 `198.18.0.1`），Air 上 `destroy` 报 `SIOCIFDESTROY` 时 fallback 到
   `down` 并继续，删不掉等重启回收。
@@ -270,11 +274,7 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
    trace 的 `ip` 必须是 `198.51.100.218`，`loc` 不是 CN，CN/HK/其它都 FAIL。
    直连对照：本机 `--claude-trace 198.51.100.218` 返回 `loc=CN`（rc=1），走 relay 的
    `--core-path-check` 返回 `ip=198.51.100.218 loc=SG`（rc=0），判据确实能区分。
-3. **代理备份必须是“变更前”的状态，且不能跨 run 复用**。0.2.4 的 session 机制只解决了
-   “不应用别的天的文件”，没解决“连接时复用启动时 adopt 的旧文件”。0.2.7 在 connect 的
-   第一步就用 `beginSession()` 对所有网络服务做实时快照并覆盖写文件，之后才判断/关闭；
-   代理本来开着时先提示机主点「关闭系统代理」，按钮复用这份快照，断开恢复 7890。
-   两条流程有 stateful stubs：全关→全关、7890→7890。
+3. **旧快照可能与当前开关不一致**。连接前应重新读取，断开时不写回。
 4. **自己装的路由要有归属记录**。mihomo 的 auto-route 装的两半也算本 session 的；
    0.2.7 在成功前写 `routes-owned`（tun/iface/两个 half/所有 /32），stop 只删记录中且仍指向
    MVP TUN 的条目，外来 `128/1 -> en0` 只打印
@@ -331,7 +331,7 @@ mihomo v1.19.34 的 TUN/DNS 字段名、以及「探针走 ipinfo.io」这类经
 5. 绿了以后「打开 iplocation.net」确认 `198.51.100.218`；再点一次「检查出口」复核
    （现在会同时打印 Claude trace 的 ip/loc）。
 6. 「断开」后再看两条 /1 路由是否消失、utun 是否消失（destroy 报 SIOCIFDESTROY 时 down 也算）、
-   `tun.name`/`routes-owned`/`runtime.yaml` 是否被删、系统代理是否回到连接前的状态；
+   `tun.name`/`routes-owned`/`runtime.yaml` 是否被删、系统代理是否未经改写；
    若日志有 `WARN: 残留外来 128.0.0.0/1 …`，把整行和 netstat 发回。
 7. 任何一步不对，先看 `last-connect-diagnostics.txt` 与窗口里的 log tail，
    再用 `--env` / `--diagnostics` / `--selftest` / `--claude-trace` 收集状态。
@@ -368,7 +368,7 @@ TUN 日志改为 debug。系统日志中的 `Claude trace window` 只表示探�
 ## 0.3.2 CLI（2026-12-14）
 
 - 合并 0.2.12 的 7f72f6e，构建号 16。交付包 `ClaudeGuardMVP-0.3.2.zip` 的 SHA-256 为 `018fbe1c28f982a4ddc29c7dea4c5ed2090e4bb30eb1ec8c1d4cdf4cbb396240`。
-- 解压后签名、文档、CLI 桩测通过。独立验签程序接受新配置并拒绝改回 UDP 关闭的配置。CLI 探针使用 session 日志，脱敏测试确认保留 TCP、UDP、DomainSuffix 和 PROXY/DIRECT，省略原文。路由 340/340、预检 19/19、代理会话 17/17、trace 16/16、连接保护 9/9、两组 SNI/Host 各 11/11。
+- 解压后签名、文档、CLI 桩测通过。独立验签程序接受新配置并拒绝改回 UDP 关闭的配置。CLI 探针使用 session 日志，脱敏测试确认保留 TCP、UDP、DomainSuffix 和 PROXY/DIRECT，省略原文。路由 340/340、预检 19/19、trace 16/16、连接保护 9/9、两组 SNI/Host 各 11/11。
 - 用户态 check 出口为 198.51.100.218，Claude trace SG 通过。QUIC 对照先复现 UDP 关闭时的 DIRECT，再用真实中转收到 1200 字节回包，日志命中 `DomainSuffix(claude.ai) using PROXY`。该测试仅检查 QUIC Initial 回包和分流，未完成 HTTP/3 trace。未执行真实安装，仍等 Air 0.2.12 验收。
 
 ## 0.2.13 · IPv4 验收遗漏双栈流量
@@ -377,13 +377,13 @@ Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN�
 
 本版在新 utun 建立两条 IPv6 拒绝路由。验证时同时读接口和 REJECT 标志，防止仅凭 utun 名称误判。mixed 端口实验还发现，嗅探出 claude.ai 后，域名会取代原 IPv6 目标，进入 PROXY 并返回 SG。因而裸 IP 规则只能兜底，双栈系统仍需在内核路由层拦截。M1 未起真实 TUN，Air 仍待授权验收。
 
-20:34 观察到退出后系统代理已回 ON 7890、备份已删除，无法据此推断拒绝连接时是否有文件。代码中先写入快照再拒绝连接，本版删去对文件存在的提示，补齐只关闭代理就退出的恢复路径，并在恢复后回读校验。
+20:34 观察到旧版退出后系统代理已回 ON 7890、备份已删除，无法据此推断拒绝连接时是否有文件。
 
 ## 0.3.3 CLI（2026-12-14）
 
 - 合并 0.2.13 的 f31e8b3，构建号 17。交付包 `ClaudeGuardMVP-0.3.3.zip` 的 SHA-256 为 `c0011dd21474729aa0334693b52d20559600aac2d22b86826852cf69c923ff9f`。
 - CLI 在返回连接成功前核验本轮 utun 的三个 IPv6 拒绝查询，启动随会话结束的普通用户复核进程。每五秒复查一次，异常时取得 CLI 锁并再对会话编号，避免停止新会话。安装目录中的起停逻辑和验签程序必须与当前包一致，旧 helper 需在获准后更新。
-- 路由 40 个场景共 352 项通过。解压包起停脚本在桩环境中另跑 IPv6 冲突、接口逃逸、缺 REJECT 和正常起停，55 项通过。CLI 隔离测试覆盖健康一轮后撤销 REJECT、自动请求 stop、代理端口回读不符保留备份及重试。签名、文档、自检、预检 19 项、代理备份 17 项、代理会话 18 项、trace 20 项、连接保护 9 项、报错 5 项、两组 SNI/Host 各 11 项通过。
+- 路由 40 个场景共 352 项通过。解压包起停脚本在桩环境中另跑 IPv6 冲突、接口逃逸、缺 REJECT 和正常起停，55 项通过。CLI 隔离测试覆盖健康一轮后撤销 REJECT、自动请求 stop。签名、文档、自检、预检 19 项、trace 20 项、连接保护 9 项、报错 5 项、两组 SNI/Host 各 11 项通过。
 - 真实用户态 check 和 mixed IPv6 目标的 HTTP Host、TLS SNI 均返回 198.51.100.218 / SG，两次 QUIC Initial 各收到 1200 字节，裸 IPv6 UDP 命中 REJECT。未测完整 HTTP/3 或真实 root TUN，等待 Air 0.2.13 验收后再安装。
 
 ## 0.3.4 CLI（2026-12-14）
@@ -402,10 +402,10 @@ Air 20:27 的 IPv4 三个探针均走 utun13，Claude trace 仍返回 IPv6 / CN�
 ## 2.x 冻结与 3.x 跨版本迁移收口（2026-12-14）
 
 - **维护线口径**：2.x 线（`mvp/mac-tun`，最终提交 `f31e8b3` / `mvp-0.2.13`）已冻结，不再发布修复包；后续仅在 3.x 线（`mvp/cli`）持续维护，待桌面界面整合后统一核定 `0.3.6`（构建号 20）。
-- **迁移核对结论**：`mvp/app/Resources/{start,stop}-mihomo.sh` 与 `mvp/tests/{route_cleanup_test.py,air_trace_test.py}` 在 3.x 与 0.2.13 保持同源，`mvp/app/main.swift` 为 0.2.13 纯超集；3.x CLI 独立控制面补齐了 6 项缺口（Gap A–F）：(A) `start` 失败及 `monitor` 自动停机前落盘脱敏 `cli-last-diagnostics.txt`（0600，省略 `proxies:` 段并脱敏 UUID）；(B) 过期/损坏 `cli-proxy.json` 隔离为 `.stale` 而不套用，同时保留仍待恢复的有效备份；(C) 复用 `launchMonitor()` 既有等待窗口在返回成功前复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由（不增固定等待）；(D) `AgentCLI` 补 `umask 077` 与 `0600` 权限、全服务代理校验、`status` 动态涵盖 `routes-owned` 目标与 `dnsSession`/`routesOwned`/`tailscaleDnsOverride`、残留会话告警、helper 退出码 `10..20` 分阶段提示，以及无头 `dns-check`/`claude-trace`/`sniffer-ip-test` 子命令；(E) `route_cleanup_test.py --cli-bodies` 对打包生成的真实 `start-body`/`stop-body` 全量复跑 2.x 路由/清理/DNS/IPv6 回归；(F) 文档明确 2.x 冻结、只维护 3.x。
+- **迁移核对结论**：`mvp/app/Resources/{start,stop}-mihomo.sh` 与 `mvp/tests/{route_cleanup_test.py,air_trace_test.py}` 在 3.x 与 0.2.13 保持同源，`mvp/app/main.swift` 为 0.2.13 纯超集；3.x CLI 独立控制面补齐了 6 项缺口（Gap A–F）：(A) `start` 失败及 `monitor` 自动停机前落盘脱敏 `cli-last-diagnostics.txt`（0600，省略 `proxies:` 段并脱敏 UUID）；(B) 旧版的代理文件处理已在 build42 移除；(C) 复用 `launchMonitor()` 既有等待窗口在返回成功前复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由（不增固定等待）；(D) `AgentCLI` 补 `umask 077` 与 `0600` 权限、全服务代理校验、`status` 动态涵盖 `routes-owned` 目标与 `dnsSession`/`routesOwned`/`tailscaleDnsOverride`、残留会话告警、helper 退出码 `10..20` 分阶段提示，以及无头 `dns-check`/`claude-trace`/`sniffer-ip-test` 子命令；(E) `route_cleanup_test.py --cli-bodies` 对打包生成的真实 `start-body`/`stop-body` 全量复跑 2.x 路由/清理/DNS/IPv6 回归；(F) 文档明确 2.x 冻结、只维护 3.x。
 
 ## 0.3.6 GUI 改版与 3.x 统一发布（2026-12-14）
 
 - 整合 3.x 桌面连接窗口改版与 2.x→3.x CLI 迁移收口（`ab2c7095`），构建号 20。桌面端采用 380×360 pt 原生 SwiftUI/AppKit 浅深自适应单窗，状态、出口、团队密钥（含行内「更换…」）与单一主操作按规格逐字文案与原位恢复落地；「帮助 → 诊断…」默认关闭且仅保留四项（最近结果、检查出口、快速自检、打开 iplocation.net ↗），手动网络探针与原始日志下沉 CLI，保留 CLI 全部功能与既有自动校验、授权、teamkey 导入更换及连接逻辑。
 - 正式包 `~/Downloads/ClaudeGuardMVP-0.3.6/ClaudeGuardMVP-0.3.6.zip`（21639689 字节）SHA-256 为 `db8dedd932f059187e106a2d7385d0d2f7b789cfc6e3f9232442e3dbc2cf505d`，主二进制 SHA-256 为 `4add6328cbecf8c06a8021abf15dd9f5e34c8771cbf5bd63ef99968e5e73a863`。解压后 `Info.plist`（0.3.6 / 20）、ad-hoc 签名、无构建机路径与无敏感信息检查均通过，原有 0.3.5 包未覆盖。
-- 回归结果：`--ui-state-test` 29/29、`--preflight-test` 19/19、`--claude-trace-test` 20/20、`--connect-guard-test` 9/9、`--proxy-backup-test` 17/17、`--proxy-session-flow-test` 18/18、`--failure-message-test` 5/5、`--selftest` PASS、`route_cleanup_test.py` 源码 352/352 与 `--cli-bodies` 352/352、`cli_test.py` 全过。真实 App 视图渲染覆盖浅色待机/已连接、深色连接中/断开失败、浅深诊断面板、高对比长警告、减动态与本机实态；真机管理员起停、VoiceOver 与键盘人工复核待 Air 验收。
+- 回归结果：`--ui-state-test` 29/29、`--preflight-test` 19/19、`--claude-trace-test` 20/20、`--connect-guard-test` 9/9、`--failure-message-test` 5/5、`--selftest` PASS、`route_cleanup_test.py` 源码 352/352 与 `--cli-bodies` 352/352、`cli_test.py` 全过。真实 App 视图渲染覆盖浅色待机/已连接、深色连接中/断开失败、浅深诊断面板、高对比长警告、减动态与本机实态；真机管理员起停、VoiceOver 与键盘人工复核待 Air 验收。

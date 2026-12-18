@@ -8,8 +8,9 @@ enum Menu036CoreUT {
     typealias Icon = StatusBarPresentation.Icon
     typealias Action = StatusBarPresentation.Action
 
+    static let enabledNotice = "系统代理已开启，部分应用可能绕过 Claude Guard。请关闭其他代理后复核。"
     static let connected = Phase.connected(ip: "#192.0.2.1", region: "#region")
-    static let ready = MenuInputs(phase: .idle, teamKeyStatus: .validUntil("#expiry"),
+    static let ready = MenuInputs(phase: .idle, teamKeyStatus: .validUntil("#expiry"), proxyState: .off,
         cliSessionActive: false, hasForeignHalfRoute: false,
         tunConflict: nil, hasLegacyServiceWarning: false, hasTailscaleDNSWarning: false,
         transientNotice: nil, exitCheckBusy: false, quickCheckBusy: false,
@@ -54,7 +55,7 @@ enum Menu036CoreUT {
         expect(ready, .idle, "未连接", "连接", .connect)
         var x = ready
         x.cliSessionActive = true
-        x.proxyAnyServiceEnabled = true
+        x.proxyState = .on
         x.transientNotice = "#notice"
         x.teamKeyStatus = .expired
         let busy: [(Phase, Icon, String, String)] = [
@@ -74,16 +75,19 @@ enum Menu036CoreUT {
         ]
         for (phase, primary) in paused {
             x.phase = phase
-            expect(x, .paused, "连接由终端管理", primary, nil, reason: phase.isRecovery || phase.isConnected ? "请在终端断开。图形界面清理仍未确认。" : "请在终端断开。")
+            let reason = phase.isRecovery || phase.isConnected
+                ? "请在终端断开。图形界面清理仍未确认。" : "请在终端断开。"
+            expect(x, .paused, "连接由终端管理", primary, nil,
+                   reason: phase.isConnected ? enabledNotice + reason : reason)
         }
         x.cliSessionActive = false
         expect(x, .unconfirmed, "断开失败", "重试断开", .disconnect, reason: "上次连接可能仍在运行。")
         x.phase = .needsDisconnect
         expect(x, .unconfirmed, "需要断开", "断开连接", .disconnect, reason: "上次连接可能仍在运行。")
         x.phase = connected
-        expect(x, .unconfirmed, "连接状态待确认", "断开连接", .disconnect, reason: "请在主窗口核查代理状态。")
-        precondition(x.main.title == "已连接")
-        x.proxyAnyServiceEnabled = false
+        expect(x, .warning, "系统代理已开启", "断开连接", .disconnect, reason: enabledNotice)
+        precondition(x.main.icon == .warning)
+        x.proxyState = .off
         expect(x, .connected, "已连接", "断开连接", .disconnect)
         x.phase = .idle
         for key in [TeamKeyStatus.loading, .missing, .invalid, .expired] {
@@ -114,12 +118,12 @@ enum Menu036CoreUT {
             x.hasForeignHalfRoute = true
             x.tunConflict = nil
             expect(x, .warning, "未连接", "连接", .connect, reason: "请在主窗口检查网络冲突。")
-            x.proxyAnyServiceEnabled = true
+            x.proxyState = .on
             precondition(x.main.ctaAction == .disableSystemProxy)
             expect(x, .warning, "未连接", "连接", nil, reason: "请在主窗口核查代理状态。")
             x.phase = connected
-            expect(x, .unconfirmed, "连接状态待确认", "断开连接", .disconnect, reason: "请在主窗口核查代理状态。")
-            x.proxyAnyServiceEnabled = false
+            expect(x, .warning, "系统代理已开启", "断开连接", .disconnect, reason: enabledNotice)
+            x.proxyState = .off
             x.phase = connected
             expect(x, .connected, "已连接", "断开连接", .disconnect)
         }
@@ -170,9 +174,8 @@ enum Menu036CoreUT {
     static func invalidation() {
         flip(\.phase, connected)
         flip(\.teamKeyStatus, .validUntil("#other"))
-        flip(\.proxyAnyServiceEnabled, true)
-        flip(\.hasProxyBackup, true)
-        flip(\.proxyRestoreFailed, true)
+        flip(\.proxyState, .on)
+        flip(\.proxyState, .unknown)
         flip(\.cliSessionActive, true)
         flip(\.hasForeignHalfRoute, true)
         flip(\.tunConflict, "#tun")
@@ -257,9 +260,19 @@ enum Menu036CoreUT {
 
     static func primaryGates() {
         var x = ready
-        x.hasProxyBackup = true
-        x.proxyRestoreFailed = true
-        precondition(x.main.ctaAction == .restoreSystemProxy && x.allowsPrimary(MenuState().project(x)))
+        x.proxyState = .unknown
+        precondition(x.main.ctaAction == .refreshProxy && x.allowsPrimary(MenuState().project(x)))
+        expect(x, .warning, "未连接", "连接", nil, reason: "系统代理状态未知，请核对系统设置后重新检查。")
+        x.phase = connected
+        for observed in [LiveProxy.off, .enabled, .unknown, .otherService] {
+            x.liveProxy = observed
+            expect(x, .unconfirmed, "应用路径待确认", "断开连接", .disconnect,
+                   reason: "系统代理状态未知，暂时无法确认应用的连接路径。")
+            precondition(x.main.icon == .warning && x.main.exitText == "应用路径待确认")
+        }
+        x = ready
+        x.proxyState = .on
+        precondition(x.main.ctaAction == .disableSystemProxy && x.allowsPrimary(MenuState().project(x)))
         precondition(MenuState().project(x).action == nil)
         x = ready
         x.refreshing = true

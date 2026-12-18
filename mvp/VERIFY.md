@@ -2,12 +2,20 @@
 
 > **维护线声明**：**2.x（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x（`mvp/cli`）。** 下方 0.2.13 章节仅作历史对照与现场口径参考。
 
-1. 在构建机运行 `OUT_DIR=/tmp/cg-mvp-verify ./build.sh`（避免覆盖已有交付包）并用 `MVP_APP=/tmp/cg-mvp-verify/ClaudeGuardMVP.app python3 tests/cli_test.py` 验收。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚、输入篡改拒绝、脱敏失败快照落盘（`cli-last-diagnostics.txt`）、过期/损坏 `cli-proxy.json` `.stale` 隔离（同时保留待恢复的有效备份）、监控就绪后绿灯前路由漂移拦截，以及 `dns-check` / `claude-trace` / 状态告警。路由回归跑 `python3 tests/route_cleanup_test.py`（352 项）及 `python3 tests/route_cleanup_test.py --cli-bodies "$MVP_APP/Contents/Resources/cli"`（对打包生成的 `start-body`/`stop-body` 全量复跑 352 项）。CLI 测试还会比对包内 `start-body`/`stop-body` 与源码函数并断言无 `route change -host`。
+## build42 系统代理验收（合成输入）
+
+- GUI 主窗、菜单和 CLI `start` 均重新读回。仅 `off` 可继续。逐项模拟 HTTP、HTTPS、SOCKS、PAC、自动发现或非当前服务开启，预期 `on` 并拒连。清单漂移、读取失败或状态矛盾应为 `unknown`，拒连并提示核对。拒连前不得写运行配置或更改代理。
+- 包内 `guard-cli --proxy-status` 只报三态，未知时非零。CLI status 的 `systemProxy` 对应 true、false 或 null。检查界面「关闭系统代理」及包内 `guard-cli --proxy-off` 的提示「关闭后不会自动恢复。如需开启，请前往系统设置或对应软件」。已关零写，未知拒写，仅关闭已证开启项，保留地址、端口及 PAC URL。取消、部分失败或读回未证时不能报成功。
+- 显式关闭并读回全关后重试。启动失败、保护回滚、手断、monitor 与退出均不改代理。用户另行开启时保留其设置。旧件无论是否存在、损坏或为链接均零访问，无隔离动作。日志不含备份信息、代理端点或凭据。
+- 被动事件与容量回归见 [Swift 独立单测](tests/build42/proxyEvents/README.md)。以下旧版本现场步骤不属于本轮离线验收。
+
+## 0.3.6 原有验收步骤
+1. 在构建机运行 `OUT_DIR=/tmp/cg-mvp-verify ./build.sh`（避免覆盖已有交付包）并用 `MVP_APP=/tmp/cg-mvp-verify/ClaudeGuardMVP.app python3 tests/cli_test.py` 验收。测试借用本机默认签名文件，在临时目录跑真实 visudo、替换安装路径和 sudo、校验回滚、输入篡改拒绝、脱敏失败快照落盘（`cli-last-diagnostics.txt`）、监控就绪后绿灯前路由漂移拦截，以及 `dns-check` / `claude-trace` / 状态告警。路由回归跑 `python3 tests/route_cleanup_test.py`（352 项）及 `python3 tests/route_cleanup_test.py --cli-bodies "$MVP_APP/Contents/Resources/cli"`（对打包生成的 `start-body`/`stop-body` 全量复跑 352 项）。CLI 测试还会比对包内 `start-body`/`stop-body` 与源码函数并断言无 `route change -host`。
    使用解压后的 0.3.6 运行 `python3 tests/air_trace_test.py "$MVP_APP/Contents/MacOS/ClaudeGuardMVP" --live`，其中 MVP_APP 指向解压的 .app。该测试需要支持 QUIC 的 OpenSSL。核对真实 QUIC Initial 回包及 DomainSuffix(claude.ai) using PROXY。它不覆盖完整 HTTP/3 请求，CLI check 的 SG 结果也不能单独证明 QUIC 走向。桌面界面回归另跑 `"$MVP_APP/Contents/MacOS/ClaudeGuardMVP" --ui-state-test` 并以 `--snapshot-ui` 核验浅深两态及「帮助 → 诊断…」四项面板。
 2. Air 核对 ZIP 哈希和签名，按 README 设置 CLI 和 KEY_PATH。先跑 import-teamkey、preflight、selftest、check。检查旧服务、Tailscale DNS 和外来前缀告警，冲突由机主处理。
 3. 由机主在已解锁的控制台桌面运行 `"$CLI" install-helper --json </dev/null`。确认出现 macOS 管理员授权框，CLI 等待操作。可先取消一次验证 `stage=cancelled` 且安装状态不变，随后重新执行并授权。成功须有 `installed=true` 和 `verified=true`。系统若已缓存有效授权，可能直接执行。授权时不要在命令行输入密码。用 `sudo visudo -cf /etc/sudoers`、`sudo -l` 核对生效规则。检查下列权限，安装验收至此即可，不要求启动 TUN。获准验证起停后再以普通用户运行 start，不应再次要求密码。
 4. 核实 start 的 pid、tun、exitIP 和 claudeTraceSG。start 返回后 2 秒和 7 秒分别从新进程执行 status，此后每 5 秒复查，持续至少 60 秒。`monitorPid` 应对应 `guard-cli --mvp-cli __monitor`，`monitorChecks` 从至少 2 开始递增，进程列表中不应新增 GUI 主程序。记录为本轮 utun 自有的 64/2、128/1 不应出现在外来路由警告中。`ipv6Monitor` 应为 true，`ipv6Reject` 中三个目标均应为 true，另按下方步骤确认内核实际路由。1.1.1.1、64.1.1.1、128.1.1.1 应走该 utun，网关、223.5.5.5、119.29.29.29 和代理地址应走物理接口。普通查询带 IFSCOPE 也可通过，分别核对普通和绑定物理接口的查询，直连与经网关两种结果都应选中物理接口。用 `logs --tail 1000 --json` 查看脱敏日志。若出现 claude.ai 的 UDP 匹配行，应包含 PROXY，出现 DIRECT 视为失败。CLI 的日志在 `/Library/Application Support/ClaudeGuardMVP/session/mihomo.log`，与 GUI 日志分开。不要回传原始配置。
-5. stop 后确认 `proxyRestored` 为 true，检查连接前启用的代理地址、端口和各开关均已恢复，确认本轮 IPv6 拒绝路由消失、复核进程在下一周期退出、PID 已退出、路由回到连接前、DNS 和代理恢复。检查外来路由仍在。卸载后确认两个入口和规则已移除，start 和 stop 返回需要授权的非零状态。
+5. stop 后单独核对 `proxyState`，兼容字段 `proxyRestored` 如有返回应恒为 false。只有原清理条件均满足且读回 off 才可报整体 clean，确认本轮 IPv6 拒绝路由消失、复核进程在下一周期退出、PID 已退出、路由回到连接前、DNS 恢复，代理未经改写。检查外来路由仍在。卸载后确认两个入口和规则已移除，start 和 stop 返回需要授权的非零状态。
 
 ```sh
 H="/Library/Application Support/ClaudeGuardMVP/helper"
@@ -26,7 +34,7 @@ stat -f '%Su %Sg %Sp' /etc/sudoers.d/claudeguard-mvp  # root wheel 440
 
 ### 0.2.13 验证记录
 
-M1 从 zip 解压后验证签名、`--selftest`、`mihomo -t` 和核心链路通过。路由桩测 352/352、预检 19/19、代理备份 17/17、代理会话 18/18、trace 20/20、连接保护 9/9、脚本报错 5/5。以下测试使用本机已签发的默认凭据，不启动 TUN。在 `mvp/` 下执行，QUIC 测试需要支持 `s_client -quic` 的 OpenSSL，可用 `OPENSSL` 指定路径。
+M1 从 zip 解压后验证签名、`--selftest`、`mihomo -t` 和核心链路通过。路由桩测 352/352、预检 19/19、trace 20/20、连接保护 9/9、脚本报错 5/5。以下测试使用本机已签发的默认凭据，不启动 TUN。在 `mvp/` 下执行，QUIC 测试需要支持 `s_client -quic` 的 OpenSSL，可用 `OPENSSL` 指定路径。
 
 ```sh
 APP="$HOME/Downloads/ClaudeGuardMVP-20261213/ClaudeGuardMVP.app/Contents/MacOS/ClaudeGuardMVP"
@@ -54,7 +62,7 @@ done
 scutil --proxy
 ```
 
-会话内三个查询均应显示本轮 utun 和 REJECT。另核验当前 Claude AAAA，若走 en0 立即判失败并断开。确认拒绝路由后才做下列探测。IPv4 应返回 SG / 198.51.100.218，IPv6 应明确不可达，单纯超时无法证明拒绝。断开和退出分别测试一次，要求本轮拒绝路由消失、DNS 恢复，原 HTTP/HTTPS/SOCKS 为 ON 7890、PAC 为 OFF 时应全部复原，成功后备份消失。
+会话内三个查询均应显示本轮 utun 和 REJECT。另核验当前 Claude AAAA，若走 en0 立即判失败并断开。确认拒绝路由后才做下列探测。IPv4 应返回 SG / 198.51.100.218，IPv6 应明确不可达，单纯超时无法证明拒绝。断开和退出分别测试一次，要求本轮拒绝路由消失、DNS 恢复，系统代理未经改写。
 
 ```sh
 curl -q --noproxy '*' -4 --max-time 10 https://claude.ai/cdn-cgi/trace
@@ -75,19 +83,7 @@ curl -q --noproxy '*' -6 --max-time 10 -H 'Host: claude.ai' 'http://[2607:6bc0::
 预期：
 - 状态点是灰色，文字「未连接」。
 - teamkey 一行显示 `✓ <成员名> · 出口 198.51.100.218 · 11 个 Claude 域`。
-- 如果本机系统代理是开着的，出现红字「⚠️ 检测到系统代理已开启（…:7890），会绕过 TUN」
-  和「关闭系统代理」按钮。
-
-操作：点「关闭系统代理」。
-
-预期：警告消失；此时 `scutil --proxy` 里 `HTTPEnable/HTTPSEnable/SOCKSEnable` 都变成 0。
-（想还原就点「恢复系统代理」。0.2.4 起快照绑定本轮 session，恢复后文件删除；
-没有 session 的旧备份在启动时会被改名为 `system-proxy-backup.json.stale`，不会被应用。）
-
-0.2.7 起：如果代理开着就直接点「连接」，**不会弹管理员密码**，而是报
-「系统代理会绕过 TUN（…）；请先点「关闭系统代理」再连接」。
-这份备份是**点击连接那一刻**的全服务快照（不是先关再快照，也不复用旧文件）；
-关闭后再连接，断开时恢复的仍是原状态（例如 7890）。连接前本来就全关，断开后仍全关。
+- 系统代理开启时拒连，按需点「关闭系统代理」。确认全关后重试。状态未知时拒连并核对系统设置。关闭后不会自动恢复。
 
 ### 2. 确认 teamkey
 
@@ -237,7 +233,7 @@ $APP --sniffer-ip-test 117.131.35.214      # 第二个参数可换 teamkey 路�
 
   **连接后的 60 秒内持续观察**，`1.1.1.1`、`64.1.1.1` 和 `128.1.1.1` 必须一直选中新 utun。0.2.6 的 Air 是启动日志
   正确、之后被外来 `128.0/1 -> en0` 替换；0.2.7 一旦发现它离开 TUN 就立刻停 mihomo、
-  恢复 DNS/代理并报「upper-half/Claude 泄漏」，不会显示已连接。
+  恢复 DNS并报「upper-half/Claude 泄漏」，不会显示已连接。
 
   100.64/10（Tailscale）和局域网仍然走原接口，这是预期：MVP 只接管公网 IPv4。
 - **0.2.4–0.2.6 的关键新验收：DNS/代理 IP 不能被 TUN 抓走，系统 DNS 不能还走 Tailscale**。
@@ -327,9 +323,7 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
   `system DNS restored on Wi-Fi: <原值> (stop)`；若出现
   `WARN: ignored stale DNS session` 或 `cannot restore system DNS`，把 `dns-session` 留下来发回。
   断开后 `dig ipinfo.io`、`curl --noproxy '*'` 都应正常（缓存已 flush）。
-- 系统代理回到「连接前」的状态：先点过「关闭系统代理」再连接，断开后应恢复；
-  连接前本来就全关，断开后仍全关；`system-proxy-backup.json` 已删除。0.2.7 的备份是
-  **连接前**的全服务快照，不会把连接期间的 7890 当成原状态。
+- 断开不改写系统代理。已关闭时仍全关，用户后来开启的开关保持开启。
 - 0.2.7 的路由清理：`routes-owned` 被删除；`mihomo.log` 应有
   `owned routes from start: tun utunN, iface en0, halves 0.0.0.0/1 128.0.0.0/1, hosts …`、
   `removed MVP route 0.0.0.0/1` / `128.0.0.0/1`（或 `MVP route … already gone
@@ -344,7 +338,7 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 - 直接关窗口/退出 app 时：如果 TUN 还在跑，会先弹「TUN 可能仍在运行」，确认后尝试断开；
   断开失败会再提示一次，不会静默留下 root 进程。
 
-收尾（可选）：确认系统代理状态符合预期，必要时点「恢复系统代理」。
+收尾（可选）：如需重新开启代理，请前往系统设置或对应软件。
 
 ---
 
@@ -355,7 +349,6 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | teamkey 验签+解密（机主 / QA 两份） | 已执行，通过 |
 | 生成 TUN 配置 + `mihomo -t` 校验 | 已执行，PASS（机主 59 行 / QA 58 行） |
 | 核心链路（user 模式 mixed 端口，无 TUN 无 root） | 已执行：QA 身份 `https://ipinfo.io/ip` → `198.51.100.218`；`https://claude.ai/login` → 403 + `cf-mitigated: challenge`；机主身份 → 首包后服务端关闭 |
-| 系统代理关闭/恢复 | 已执行：`scutil --proxy` 关闭前后 + 恢复后与初始逐字节一致 |
 | App 启动、窗口、UI 渲染 | 已执行：进程存活、CGWindowList 里 380×308 窗口在屏、`--snapshot-ui` 自绘截图 |
 | 真实 TUN 起停（第 3、5 步） | **未执行**：需要管理员密码，本轮无免密 sudo，按约束没有尝试提权 |
 | 免管理员快速自检（按钮 / `--core-path-check`） | 已执行：QA 身份 PASS（`198.51.100.218`），机主身份 FAIL（服务端关闭连接） |
@@ -364,7 +357,6 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 0.2.3 错误态「断开」可点 | 已执行：假进程 + 无 pid 文件 → 被扫描到，`--snapshot-ui` 里红字状态且「断开」可点 |
 | 0.2.3 真实 TUN 路由接管后的上网 | Air 已执行：路由/sniffer 生效，但 DNS 被 TUN 回环（见 0.2.4） |
 | 0.2.4 host route / 接口绑定（桩） | 已执行：`tests/route_cleanup_test.py` 53 项全过（顺序、解析、exit 16、TUN destroy/down、Tailscale 安全） |
-| 0.2.4 旧系统代理备份不应用 | 已执行：`--proxy-backup-test` 16 项全过；真路径无 session 文件被改名 `.stale`，`scutil --proxy` 不变 |
 | 0.2.4 `--selftest` / `--core-path-check` | 已执行：`mihomo -t` PASS、interface binding PASS；出口 `198.51.100.218` |
 | 0.2.4 接口绑定实测（user 模式 mixed，无 TUN） | 已执行：bound DNS + proxy `interface-name: en0` 起 mixed，`curl https://ipinfo.io/ip` → `198.51.100.218` |
 | 0.2.4 真实 TUN + DNS 恢复 | Air 已执行：mihomo 起来但 host-route 验收 exit 16，系统 DNS 仍走 Tailscale（见 0.2.5） |
@@ -381,7 +373,6 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 0.2.6 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务（保留 plist），按第 2c、3、5 步验 |
 | 0.2.7 外来 128/1 fail-closed（桩） | 已执行：`route_cleanup_test.py` **191 项全过**，含 128/1、0/1 外来路由 `exit 17`、启动竞态不删外来路由、stop 只清自有 0/1 + /32 并报告外来 128/1 |
 | 0.2.7 Claude trace 判据 | 已执行：`--claude-trace-test` 12 项、`--connect-guard-test` 8 项全过；`--core-path-check` 返回 `ip=198.51.100.218 loc=SG`；本机直连返回 `loc=CN` 并被判泄漏 |
-| 0.2.7 代理 session 两条流程 | 已执行：`--proxy-session-flow-test` 17 项全过（全关保持全关、7890 恢复 7890、旧文件不重用） |
 | 0.2.7 真实 TUN + Air 复测 | **未执行**：需机主先 bootout 旧服务、清 stale 128/1（或重启），按前置与第 3、5 步验 |
 | 0.2.9 外来 64/2 与全部 /1,/2（桩） | 已执行：`route_cleanup_test.py` **286 passed, 0 failed**，含 64/2、192/2 外来 `exit 17`、0.2.9 的 8 前缀表、gateway /32、双查询校验、延迟漂移失败回滚、DNS fake-ip/回退 |
 | 0.2.9 真实 IP+SNI sniffer 证明 | 已执行：`--sniffer-ip-test` 11 项全过，117.131.35.214 + SNI/Host claude.ai → `DomainSuffix(claude.ai) using PROXY`，trace `ip=198.51.100.218 loc=SG` |
@@ -390,8 +381,8 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`，脚本会 fallback 到 `
 | 无 TUN 的浏览器证据（headless Chrome 走同一 mixed 端口） | 已执行：`https://ipinfo.io/json` 显示 `198.51.100.218` / Singapore；`https://claude.ai/login` 显示 Cloudflare 挑战页 |
 | 浏览器打开 iplocation.net 看到新加坡 IP | **未执行**：依赖上一条 |
 | 0.2.10 路由桩测 | 316 项通过，0 项失败。新增子网直连、复用 Air 邻居、新增后返回同样 flags 共 30 项通过 |
-| 0.2.10 解压包 | 签名、自检、核心链路通过。嗅探 11 项，trace 15 项，连接保护 9 项，代理会话 17 项通过，真实 IP + SNI/Host 均为 198.51.100.218 / SG |
+| 0.2.10 解压包 | 签名、自检、核心链路通过。嗅探 11 项，trace 15 项，连接保护 9 项通过，真实 IP + SNI/Host 均为 198.51.100.218 / SG |
 | 0.2.10 Air 真机 | 16:13:20 两半路由已由 utun13 接管，223.5.5.5 普通查询返回 en0 和 IFSCOPE，脚本误判后立即回滚，未进入 60 秒窗口 |
 | 0.2.11 路由桩测 | 340 项通过，0 项失败。原有 316 项及新增 24 项覆盖 Air 直连和经网关的 IFSCOPE 查询、延迟复查、避免重复添加及断开清理 |
-| 0.2.11 解压包 | 签名、自检、核心链路通过。预检 19 项、嗅探 11 项、trace 15 项、连接保护 9 项、代理会话 17 项全过。117.131.35.214 加 claude.ai SNI/Host 返回 198.51.100.218 / SG |
-| 0.2.11 Air 真机 | 待机主连接后确认无 scoped only 误报，观察完整 60 秒窗口和 Claude trace SG，再断开核对 DNS、路由和代理恢复 |
+| 0.2.11 解压包 | 签名、自检、核心链路通过。预检 19 项、嗅探 11 项、trace 15 项、连接保护 9 项全过。117.131.35.214 加 claude.ai SNI/Host 返回 198.51.100.218 / SG |
+| 0.2.11 Air 真机 | 待机主连接后确认无 scoped only 误报，观察完整 60 秒窗口和 Claude trace SG，再断开核对 DNS、路由恢复及代理未改写 |

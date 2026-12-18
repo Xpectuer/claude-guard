@@ -1,10 +1,38 @@
 # Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.6`）
 
-> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与代理/DNS 会话修复均已迁移并在 3.x 持续维护，现随 3.x 桌面界面改版统一发布 `0.3.6`（构建号 20）。
+> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与 DNS 会话修复均已迁移并在 3.x 持续维护，现随 3.x 桌面界面改版统一发布 `0.3.6`（本次构建号 42）。
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
 
+## 0.3.6 构建 42 更新说明
+
+本次只调整系统代理处理。升级前请先用旧版正常断开并退出，再核对系统设置。新版忽略旧代理备份，不读取、删除或恢复。断开、失败、取消和退出时都不会自动开启代理。依赖原自动关闭或恢复行为的终端脚本需要调整。公司网络若要求代理，请先联系管理员。
+
+下文的 TEST-NET 地址仅为示例。核验出口时使用本次导入的团队配置，不能用示例地址判定实际出口。原有会话保护和诊断导出沿用构建 40。
+
+## build42 系统代理
+
+GUI 主窗、菜单和 CLI `start` 在连接前重新读取系统代理。只有 `off` 才能继续。任一启用的网络服务打开 HTTP、HTTPS、SOCKS、PAC 或自动发现，即使不是当前服务，也会拒连。状态为 `unknown` 时同样拒连，请先核对系统设置。
+
+**关闭后不会自动恢复。如需开启，请前往系统设置或对应软件。** 如需关闭，点「关闭系统代理」，或在终端使用包内 CLI。每次只传一个代理选项，不能附加 `--json` 或与 `start` 等命令混用。先查询状态。
+
+```sh
+CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/guard-cli"
+"$CLI" --proxy-status
+```
+
+仅在决定关闭时执行以下命令。
+
+```sh
+"$CLI" --proxy-off
+```
+
+也可使用同目录的 `claude-guard-mvp --proxy-status` 或 `claude-guard-mvp --proxy-off`。包装器会自动加上 `--mvp-cli`。GUI 可执行文件拒绝这些选项。两种 CLI 入口都不支持 `--proxy-restore`，会提示并非零退出。
+
+查询只报 `off`、`on` 或 `unknown`，未知时返回非零。显式关闭先复查，已关不写，未知拒写，只关闭已证开启的开关，保留地址、端口和 PAC URL。部分失败可能已关掉部分开关，请核对后再试。确认全关后再连接。
+
+连接失败、保护回滚、断开和退出均不改代理。用户后来重新开启的设置也会保留。程序不创建代理备份，不检查、读取、移动或删除旧件及其 `.stale` 文件。下文早期版本记录仅供追溯。
 本目录是**全新实现**，没有复用旧产品（Tauri UI + guard-service + JSON-RPC）的代码路径，
 旧 crates/apps/packaging 一律未改。
 
@@ -24,11 +52,11 @@ mvp/
 
 ## 0.3.6 桌面窗口与终端使用
 
-构建号 20。桌面端升级为 380×360 pt 原生 SwiftUI/AppKit 浅深自适应单窗：仅展示状态图形与标题、两行核心信息（出口、团队密钥含行内「更换…」）及底部单一主操作，支持故障原位恢复；手动复核工具（最近结果、检查出口、快速自检、打开 iplocation.net ↗ 共四项）收进默认关闭的「帮助 → 诊断…」面板（Esc 关闭），原始日志与底层网络探针全部下沉至 CLI。入口脚本和复核进程均运行独立的 `Contents/Resources/cli/guard-cli`，不会调用 GUI 主程序。CLI 只把运行中的本轮 mihomo、tun.name、活动接口和 routes-owned 同时确认的前缀视为自有路由。启动前遇到外来短前缀仍拒绝连接。
+自构建号 20 起，桌面端升级为 380×360 pt 原生 SwiftUI/AppKit 浅深自适应单窗：仅展示状态图形与标题、两行核心信息（出口、团队密钥含行内「更换…」）及底部单一主操作，支持故障原位恢复；手动复核工具（最近结果、检查出口、快速自检、打开 iplocation.net ↗ 共四项）收进默认关闭的「帮助 → 诊断…」面板（Esc 关闭），原始日志与底层网络探针全部下沉至 CLI。入口脚本和复核进程均运行独立的 `Contents/Resources/cli/guard-cli`，不会调用 GUI 主程序。CLI 只把运行中的本轮 mihomo、tun.name、活动接口和 routes-owned 同时确认的前缀视为自有路由。启动前遇到外来短前缀仍拒绝连接。
 
 保留 0.2.13 的 IPv6 防护。安装和卸载通过 macOS 系统授权框请求管理员权限，无需终端 TTY。请在已解锁的登录桌面运行，等待授权完成，密码只在系统授权框输入。若系统已有有效授权，可能直接继续。取消或失败时，CLI 返回非零状态，JSON 中的 `stage` 和 `code` 标明失败阶段与错误码。请勿在 CLI 参数或日志中提供密码。
 
-连接时在本轮 utun 上安装 `::/1` 和 `8000::/1` 两条 IPv6 拒绝路由。IPv6-only 站点可能不可用。CLI 在当前用户的图形登录会话中注册临时 launchd 任务，避免随调用终端或 agent 命令结束而退出。启动时立即检查并在 5 秒后复查，收到两次通过记录后才返回成功。此后每 5 秒复查三个 IPv6 探针的接口和 REJECT 标志。失效时会尝试调用固定的 stop-helper 并恢复系统代理。手动 stop 时卸载任务，不在 LaunchAgents 目录安装登录项。若进程被强制终止，复核不会自动重启，请执行 status 检查 `ipv6Monitor`、`monitorPid`、`monitorChecks` 和 `ipv6Reject`，异常时执行 stop。
+连接时在本轮 utun 上安装 `::/1` 和 `8000::/1` 两条 IPv6 拒绝路由。IPv6-only 站点可能不可用。CLI 在当前用户的图形登录会话中注册临时 launchd 任务，避免随调用终端或 agent 命令结束而退出。启动时立即检查并在 5 秒后复查，收到两次通过记录后才返回成功。此后每 5 秒复查三个 IPv6 探针的接口和 REJECT 标志。失效时会尝试调用固定的 stop-helper，不写系统代理。手动 stop 时卸载任务，不在 LaunchAgents 目录安装登录项。若进程被强制终止，复核不会自动重启，请执行 status 检查 `ipv6Monitor`、`monitorPid`、`monitorChecks` 和 `ipv6Reject`，异常时执行 stop。
 
 CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 UDP，让嗅探出 claude.ai 的 QUIC 流量命中 DomainSuffix 并走 PROXY。保留两条限制范围的 IP 兜底规则，详见下方 0.2.12 记录。
 
@@ -60,9 +88,9 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 ```
 
 - 本地构建后也可用 `mvp/cli/claude-guard-mvp`。自定义位置用 `MVP_APP` 指向构建出的 .app。单次指定文件用 `start|selftest|check|sniffer-ip-test --teamkey PATH`。
-- `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，包含 `mihomo`、`tun`、`routes`（动态涵盖本轮 `routes-owned` 目标与网关）、`systemProxy`（覆盖全部网络服务）、`dnsSession`、`routesOwned`、`tailscaleDnsOverride` 和 `warnings`（含残留 `dns-session`/`routes-owned`/代理备份提示）。`dns-check`、`claude-trace`、`sniffer-ip-test` 可在不触及 GUI 主程序的前提下独立执行。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置、备份与 `diagnosticsSaved` 状态，省略日志原文与配置内容。
+- `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，包含 `mihomo`、`tun`、`routes`（动态涵盖本轮 `routes-owned` 目标与网关）、`systemProxy`（开启为 true，全关为 false，未知为 null）、`dnsSession`、`routesOwned`、`tailscaleDnsOverride` 和 `warnings`（含残留 `dns-session`/`routes-owned` 提示）。`dns-check`、`claude-trace`、`sniffer-ip-test` 可在不触及 GUI 主程序的前提下独立执行。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置与 `diagnosticsSaved` 状态，省略日志原文与配置内容。
 - 失败证据保留：`start` 失败（含 helper 退出码 `10..20` 分阶段报错、路由/物理出口/IPv6 漂移或超时）及 `monitor` 触发自动停机前，均将脱敏快照（省略 `proxies:` 凭据段、脱敏 UUID、权限 `0600`）落盘至 `~/Library/Application Support/ClaudeGuardMVP/cli-last-diagnostics.txt`，避免停机清理后现场证据丢失。`start` 在监控就绪窗口完成后、返回成功前，会复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由，任一漂移均拒绝绿灯并自动断开。
-- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。连接会暂时关闭已开启的系统代理开关，stop 按 CLI 独立备份恢复，回读开关和原先启用的 HTTP、HTTPS、SOCKS 地址与端口。校验失败会保留有效备份，核对设置后重试 stop。代理和 DNS 备份有 12 小时有效期；过期或损坏的 `cli-proxy.json` 在 `stop` 时不会套用，而是改名隔离为 `cli-proxy.json.stale` 并提示核对网络设置（避免永久阻塞后续 `start`）。命令意外中断后先执行 status 和 stop。
+- 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。命令意外中断后先执行 status 和 stop。stop 分列核心清理与 `proxyState`，仅原清理条件全部满足且代理读回 `off` 才可报整体 clean。兼容字段 `proxyRestored` 如有返回，恒为 false。
 - 安装器只在管理员交互授权时执行。升级需先 stop，再用新版重新 install-helper。固定目录为 `/Library/Application Support/ClaudeGuardMVP/helper`。sudoers 仅授予安装时控制台用户两个绝对路径、无参数的 start-helper 和 stop-helper。运行时用 `sudo -n`，不会弹窗，也不会停止旧服务、修改 Tailscale 或代删外来路由。
 - 用户写入权限 600 的 runtime.yaml 和临时加密文件。helper 校验控制台、属主及目录，以该用户身份读取输入，使用已安装的公钥重新验签并生成配置，与用户配置逐字节比较。root mihomo 只读 root 的 session 副本。CLI 的 PID、TUN、DNS、路由记录与 GUI 分开，日志和路由记录只给控制台用户读权限。卸载移除规则与 helper，保留诊断目录。
 
@@ -73,7 +101,7 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 - `.teamkey` 在本进程内验签 + 解密，明文只留在内存和 `chmod 600` 的运行时文件里。
 - 连接前自动用 `mihomo -t` 校验生成的配置；连接后 60 秒内同时校验 `probe_urls` 出口、`claude.ai/cdn-cgi/trace` 的 `ip`/`loc`，以及 `0/1` + `128/1` 是否一直在 MVP TUN 上，三者都过才显示「已连接」。
 - 系统代理、其它 TUN/utun、teamkey 缺失/非法都会在界面上直接警告；
-  「关闭系统代理」会先备份各网络服务的代理状态，「恢复系统代理」可一键还原。
+  代理状态与关闭方式见上文「build42 系统代理」。
 - 断开 = 用固定脚本 kill 掉跑我们 `runtime.yaml` 的那个 mihomo，并删除 `runtime.yaml`。
 
 明确不做（MVP 范围外）：
@@ -135,7 +163,7 @@ ClaudeGuardMVP.app/Contents/
 
 ## 首次连接（给机主）
 
-1. 打开 app。若提示「检测到系统代理已开启」，点「关闭系统代理」。
+1. 打开 app。代理开启时按需点「关闭系统代理」，确认全关再连接。状态未知时先核对设置。
 2. 确认 teamkey 一行是绿色提示：`✓ <成员> · 出口 <IP> · 11 个 Claude 域`。
    用「导入 .teamkey…」可以换成其它文件（默认指向机主的 `.teamkey`）。
 3. 点「连接」，在系统弹窗里输入管理员密码（**每次连接/断开各一次**，MVP 不做常驻 root 服务）。
@@ -181,7 +209,7 @@ ClaudeGuardMVP.app/Contents/
    (b) ipinfo 出口等于 `expected_exit_ip`；
    (c) Claude trace 的 `ip` 等于 `expected_exit_ip`，`loc` 必须是 `SG`（CN/HK/其它出口都 FAIL）。
    60 秒内任何一次发现 `128/1` 离开 TUN 或 Claude trace 报 CN/非 SG，立刻调用 stop
-   （kill mihomo、恢复 DNS/系统代理、清自己的路由），报「upper-half/Claude 泄漏」，
+   （kill mihomo、恢复 DNS、清自己的路由），报「upper-half/Claude 泄漏」，
    不显示「已连接」。失败时把 `route -n get`、`netstat` 的 /1 显式条目、`scutil --dns`
    摘要、`mihomo.log` 尾部写进 `last-connect-diagnostics.txt` 并显示在窗口里（0.2.3）。
 
@@ -194,7 +222,6 @@ ClaudeGuardMVP.app/Contents/
 | `mihomo.log` | 600，owner = 控制台用户 | mihomo 输出；root 创建后立即 `chown` 给控制台用户，界面才能显示尾部 |
 | `last-connect-diagnostics.txt` | 600 | 0.2.3 起：连接失败那一刻的路由/DNS/日志尾部快照；0.2.4 增加 DNS/代理 IP 的实际路由；0.2.7 增加 `netstat` 的显式 /1 条目与外来路由 |
 | `engine/` | 700 root | mihomo 的 `-d` 工作目录（cache.db 等） |
-| `system-proxy-backup.json` | 600 | 本轮 session 的逐服务代理快照（含 session/createdAt）；恢复后删除；无 session 的旧文件改名 `.stale` |
 | `tun.name` | 644 | 0.2.4 起：本进程创建的 TUN 接口名，stop/下次 start 据此证明归属 |
 | `dns-session` | 600 | 0.2.5 起：本轮连接前的网络服务 DNS（service/created/dns…），stop 或启动失败时恢复并删除；过期/不符的旧文件改名 `.stale`，不应用 |
 | `routes-owned` | 600 | 0.2.7 起：start 在成功报告前记录本轮装过的 `tun` / 物理接口 / `0/1`、`128/1` / `/32` host routes；stop 只删记录中且仍指向 MVP TUN 的路由，外来 en0 路由只报告不删。上一轮失败的记录改名 `.stale`，不会驱动删除 |
@@ -214,7 +241,7 @@ ClaudeGuardMVP.app/Contents/
 - `ClaudeGuardMVP-0.2.13.zip` 构建号 16，SHA-256 为 `a397b59421a5668f0efbc43cce274d1037069bd34fa37f69714c826d2c628c6b`。
 - 启动脚本只在新建的 MVP utun 上配置 `fdca:6a75:6172::1/128`，将 `::/1` 和 `8000::/1` 设为 REJECT。失败会回滚，遇到已有同前缀路由不会替换。接口消失时路由随之回收，残留接口只清理匹配本轮地址和接口的拒绝路由。
 - 启动前后核对 Cloudflare、Claude 和 IPv6 高半区的实际路由。连接后每 5 秒复查，异常时保存诊断并尝试断开。Claude trace 仍须返回指定 SG 出口。裸 IPv6 目标由 mihomo 的 `IP-CIDR6,::/0,REJECT,no-resolve` 兜底。
-- 代理开启时提示手动关闭。即使未启动 TUN，退出也恢复本次运行记录的代理状态。恢复后回读各服务，校验失败保留备份。测试边界和 Air 验收见 [VERIFY.md](VERIFY.md)。
+- 代理开启时提示手动关闭。测试边界和 Air 验收见 [VERIFY.md](VERIFY.md)。
 
 ## 0.2.12（2026-12-14）修复 Claude QUIC 直连
 
@@ -227,7 +254,7 @@ ClaudeGuardMVP.app/Contents/
 
 Air 上普通查询已选中 en0，0.2.10 却因返回值带 `IFSCOPE` 立即回滚。现在两个 DNS 和运行时代理地址都允许直连或经网关出站。普通查询选中物理接口时无需再补一条普通主机路由。绑定接口查询也须走该接口，切换 DNS 两秒后再核对两种查询。仍拒绝没有 `STATIC` 和 `IFSCOPE` 的临时 `WASCLONED` 条目。
 
-网关复用、两半路由、64/2、60 秒出口检查、Claude trace 和代理会话恢复沿用原逻辑。真机复测见 [VERIFY.md](VERIFY.md)。
+网关复用、两半路由、64/2、60 秒出口检查、Claude trace 沿用原逻辑。真机复测见 [VERIFY.md](VERIFY.md)。
 
 - 发布包 `ClaudeGuardMVP-0.2.11.zip`，构建号 13，SHA-256 为 `7865ae854dcff58d0c72d533b8b265f927e0c92678e8e834e6ef19919607f391`。
 - 路由桩测 340 项全过，含新增 24 项。解压包的真实 IP + SNI/Host 测试 11 项全过，出口为 `198.51.100.218 / SG`。
@@ -236,7 +263,7 @@ Air 上普通查询已选中 en0，0.2.10 却因返回值带 `IFSCOPE` 立即回
 
 TUN 接管后，脚本用普通 `route -n get` 查询物理网关。若已选中原物理接口，就复用现有路径，包括子网、默认路由或带 `IFSCOPE` 且无 `STATIC` 的邻居条目。否则尝试补直连主机路由并重新检查接口。只登记本次成功添加的路由。
 
-两台 DNS 和运行时代理仍逐一验证普通查询与 `-ifscope` 查询，要求精确静态主机路由经物理网关出站。切换 DNS 后两秒再次检查。两半路由、64/2、60 秒出口检查和断开时的代理恢复保持原有逻辑。
+两台 DNS 和运行时代理仍逐一验证普通查询与 `-ifscope` 查询，要求精确静态主机路由经物理网关出站。切换 DNS 后两秒再次检查。两半路由、64/2、60 秒出口检查保持原有逻辑。
 
 - 发布包 `ClaudeGuardMVP-0.2.10.zip`，构建号 12，SHA-256 为 `3c1d5abe6686428aa2b61c0401949ef2d78e0a4102ab323e77f35ad246b96d3d`。
 - 路由桩测 316 项全部通过，含三种网关场景新增的 30 项断言。本机真实 IP + SNI/Host 测试 11 项通过，出口为 `198.51.100.218 / SG`。Air 真机由机主按 [VERIFY.md](VERIFY.md) 验收。
@@ -248,7 +275,7 @@ Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scop
 - 启动前记录物理接口和 IPv4 网关，遇到外部 `/1` 或 `/2` 就停止。TUN 接管后先给网关添加直连主机路由，再为解析器和代理添加经该网关的 scoped 主机路由，按需补充 unscoped 路由。两种查询都要选中物理接口。DNS 设置完成后再等两秒复查，应用在出口探测前和变绿前复查普通查询。
 - 已有的正确路由直接复用。冲突时拒绝连接，避免 `route change -host` 误改覆盖目标的父网段。只登记成功新增的主机路由，回滚与断开时核对接口、scope 和下一跳，最后移除本次新增的网关路由。
 - TUN 和 mixed 共用 TLS、HTTP 和 QUIC 嗅探配置。用 `--sniffer-ip-test 117.131.35.214` 验证 SOCKS5 目标为 IP，TLS SNI 和 HTTP Host 仍为 claude.ai。日志须命中 `match DomainSuffix(claude.ai) using PROXY`，trace 须返回 `ip=198.51.100.218 loc=SG`。
-- 系统 DNS 仅在探测到 fake-ip 应答时使用 TUN 地址，系统解析复核失败则回退到两台上游。断开恢复本次 DNS 和代理快照。
+- 系统 DNS 仅在探测到 fake-ip 应答时使用 TUN 地址，系统解析复核失败则回退到两台上游。断开恢复本次 DNS。
 
 ### 本机验证与交付物
 
@@ -256,7 +283,7 @@ Air 的 0.2.7 在两半探针通过后仍返回 CN。非正式 0.2.8 包的 scop
 | --- | --- |
 | 路由与 DNS 桩测 | 286 项通过，覆盖 scoped 单独成功、延迟漂移、外来路由和清理 |
 | `--selftest`、`mihomo -t`、签名验证 | 通过 |
-| 代理备份、代理流程、trace、连接判定、预检、报错 | 分别通过 16、17、15、9、19、5 项 |
+| trace、连接判定、预检、报错 | 分别通过 15、9、19、5 项 |
 | `--core-path-check`、`--sniffer-ip-test` | 均为 198.51.100.218 / SG，嗅探 11 项通过 |
 | Air 真机 TUN | 待机主按 [VERIFY.md](VERIFY.md) 验收 |
 
@@ -266,7 +293,7 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
 主二进制 sha256    235582338a4ac36250f4f797fdb1a95c242c5e5a3ad857767982a025ef07e9a8
 ```
 
-## 0.2.7（2026-12-14）：128/1 外来路由 fail-closed + Claude trace 自检 + stop 清自己的路由 + 连接前代理快照
+## 0.2.7（2026-12-14）：128/1 外来路由 fail-closed + Claude trace 自检 + stop 清自己的路由
 
 ### Air 上 0.2.6 的现场（机主 14:03）
 
@@ -337,19 +364,9 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
   并继续正常退出；只有自己那条 MVP 路由删不掉才 `exit 23`。这个 warning 会留在
   app 的 log tail 里，下一次连接也会被 fail-closed 拦住。
 
-### 4) 系统代理 session 必须是连接前状态
+### 4) 系统代理（历史变更）
 
-- `connect()` 不再用 `disable(=先关再快照)`，也不复用启动时从磁盘读到的旧文件：
-  先用 `SystemProxyControl.beginSession()` 在**任何代理变更之前**快照所有网络服务并写
-  `system-proxy-backup.json`（新 session + 时间戳），然后才判断/关闭。
-- 快照发现代理已开时不静默关闭：状态栏报
-  「系统代理会绕过 TUN（Wi-Fi HTTPS 127.0.0.1:7890）；请先点「关闭系统代理」再连接」。机主点按钮后复用这份快照关闭；断开时恢复
-  7890。连接前本来就全关时，备份就是全关，断开仍全关。
-- 手工「关闭系统代理」只在本次运行已有快照时复用；启动时 adopt 的磁盘文件只用于
-  「恢复系统代理」按钮，绝不作为 connect 的备份。
-- `--proxy-session-flow-test`（17 项，stateful networksetup 桩）真跑两条流程：
-  连接前全关 → 连接 → 断开 → 仍全关；连接前 7890 → 连接 → 断开 → 恢复 7890；
-  另测旧文件会被 `beginSession` 覆盖，不会当作本轮备份。
+旧版尝试按连接前状态恢复代理。build42 已取消这项行为。
 
 ### 本机验证（普通用户，未提权，未改真实路由/DNS/系统代理）
 
@@ -360,10 +377,8 @@ zip sha256         8c636db5545cfc4241510b387cd5545a055f9cc6c3356065ca01e2b152afa
 | `mihomo -t` 生成的 runtime.yaml | `--selftest` | PASS（77 行，`auto-route: true`） |
 | Claude trace 解析/判定 | `--claude-trace-test` | **12 项全过**（SG 通过、Air 的 CN 形状判泄漏、`103.135.100.189` 判非 SG、缺字段/空响应为 unavailable） |
 | 60 秒窗口决策 | `--connect-guard-test` | **8 项全过**（128/1 回 en0、0/1 回 en0、TUN 消失、CN trace 都判泄漏；无响应/出口未到继续等） |
-| 代理 session 两条流程 | `--proxy-session-flow-test` | **17 项全过**（全关保持全关；7890 恢复 7890；旧文件不重用） |
 | preflight 解析/旧服务 | `--preflight-test` | **14 项全过**（10 项 resolver/旧服务 + 4 项 netstat /1 归一化） |
 | 失败文案解析 | `--failure-message-test` | 5 项全过 |
-| 旧代理备份 | `--proxy-backup-test` | 16 项全过（无 session/过期/别的 session 不应用） |
 | 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218`，`claude trace: ok (ip=198.51.100.218 loc=SG)` |
 | 直连对照（无 TUN） | `--claude-trace 198.51.100.218` | 本机直连返回 `loc=CN`、`ip=220.196.228.242`，被正确判为泄漏（rc=1）；说明 trace 判据确实区分「走 SG」和「直连」 |
 | 签名 / bundle 路径 | `codesign --verify --deep --strict` / build grep | valid on disk；无 `/Users/<name>/`、无构建机 `$HOME` |
@@ -391,9 +406,7 @@ zip sha256         71b7df2d68a8f96ac40869906cf54b993a4b2ebf8b7c51b781fbcffca6a04
    `foreign half routes: none`；`legacy service: none`；`routes-owned: none`。
 3. `$APP --selftest`、`$APP --core-path-check`；后者应打印
    `claude trace: ok (ip=198.51.100.218 loc=SG)`，退出码 0。
-4. 点「连接」前如果系统代理开着，app 必须报
-   「系统代理会绕过 TUN（…）；请先点「关闭系统代理」再连接」并且**不弹密码**；
-   点「关闭系统代理」后重试。连接后 60 秒窗口内应显示
+4. 系统代理开启或未知时拒连，不弹连接授权。确认全关后重试。连接后 60 秒窗口内应显示
    「已连接（出口 198.51.100.218）」，`probeResult` 带 `Claude trace ip=… loc=SG`。
 5. 连接后立刻（并在 60 秒窗口内反复）验证：
 
@@ -410,7 +423,7 @@ zip sha256         71b7df2d68a8f96ac40869906cf54b993a4b2ebf8b7c51b781fbcffca6a04
    `owned routes recorded: 0.0.0.0/1 + 128.0.0.0/1 + host routes -> en0`。
 6. 「断开」后：utun 消失、`route -n get 1.1.1.1`/`128.1.1.1` 回 en0（**没有**显式
    `128.0.0.0/1` 残留）、`dns-session`/`routes-owned`/`tun.name`/`runtime.yaml` 删除、
-   系统代理回到连接前状态、`mihomo.log` 里没有外来 /1 残留。若看到
+   系统代理未被改写、`mihomo.log` 里没有外来 /1 残留。若看到
    `WARN: 残留外来 128.0.0.0/1 …`，把整行和 `netstat -rn -f inet | grep 128` 发回。
 
 ## 0.2.6（2026-12-14）：auto-route 交还 mihomo + 等查找生效再装 host route + preflight 不再误报 plist
@@ -645,7 +658,7 @@ zip sha256         a9b7b60d2a6654436a993137b9ed35bae908d8f76cefae2600ef1548712f6
    `DNS/proxy host route ... uses utunN`，说明两条 host-route 路径都没保住，
    请连同 `route -n get 223.5.5.5`、`netstat -rn -f inet | grep -E '^(0/1|128|223|119|140)'` 一起发。
 
-## 0.2.4（2026-12-14）：DNS/代理不再被 TUN 回环，系统代理按 session 恢复，TUN 一定清理
+## 0.2.4（2026-12-14）：DNS/代理不再被 TUN 回环，TUN 一定清理
 
 ### Air 上 0.2.3 的现场（机主 11:36–11:42）
 
@@ -701,17 +714,9 @@ app 在连接前（TUN 还没起来时）用 `route -n get default` 读物理接
 `en0`/`en1`/`anpi0` 这类名字且不是 `utun`，再写进配置；读不到就报错、不弹密码。
 `tun.auto-detect-interface` 保持 `true` 不变，只让 DNS/出站不再被识别成 TUN。
 
-### 3) 系统代理备份改成「本轮 session 快照」
+### 3) 系统代理（历史变更）
 
-- `system-proxy-backup.json` 新增 `session`（UUID）和 `createdAt`（ISO8601），每个服务保存原始
-  HTTP/HTTPS/SOCKS/PAC/自动发现状态。
-- 每次连接开始时都确保有本轮快照：手点过「关闭系统代理」就复用那份**关之前**的状态；
-  没有就当场写一份（哪怕当前全关也写，不跳过）。
-- stop/连接失败只恢复**本轮 session** 的快照，恢复后删除文件；文件没有 session、
-  时间戳解析不了、超过 12 小时、或 session 不匹配，一律拒绝应用。
-- app 启动时发现 0.2.3 或更早的无 session 备份，改名 `system-proxy-backup.json.stale`
-  并忽略；「恢复系统代理」只在有可用 session 备份时显示。
-- 12-13 那份 `127.0.0.1:7890` 的备份再也不会被应用回来。
+旧版引入过会话快照。build42 忽略所有遗留代理文件。
 
 ### 4) TUN 接口清理（含 Air 的 SIOCIFDESTROY）
 
@@ -747,8 +752,6 @@ stop 的 `ifconfig destroy` 可能报 `SIOCIFDESTROY`（Air 实测），脚本�
 | --- | --- | --- |
 | start/stop 语法 | `sh -n start-mihomo.sh stop-mihomo.sh` | 通过 |
 | host route 顺序/解析/失败分支（桩） | `python3 tests/route_cleanup_test.py` | **53 项全过**：host route 在 0/1 之前；DNS+代理 IP 都走 en0；域名代理解析；无物理默认/解析失败/查找丢失/TUN 未出均 exit 16 并清 TUN；stop 在 destroy 失败（SIOCIFDESTROY）时 rc=0 + down；启动前已存在的 198.18.0.1 utun 不销毁；Tailscale utun10 与外来 128/1 不动 |
-| 旧备份不应用（单元） | `--proxy-backup-test` | **16 项全过**：无 session/过期/session 不匹配都拒绝且 0 次 networksetup 调用；当前 session 应用后删文件；全关也写快照；遗留文件改名 `.stale` |
-| 启动时不应用 12-13 旧备份（真路径） | 造一份无 session 的 `system-proxy-backup.json` → `--snapshot-ui` | 原文件被改名为 `.stale`，`scutil --proxy` 前后不变 |
 | 配置/绑定/`mihomo -t` | `--selftest` | teamkey OK；72 行；`mihomo -t: PASS`；`sniffer: PASS`；`dns/proxy interface binding: PASS (en0)` |
 | 接口绑定真的能出网（user 模式 mixed，无 TUN） | 给 mixed 配置加 `dns.interface-name: en0` + `auto-detect-interface: false` + proxy `interface-name: en0`，`curl -x 127.0.0.1:17911 https://ipinfo.io/ip` | `198.51.100.218`，mihomo.log 无 interface/DNS 报错 |
 | 免管理员核心链路 | `--core-path-check` | PASS，`exit ip: 198.51.100.218` |
@@ -767,8 +770,7 @@ zip sha256  e239317afc4217efa22bf7a6410aefe96d5e5e86426a8f4c8b1ea496ed9ae6ca
 
 ### Air 复测入口（0.2.4）
 
-0. 0.2.3 的旧代理备份/utun 由 Air 机主（秘书局）先清：系统代理应全关，
-   旧备份已改名 `.stale`，app 已退出。
+0. 旧 utun 由 Air 机主先清，系统代理应全关，app 已退出。
 1. Taildrop 收到 `ClaudeGuardMVP-0.2.4.zip`（**不要再传 teamkey**）；sha256 为上面的
    `e239317a…9ae6ca`，`CFBundleShortVersionString` 应为 `0.2.4`。同名旧文件可能还在，
    以 sha256 为准。
@@ -784,8 +786,7 @@ zip sha256  e239317afc4217efa22bf7a6410aefe96d5e5e86426a8f4c8b1ea496ed9ae6ca
    `host routes survived TUN takeover: … -> en0`、`routes: 0.0.0.0/1 + 128.0.0.0/1 -> utunN`，
    且**不应**再有 `Auto detect interface ... get same name with tun` 或
    `dns resolve failed`。
-4. 验收系统代理：连接前如果全关，断开后仍应全关；如果先点过「关闭系统代理」再连接，
-   断开后应恢复成点按钮之前的状态，且 `system-proxy-backup.json` 已删除。
+4. 验收系统代理。连接前已全关或显式关闭，断开后均应保持全关，除非用户另行更改。
 5. 点「断开」：`route -n get 1.1.1.1` 回 en0、`runtime.yaml`/`mihomo.pid`/`tun.name` 删除。
    若日志出现 `WARN: TUN utunN survived destroy (SIOCIFDESTROY)`，utun 可能还在但已 down，
    不影响上网，重启回收；「断开」仍应显示成功。
@@ -1025,8 +1026,6 @@ $APP --env                    # 系统代理 / 默认路由 / MVP TUN / 两个�
 $APP --diagnostics           # 与超时诊断文件同一份内容（路由、DNS、日志尾部）
 $APP --probe https://ipinfo.io/ip   # 不走代理的探测，直接打印出口 IP
 $APP --core-path-check [teamkey]    # 免管理员快速自检：mixed 端口起 mihomo → 探针 → 比对出口 IP
-$APP --proxy-status | --proxy-off | --proxy-restore   # session 快照状态/关闭/恢复
-$APP --proxy-backup-test     # 内建桩测：旧备份不应用、session 匹配、恢复后删文件
 $APP --dns-check             # 0.2.5：默认 resolver / 网络服务 DNS / Tailscale override / 旧服务 / 解析 ipinfo.io
 $APP --preflight-test        # 内建桩测：Air 默认 TS / supplemental / scoped 的 resolver 解析
 $APP --failure-message-test  # 内建桩测：从 osascript 输出里取脚本的 ERROR 行
@@ -1048,23 +1047,16 @@ $APP --snapshot-ui out.png [--with-quick-check]  # 进程内自绘窗口截图�
    0.2.4 的 host route 被 TUN 的 auto-route 改道，系统 DNS 仍走 Tailscale（见「0.2.5」）；
    0.2.5 的 0/1 + 128/1 没装上（见「0.2.6」）；0.2.6 的 upper-half 被外来
    `128.0/1 -> en0` 替换，且自检只看 lower-half（见「0.2.7」）。
-   0.2.7 的外来路由 fail-closed、Claude trace、stop 路由归属、代理 session 都由桩测/本机
+   0.2.7 的外来路由 fail-closed、Claude trace、stop 路由归属都由桩测/本机
    CLI 覆盖；真实 root 起停与 Air 现场要机主在清理后的机器上验。
 4. DNS 固定用国内 `223.5.5.5 / 119.29.29.29`（MVP 简化，未按 `dns_profile` 切换）。
    0.2.5 起只在连接期间把承载默认路由的网络服务改成这两个、并按 `dns-session` 恢复；
    Tailscale 的默认 resolver（100.100.100.100）不会被改动，只在 `--dns-check`/界面提示。
 5. IPv6-only 站点可能不可用。拒绝路由作用于普通系统路由查找，更具体的外来路由、绑定物理接口的套接字和已有连接须在双栈真机另验。未改动系统防火墙、Tailscale 或 FlClash。
 6. 最多等待 60 秒确认出口，成功即可显示已连接。之后仅定时复核 IPv6 探针路由，完整出口可点「检查出口」。
-7. 「关闭系统代理」不弹管理员授权，直接改各网络服务。0.2.4 起快照带 session：
-   连接/断开只恢复本轮，启动时不会应用 0.2.3 及更早的旧文件；没有可用快照时
-   「恢复系统代理」不可用。0.2.7 起在连接前先对**所有**网络服务做实时快照（不再先关再快照，
-   也不复用启动时 adopt 的旧文件）；代理已开时先提示机主点「关闭系统代理」再连接。
+7. 系统代理开启或状态未知时拒绝连接。显式关闭后，需要时请在系统设置或对应软件手动开启。
 8. 0.2.7 起接管前先检查显式 `0.0.0.0/1` / `128.0.0.0/1`（0.2.9 起同时覆盖 `64.0.0.0/2`）：若已存在且不在 MVP TUN 上，
    **直接 fail closed**，不覆盖、不删除别人的路由（旧服务 killswitch/FlClash 或 0.2.6 残留路由由机主清理）。
    接管成功后 stop 只删本 session 记录在 `routes-owned` 里、且仍指向 MVP TUN 的条目；
    外来 en0 路由只报告「可能泄漏」。同时运行的其它 VPN 仍会被「TUN 冲突」检测到，
    MVP 不鼓励共存。
-
-## 待办（独立缺陷，不在 0.2.9 本轮修改）
-
-- **0.2.6 系统代理入口刷新与断开恢复缺陷（独立排查/验证项）**：0.2.6 的 `connect()` 入口未刷新系统代理实时状态，断开时 `restore()` 又把 `127.0.0.1:7890` 重新打开。0.2.7 已在 `main.swift` 改为连接前调用 `SystemProxyControl.beginSession()` + `anyEnabled()`，但 0.2.9 聚焦路由脚本紧急修复，未再动 Swift 代理逻辑；后续需在真机 Air 上独立复核 `connect()` 入口状态刷新与 `restore()` 边界（确保全关进入、断开不误开 7890）。

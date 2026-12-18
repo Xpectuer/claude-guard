@@ -8,8 +8,6 @@ enum AgentCLI {
     static let base = URL(fileURLWithPath: "/Library/Application Support/ClaudeGuardMVP")
     static let state = base.appendingPathComponent("session")
     static let input = Env.runtimeDir.appendingPathComponent("cli-input.teamkey")
-    static let backup = Env.runtimeDir.appendingPathComponent("cli-proxy.json")
-    static let staleBackup = Env.runtimeDir.appendingPathComponent("cli-proxy.json.stale")
     static let diagnosticsFile = Env.runtimeDir.appendingPathComponent("cli-last-diagnostics.txt")
     static let auth = "需要先 install-helper 或授权"
     static let help = """
@@ -183,7 +181,7 @@ enum AgentCLI {
     }
 
     /// Save a redacted failure snapshot (mode 0600, proxies omitted, UUIDs redacted)
-    /// before stop/restore deletes live session files. Never emits raw content to stdout.
+    /// before cleanup deletes live session files. Never emits raw content to stdout.
     static func saveFailureDiagnostics(_ reason: String) {
         let logURL = state.appendingPathComponent("mihomo.log")
         let dnsURL = state.appendingPathComponent("dns-session")
@@ -228,9 +226,6 @@ enum AgentCLI {
         if running == nil && (exists(state.appendingPathComponent("routes-owned")) || exists(state.appendingPathComponent("tun.name"))) {
             result.append("检测到残留 CLI 路由/TUN 会话记录，请执行 stop")
         }
-        if running == nil && exists(backup) {
-            result.append("检测到未清理的 CLI 系统代理备份，请执行 stop")
-        }
         if running != nil && !monitored { result.append("CLI IPv6 复核进程未运行，请断开") }
         if exists(failureFile) { result.append("CLI 复核失败，已请求断开，请检查代理和 DNS") }
         return result
@@ -260,10 +255,12 @@ enum AgentCLI {
             rejected[ip] = tun.map { TunProbe.ipv6Rejected(ip, on: $0, index: index) } ?? false
         }
         let current = pulse
+        let proxy = SystemProxyControl.inspect()
         return ["ipv6Reject": rejected, "ipv6Monitor": current != nil,
                 "monitorPid": current?.pid as Any, "monitorChecks": current?.checks ?? 0, "pid": pid as Any, "mihomo": pid != nil, "guiPids": TunProbe.runningPIDs(),
                 "tun": TunProbe.tunInterface() as Any, "routes": routes,
-                "systemProxy": SystemProxyState.current().isEnabled || SystemProxyControl.anyEnabled(),
+                "proxyState": proxy.rawValue,
+                "systemProxy": proxy == .unknown ? NSNull() as Any : proxy == .on,
                 "dns": DNSProbe.defaultResolvers(),
                 "dnsSession": exists(state.appendingPathComponent("dns-session")),
                 "routesOwned": exists(state.appendingPathComponent("routes-owned")),
@@ -271,7 +268,7 @@ enum AgentCLI {
                 "legacyService": DNSProbe.legacyServiceWarning() as Any, "warnings": warnings(),
                 "helperInstalled": exists(base.appendingPathComponent("helper/start-helper"))]
     }
-    // Do not emit raw log lines, YAML, backup contents, URLs or arbitrary probe responses.
+    // Do not emit raw log lines, YAML, URLs or arbitrary probe responses.
     static func logs(_ count: Int) -> Object {
         let log = state.appendingPathComponent("mihomo.log")
         let file = exists(log) ? log : Env.logFile
@@ -287,9 +284,8 @@ enum AgentCLI {
             }
         }
         return ["mihomo.log": events, "runtime": exists(Env.runtimeYAML),
-                "tun.name": read("tun.name") as Any, "proxyBackup": exists(backup),
-                "diagnosticsSaved": exists(diagnosticsFile),
-                "guiProxyBackup": SystemProxyControl.validity().reason]
+                "tun.name": read("tun.name") as Any,
+                "diagnosticsSaved": exists(diagnosticsFile)]
     }
     // osascript runs in the caller's desktop session. Pass paths as arguments,
     // never as AppleScript source. Only a numeric failure crosses this boundary.
@@ -543,35 +539,17 @@ enum AgentCLI {
         }
     }
 
-    enum RestoreOutcome {
-        case restored
-        case quarantinedStale
-        case failedKeepBackup
+    // Only unlink individual files. A missing file is already clean.
+    static func removeFile(_ url: URL) -> Bool {
+        unlink(url.path) == 0 || errno == ENOENT
     }
 
-    static func restoreDetailed() -> RestoreOutcome {
-        try? FileManager.default.removeItem(at: input)
-        guard exists(backup) else { return .restored }
-        try? FileManager.default.removeItem(at: Env.runtimeYAML)
-        let data = try? Data(contentsOf: backup)
-        let saved = data.flatMap { try? JSONDecoder().decode(ProxySwitches.self, from: $0) }
-        guard let saved, saved.isFresh() else {
-            // 0.2.4: never apply an expired/corrupt proxy backup; quarantine it to .stale
-            // so stop/start are not permanently wedged. Valid fresh backups are never touched here.
-            try? FileManager.default.removeItem(at: staleBackup)
-            do {
-                try FileManager.default.moveItem(at: backup, to: staleBackup)
-                return .quarantinedStale
-            } catch {
-                return .failedKeepBackup
-            }
-        }
-        guard saved.apply(enabled: true) else { return .failedKeepBackup }
-        do { try FileManager.default.removeItem(at: backup); return .restored }
-        catch { return .failedKeepBackup }
+    static func clearConfig() -> Bool {
+        let inputRemoved = removeFile(input)
+        // The GUI uses the same user runtime path.
+        guard !TunProbe.ourProcessRunning() else { return false }
+        return removeFile(Env.runtimeYAML) && inputRemoved
     }
-
-    static func restore() -> Bool { restoreDetailed() == .restored }
 
     static func startHelperFailure(_ code: Int32) -> (String, String) {
         switch code {
@@ -602,36 +580,33 @@ enum AgentCLI {
         if r.status == 1 { fail(auth) }
         if r.status == 18 { fail("helper 正忙") }
         if r.status == 15 { fail(auth) }
-        if r.status == 0 { try? FileManager.default.removeItem(at: monitorFile) }
-        let restoreOutcome = restoreDetailed()
-        let restored = restoreOutcome == .restored
-        observation?.result(.restore, restored)
-        let quarantined = restoreOutcome == .quarantinedStale
+        let monitorRemoved = r.status == 0 && removeFile(monitorFile)
+        let configRemoved = clearConfig()
         if let session, r.status == 0 || sessionID != session {
             // A monitor removing its own job can be terminated by launchd.
-            // Complete restoration first and do not rely on a reply from it.
+            // Complete file cleanup first and do not rely on a reply from it.
             retire(session)
         }
         if fromMonitor { finishCommand(false); exit(1) }
         var result = status()
-        result["proxyRestored"] = restored
-        if quarantined {
-            result["proxyBackupQuarantined"] = true
-            var list = (result["warnings"] as? [String]) ?? []
-            list.append("已隔离过期或损坏的 CLI 代理备份（未套用），请核对系统代理设置")
-            result["warnings"] = list
-        }
-        let backupCleared = restored || quarantined
-        let clean = r.status == 0 && backupCleared && running == nil && !exists(state.appendingPathComponent("dns-session"))
+        result["proxyRestored"] = false
+        let coreClean = r.status == 0 && running == nil &&
+            !["mihomo.pid", "dns-session", "routes-owned", "tun.name"].contains {
+                exists(state.appendingPathComponent($0))
+            }
+        result["coreClean"] = coreClean
+        result["configRemoved"] = configRemoved
+        let clean = coreClean && monitorRemoved && configRemoved &&
+            result["proxyState"] as? String == SystemProxyControl.State.off.rawValue
         observation?.result(stage, clean)
         if !clean && r.status == 0 { observation?.decision(stage, .unknown) }
         if let failure { result["error"] = failure }
-        else if !clean { result["error"] = "请检查进程、路由、DNS 和代理备份" }
+        else if !clean { result["error"] = "请检查进程、路由、DNS、运行文件和系统代理" }
         done(clean && failure == nil, result)
     }
     static func start(_ path: URL) async -> Never {
         let observation = Diagnostics40Trace.current
-        guard running == nil, !TunProbe.ourProcessRunning(), !exists(backup) else {
+        guard running == nil, !TunProbe.ourProcessRunning() else {
             observation?.decision(.preflight, .preflight)
             fail("已有会话，请先断开")
         }
@@ -653,32 +628,41 @@ enum AgentCLI {
             observation?.decision(.config, .unknown)
             fail("文件不可读或验签、配置生成失败")
         }
-        guard let switches = ProxySwitches.snapshot() else { fail("无法读取系统代理") }
+        let proxy = SystemProxyControl.inspect()
+        guard proxy == .off else {
+            observation?.decision(.preflight, .preflight)
+            let message = proxy == .on
+                ? "系统代理已开启，请先运行 claude-guard-mvp --proxy-off 关闭后再连接"
+                : "无法核实系统代理状态，请检查系统设置"
+            done(false, ["error": message, "proxyState": proxy.rawValue])
+        }
         do {
-            try writePrivate(try JSONEncoder().encode(switches), to: backup)
             try writePrivate(raw, to: input)
             try writePrivate(Data(yaml.utf8), to: Env.runtimeYAML)
         } catch {
             observation?.decision(.config, .config)
-            done(false, ["error": "无法写入运行配置", "proxyRestored": restore()])
-        }
-        if !switches.apply(enabled: false) || SystemProxyState.current().isEnabled || SystemProxyControl.anyEnabled() {
-            observation?.decision(.preflight, .preflight)
-            done(false, ["error": "无法关闭系统代理", "proxyRestored": restore()])
+            let removed = clearConfig()
+            done(false, ["error": "无法写入运行配置", "configRemoved": removed,
+                         "proxyRestored": false, "proxyState": SystemProxyControl.inspect().rawValue])
         }
         observation?.result(.config, true)
         let startCall = observation?.dispatch(.start)
         let r = helper("start")
         observation?.returned(startCall, status: r.status)
-        try? FileManager.default.removeItem(at: input)
+        let inputRemoved = removeFile(input)
         guard r.status == 0 else {
             observation?.decision(.attempt, .start)
             let mapped = startHelperFailure(r.status)
             saveFailureDiagnostics("helper start exit \(r.status) (\(mapped.0))")
-            let restored = restore()
+            let removed = clearConfig()
             done(false, ["stage": mapped.0, "error": mapped.1,
-                         "code": r.status, "proxyRestored": restored,
+                         "code": r.status, "proxyRestored": false, "configRemoved": removed,
+                         "proxyState": SystemProxyControl.inspect().rawValue,
                          "diagnosticsSaved": exists(diagnosticsFile), "warnings": warnings()])
+        }
+        guard inputRemoved else {
+            observation?.decision(.config, .config)
+            stop("无法清理运行输入文件")
         }
         try? FileManager.default.removeItem(at: failureFile)
         let until = Date().addingTimeInterval(60)
@@ -731,6 +715,10 @@ enum AgentCLI {
                     saveFailureDiagnostics("IPv6 复核失败")
                     stop("IPv6 复核失败")
                 }
+                guard result["proxyState"] as? String == SystemProxyControl.State.off.rawValue else {
+                    observation?.decision(.verify, .unknown)
+                    stop("连接期间系统代理已开启或状态无法核实，请检查系统设置")
+                }
                 observation?.result(.verify, true)
                 result["exitIP"] = ip
                 result["claudeTraceSG"] = true
@@ -749,74 +737,5 @@ enum AgentCLI {
         observation?.decision(.verify, .verifyWindow)
         saveFailureDiagnostics("出口或 Claude trace 验证超时")
         stop("出口或 Claude trace 验证超时")
-    }
-}
-
-// Only toggle enabled switches. Verify their original endpoints. PAC and discovery are independent.
-// Never rewrite credentials, server addresses or PAC URLs.
-private struct ProxySwitches: Codable {
-    let created: Date
-    let active: [String: [String]]
-    // Optional for reading switch-only backups from earlier releases.
-    let endpoints: [String: [String: ProxyBackup.Entry]]?
-    static let controls = ["webproxy": "webproxystate", "securewebproxy": "securewebproxystate",
-                           "socksfirewallproxy": "socksfirewallproxystate", "autoproxyurl": "autoproxystate",
-                           "proxyautodiscovery": "proxyautodiscovery"]
-    static func isOn(_ name: String, _ key: String) -> Bool? {
-        let r = Shell.run(SystemProxyControl.networksetup, ["-get" + key, name])
-        guard r.status == 0 else { return nil }
-        let lines = r.output.components(separatedBy: .newlines)
-        if lines.contains("Enabled: Yes") || lines.contains("Auto Proxy Discovery: On") { return true }
-        if lines.contains("Enabled: No") || lines.contains("Auto Proxy Discovery: Off") { return false }
-        return nil
-    }
-    static func endpoint(_ name: String, _ key: String) -> ProxyBackup.Entry? {
-        let r = Shell.run(SystemProxyControl.networksetup, ["-get" + key, name])
-        guard r.status == 0 else { return nil }
-        let entry = SystemProxyControl.parse(r.output)
-        return entry.enabled && !entry.server.isEmpty && entry.port > 0 ? entry : nil
-    }
-    static func snapshot() -> ProxySwitches? {
-        let services = SystemProxyControl.services()
-        guard !services.isEmpty else { return nil }
-        var active = [String: [String]]()
-        var endpoints = [String: [String: ProxyBackup.Entry]]()
-        for name in services {
-            for key in controls.keys {
-                guard let enabled = isOn(name, key) else { return nil }
-                if enabled {
-                    active[name, default: []].append(key)
-                    if ["webproxy", "securewebproxy", "socksfirewallproxy"].contains(key) {
-                        guard let entry = endpoint(name, key) else { return nil }
-                        endpoints[name, default: [:]][key] = entry
-                    }
-                }
-            }
-        }
-        return ProxySwitches(created: Date(), active: active, endpoints: endpoints)
-    }
-    func isFresh(now: Date = Date()) -> Bool {
-        (-300...ProxyBackup.maxAge).contains(now.timeIntervalSince(created))
-    }
-    func apply(enabled: Bool) -> Bool {
-        guard isFresh() else { return false }
-        var ok = true
-        for (name, keys) in active {
-            for key in keys {
-                guard let flag = Self.controls[key] else { return false }
-                if Self.isOn(name, key) == enabled { continue }
-                let r = Shell.run(SystemProxyControl.networksetup, ["-set" + flag, name, enabled ? "on" : "off"])
-                if r.status != 0 || Self.isOn(name, key) != enabled { ok = false }
-            }
-        }
-        if enabled, let endpoints {
-            for (name, table) in endpoints {
-                for (key, expected) in table {
-                    guard let actual = Self.endpoint(name, key), actual.server == expected.server,
-                          actual.port == expected.port else { return false }
-                }
-            }
-        }
-        return ok
     }
 }

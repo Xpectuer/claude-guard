@@ -17,6 +17,25 @@ enum TeamKeyStatus: Equatable {
     }
 }
 
+// All-service preflight is independent of the connected-session dynamic watcher.
+enum MenuProxyState: String {
+    case off, on, unknown
+
+    var blocker: String? {
+        switch self {
+        case .off: return nil
+        case .on: return "系统代理已开启。关闭后不会自动恢复。如需开启，请前往系统设置或对应软件。"
+        case .unknown: return "系统代理状态未知，请核对系统设置后重新检查。"
+        }
+    }
+
+    func connectedObservation(_ live: LiveProxy?) -> LiveProxy {
+        if self == .unknown || live == .unknown { return .unknown }
+        if self == .on { return .enabled }
+        return live ?? .off
+    }
+}
+
 enum LiveProxy: Equatable {
     case off, enabled, unknown, otherService
 
@@ -50,7 +69,7 @@ struct MainWindowPresentation: Equatable {
         case disconnect
         case importTeamKey
         case disableSystemProxy
-        case restoreSystemProxy
+        case refreshProxy
     }
 
     let icon: HeroIcon
@@ -65,7 +84,6 @@ struct MainWindowPresentation: Equatable {
     let ctaStyle: CTAStyle
     let ctaAction: CTAAction
     let ctaDisabled: Bool
-    let showSecondaryRestoreProxy: Bool
 
     var announcementText: String {
         if let hint, !hint.isEmpty {
@@ -94,9 +112,7 @@ struct MainWindowPresentation: Equatable {
     static func resolve(
         phase: MenuInputs.Phase,
         teamKeyStatus: TeamKeyStatus,
-        proxyAnyServiceEnabled: Bool,
-        hasProxyBackup: Bool,
-        proxyRestoreFailed: Bool,
+        proxyState: MenuProxyState,
         cliSessionActive: Bool,
         hasForeignHalfRoute: Bool,
         hasConflictingTun: Bool,
@@ -114,7 +130,7 @@ struct MainWindowPresentation: Equatable {
             return MainWindowPresentation(
                 icon: .warning,
                 title: "断开失败",
-                hint: "上次连接可能仍在运行。请再次断开。",
+                hint: "上次连接可能仍在运行。请再次断开。" + (proxyState == .unknown ? "系统代理状态未知。" : ""),
                 exitText: "无法确认",
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
@@ -123,14 +139,13 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "重试断开",
                 ctaStyle: .prominent,
                 ctaAction: .disconnect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: false
             )
         case .needsDisconnect:
             return MainWindowPresentation(
                 icon: .warning,
                 title: "需要断开",
-                hint: "上次连接可能仍在运行。请先断开。",
+                hint: "上次连接可能仍在运行。请先断开。" + (proxyState == .unknown ? "系统代理状态未知。" : ""),
                 exitText: "无法确认",
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
@@ -139,8 +154,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "断开连接",
                 ctaStyle: .prominent,
                 ctaAction: .disconnect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: false
             )
 
         // Priority 2: In-progress operations.
@@ -157,8 +171,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "正在确认…",
                 ctaStyle: .disabled,
                 ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: true
             )
         case .connecting(let stage):
             return MainWindowPresentation(
@@ -173,8 +186,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "连接中…",
                 ctaStyle: .disabled,
                 ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: true
             )
         case .rollingBack:
             return MainWindowPresentation(
@@ -189,8 +201,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "断开中…",
                 ctaStyle: .disabled,
                 ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: true
             )
         case .disconnecting:
             return MainWindowPresentation(
@@ -205,19 +216,19 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "断开中…",
                 ctaStyle: .disabled,
                 ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: true
             )
 
         // Priority 3: Verified connected session.
         // Key status changes during an active session must NOT steal Disconnect.
         case .connected(_, let region):
+            let observed = proxyState.connectedObservation(liveProxy)
             let exitLabel = region.map { "\($0) · 已验证" } ?? "已验证"
             return MainWindowPresentation(
-                icon: (liveProxy == .enabled || liveProxy == .unknown) ? .warning : .connected,
-                title: "已连接",
-                hint: liveProxy?.notice ?? transientNotice,
-                exitText: (liveProxy == .enabled || liveProxy == .unknown) ? "应用路径待确认" : exitLabel,
+                icon: observed != .off ? .warning : .connected,
+                title: observed == .unknown ? "应用路径待确认" : "已连接",
+                hint: observed.notice ?? transientNotice,
+                exitText: observed != .off ? "应用路径待确认" : exitLabel,
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
                 keyIsAlert: keyDisp.isAlert,
@@ -225,8 +236,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "断开连接",
                 ctaStyle: .secondary,
                 ctaAction: .disconnect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: false
             )
 
         case .idle, .connectFailed:
@@ -247,26 +257,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "连接",
                 ctaStyle: .disabled,
                 ctaAction: .none,
-                ctaDisabled: true,
-                showSecondaryRestoreProxy: false
-            )
-        }
-
-        if proxyRestoreFailed && hasProxyBackup {
-            return MainWindowPresentation(
-                icon: .warning,
-                title: "未连接",
-                hint: "连接已断开，系统代理未恢复。请重试恢复。",
-                exitText: "尚未验证",
-                keyPrimaryText: keyDisp.primary,
-                keySecondaryText: keyDisp.secondary,
-                keyIsAlert: keyDisp.isAlert,
-                showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "恢复系统代理",
-                ctaStyle: .prominent,
-                ctaAction: .restoreSystemProxy,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: false
+                ctaDisabled: true
             )
         }
 
@@ -284,8 +275,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "导入 .teamkey…",
                 ctaStyle: .prominent,
                 ctaAction: .importTeamKey,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
+                ctaDisabled: false
             )
         case .invalid:
             return MainWindowPresentation(
@@ -300,8 +290,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "导入 .teamkey…",
                 ctaStyle: .prominent,
                 ctaAction: .importTeamKey,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
+                ctaDisabled: false
             )
         case .expired:
             return MainWindowPresentation(
@@ -316,28 +305,26 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "更换密钥…",
                 ctaStyle: .prominent,
                 ctaAction: .importTeamKey,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
+                ctaDisabled: false
             )
         case .loading, .validUnknownExpiry, .validUntil:
             break
         }
 
-        if proxyAnyServiceEnabled {
+        if let blocker = proxyState.blocker {
             return MainWindowPresentation(
                 icon: .warning,
                 title: "未连接",
-                hint: "系统代理已开启。请先关闭，断开时会尝试恢复。",
+                hint: blocker,
                 exitText: "尚未验证",
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
                 keyIsAlert: keyDisp.isAlert,
                 showInlineReplaceKey: teamKeyStatus.isUsable,
-                ctaTitle: "关闭系统代理",
+                ctaTitle: proxyState == .on ? "关闭系统代理" : "重新检查代理",
                 ctaStyle: .prominent,
-                ctaAction: .disableSystemProxy,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
+                ctaAction: proxyState == .on ? .disableSystemProxy : .refreshProxy,
+                ctaDisabled: false
             )
         }
 
@@ -363,8 +350,7 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "重试连接",
                 ctaStyle: .prominent,
                 ctaAction: .connect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
+                ctaDisabled: false
             )
         }
 
@@ -384,16 +370,13 @@ struct MainWindowPresentation: Equatable {
                 ctaTitle: "连接",
                 ctaStyle: .prominent,
                 ctaAction: .connect,
-                ctaDisabled: false,
-                showSecondaryRestoreProxy: hasProxyBackup
+                ctaDisabled: false
             )
         }
 
         // Priority 5: General advisories or clean ready state.
         let advisory: String?
-        if proxyRestoreFailed {
-            advisory = "请在系统设置中检查网络代理。"
-        } else if let notice = transientNotice, !notice.isEmpty {
+        if let notice = transientNotice, !notice.isEmpty {
             advisory = notice
         } else if hasLegacyServiceWarning {
             advisory = "旧版服务可能影响连接，请先退出旧版。"
@@ -404,7 +387,7 @@ struct MainWindowPresentation: Equatable {
         }
 
         return MainWindowPresentation(
-            icon: proxyRestoreFailed ? .warning : .idle,
+            icon: .idle,
             title: "未连接",
             hint: advisory,
             exitText: "尚未验证",
@@ -415,8 +398,7 @@ struct MainWindowPresentation: Equatable {
             ctaTitle: "连接",
             ctaStyle: .prominent,
             ctaAction: .connect,
-            ctaDisabled: false,
-            showSecondaryRestoreProxy: hasProxyBackup
+            ctaDisabled: false
         )
     }
 }
@@ -502,9 +484,7 @@ struct MenuInputs: Equatable {
 
     var phase: Phase
     var teamKeyStatus: TeamKeyStatus
-    var proxyAnyServiceEnabled = false
-    var hasProxyBackup = false
-    var proxyRestoreFailed = false
+    var proxyState: MenuProxyState
     var cliSessionActive: Bool
     var hasForeignHalfRoute: Bool
     var tunConflict: String?
@@ -522,9 +502,7 @@ struct MenuInputs: Equatable {
         MainWindowPresentation.resolve(
             phase: phase,
             teamKeyStatus: teamKeyStatus,
-            proxyAnyServiceEnabled: proxyAnyServiceEnabled,
-            hasProxyBackup: hasProxyBackup,
-            proxyRestoreFailed: proxyRestoreFailed,
+            proxyState: proxyState,
             cliSessionActive: cliSessionActive,
             hasForeignHalfRoute: hasForeignHalfRoute,
             hasConflictingTun: tunConflict != nil,
@@ -540,7 +518,7 @@ struct MenuInputs: Equatable {
         switch main.ctaAction {
         case .connect: return binding.action == .connect
         case .disconnect: return binding.action == .disconnect
-        case .importTeamKey, .disableSystemProxy, .restoreSystemProxy: return true
+        case .importTeamKey, .disableSystemProxy, .refreshProxy: return true
         case .none: return false
         }
     }
@@ -567,17 +545,14 @@ struct MenuInputs: Equatable {
                 reason = phase.isRecovery || phase.isConnected ? "请在终端断开。图形界面清理仍未确认。" : "请在终端断开。"
             } else if phase.isRecovery {
                 icon = .unconfirmed
-                reason = "上次连接可能仍在运行。"
+                reason = "上次连接可能仍在运行。" + (proxyState == .unknown ? "系统代理状态未知。" : "")
                 if disconnect { action = .disconnect }
             } else if phase.isConnected {
-                if let notice = liveProxy?.notice {
-                    icon = liveProxy == .enabled ? .warning : .unconfirmed
-                    title = liveProxy == .enabled ? "系统代理已开启" : "已连接 · 代理提示"
+                let observed = proxyState.connectedObservation(liveProxy)
+                if let notice = observed.notice {
+                    icon = observed == .enabled ? .warning : .unconfirmed
+                    title = observed == .enabled ? "系统代理已开启" : main.title
                     reason = notice
-                } else if (liveProxy == nil && proxyAnyServiceEnabled) || proxyRestoreFailed || main.icon != .connected {
-                    icon = .unconfirmed
-                    title = "连接状态待确认"
-                    reason = "请在主窗口核查代理状态。"
                 } else {
                     icon = .connected
                 }
@@ -585,9 +560,9 @@ struct MenuInputs: Equatable {
             } else if !teamKeyStatus.isUsable {
                 icon = .warning
                 reason = "请在主窗口确认团队密钥。"
-            } else if proxyAnyServiceEnabled || proxyRestoreFailed {
+            } else if proxyState != .off {
                 icon = .warning
-                reason = "请在主窗口核查代理状态。"
+                reason = proxyState == .unknown ? proxyState.blocker : "请在主窗口核查代理状态。"
             } else if tunConflict != nil || hasForeignHalfRoute {
                 icon = .warning
                 reason = "请在主窗口检查网络冲突。"
@@ -599,13 +574,13 @@ struct MenuInputs: Equatable {
                 reason = main.icon != .idle || transientNotice?.isEmpty == false
                     ? "请在主窗口查看详情。" : advisory
             }
-            if teamKeyStatus.isUsable && !cliSessionActive && !proxyAnyServiceEnabled &&
+            if teamKeyStatus.isUsable && !cliSessionActive && proxyState == .off &&
                 main.ctaAction == .connect && !main.ctaDisabled {
                 // Preserve build 20's advisory CTA. The original preflight still runs.
                 action = .connect
             }
         }
-        if cliSessionActive, phase.isConnected, let notice = liveProxy?.notice {
+        if cliSessionActive, phase.isConnected, let notice = proxyState.connectedObservation(liveProxy).notice {
             reason = notice + (reason ?? "")
         }
         let showPrimary = main.ctaAction == .connect || main.ctaAction == .disconnect

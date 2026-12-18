@@ -46,6 +46,7 @@ enum Menu036UT {
         precondition(ProxyObservation.classify(off, [primary: routes[primary]!, current: on]) == .unknown)
 
         let model = AppModel(simulatedKeyPath: "")
+        model.proxyState = .off
         let connected = AppModel.Phase.connected(ip: "fixture", region: nil)
         var reads = [ProxyWatch.Completion]()
         var alerts = 0
@@ -80,7 +81,7 @@ enum Menu036UT {
         sample(.enabled)
         precondition(alerts == 1)
         sample(.otherService)
-        precondition(model.presentation.icon == .connected && alerts == 1)
+        precondition(model.presentation.icon == .warning && alerts == 1)
         sample(.enabled)
         sample(.off)
         precondition(model.presentation.hint == nil && model.statusBarPresentation().icon == .connected)
@@ -123,7 +124,7 @@ enum Menu036UT {
         precondition(alerts == 2 && model.presentation.hint == LiveProxy.unknown.notice)
         model.phase = .idle
         watch.request()
-        precondition(reads.isEmpty && !model.proxyAnyServiceEnabled && !model.hasProxyBackup)
+        precondition(reads.isEmpty && model.proxyState == .off)
 
         // The production poll loop does not depend on a visible window.
         var polls = 0
@@ -268,21 +269,21 @@ enum Menu036UT {
         }
         model.cliSessionActive = false
         model.phase = .idle
-        model.proxyAnyServiceEnabled = false
+        model.proxyState = .off
         for key in [TeamKeyStatus.loading, .missing, .expired, .invalid] {
             model.teamKeyStatus = key
             check(.warning, nil)
         }
         model.teamKeyStatus = .validUnknownExpiry
         model.transientNotice = "sensitive"
-        model.proxyAnyServiceEnabled = true
+        model.proxyState = .on
         precondition(model.presentation.ctaAction == .disableSystemProxy)
         check(.warning, nil)
         model.phase = connected
         model.teamKeyStatus = .expired
-        precondition(model.presentation.ctaAction == .disconnect && model.presentation.icon == .connected)
-        check(.unconfirmed, .disconnect)
-        model.proxyAnyServiceEnabled = false
+        precondition(model.presentation.ctaAction == .disconnect && model.presentation.icon == .warning)
+        check(.warning, .disconnect)
+        model.proxyState = .off
         check(.connected, .disconnect)
         for phase in [AppModel.Phase.needsDisconnect, .disconnectFailed] {
             model.phase = phase
@@ -313,11 +314,11 @@ enum Menu036UT {
             model.hasForeignHalfRoute = true
             check(.warning, .connect)
             model.hasForeignHalfRoute = false
-            model.proxyAnyServiceEnabled = true
+            model.proxyState = .on
             check(.warning, nil)
             model.phase = connected
-            check(.unconfirmed, .disconnect)
-            model.proxyAnyServiceEnabled = false
+            check(.warning, .disconnect)
+            model.proxyState = .off
             check(.connected, .disconnect)
             model.phase = .idle
         }
@@ -418,9 +419,8 @@ enum Menu036UT {
             { model.phase = connected; model.phase = .idle },
             { model.teamKeyStatus = .expired; model.teamKeyStatus = .validUntil("2099-01-01") },
             { model.teamKeyPath = "other"; model.teamKeyPath = "/private/fake.teamkey" },
-            { model.proxyAnyServiceEnabled = true; model.proxyAnyServiceEnabled = false },
-            { model.hasProxyBackup = true; model.hasProxyBackup = false },
-            { model.proxyRestoreFailed = true; model.proxyRestoreFailed = false },
+            { model.proxyState = .on; model.proxyState = .off },
+            { model.proxyState = .unknown; model.proxyState = .off },
             { model.cliSessionActive = true; model.cliSessionActive = false },
             { model.tunConflict = "tun"; model.tunConflict = nil },
             { model.hasForeignHalfRoute = true; model.hasForeignHalfRoute = false },
@@ -465,7 +465,7 @@ enum Menu036UT {
             model.phase = phase
             if phase.isConnected {
                 model.teamKeyStatus = .missing
-                model.proxyAnyServiceEnabled = true
+                model.proxyState = .on
             }
             binder.refresh()
             let row = binder.primary

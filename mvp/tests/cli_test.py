@@ -178,40 +178,22 @@ with tempfile.TemporaryDirectory() as temp:
     # Isolate the runtime, route observations, proxy switches and stop action.
     runtime = root / "client"
     runtime.mkdir()
-    network = root / "networksetup"
-    network.write_text("""#!/bin/sh
-cd "$(dirname "$0")"
-case "$1" in
-  -listallnetworkservices) echo services; echo Wi-Fi; echo Ethernet ;;
-  -getwebproxy)
-    if test "$2" = "Ethernet"; then
-      if test -f secondary_on; then echo 'Enabled: Yes'; else echo 'Enabled: No'; fi
-      echo 'Server: 127.0.0.1'
-      echo 'Port: 7890'
-    else
-      if test -f disabled; then echo 'Enabled: No'; else echo 'Enabled: Yes'; fi
-      echo 'Server: 127.0.0.1'
-      if test -f drift; then echo 'Port: 7891'; else echo 'Port: 7890'; fi
-    fi ;;
-  -setwebproxystate)
-    if test "$2" = "Ethernet"; then
-      if test "$3" = on; then touch secondary_on; else rm -f secondary_on; fi
-    else
-      if test "$3" = on; then rm -f disabled; else touch disabled; fi
-    fi ;;
-  -get*) echo 'Enabled: No' ;;
-  *) exit 1 ;;
-esac
-""")
-    network.chmod(0o700)
+    # Stub only the frozen read interface. No switch setters or recovery commands.
+    inspect = "static func inspect() -> State {"
+    assert main.read_text().count(inspect) == 1
+    probe = """
+        if AgentCLI.exists(AgentCLI.base.appendingPathComponent("proxy_unknown")) { return .unknown }
+        return AgentCLI.exists(AgentCLI.base.appendingPathComponent("secondary_on")) ? .on : .off
+"""
     main.write_text(main.read_text().replace(
         'FileManager.default.homeDirectoryForCurrentUser\n        .appendingPathComponent("Library/Application Support/ClaudeGuardMVP", isDirectory: true)',
         f'URL(fileURLWithPath: "{runtime}")').replace(
-        'static var networksetup = "/usr/sbin/networksetup"', f'static var networksetup = "{network}"').replace(
+        "/usr/sbin/networksetup", "/usr/bin/false").replace(
+        inspect, inspect + probe).replace(
         'static func tunInterface() -> String? {', 'static func tunInterface() -> String? { return AgentCLI.read("tun.name")\n').replace(
         'static func ipv6Lookup(_ ip: String) -> String {',
         'static func ipv6Lookup(_ ip: String) -> String { return AgentCLI.exists(AgentCLI.base.appendingPathComponent("lost")) ? "" : "interface: utun13\\nflags: <UP,REJECT>"\n'))
-    assert f'static var networksetup = "{network}"' in main.read_text()
+    assert probe in main.read_text() and "/usr/sbin/networksetup" not in main.read_text()
     assert f'static let runtimeDir: URL = URL(fileURLWithPath: "{runtime}")' in main.read_text()
     # Simulate the fixed root helpers and network observations only. The real
     # wrapper, start/stop state machine, user launchd job and probes' decisions
@@ -288,15 +270,7 @@ done
     agent.write_text(agent.read_text().replace(
         'static var running: Int32? {', 'static var running: Int32? { return read("tun.name") == nil ? nil : 1234\n').replace(
         '"/usr/bin/false"', '"' + str(sudo) + '"').replace(
-        'Env.resources.appendingPathComponent("cli/" + file)', 'executable.deletingLastPathComponent().appendingPathComponent(file)').replace(
-        '        var key = preferences', """
-        if cmd == "test-off" {
-            let saved = ProxySwitches.snapshot()!
-            try! JSONEncoder().encode(saved).write(to: backup)
-            done(saved.apply(enabled: false))
-        }
-        if cmd == "test-restore" { done(restore()) }
-        var key = preferences"""))
+        'Env.resources.appendingPathComponent("cli/" + file)', 'executable.deletingLastPathComponent().appendingPathComponent(file)'))
     # Run the actual osascript bridge without requesting real privileges.
     # Test both argv quoting and a cancelled authorization with stdin closed.
     bridge = agent.read_text().replace(
@@ -319,14 +293,6 @@ done
     events = json.loads(run(fake, "--mvp-cli", "logs", "--tail", "2", "--json"))["mihomo.log"]
     assert events == ["[UDP] claude.ai DomainSuffix PROXY", "[TCP] claude.ai DIRECT"]
     log.unlink()
-    run(fake, "--mvp-cli", "test-off")
-    assert (root / "disabled").exists()
-    (root / "drift").touch()
-    run(fake, "--mvp-cli", "test-restore", success=False)
-    assert (runtime / "cli-proxy.json").exists()
-    (root / "drift").unlink()
-    run(fake, "--mvp-cli", "test-restore")
-    assert not (runtime / "cli-proxy.json").exists()
     print("redacted CLI log preserves UDP/TCP and rule selection")
     (base / "fail").unlink()
     def administer(action, expected=None, cancel=False):
@@ -382,15 +348,13 @@ done
     original_gui = gui_pids()
 
     # Gap D: secondary-service proxy detection, leftover dns-session warning, claude-trace JSON
-    (root / "disabled").touch()
-    (root / "secondary_on").touch()
+    (base / "secondary_on").touch()
     (session_dir / "dns-session").write_text("service: Wi-Fi\n")
     st_warn = command("status")
     assert st_warn["systemProxy"] is True and st_warn["dnsSession"] is True
     assert any("dns-session" in w for w in st_warn["warnings"]), st_warn["warnings"]
-    (root / "secondary_on").unlink()
+    (base / "secondary_on").unlink()
     (session_dir / "dns-session").unlink()
-    (root / "disabled").unlink()
     tr_ok = command("claude-trace")
     assert tr_ok["ip"] == "198.51.100.218" and tr_ok["loc"] == "SG" and tr_ok["verdict"] == "ok" and not tr_ok["leaked"]
     (base / "trace_cn").touch()
@@ -398,30 +362,35 @@ done
     assert tr_cn["ip"] == "117.131.35.214" and tr_cn["loc"] == "CN" and tr_cn["verdict"] == "leaked" and tr_cn["leaked"]
     (base / "trace_cn").unlink()
 
-    # Gap B: expired (>12h) and corrupt cli-proxy.json are quarantined to .stale without applying,
-    # unblocking stop/start while fresh backups with drift are still preserved (tested above).
-    (root / "disabled").touch()
-    for label, payload_text in [
-        ("expired", json.dumps({"created": -100000.0, "active": {"Wi-Fi": ["webproxy"]}})),
-        ("corrupt", "{not-valid-json"),
-    ]:
-        (runtime / "cli-proxy.json").write_text(payload_text)
-        st_q = command("stop")
-        assert st_q["proxyRestored"] is False and st_q.get("proxyBackupQuarantined") is True, (label, st_q)
-        assert not (runtime / "cli-proxy.json").exists() and (runtime / "cli-proxy.json.stale").exists(), label
-        assert (root / "disabled").exists(), f"{label} backup must never be applied"
-        assert any("已隔离过期或损坏的 CLI 代理备份" in w for w in st_q["warnings"]), st_q["warnings"]
-        (runtime / "cli-proxy.json.stale").unlink()
-        if (base / "called").exists():
-            (base / "called").unlink()
-    (root / "disabled").unlink()
-    print("Gap B stale/corrupt proxy backup quarantine and Gap D status/trace checks passed")
+    # The client only reads proxy state. Old files remain byte-identical.
+    legacy = [runtime / name for name in ("cli-proxy.json", "cli-proxy.json.stale")]
+    for path in legacy:
+        path.write_bytes(b"ignored")
+    def check_files():
+        assert all(path.read_bytes() == b"ignored" for path in legacy)
+        assert not (runtime / "cli-input.teamkey").exists()
+        assert not (runtime / "runtime.yaml").exists()
+    for flag, state_name, enabled in [("secondary_on", "on", True), ("proxy_unknown", "unknown", None)]:
+        (base / flag).touch()
+        observed = command("status")
+        assert observed["systemProxy"] is enabled and observed["proxyState"] == state_name
+        refused = command("start", success=False)
+        assert refused["proxyState"] == state_name and not record.exists()
+        assert ("--proxy-off" in refused["error"]) == (enabled is True)
+        stopped = command("stop", success=False)
+        assert stopped["coreClean"] and stopped["proxyState"] == state_name and not stopped["proxyRestored"]
+        check_files()
+        (base / flag).unlink()
+        (base / "called").unlink()
+    assert not {"proxyBackup", "guiProxyBackup"}.intersection(command("logs"))
+    assert command("status")["systemProxy"] is False
 
     # Gap A + Gap D: helper start exit 17 maps stage + saves redacted 0600 diagnostics
     (base / "fail_code").write_text("17")
     if diag_file.exists():
         diag_file.unlink()
     e17 = command("start", success=False)
+    check_files()
     assert e17["code"] == 17 and e17["stage"] == "foreign-route" and e17["diagnosticsSaved"] is True, e17
     assert diag_file.exists() and (diag_file.stat().st_mode & 0o777) == 0o600
     diag_text = diag_file.read_text()
@@ -438,8 +407,8 @@ done
         try:
             drifted = command("start", success=False)
             assert "漂移" in drifted.get("error", ""), drifted
-            assert not record.exists() and not (runtime / "cli-proxy.json").exists()
-            assert not (root / "disabled").exists()
+            assert not record.exists()
+            check_files()
             assert diag_file.exists() and (diag_file.stat().st_mode & 0o777) == 0o600
             assert "# proxies omitted" in diag_file.read_text()
             diag_file.unlink()
@@ -468,7 +437,7 @@ done
             assert started["tun"] == "utun13" and all(started["ipv6Reject"].values())
             assert "10.26.0.1" in started["routes"] and "198.51.100.7" in started["routes"]
             assert started["routesOwned"] is True
-            assert (runtime / "cli-proxy.json").stat().st_mode & 0o777 == 0o600
+            assert started["proxyState"] == "off" and started["systemProxy"] is False
             time.sleep(2)
             status = command("status")
             no_foreign(status)
@@ -487,21 +456,22 @@ done
                 time.sleep(4)
                 assert command("status")["monitorChecks"] > started["monitorChecks"]
                 stopped = command("stop")
-                assert stopped["proxyRestored"] and not stopped["ipv6Monitor"]
+                assert not stopped["proxyRestored"] and not stopped["ipv6Monitor"]
+                assert stopped["coreClean"] and stopped["configRemoved"] and stopped["proxyState"] == "off"
             else:
                 if diag_file.exists():
                     diag_file.unlink()
                 (base / "lost").touch()
                 for _ in range(100):
-                    if not (runtime / "cli-proxy.json").exists():
+                    if not record.exists() and not (runtime / "runtime.yaml").exists():
                         break
                     time.sleep(0.1)
                 assert (base / "called").read_text().strip() == "stop"
                 assert diag_file.exists() and (diag_file.stat().st_mode & 0o777) == 0o600
                 assert "session/routes-owned" in diag_file.read_text()
                 diag_file.unlink()
-            assert not record.exists() and not (root / "disabled").exists()
-            assert not (runtime / "cli-proxy.json").exists()
+            assert not record.exists()
+            check_files()
             final = command("status")
             assert not final["ipv6Monitor"] and not final["mihomo"] and final["tun"] is None
             assert all(route["interface"] == "en0" for route in final["routes"].values())
