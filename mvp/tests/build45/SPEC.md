@@ -12,3 +12,7 @@
 方案 A 已实施，待同树 QA / Review。仓库根目录运行 python3 -B mvp/tests/build45/Rules.py、python3 -B mvp/tests/build45/Boundary.py、bash mvp/tests/build45/Versions.sh 和 bash mvp/tests/build44/CodecUT.sh。依赖本地已核摘要的 mihomo 及基线 Git 对象。签件全部为临时测试密钥生成的 v1，仅替换读取公钥的位置。两组签件模拟新旧域表，无签件协议升级。没有使用生产签件。
 
 首轮老菜单测试仍期待旧规则表，更新独立字面量后重跑。新版本夹具首次未设私有目录模式，记录器按预期拒绝，改为 0700 后重跑。首匹配为离线替身，随包内核只做配置检查。已有 claude.ai 后缀对其预览子域的覆盖不变。
+
+## Review 增量
+
+显式 (?i)，首匹配替身不再传 re.I。定向复验必须提供 MIHOMO_SOURCE（MetaCubeX/mihomo 0455d0d28c4526937380505153e65a843d8612e8 的 rules/common/domain_regex.go 和 constant/metadata.go，校验 SHA256）及已缓存的 github.com/dlclark/regexp2 v1.12.0，执行 MIHOMO_SOURCE="$src" python3 -B mvp/tests/build45/Rules.py。CoreMatch.py 关闭 Go 联网，直接编译固定源码的 DomainRegex 与 RuleHost，Base 和无关类型以最小替身提供。使用实际渲染的规则字段测试 Host、SniffHost 和不传外部选项的 regexp2。该版本原生编译选项为 IgnoreCase。此证据限规则求值，不声称执行完整内核流量或实机。

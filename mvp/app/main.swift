@@ -275,7 +275,7 @@ enum ConfigBuilder {
 
     // Plain YAML scalar. Keep commas out of the regex (mihomo rule separator).
     // At least one complete DNS label; allow a final root dot, never the apex.
-    static let mcpRule = #"  - DOMAIN-REGEX,^(?:(?![a-z0-9-]{64})[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+claudemcpcontent\.com\.?$,PROXY"#
+    static let mcpRule = #"  - DOMAIN-REGEX,(?i)^(?:(?![a-z0-9-]{64})[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+claudemcpcontent\.com\.?$,PROXY"#
 
     static func rulesBlock(_ tk: TeamKey) throws -> String {
         // Secondary guard for literal IPv6 destinations reaching the core.
