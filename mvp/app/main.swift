@@ -3325,16 +3325,25 @@ final class AppModel: ObservableObject {
         diagnosticPreflightSummary = diagReasons.isEmpty ? nil : diagReasons.joined(separator: "；")
 
         lastResidual44 = snap.responsibility
-        let hasResidual = !snap.cliSessionActive && snap.responsibility != [.noResidual]
         switch phase {
-        case .checkingStatus:
-            phase = hasResidual ? .needsDisconnect : .idle
-        case .idle, .connectFailed:
-            if hasResidual { phase = .needsDisconnect }
-        case .needsDisconnect, .disconnectFailed:
-            guard snap.responsibility == [.noResidual] else { break }
-            guard disconnectFilesAbsent() else {
-                lastResidual44 = [.cleanupUnknown]
+        case .checkingStatus, .idle, .connectFailed, .needsDisconnect, .disconnectFailed:
+            // A prior clean result is not proof for this refresh. Keep CLI ownership separate.
+            let filesPending = !disconnectFilesAbsent()
+            if filesPending {
+                if lastResidual44 == [.noResidual] { lastResidual44 = [.cleanupUnknown] }
+                else if !lastResidual44.contains(.cleanupUnknown) { lastResidual44.append(.cleanupUnknown) }
+            }
+            if lastResidual44 != [.noResidual] {
+                if let failure = attemptFailure, failure.cleanup != .unconfirmed {
+                    if failure.cleanup == .confirmed { rollbackAwaitingReadback = true }
+                    attemptFailure = .init(failure.kind, cleanup: .unconfirmed,
+                                           duringDisconnect: failure.duringDisconnect)
+                }
+                if !phase.isRecovery && (filesPending || !snap.cliSessionActive) {
+                    phase = .needsDisconnect
+                } else if phase == .checkingStatus {
+                    phase = .idle
+                }
                 break
             }
             if let failure = attemptFailure, failure.cleanup == .unconfirmed {
@@ -3347,7 +3356,7 @@ final class AppModel: ObservableObject {
                                        duringDisconnect: failure.duringDisconnect)
             }
             rollbackAwaitingReadback = false
-            phase = .idle
+            if phase.isRecovery || phase == .checkingStatus { phase = .idle }
         case .connected, .connecting, .rollingBack, .disconnecting:
             break
         }
@@ -3768,7 +3777,9 @@ final class AppModel: ObservableObject {
         connection44.emit(Recovery44.stopEvents(stopped))
 
         let stopOut = stopped.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clean = stopped.status == 0 && readback44()
+        let stoppedClean = stopped.status == 0 && readback44()
+        let filesAbsent = disconnectFilesAbsent()
+        let clean = stoppedClean && filesAbsent
         logTail = stopOut.isEmpty ? diagnostics : diagnostics + "\n" + stopOut
         lastDiagnosticFailure = DiagnosticFailureSummary(
             stage: leakReason != nil ? "出口核验" : "连接超时",
@@ -3783,12 +3794,18 @@ final class AppModel: ObservableObject {
             phase = .disconnectFailed
         }
         refreshEnvironment(loadKey: false)
-        attemptFailure = .init(failure, cleanup: clean && lastResidual44 == [.noResidual] ? .confirmed : .unconfirmed)
-        observation?.result(.rollback, clean && lastResidual44 == [.noResidual])
+        // Keep a failed first file read even if the subsequent refresh raced with removal.
+        if !filesAbsent && !lastResidual44.contains(.cleanupUnknown) {
+            if lastResidual44 == [.noResidual] { lastResidual44 = [] }
+            lastResidual44.append(.cleanupUnknown)
+        }
+        let confirmed = clean && lastResidual44 == [.noResidual]
+        if !confirmed { phase = .disconnectFailed }
+        attemptFailure = .init(failure, cleanup: confirmed ? .confirmed : .unconfirmed)
+        observation?.result(.rollback, confirmed)
         if stopped.status != 0 || lastResidual44 != [.noResidual] { connection44.emit(lastResidual44) }
-        if !clean && phase == .idle { phase = .disconnectFailed }
-        rollbackAwaitingReadback = stopped.status == 0 && phase.isRecovery
-        if clean && lastResidual44 == [.noResidual] { connection44 = Recovery44(generation: 0) }
+        rollbackAwaitingReadback = stopped.status == 0 && !confirmed
+        if confirmed { connection44 = Recovery44(generation: 0) }
     }
 
     private func saveDiagnostics(_ text: String) {
@@ -3860,7 +3877,7 @@ final class AppModel: ObservableObject {
             if filesUnconfirmed && lastResidual44 == [.noResidual] {
                 lastResidual44 = [.cleanupUnknown]
             }
-            if lastResidual44 != [.noResidual] && !phase.isConnected && !phase.isRecovery {
+            if lastResidual44 != [.noResidual] && !phase.isConnected && (filesUnconfirmed || !phase.isRecovery) {
                 phase = .disconnectFailed
             }
         }

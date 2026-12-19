@@ -12,6 +12,7 @@ enum Fake {
     enum FileState { case absent, present, unknown }
     static var file = ""
     static var state = FileState.absent
+    static var nextState: FileState?
     static var readback = [String]()
     static func fileExists(atPath path: String) -> Bool { path == file && state == .present }
     static var tick = 0
@@ -44,7 +45,10 @@ enum Handoff48 {
     static func absent(_ path: String) -> Bool {
         if [Probe44.guiMarker, Env.runtimeYAML.path, Env.pidFile.path].contains(path) {
             Fake.readback.append(path)
-            return path != Fake.file || Fake.state == .absent
+            guard path == Fake.file else { return true }
+            let missing = Fake.state == .absent
+            if let next = Fake.nextState { Fake.state = next; Fake.nextState = nil }
+            return missing
         }
         if path == base + "/helper" { return ["noInstall", "plistOnly"].contains(Fake.scenario) }
         if path.hasSuffix(".plist") { return Fake.scenario != "plistOnly" }
@@ -286,9 +290,11 @@ final class Fixture {
             }
         }
         print("Stage49 passed 24 connection cases including typed decision and summary checks")
+        await startupRollbackCases()
         await disconnectCases()
         await fileCases()
         recoveryRefreshCases()
+        refreshWithoutRollback()
     }
 }
 
@@ -296,6 +302,11 @@ extension Fixture {
     func checkRefresh(_ expected: MenuInputs.Phase, _ kind: ConnectFailureKind,
                       _ cleanup: MenuInputs.AttemptFailure.Cleanup, duringDisconnect: Bool = false) {
         refreshEnvironment(loadKey: false)
+        checkPresentation(expected, kind, cleanup, duringDisconnect: duringDisconnect)
+    }
+
+    func checkPresentation(_ expected: MenuInputs.Phase, _ kind: ConnectFailureKind,
+                           _ cleanup: MenuInputs.AttemptFailure.Cleanup, duringDisconnect: Bool = false) {
         precondition(phase == expected)
         precondition(lastResidual44 == (expected.isRecovery ? [.cleanupUnknown] : [.noResidual]))
         precondition(attemptFailure == .init(kind, cleanup: cleanup, duringDisconnect: duringDisconnect))
@@ -315,7 +326,88 @@ extension Fixture {
             precondition(text.contains("已取消授权") == (kind == .cancelled))
             precondition(text.contains("授权结果未确认") == (kind == .authorization))
             precondition(text.contains("尚未核验出口") == (kind == .handoff))
+            precondition(text.contains("出口核验超时") == (kind == .timeout))
+            precondition(text.contains("出口与预期不符") == (kind == .exitMismatch))
         }
+    }
+
+    static func startupRollbackCases() async {
+        let paths = [Probe44.guiMarker, Env.runtimeYAML.path, Env.pidFile.path]
+        defer { Fake.file = ""; Fake.state = .absent; Fake.didStop = nil }
+        for kind in [ConnectFailureKind.timeout, .exitMismatch] {
+            func run(_ path: String, _ state: Fake.FileState, then next: Fake.FileState? = nil) async -> Fixture {
+                let model = Fixture()
+                Fake.scenario = kind == .timeout ? "timeout" : "mismatch"
+                Fake.calls = ""
+                Fake.file = ""
+                Fake.didStop = {
+                    Fake.file = path
+                    Fake.state = state
+                    Fake.nextState = next
+                    Fake.readback = []
+                }
+                await model.connectObserved()
+                Fake.didStop = nil
+                precondition(Fake.calls == "WVAPTSR")
+                let clean = state == .absent && next == nil
+                model.checkPresentation(clean ? .connectFailed(kind) : .disconnectFailed,
+                                        kind, clean ? .confirmed : .unconfirmed)
+                if clean { precondition(Fake.readback == paths + paths) }
+                else { precondition(Fake.readback.contains(path)) }
+                return model
+            }
+            let clean = await run("", .absent)
+            clean.checkRefresh(.connectFailed(kind), kind, .confirmed)
+            for path in paths {
+                for state in [Fake.FileState.present, .unknown] {
+                    let model = await run(path, state)
+                    for _ in 0..<2 { model.checkRefresh(.disconnectFailed, kind, .unconfirmed) }
+                    Fake.state = .absent
+                    for _ in 0..<2 { model.checkRefresh(.idle, kind, .confirmed) }
+                    // Repeat on a previously confirmed idle and a previously confirmed connectFailed.
+                    let failed = await run("", .absent)
+                    for candidate in [model, failed] {
+                        Fake.file = path
+                        Fake.state = state
+                        for _ in 0..<2 { candidate.checkRefresh(.needsDisconnect, kind, .unconfirmed) }
+                        Fake.state = .absent
+                        for _ in 0..<2 { candidate.checkRefresh(.idle, kind, .confirmed) }
+                    }
+                }
+            }
+            // The post-stop read and environment refresh must agree before confirming.
+            for (first, second) in [(Fake.FileState.unknown, Fake.FileState.absent), (.absent, .present)] {
+                let model = await run(Env.pidFile.path, first, then: second)
+                Fake.state = .absent
+                model.checkRefresh(.idle, kind, .confirmed)
+            }
+        }
+        print("Stage49 passed 14 startup rollback cases, 24 file reappearances and 4 read races")
+    }
+
+    static func refreshWithoutRollback() {
+        Fake.scenario = "fresh"
+        for path in [Probe44.guiMarker, Env.runtimeYAML.path, Env.pidFile.path] {
+            for state in [Fake.FileState.present, .unknown] {
+                Fake.file = path
+                Fake.state = state
+                let boot = Fixture()
+                boot.phase = .checkingStatus
+                boot.refreshEnvironment(loadKey: false)
+                precondition(boot.phase == .needsDisconnect && boot.lastResidual44 == [.cleanupUnknown])
+                let failed = Fixture()
+                failed.phase = .connectFailed(.handoff)
+                failed.attemptFailure = .init(.handoff)
+                failed.checkRefresh(.needsDisconnect, .handoff, .unconfirmed)
+                Fake.state = .absent
+                for _ in 0..<2 {
+                    boot.refreshEnvironment(loadKey: false)
+                    precondition(boot.phase == .idle && boot.attemptFailure == nil && boot.lastResidual44 == [.noResidual])
+                    failed.checkRefresh(.idle, .handoff, .none)
+                }
+            }
+        }
+        print("Stage49 passed 12 boot and non-rollback refresh cases")
     }
 
     static func recoveryRefreshCases() {
@@ -377,7 +469,7 @@ extension Fixture {
                 precondition(model.attemptFailure?.kind == kind)
                 precondition(model.attemptFailure?.cleanup == (clean ? .confirmed : .unconfirmed))
                 if kind == .protection { precondition(Fake.readback.contains(path)) }
-                if clean { precondition(Fake.readback == paths) }
+                if clean { precondition(Fake.readback == paths + paths) }
                 let p = MainWindowPresentation.resolve(phase: model.phase, teamKeyStatus: model.teamKeyStatus,
                     proxyState: .off, cliSessionActive: false, hasForeignHalfRoute: false, hasConflictingTun: false,
                     hasLegacyServiceWarning: false, hasTailscaleDNSWarning: false,
