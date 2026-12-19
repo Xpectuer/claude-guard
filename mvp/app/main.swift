@@ -3142,6 +3142,7 @@ final class AppModel: ObservableObject {
     }
 
     // Diagnostics panel state (redacted / masked; never shown on main window).
+    @Published private var attemptFailure: MenuInputs.AttemptFailure?
     @Published var lastDiagnosticFailure: DiagnosticFailureSummary?
     @Published var diagnosticPreflightSummary: String?
     @Published var maskedMemberName: String?
@@ -3206,7 +3207,7 @@ final class AppModel: ObservableObject {
                    hasTailscaleDNSWarning: hasTailscaleDNSWarning, transientNotice: transientNotice,
                    exitCheckBusy: exitCheckBusy, quickCheckBusy: quickCheckBusy,
                    quitDialog: quitDialog, isTerminating: isTerminating, refreshing: isRefreshing || auxiliaryAction,
-                   liveProxy: liveProxy)
+                   liveProxy: liveProxy, failure: attemptFailure)
     }
 
     var presentation: MainWindowPresentation { menuInputs.main }
@@ -3458,10 +3459,13 @@ final class AppModel: ObservableObject {
         // Before authorization the only dedicated core calls are instrumented
         // validation and runningPIDs (including conflictingTun and refresh).
         func earlyFailure(_ kind: Diagnostics40.Kind, _ reason: Diagnostics40.Reason) {
+            if kind == .preflight { attemptFailure = .init(.preflight) }
             observation?.decision(kind, reason)
             outcome = .fail
             coverage = .allBranchesObserved
         }
+        attemptFailure = nil
+        lastDiagnosticFailure = nil
         transientNotice = nil
         probeResult = nil
         if teamKey == nil { loadTeamKey() }
@@ -3532,9 +3536,11 @@ final class AppModel: ObservableObject {
             if let lock { close(lock) }
         }
         let source: stat
+        var preparation: ConnectFailureKind = .configuration
         do {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
             let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
+            preparation = .preflight
             lock = Handoff48.acquire()
             guard lock != nil, Handoff48.check(cli: false) else { throw Handoff48.Failure.unsafe }
             let token = try Handoff48.Reservation()
@@ -3542,6 +3548,7 @@ final class AppModel: ObservableObject {
             // A direct helper may have passed its own gate just before O_EXCL.
             guard Handoff48.check(cli: false, reservation: token),
                   Handoff48.removePrivate(Env.runtimeYAML.path) else { throw Handoff48.Failure.unsafe }
+            preparation = .configuration
             source = try Handoff48.create(Data(yaml.utf8), at: Env.runtimeYAML.path)
             observation?.result(.config, true)
         } catch {
@@ -3550,7 +3557,8 @@ final class AppModel: ObservableObject {
                 stage: "生成配置",
                 reason: Redactor.sanitizeDiagnostic((error as? LocalizedError)?.errorDescription ?? "\(error)")
             )
-            phase = .connectFailed(.startFailed)
+            phase = .connectFailed(preparation)
+            attemptFailure = .init(preparation)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3568,7 +3576,8 @@ final class AppModel: ObservableObject {
             if let reservation, Handoff48.check(cli: false, reservation: reservation) {
                 _ = Handoff48.removePrivate(Env.runtimeYAML.path, expected: source)
             }
-            phase = .connectFailed(.startFailed)
+            phase = .connectFailed(.validation)
+            attemptFailure = .init(.validation)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3576,7 +3585,8 @@ final class AppModel: ObservableObject {
         observation?.result(.validate, true)
         guard let token = reservation, (try? token.publish(source)) != nil else {
             earlyFailure(.config, .config)
-            phase = .connectFailed(.startFailed)
+            phase = .connectFailed(.handoff)
+            attemptFailure = .init(.handoff)
             refreshEnvironment(loadKey: false)
             return
         }
@@ -3594,13 +3604,22 @@ final class AppModel: ObservableObject {
         }
         if started.status != 0 {
             let out = started.output
-            if Self.isAuthorizationCancelled(out) {
+            // Only structured authorization evidence may confirm a cancellation.
+            let cancellationPath = Self.isAuthorizationCancelled(out)
+            let evidence = Recovery44.stopEvents(started)
+            let failure: ConnectFailureKind
+            if evidence.contains(.authCancelled) { failure = .cancelled }
+            else if evidence.contains(.authDenied) || evidence.contains(.authTimeout) || cancellationPath { failure = .authorization }
+            else { failure = .startFailed }
+            attemptFailure = .init(failure)
+            if cancellationPath {
                 observation?.returned(startCall, status: started.status, cancelled: true)
                 observation?.decision(.attempt, .authorization, cancelled: true)
                 outcome = .cancelled
                 let residual = TunProbe.ourProcessRunning() || TunProbe.residualTun() != nil
                 phase = residual ? .disconnectFailed : .idle
-                if !residual { transientNotice = "已取消授权。" }
+                if residual { attemptFailure = .init(failure, cleanup: .unconfirmed) }
+                if !residual { transientNotice = failure == .cancelled ? "已取消授权。" : "授权结果未确认。" }
                 refreshEnvironment(loadKey: false)
                 return
             }
@@ -3615,13 +3634,15 @@ final class AppModel: ObservableObject {
             logTail = out
             saveDiagnostics(TunProbe.failureSnapshot())
             let clean = readback44()
-            phase = clean ? .connectFailed(.startFailed) : .disconnectFailed
+            phase = clean ? .connectFailed(failure) : .disconnectFailed
+            if !clean { attemptFailure = .init(failure, cleanup: .unconfirmed) }
             refreshEnvironment(loadKey: false)
             return
         }
 
         observation?.returned(startCall, status: started.status)
         guard let issued else {
+            attemptFailure = .init(.handoff, cleanup: .unconfirmed)
             observation?.decision(.attempt, .start)
             outcome = .fail
             phase = .disconnectFailed
@@ -3636,6 +3657,7 @@ final class AppModel: ObservableObject {
         let expected = tk.constraints.expectedExitIP
         let deadline = Date().addingTimeInterval(60)
         var leakReason: String?
+        var verificationFailure: ConnectFailureKind = .protection
         var failedCheck: Diagnostics40.Reason = .routeUnconfirmed
         var lastNote = "等待出口探测"
         while Date() < deadline {
@@ -3685,7 +3707,10 @@ final class AppModel: ObservableObject {
                 leakReason = "探针期间公网路由离开隧道"
             case .leaked(let why):
                 if tun == nil || tun?.isEmpty == true { failedCheck = .tunUnconfirmed }
-                else if let tun, lower == tun, mid == tun, upper == tun { failedCheck = .probeUnconfirmed }
+                else if let tun, lower == tun, mid == tun, upper == tun {
+                    failedCheck = .probeUnconfirmed
+                    if case .leaked = trace.verdict { verificationFailure = .exitMismatch }
+                }
                 leakReason = why
             case .waiting(let why):
                 lastNote = why
@@ -3723,13 +3748,15 @@ final class AppModel: ObservableObject {
             reason: Redactor.sanitizeDiagnostic(leakReason ?? lastNote)
         )
 
+        let failure: ConnectFailureKind = leakReason == nil ? .timeout : verificationFailure
         if clean {
-            phase = .connectFailed(leakReason != nil ? .exitMismatch : .timeout)
+            phase = .connectFailed(failure)
         } else {
             // Never claim 「已断开」 unless cleanup is confirmed complete.
             phase = .disconnectFailed
         }
         refreshEnvironment(loadKey: false)
+        attemptFailure = .init(failure, cleanup: clean && lastResidual44 == [.noResidual] ? .confirmed : .unconfirmed)
         observation?.result(.rollback, clean && lastResidual44 == [.noResidual])
         if stopped.status != 0 || lastResidual44 != [.noResidual] { connection44.emit(lastResidual44) }
         if !clean && phase == .idle { phase = .disconnectFailed }
@@ -3786,6 +3813,8 @@ final class AppModel: ObservableObject {
             observation?.result(kind, outcome: resultCode)
             if rollbackReason == nil { observation?.finish(resultCode) }
         }
+        let rollbackStage: ConnectFailureKind = monitor ? .protection : .exitMismatch
+        attemptFailure = rollbackReason == nil ? nil : .init(rollbackStage, cleanup: .unconfirmed)
         let previousPhase = phase
         sessionGeneration &+= 1
         transientNotice = nil
@@ -3872,11 +3901,14 @@ final class AppModel: ObservableObject {
                 stage: "会话保护",
                 reason: Redactor.sanitizeDiagnostic(why)
             )
-            phase = .connectFailed(.exitMismatch)
+            phase = .connectFailed(rollbackStage)
         } else {
             phase = .idle
         }
         refreshEnvironment(loadKey: false)
+        if rollbackReason != nil && lastResidual44 == [.noResidual] {
+            attemptFailure = .init(rollbackStage, cleanup: .confirmed)
+        }
         observation?.result(.residual, lastResidual44 == [.noResidual])
         if lastResidual44 != [.noResidual] { token.emit(lastResidual44) }
         else {
@@ -4275,7 +4307,7 @@ struct ContentView: View {
     private var showRecoveryExport: Bool {
         switch model.phase {
         case .connectFailed, .disconnectFailed, .needsDisconnect: return true
-        case .idle: return model.lastDiagnosticFailure != nil
+        case .idle: return model.presentation.recentFailure != nil || model.lastDiagnosticFailure != nil
         default: return false
         }
     }
@@ -4447,7 +4479,7 @@ struct DiagnosticsPanelView: View {
     private var highContrast: Bool { colorSchemeContrast == .increased }
 
     private var hasRecentDiagnosticResult: Bool {
-        model.lastDiagnosticFailure != nil
+        model.presentation.recentFailure != nil || model.lastDiagnosticFailure != nil
             || model.diagnosticPreflightSummary != nil
             || model.probeResult != nil
             || model.quickCheckResult != nil
@@ -4467,7 +4499,12 @@ struct DiagnosticsPanelView: View {
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
                     } else {
-                        if let failure = model.lastDiagnosticFailure {
+                        if let message = model.presentation.recentFailure {
+                            Text(message)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(WindowTheme.warn)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if let failure = model.lastDiagnosticFailure {
                             Text("最近阶段：\(failure.stage)")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(WindowTheme.warn)
@@ -5583,7 +5620,7 @@ enum UIStateMachineTest {
             conflict: Bool = false,
             legacy: Bool = false,
             tsDNS: Bool = false,
-            notice: String? = nil
+            notice: String? = nil, failure: MenuInputs.AttemptFailure? = nil
         ) -> MainWindowPresentation {
             MainWindowPresentation.resolve(
                 phase: phase,
@@ -5594,7 +5631,7 @@ enum UIStateMachineTest {
                 hasConflictingTun: conflict,
                 hasLegacyServiceWarning: legacy,
                 hasTailscaleDNSWarning: tsDNS,
-                transientNotice: notice, liveProxy: .off
+                transientNotice: notice, liveProxy: .off, failure: failure
             )
         }
 
@@ -5695,12 +5732,12 @@ enum UIStateMachineTest {
               rollback.icon == .busy && rollback.title == "正在断开…"
               && rollback.hint == "无法确认出口，正在断开。" && rollback.exitText == "无法确认" && rollback.ctaDisabled)
 
-        let timeout = resolve(phase: .connectFailed(.timeout))
+        let timeout = resolve(phase: .connectFailed(.timeout), failure: .init(.timeout, cleanup: .confirmed))
         check("confirmed timeout rollback shows 连接失败 / 重试连接",
-              timeout.title == "连接失败" && timeout.hint == "未能确认出口，已断开。请检查网络后重试。"
+              timeout.title == "连接失败" && timeout.hint == "出口核验超时，已断开。请重试。"
               && timeout.ctaTitle == "重试连接")
 
-        let mismatch = resolve(phase: .connectFailed(.exitMismatch))
+        let mismatch = resolve(phase: .connectFailed(.exitMismatch), failure: .init(.exitMismatch, cleanup: .confirmed))
         check("confirmed exit mismatch rollback shows 出口与预期不符，已断开。请重试。",
               mismatch.title == "连接失败" && mismatch.hint == "出口与预期不符，已断开。请重试。"
               && mismatch.ctaTitle == "重试连接")

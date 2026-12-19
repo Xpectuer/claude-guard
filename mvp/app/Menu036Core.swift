@@ -68,7 +68,8 @@ struct MainWindowPresentation: Equatable {
 
     let icon: HeroIcon
     let title: String
-    let hint: String?
+    private(set) var hint: String?
+    private(set) var recentFailure: String? = nil
     let exitText: String
     let keyPrimaryText: String
     let keySecondaryText: String?
@@ -117,7 +118,40 @@ struct MainWindowPresentation: Equatable {
         hasLegacyServiceWarning: Bool,
         hasTailscaleDNSWarning: Bool,
         transientNotice: String?,
-        liveProxy: LiveProxy? = nil
+        liveProxy: LiveProxy? = nil,
+        failure: MenuInputs.AttemptFailure? = nil
+    ) -> MainWindowPresentation {
+        var view = base(phase: phase, teamKeyStatus: teamKeyStatus, proxyState: proxyState,
+                        cliSessionActive: cliSessionActive, hasForeignHalfRoute: hasForeignHalfRoute,
+                        hasConflictingTun: hasConflictingTun, hasLegacyServiceWarning: hasLegacyServiceWarning,
+                        hasTailscaleDNSWarning: hasTailscaleDNSWarning, transientNotice: transientNotice,
+                        liveProxy: liveProxy)
+        guard !phase.isBusy, !phase.isConnected else { return view }
+        let current: MenuInputs.AttemptFailure
+        if let failure { current = failure }
+        else if case .connectFailed(let kind) = phase { current = .init(kind) }
+        else { return view }
+
+        // Keep the original recovery and blocker actions, including their instructions.
+        let needsCleanup = phase.isRecovery || current.cleanup == .unconfirmed
+        let message = current.message(disconnected: !needsCleanup && current.cleanup == .confirmed)
+        let prior = view.hint ?? ""
+        if phase.isRecovery {
+            view.hint = prior + message
+        } else {
+            let warning = needsCleanup ? "清理结果未确认。" : ""
+            let blocked = cliSessionActive || !teamKeyStatus.isUsable || proxyState != .off
+            view.hint = warning + message + (blocked || hasForeignHalfRoute || hasConflictingTun ? prior : "")
+        }
+        view.recentFailure = view.hint
+        return view
+    }
+
+    private static func base(
+        phase: MenuInputs.Phase, teamKeyStatus: TeamKeyStatus, proxyState: MenuProxyState,
+        cliSessionActive: Bool, hasForeignHalfRoute: Bool, hasConflictingTun: Bool,
+        hasLegacyServiceWarning: Bool, hasTailscaleDNSWarning: Bool,
+        transientNotice: String?, liveProxy: LiveProxy?
     ) -> MainWindowPresentation {
         let keyDisp = keyDisplay(for: teamKeyStatus)
 
@@ -326,20 +360,11 @@ struct MainWindowPresentation: Equatable {
             )
         }
 
-        if case .connectFailed(let kind) = phase {
-            let hintText: String
-            switch kind {
-            case .timeout:
-                hintText = "未能确认出口，已断开。请检查网络后重试。"
-            case .exitMismatch:
-                hintText = "出口与预期不符，已断开。请重试。"
-            case .startFailed:
-                hintText = "未能确认出口，已断开。请检查网络后重试。"
-            }
+        if case .connectFailed = phase {
             return MainWindowPresentation(
                 icon: .warning,
                 title: "连接失败",
-                hint: hintText,
+                hint: nil,
                 exitText: "尚未验证",
                 keyPrimaryText: keyDisp.primary,
                 keySecondaryText: keyDisp.secondary,
@@ -437,7 +462,35 @@ struct MenuInputs: Equatable {
     enum ConnectFailureKind: Equatable {
         case timeout
         case exitMismatch
-        case startFailed
+        case startFailed, preflight, configuration, validation, cancelled, authorization, handoff, protection
+    }
+
+    struct AttemptFailure: Equatable {
+        enum Cleanup { case none, unconfirmed, confirmed }
+        let kind: ConnectFailureKind
+        let cleanup: Cleanup
+
+        init(_ kind: ConnectFailureKind, cleanup: Cleanup = .none) {
+            self.kind = kind
+            self.cleanup = cleanup
+        }
+
+        func message(disconnected: Bool) -> String {
+            let stage: String
+            switch kind {
+            case .preflight: return "启动前检查未通过，尚未核验出口。"
+            case .configuration: return "配置生成失败，尚未核验出口。"
+            case .validation: return "配置校验失败，尚未核验出口。"
+            case .cancelled: return "已取消授权，尚未核验出口。"
+            case .authorization: return "授权结果未确认，尚未核验出口。"
+            case .startFailed: return "隧道启动失败，授权结果未确认，尚未核验出口。"
+            case .handoff: return "隧道交接失败，尚未核验出口。"
+            case .timeout: stage = "出口核验超时"
+            case .exitMismatch: stage = "出口与预期不符"
+            case .protection: stage = "保护检查未通过"
+            }
+            return stage + (disconnected ? "，已断开。请重试。" : "。")
+        }
     }
 
     enum Phase: Equatable {
@@ -495,6 +548,7 @@ struct MenuInputs: Equatable {
     var isTerminating: Bool
     var refreshing = false
     var liveProxy: LiveProxy? = nil
+    var failure: AttemptFailure? = nil
 
     var main: MainWindowPresentation {
         MainWindowPresentation.resolve(
@@ -507,7 +561,7 @@ struct MenuInputs: Equatable {
             hasLegacyServiceWarning: hasLegacyServiceWarning,
             hasTailscaleDNSWarning: hasTailscaleDNSWarning,
             transientNotice: transientNotice,
-            liveProxy: liveProxy
+            liveProxy: liveProxy, failure: failure
         )
     }
 
