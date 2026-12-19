@@ -278,14 +278,74 @@ final class Fixture {
             precondition(hint.contains("已断开") == ["timeout","mismatch","route","physical"].contains(scenario))
             if model.phase.isRecovery { precondition(p.ctaAction == .disconnect && !hint.hasPrefix(stage)) }
             if scenario == "unknown" { precondition(!hint.contains("已取消")) }
+            if ["stop", "dirty", "refresh"].contains(scenario) {
+                Fake.scenario = "cleared"
+                for _ in 0..<2 {
+                    model.checkRefresh(.idle, .exitMismatch, scenario == "stop" ? .none : .confirmed)
+                }
+            }
         }
         print("Stage49 passed 24 connection cases including typed decision and summary checks")
         await disconnectCases()
         await fileCases()
+        recoveryRefreshCases()
     }
 }
 
 extension Fixture {
+    func checkRefresh(_ expected: MenuInputs.Phase, _ kind: ConnectFailureKind,
+                      _ cleanup: MenuInputs.AttemptFailure.Cleanup, duringDisconnect: Bool = false) {
+        refreshEnvironment(loadKey: false)
+        precondition(phase == expected)
+        precondition(lastResidual44 == (expected.isRecovery ? [.cleanupUnknown] : [.noResidual]))
+        precondition(attemptFailure == .init(kind, cleanup: cleanup, duringDisconnect: duringDisconnect))
+        let needsCleanup = phase.isRecovery || attemptFailure?.cleanup == .unconfirmed
+        precondition(needsCleanup == expected.isRecovery)
+        let p = MainWindowPresentation.resolve(phase: phase, teamKeyStatus: teamKeyStatus,
+            proxyState: .off, cliSessionActive: false, hasForeignHalfRoute: false, hasConflictingTun: false,
+            hasLegacyServiceWarning: false, hasTailscaleDNSWarning: false,
+            transientNotice: transientNotice, failure: attemptFailure)
+        let hint = p.hint!
+        precondition(p.recentFailure == hint && p.announcementText.contains(hint))
+        precondition(p.ctaAction == (needsCleanup ? .disconnect : .connect))
+        for text in [hint, p.announcementText, p.recentFailure!] {
+            precondition(text.contains("上次连接可能仍在运行") == needsCleanup)
+            precondition(!text.contains("清理结果未确认"))
+            precondition(text.contains("已断开") == (cleanup == .confirmed))
+            precondition(text.contains("已取消授权") == (kind == .cancelled))
+            precondition(text.contains("授权结果未确认") == (kind == .authorization))
+            precondition(text.contains("尚未核验出口") == (kind == .handoff))
+        }
+    }
+
+    static func recoveryRefreshCases() {
+        Fake.scenario = "fresh"
+        let paths = [Probe44.guiMarker, Env.runtimeYAML.path, Env.pidFile.path]
+        for phase in [MenuInputs.Phase.needsDisconnect, .disconnectFailed] {
+            for path in paths {
+                for state in [Fake.FileState.present, .unknown] {
+                    // No previous file observation. A later file must still prevent idle.
+                    let model = Fixture()
+                    model.phase = phase
+                    model.attemptFailure = .init(.handoff, cleanup: .unconfirmed)
+                    Fake.file = path
+                    Fake.state = state
+                    for _ in 0..<2 {
+                        Fake.readback = []
+                        model.checkRefresh(phase, .handoff, .unconfirmed)
+                        precondition(Fake.readback.contains(path))
+                    }
+                    Fake.state = .absent
+                    Fake.readback = []
+                    model.checkRefresh(.idle, .handoff, .none)
+                    precondition(Fake.readback == paths)
+                    model.checkRefresh(.idle, .handoff, .none)
+                }
+            }
+        }
+        print("Stage49 passed 12 fresh recovery cases with repeated refresh and resolve")
+    }
+
     static func fileCases() async {
         let paths = [Probe44.guiMarker, Env.runtimeYAML.path, Env.pidFile.path]
         precondition(Set(paths).count == 3)
@@ -327,12 +387,18 @@ extension Fixture {
                 precondition(hint.contains("已断开") == clean && p.ctaAction == (clean ? .connect : .disconnect))
                 precondition(hint.contains("已取消授权") == (kind == .cancelled))
                 precondition(hint.contains("授权结果未确认") == (kind == .authorization))
+                let auth = kind == .cancelled || kind == .authorization
                 if after != .absent {
-                    model.refreshEnvironment(loadKey: false)
-                    precondition(model.phase == .disconnectFailed && model.lastResidual44 == [.cleanupUnknown])
+                    for _ in 0..<2 {
+                        model.checkRefresh(.disconnectFailed, kind, .unconfirmed, duringDisconnect: auth)
+                    }
+                }
+                if !clean {
                     Fake.state = .absent
-                    model.refreshEnvironment(loadKey: false)
-                    precondition(model.phase == .idle && model.lastResidual44 == [.noResidual])
+                    let stopped = name == "stopFiles" || name == "stopUnknown"
+                    for _ in 0..<2 {
+                        model.checkRefresh(.idle, kind, stopped ? .confirmed : .none, duringDisconnect: auth)
+                    }
                 }
             }
         }
@@ -391,6 +457,13 @@ extension Fixture {
             precondition(hint.contains("出口与预期不符") == (kind == .exitMismatch), name)
             if phase.isRecovery { precondition(p.ctaAction == .disconnect && hint.hasPrefix("上次连接"), name) }
             if cleanup == .none { precondition(!hint.contains("清理"), name) }
+            if phase.isRecovery {
+                Fake.scenario = "cleared"
+                let stopped = name == "dirty" || name == "refresh"
+                for _ in 0..<2 {
+                    model.checkRefresh(.idle, kind, stopped ? .confirmed : .none, duringDisconnect: auth)
+                }
+            }
         }
         // A superseding session must win over the late stop completion.
         let newer = Fixture()

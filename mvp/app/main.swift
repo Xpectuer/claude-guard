@@ -3228,7 +3228,8 @@ final class AppModel: ObservableObject {
 
     private var connection44 = Recovery44(generation: 0)
     private var lastResidual44: [Recovery44.Event] = [.cleanupUnknown]
-    private var disconnectFilesUnconfirmed = false
+    // Presentation only. A later clean snapshot cannot prove that a failed stop ran.
+    private var rollbackAwaitingReadback = false
 
     private func disconnectFilesAbsent() -> Bool {
         Handoff48.absent(Probe44.guiMarker) && Handoff48.absent(Env.runtimeYAML.path)
@@ -3331,15 +3332,22 @@ final class AppModel: ObservableObject {
         case .idle, .connectFailed:
             if hasResidual { phase = .needsDisconnect }
         case .needsDisconnect, .disconnectFailed:
-            // A later refresh cannot clear file-only recovery from a process/TUN sample.
-            if snap.responsibility == [.noResidual] {
-                if disconnectFilesUnconfirmed && !disconnectFilesAbsent() {
-                    lastResidual44 = [.cleanupUnknown]
-                } else {
-                    disconnectFilesUnconfirmed = false
-                    phase = .idle
-                }
+            guard snap.responsibility == [.noResidual] else { break }
+            guard disconnectFilesAbsent() else {
+                lastResidual44 = [.cleanupUnknown]
+                break
             }
+            if let failure = attemptFailure, failure.cleanup == .unconfirmed {
+                let confirmed: Bool
+                switch failure.kind {
+                case .timeout, .exitMismatch, .protection: confirmed = rollbackAwaitingReadback
+                default: confirmed = false
+                }
+                attemptFailure = .init(failure.kind, cleanup: confirmed ? .confirmed : .none,
+                                       duringDisconnect: failure.duringDisconnect)
+            }
+            rollbackAwaitingReadback = false
+            phase = .idle
         case .connected, .connecting, .rollingBack, .disconnecting:
             break
         }
@@ -3479,6 +3487,7 @@ final class AppModel: ObservableObject {
             coverage = .allBranchesObserved
         }
         attemptFailure = nil
+        rollbackAwaitingReadback = false
         lastDiagnosticFailure = nil
         transientNotice = nil
         probeResult = nil
@@ -3778,6 +3787,7 @@ final class AppModel: ObservableObject {
         observation?.result(.rollback, clean && lastResidual44 == [.noResidual])
         if stopped.status != 0 || lastResidual44 != [.noResidual] { connection44.emit(lastResidual44) }
         if !clean && phase == .idle { phase = .disconnectFailed }
+        rollbackAwaitingReadback = stopped.status == 0 && phase.isRecovery
         if clean && lastResidual44 == [.noResidual] { connection44 = Recovery44(generation: 0) }
     }
 
@@ -3831,6 +3841,7 @@ final class AppModel: ObservableObject {
             observation?.result(kind, outcome: resultCode)
             if rollbackReason == nil { observation?.finish(resultCode) }
         }
+        rollbackAwaitingReadback = false
         let rollbackStage: ConnectFailureKind = monitor ? .protection : .exitMismatch
         attemptFailure = rollbackReason == nil ? nil : .init(rollbackStage, cleanup: .unconfirmed)
         let previousPhase = phase
@@ -3845,8 +3856,8 @@ final class AppModel: ObservableObject {
         // Keep the stop gate unchanged. A missing file is proven only by ENOENT,
         // never by fileExists returning false or by an empty process/TUN sample.
         func reconcileFiles(keepPrior: Bool = false) {
-            disconnectFilesUnconfirmed = (keepPrior && leftoverFiles) || !disconnectFilesAbsent()
-            if disconnectFilesUnconfirmed && lastResidual44 == [.noResidual] {
+            let filesUnconfirmed = (keepPrior && leftoverFiles) || !disconnectFilesAbsent()
+            if filesUnconfirmed && lastResidual44 == [.noResidual] {
                 lastResidual44 = [.cleanupUnknown]
             }
             if lastResidual44 != [.noResidual] && !phase.isConnected && !phase.isRecovery {
@@ -3934,6 +3945,9 @@ final class AppModel: ObservableObject {
             if phase == .idle { phase = .disconnectFailed }
             if cancelled || stop.contains(.authDenied) || stop.contains(.authTimeout) {
                 showAuthorizationResult()
+            } else if rollbackReason != nil {
+                rollbackAwaitingReadback = result.status == 0
+                attemptFailure = .init(rollbackStage, cleanup: .unconfirmed)
             }
             return
         }
@@ -3952,8 +3966,9 @@ final class AppModel: ObservableObject {
         }
         refreshEnvironment(loadKey: false)
         reconcileFiles()
-        if rollbackReason != nil && lastResidual44 == [.noResidual] {
-            attemptFailure = .init(rollbackStage, cleanup: .confirmed)
+        if rollbackReason != nil {
+            rollbackAwaitingReadback = lastResidual44 != [.noResidual]
+            attemptFailure = .init(rollbackStage, cleanup: rollbackAwaitingReadback ? .unconfirmed : .confirmed)
         }
         observation?.result(.residual, lastResidual44 == [.noResidual])
         if lastResidual44 != [.noResidual] { token.emit(lastResidual44) }
