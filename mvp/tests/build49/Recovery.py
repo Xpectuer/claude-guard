@@ -21,12 +21,24 @@ start = recorder.index("        static func account(")
 end = recorder.index("        static func info(", start)
 recorder = recorder[:recorder.index("\n", start)] + '\n            fatalError("fixture only")\n        }\n' + recorder[end:]
 fixture = (here / "Recovery.swift").read_text()
+if not baseline:
+    runtime = source("Diagnostics40Runtime.swift")
+    start = runtime.index("struct Diagnostics40Trace:")
+    trace = runtime[start:runtime.index("\n}", start) + 2]
+    # Exclude unrelated probe, network and identity methods from the fixture.
+    trace = trace[:trace.index("    func evidence(")] + trace[trace.index("    func finish("):]
+    main = source("main.swift")
+    start = main.index("        let observation = Diagnostics40Trace.current", main.index("private func connectObserved()"))
+    early = main[start:main.index("        attemptFailure = nil", start)]
+    start = main.index("        observation?.result(.validate, true)", start)
+    publish = main[start:main.index("        dispatched = true", start)]
+    fixture = fixture.replace("// TRACE", trace).replace("// EARLY", early).replace("// PUBLISH", publish)
 with tempfile.TemporaryDirectory(prefix="recovery49.", dir="/private/tmp") as tmp:
     base = Path(tmp)
     env = dict(HOME=tmp, TMPDIR=tmp, PATH=tmp, CLANG_MODULE_CACHE_PATH=tmp + "/modules")
     files = []
     for name, fragment in [("Codec", codec), ("Recorder", recorder), ("Tests", fixture)]:
-        if any(word in fragment for word in ("Process(", "system(", "popen(", "posix_spawn", "getpwuid")):
+        if any(word in fragment for word in ("Process(", "system(", "popen(", "posix_spawn", "getpwuid", "ProcessInfo", "URLSession", "Shell.", "TunProbe.")):
             raise ValueError("unmocked entry")
         path = base / (name + ".swift")
         path.write_text(fragment)

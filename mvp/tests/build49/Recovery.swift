@@ -4,6 +4,8 @@
 import Darwin
 import Foundation
 
+// TRACE
+
 @main enum Recovery {
     typealias D = Diagnostics40
     typealias R = Diagnostics40Recorder
@@ -113,6 +115,85 @@ import Foundation
     }
 
     #if !BASELINE48
+    // Only the handoff and UI are substitutes. The trace, recorder, codec and report are real.
+    final class PublishFailure {
+        enum Failure: Error {
+            case preflight, handoff
+            init(_ value: Failure) { self = value }
+        }
+        enum Phase { case connectFailed(Failure) }
+        struct DiagnosticFailureSummary { let stage, reason: String }
+        struct Reservation {
+            func publish(_ source: Int) throws { throw Failure.handoff }
+        }
+        let reservation: Reservation? = Reservation()
+        let source = 0
+        var attemptFailure: Failure?
+        var lastDiagnosticFailure: DiagnosticFailureSummary?
+        var phase: Phase?
+        func refreshEnvironment(loadKey: Bool) {}
+        func run() {
+            // EARLY
+            observation?.result(.config, true)
+            let call = observation?.dispatch(.validate)
+            observation?.returned(call, status: 0)
+            // PUBLISH
+            fatalError("unexpected helper dispatch")
+        }
+    }
+
+    static func handoff() {
+        let h = Home()
+        defer { h.clean() }
+        let recorder = R.fixture(context, home: h.path)
+        let branch = PublishFailure()
+        Diagnostics40Trace.$current.withValue(Diagnostics40Trace(recorder)) { branch.run() }
+        check(branch.attemptFailure == .handoff)
+        recorder.tick()
+        let segments: [D.Segment] = D.Source.allCases.flatMap { src in
+            (0..<4).compactMap { n -> D.Segment? in
+                let path = h.slot(src, n)
+                return mode(path) == 0 ? nil : .init(source: src, slot: n, bytes: read(path))
+            }
+        }
+        let snapshot = D.Snapshot(segments)
+        let rows = snapshot.events.sorted { $0.seq < $1.seq }
+        check(snapshot.gaps.isEmpty && rows.allSatisfy { D.Event.decode($0.encoded()!)?.seq == $0.seq })
+        check(!rows.contains { $0.kind == .drop || ($0.src == .helper && $0.kind == .start) })
+        let attempts = rows.filter { $0.kind == .attempt }
+        check(attempts.map { $0.phase } == [.begin, .decision, .result])
+        check(attempts.allSatisfy { $0.src == .guard && $0.op == attempts[0].op })
+        check(attempts[1].reason == .start && attempts[1].result == .fail && attempts[2].result == .fail)
+        check(rows.contains { $0.kind == .validate && $0.src == .mihomo && $0.phase == .result && $0.result == .ok })
+        let cut = recorder.reading(snapshotRun: rows.last?.run, maxSeq: rows.last?.seq)
+        check(cut.gaps.isEmpty)
+        let evidence = D.Evidence(events: rows, gaps: cut.gaps, watermark: cut.watermark)
+        check(evidence.gaps.isDisjoint(with: [.invalid, .dropped]))
+        let report = D.Report(evidence, context: .init(generatedUTC: date, os: "15.0.0", arch: .arm64))!
+        check(String(decoding: report.bytes, as: UTF8.self).contains("cause=start\n"))
+        check(report.bytes.range(of: attempts[1].encoded()!) != nil)
+        print("publish failure -> Trace.decision -> guard attempt/start -> Report passed, no helper.start or loss")
+    }
+
+    static func reservedEvents() {
+        let h = Home()
+        defer { h.clean() }
+        let recorder = R.fixture(context, home: h.path)
+        let action = recorder.begin()!
+        for (kind, phase): (D.Kind, D.Phase) in [(.attempt, .begin), (.attempt, .result),
+                                                  (.runOpen, .decision), (.runEnd, .decision), (.drop, .decision)] {
+            recorder.observe(action, .init(kind: kind, phase: phase, result: .ok))
+        }
+        recorder.finish(action, result: .fail)
+        recorder.tick()
+        let rows = D.Snapshot([.init(source: .guard, slot: 0, bytes: read(h.slot()))]).events
+        check(rows.filter { $0.kind == .attempt }.map { $0.phase } == [.begin, .result])
+        check(rows.filter { $0.kind == .drop }.map { $0.count } == [5])
+        check(!rows.contains { $0.phase == .decision })
+        check(!recorder.reading(snapshotRun: rows.last?.run, maxSeq: rows.last?.seq).gaps.contains(.invalid))
+        print("reserved attempt begin/result, runOpen/runEnd/drop rejected")
+    }
+
     static func interrupted(_ phase: Int) {
         let h = Home()
         defer { h.clean() }
@@ -234,6 +315,8 @@ import Foundation
         rotation()
         recovery()
         #if !BASELINE48
+        handoff()
+        reservedEvents()
         for phase in 0...3 { interrupted(phase) }
         #endif
         full()

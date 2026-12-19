@@ -44,7 +44,9 @@ disconnect = disconnect.replace('private func disconnectObserved', 'func disconn
 disconnect = disconnect.replace('Shell.stopAsAdmin', 'FakeShell.stopAsAdmin')
 disconnect = disconnect.replace('FileManager.default.fileExists', 'Fake.fileExists')
 disconnect = disconnect.replace('URL(fileURLWithPath: Probe44.guiMarker)', 'Env.runtimeDir')
-code = code.replace('// DISCONNECT', disconnect)
+files = section('    private var disconnectFilesUnconfirmed', '\n    }') + '\n    }'
+refresh = section('        lastResidual44 = snap.responsibility', '        if loadKey { loadTeamKey() }')
+code = code.replace('// DISCONNECT', files + '\n' + disconnect).replace('// REFRESH', refresh)
 code = code.replace('// EVENTS', method('stopEvents(')).replace('// CANCEL', method('isAuthorizationCancelled('))
 code = code.replace('// VERIFIER', section('enum ConnectVerifier {', '\nenum Prober'))
 code = code.replace('// RESULT', section('struct CommandResult {', '\nenum Shell'))

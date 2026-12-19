@@ -327,7 +327,9 @@ final class Diagnostics40Recorder: @unchecked Sendable {
         guard enter(.guard) else { return }
         defer { lock.unlock() }
         guard known(action, .guard) else { return }
-        guard ![.attempt, .drop, .runOpen, .runEnd].contains(observation.kind) else {
+        // Only begin()/finish() own the attempt envelope. The guard may explain its decision.
+        guard ![.drop, .runOpen, .runEnd].contains(observation.kind),
+              observation.kind != .attempt || observation.phase == .decision else {
             losses[.guard]?.add()
             return
         }

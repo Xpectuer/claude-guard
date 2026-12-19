@@ -3228,6 +3228,12 @@ final class AppModel: ObservableObject {
 
     private var connection44 = Recovery44(generation: 0)
     private var lastResidual44: [Recovery44.Event] = [.cleanupUnknown]
+    private var disconnectFilesUnconfirmed = false
+
+    private func disconnectFilesAbsent() -> Bool {
+        Handoff48.absent(Probe44.guiMarker) && Handoff48.absent(Env.runtimeYAML.path)
+            && Handoff48.absent(Env.pidFile.path)
+    }
 
     private struct EnvSnapshot {
         let proxyState: MenuProxyState
@@ -3325,7 +3331,15 @@ final class AppModel: ObservableObject {
         case .idle, .connectFailed:
             if hasResidual { phase = .needsDisconnect }
         case .needsDisconnect, .disconnectFailed:
-            if snap.responsibility == [.noResidual] { phase = .idle }
+            // A later refresh cannot clear file-only recovery from a process/TUN sample.
+            if snap.responsibility == [.noResidual] {
+                if disconnectFilesUnconfirmed && !disconnectFilesAbsent() {
+                    lastResidual44 = [.cleanupUnknown]
+                } else {
+                    disconnectFilesUnconfirmed = false
+                    phase = .idle
+                }
+            }
         case .connected, .connecting, .rollingBack, .disconnecting:
             break
         }
@@ -3828,6 +3842,17 @@ final class AppModel: ObservableObject {
         let leftoverFiles = Recovery44.Marker.read(URL(fileURLWithPath: Probe44.guiMarker)) != .absent
             || FileManager.default.fileExists(atPath: Env.runtimeYAML.path)
             || FileManager.default.fileExists(atPath: Env.pidFile.path)
+        // Keep the stop gate unchanged. A missing file is proven only by ENOENT,
+        // never by fileExists returning false or by an empty process/TUN sample.
+        func reconcileFiles(keepPrior: Bool = false) {
+            disconnectFilesUnconfirmed = (keepPrior && leftoverFiles) || !disconnectFilesAbsent()
+            if disconnectFilesUnconfirmed && lastResidual44 == [.noResidual] {
+                lastResidual44 = [.cleanupUnknown]
+            }
+            if lastResidual44 != [.noResidual] && !phase.isConnected && !phase.isRecovery {
+                phase = .disconnectFailed
+            }
+        }
         let check = Recovery44.Check(core: TunProbe.coreSample(), residual: leftover)
         token.emit([token.coreEvent(check.core)])
         guard check.eligible else {
@@ -3842,6 +3867,7 @@ final class AppModel: ObservableObject {
             probeResult = nil
             logTail = ""
             refreshEnvironment(loadKey: false)
+            reconcileFiles()
             token.emit(lastResidual44)
             if lastResidual44 == [.noResidual] {
                 if rollbackReason != nil { attemptFailure = .init(rollbackStage, cleanup: .confirmed) }
@@ -3867,7 +3893,7 @@ final class AppModel: ObservableObject {
 
         // Keep the original branch predicate. Only structured evidence confirms cancellation.
         func showAuthorizationResult() {
-            let clean = lastResidual44 == [.noResidual] && !phase.isRecovery && !phase.isConnected
+            let clean = !leftoverFiles && lastResidual44 == [.noResidual] && !phase.isRecovery && !phase.isConnected
             attemptFailure = .init(cancelled ? .cancelled : .authorization,
                                    cleanup: clean ? .none : .unconfirmed, duringDisconnect: true)
         }
@@ -3885,6 +3911,7 @@ final class AppModel: ObservableObject {
                 transientNotice = notice
             }
             refreshEnvironment(loadKey: false)
+            reconcileFiles(keepPrior: true)
             token.emit(lastResidual44)
             showAuthorizationResult()
             return
@@ -3902,6 +3929,7 @@ final class AppModel: ObservableObject {
             )
             logTail = result.output + "\n" + TunProbe.diagnosticReport()
             refreshEnvironment(loadKey: false)
+            reconcileFiles(keepPrior: true)
             if lastResidual44 != [.noResidual] { token.emit(lastResidual44) }
             if phase == .idle { phase = .disconnectFailed }
             if cancelled || stop.contains(.authDenied) || stop.contains(.authTimeout) {
@@ -3923,6 +3951,7 @@ final class AppModel: ObservableObject {
             phase = .idle
         }
         refreshEnvironment(loadKey: false)
+        reconcileFiles()
         if rollbackReason != nil && lastResidual44 == [.noResidual] {
             attemptFailure = .init(rollbackStage, cleanup: .confirmed)
         }
