@@ -682,10 +682,7 @@ extension Diagnostics40Recorder {
             let root = chain[chain.count - 1]
             try checkDeadline()
             try root.handle.exclusive()
-            for src in Source.allCases {
-                sources[src] = try child(root, src.rawValue, true)
-            }
-            try recover()
+            try recover(root)
         }
 
         func verifyChain(_ source: Source? = nil) throws {
@@ -723,16 +720,16 @@ extension Diagnostics40Recorder {
             }
         }
 
-        func checkFile(_ s: stat) throws {
+        func checkFile(_ s: stat, mode: mode_t = 0o600) throws {
             guard s.st_mode & S_IFMT == S_IFREG, s.st_uid == uid, s.st_nlink == 1,
-                  s.st_mode & 0o7777 == 0o600, s.st_size >= 0, s.st_size <= Self.limit else {
+                  s.st_mode & 0o7777 == mode, s.st_size >= 0, s.st_size <= Self.limit else {
                 throw Failure(.noAccess)
             }
         }
 
-        func verify(_ file: Descriptor, _ dir: Directory, _ name: String) throws -> stat {
+        func verify(_ file: Descriptor, _ dir: Directory, _ name: String, mode: mode_t = 0o600) throws -> stat {
             let s = try Self.info(file)
-            try checkFile(s)
+            try checkFile(s, mode: mode)
             try Self.checkACL(file)
             var linked = stat()
             guard fstatat(dir.handle.fd, name, &linked, AT_SYMLINK_NOFOLLOW) == 0,
@@ -765,50 +762,212 @@ extension Diagnostics40Recorder {
             return bytes
         }
 
-        func recover() throws {
-            var copies = [D.Segment]()
-            var held = [(Descriptor, Directory, String, Slot)]()
-            let valid = Set((0..<4).map(Self.fileName))
-            // Only the three named sources participate in recovery. Never list the root.
+        // The prepare record moves with the directory. Its name and mode encode
+        // the subsequent phases: active -> preserved (0700) -> sealed (0500).
+        // No temporary copies, root enumeration or unbounded journal.
+        private static let marker = "com.claudeguard.recovery49"
+        private struct Part {
+            let index: Int
+            let file: Descriptor
+            let info: stat
+            var name: String { Store.fileName(index) }
+            var stamp: String {
+                "\(index):\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+            }
+        }
+
+        private struct Inventory {
+            let dir: Directory
+            let parts: [Part]
+            let mode: mode_t
+            func record(_ high: UInt64) -> Data {
+                let source = dir.name.split(separator: "-").last!
+                return Data("\(high) prepared \(source) \(dir.id.dev):\(dir.id.ino) \(parts.map(\.stamp).joined(separator: " "))".utf8)
+            }
+
+            func prepared() throws -> UInt64? {
+                var data = Data(count: 512)
+                let n = data.withUnsafeMutableBytes {
+                    fgetxattr(dir.handle.fd, Store.marker, $0.baseAddress, $0.count, 0, 0)
+                }
+                if n < 0 && errno == ENOATTR { return nil }
+                guard n > 0, !parts.isEmpty else { throw Failure(.invalid) }
+                data.count = n
+                guard let high = UInt64(String(decoding: data.prefix { $0 != 32 }, as: UTF8.self)),
+                      high > 0, data == record(high) else { throw Failure(.invalid) }
+                return high
+            }
+        }
+
+        private func inventory(_ root: Directory, _ name: String, archive: Bool) throws -> Inventory? {
+            try checkDeadline()
+            var prior = stat()
+            if fstatat(root.handle.fd, name, &prior, AT_SYMLINK_NOFOLLOW) != 0 {
+                guard errno == ENOENT else { throw Failure(.noAccess) }
+                return nil
+            }
+            let dir = try Self.directory(Descriptor(openat(root.handle.fd, name, Self.directoryFlags)), name, uid, false)
+            let mode = prior.st_mode & 0o7777
+            guard dir.id == Identity(prior), dir.id.dev == root.id.dev,
+                  mode == 0o700 || (archive && mode == 0o500) else { throw Failure(.noAccess) }
+            let names = try entries(dir)
+            guard names.isSubset(of: Set((0..<4).map(Self.fileName))) else { throw Failure(.invalid) }
+            var parts = [Part]()
+            for index in 0..<4 where names.contains(Self.fileName(index)) {
+                let fileName = Self.fileName(index)
+                var s = stat()
+                guard fstatat(dir.handle.fd, fileName, &s, AT_SYMLINK_NOFOLLOW) == 0,
+                      s.st_dev == dir.id.dev else { throw Failure(.noAccess) }
+                let access = s.st_mode & 0o7777
+                guard access == 0o600 && mode == 0o700 || archive && access == 0o400 else {
+                    throw Failure(.noAccess)
+                }
+                try checkFile(s, mode: access)
+                try checkDeadline()
+                let file = try Descriptor(openat(dir.handle.fd, fileName, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC))
+                try file.exclusive()
+                let current = try verify(file, dir, fileName, mode: access)
+                guard Identity(s) == Identity(current) else { throw Failure(.noAccess) }
+                parts.append(Part(index: index, file: file, info: current))
+            }
+            return Inventory(dir: dir, parts: parts, mode: mode)
+        }
+
+        private func recheck(_ item: Inventory, _ root: Directory) throws {
+            try verifyChain()
+            let dir = item.dir
+            try Self.linked(dir, root)
+            _ = try Self.directory(dir.handle, dir.name, uid, false)
+            guard try Self.info(dir.handle).st_mode & 0o7777 == item.mode,
+                  try entries(dir) == Set(item.parts.map(\.name)) else { throw Failure(.noAccess) }
+            for part in item.parts {
+                let s = try verify(part.file, dir, part.name, mode: part.info.st_mode & 0o7777)
+                guard part.stamp == Part(index: part.index, file: part.file, info: s).stamp,
+                      s.st_ctimespec.tv_sec == part.info.st_ctimespec.tv_sec,
+                      s.st_ctimespec.tv_nsec == part.info.st_ctimespec.tv_nsec else { throw Failure(.invalid) }
+            }
+        }
+
+        private func preserve(_ item: Inventory, _ root: Directory, _ name: String, _ high: UInt64) throws {
+            let fd = item.dir.handle.fd
+            try recheck(item, root)
+            if try item.prepared() == nil {
+                let data = item.record(high)
+                guard data.count <= 512, data.withUnsafeBytes({
+                    fsetxattr(fd, Self.marker, $0.baseAddress, $0.count, 0, XATTR_CREATE)
+                }) == 0 else { throw Failure(.writeFailed) }
+            }
+            try checkDeadline()
+            guard fsync(fd) == 0, try item.prepared() == high else { throw Failure(.writeFailed) }
+            try recheck(item, root)
+            let parent = root.handle.fd
+            try checkDeadline()
+            guard renameatx_np(parent, item.dir.name, parent, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw Failure(.writeFailed)
+            }
+            let moved = Directory(handle: item.dir.handle, name: name, id: item.dir.id, uid: uid, managed: false)
+            try seal(Inventory(dir: moved, parts: item.parts, mode: item.mode), root)
+        }
+
+        private func seal(_ item: Inventory, _ root: Directory) throws {
+            try recheck(item, root)
+            guard fsync(root.handle.fd) == 0 else { throw Failure(.writeFailed) }
+            for part in item.parts {
+                try checkDeadline()
+                try Self.linked(item.dir, root)
+                let s = try verify(part.file, item.dir, part.name, mode: part.info.st_mode & 0o7777)
+                guard Identity(s) == Identity(part.info),
+                      fchmod(part.file.fd, 0o400) == 0, fsync(part.file.fd) == 0 else { throw Failure(.writeFailed) }
+                _ = try verify(part.file, item.dir, part.name, mode: 0o400)
+            }
+            try checkDeadline()
+            try Self.linked(item.dir, root)
+            guard try entries(item.dir) == Set(item.parts.map(\.name)), try item.prepared() != nil,
+                  fchmod(item.dir.handle.fd, 0o500) == 0, fsync(item.dir.handle.fd) == 0 else {
+                throw Failure(.writeFailed)
+            }
+        }
+
+        // A broken header cannot reset the run counter. Require at least one
+        // canonical header or complete event in each slot, even in a bad source.
+        private func upperBound(_ bytes: Data) throws -> UInt64 {
+            var high: UInt64 = 0
+            var rest = bytes[...]
+            while let lf = rest.firstIndex(of: 10) {
+                let line = rest[...lf]
+                if line.first == 123 {
+                    try checkDeadline()
+                    if let h = D.Header.decode(line) { high = max(high, h.run) }
+                    else if let e = Event.decode(line) { high = max(high, e.run) }
+                }
+                rest = rest[rest.index(after: lf)...]
+            }
+            guard high > 0 else { throw Failure(.invalid) }
+            return high
+        }
+
+        private func recover(_ root: Directory) throws {
+            var active = [Source: Inventory](), archived = [Source: Inventory]()
+            defer { withExtendedLifetime((active, archived)) {} }
+            var damaged = Set<Source>(), maximum: UInt64 = 0
+            var seen = [UInt64: Set<UInt64>]()
+            func archiveName(_ src: Source) -> String { "Preserved49-" + src.rawValue }
             for src in Source.allCases {
-                try verifyChain(src)
-                let dir = sources[src]!
-                let names = try entries(dir)
-                guard names.isSubset(of: valid) else { throw Failure(.invalid) }
-                for i in 0..<4 where names.contains(Self.fileName(i)) {
-                    let name = Self.fileName(i)
-                    let file = try locked(dir, name, create: false)
-                    let s = try verify(file, dir, name)
-                    let data = try read(file, size: Int(s.st_size))
-                    guard let lf = data.firstIndex(of: 10), let header = D.Header.decode(data[...lf]),
-                          header.slot == i, header.src == src else { throw Failure(.invalid) }
-                    let slot = Slot(header, s, fragment: data.last != 10)
-                    if slot.fragment {
-                        guard let end = data.lastIndex(of: 10), data.count - end - 1 < 1024 else {
-                            throw Failure(.invalid)
-                        }
+                active[src] = try inventory(root, src.rawValue, archive: false)
+                if let saved = try inventory(root, archiveName(src), archive: true) {
+                    guard let high = try saved.prepared(), saved.mode == 0o500 || active[src] == nil else {
+                        throw Failure(.invalid)
                     }
-                    slots[src, default: [:]][i] = slot
-                    held.append((file, dir, name, slot))
-                    copies.append(.init(source: src, slot: i, bytes: data))
+                    archived[src] = saved
+                    recoveryGaps.insert(.rotated)
+                    maximum = max(maximum, high)
+                }
+                guard let item = active[src] else { continue }
+                var copies = [D.Segment]()
+                for part in item.parts {
+                    let data = try read(part.file, size: Int(part.info.st_size))
+                    copies.append(.init(source: src, slot: part.index, bytes: data))
+                    guard let lf = data.firstIndex(of: 10), let header = D.Header.decode(data[...lf]),
+                          header.slot == part.index, header.src == src else { damaged.insert(src); continue }
+                    let slot = Slot(header, part.info, fragment: data.last != 10)
+                    if slot.fragment, let end = data.lastIndex(of: 10), data.count - end - 1 >= 1024 {
+                        damaged.insert(src)
+                    }
+                    slots[src, default: [:]][part.index] = slot
+                }
+                let snapshot = D.Snapshot(copies)
+                if !snapshot.gaps.isSubset(of: [.incomplete]) { damaged.insert(src) }
+                if let high = try item.prepared() {
+                    maximum = max(maximum, high)
+                    damaged.insert(src)
+                }
+                if damaged.contains(src) {
+                    guard archived[src] == nil else { throw Failure(.invalid) }
+                    for copy in copies { maximum = max(maximum, try upperBound(copy.bytes)) }
+                    recoveryGaps.insert(.rotated)
+                    slots[src] = nil
+                } else {
+                    maximum = max(maximum, snapshot.headers.map(\.run).max() ?? 0)
+                    recoveryGaps.formUnion(snapshot.gaps)
+                    for row in snapshot.events {
+                        guard seen[row.run, default: []].insert(row.seq).inserted else { throw Failure(.invalid) }
+                    }
                 }
             }
-            let snapshot = D.Snapshot(copies)
-            guard snapshot.gaps.isSubset(of: [.incomplete]) else { throw Failure(.invalid) }
-            recoveryGaps = snapshot.gaps
-            var seen = [UInt64: Set<UInt64>]()
-            for row in snapshot.events {
-                guard seen[row.run, default: []].insert(row.seq).inserted else { throw Failure(.invalid) }
-            }
+            guard maximum < .max else { throw Failure(.invalid) }
+            for item in Array(active.values) + Array(archived.values) { try recheck(item, root) }
             for src in Source.allCases {
+                if let saved = archived[src], saved.mode == 0o700 { try seal(saved, root) }
+                if let item = active[src], damaged.contains(src) {
+                    try preserve(item, root, archiveName(src), maximum)
+                }
+                sources[src] = try child(root, src.rawValue, true)
+                if let item = active[src], !damaged.contains(src), sources[src]?.id != item.dir.id {
+                    throw Failure(.noAccess)
+                }
                 try verifyChain(src)
                 try checkNames(src)
             }
-            for (file, dir, name, slot) in held {
-                guard try slot.matches(verify(file, dir, name)) else { throw Failure(.invalid) }
-            }
-            let maximum = snapshot.headers.map(\.run).max() ?? 0
-            guard maximum < .max else { throw Failure(.invalid) }
             run = maximum + 1
         }
 
@@ -1004,6 +1163,14 @@ extension Diagnostics40Recorder {
             }
         } else { recorder.open(factory) }
         return recorder
+    }
+
+    static func recoveryFixture(home: String, permitted: @escaping @Sendable () -> Bool) -> Gap? {
+        do {
+            let fd = try Descriptor(Darwin.open(home, Store.directoryFlags))
+            _ = try Store(getuid(), [Store.directory(fd, "fixture", getuid(), true)], permitted)
+            return nil
+        } catch { return (error as? Failure)?.gap ?? .writeFailed }
     }
 
     func tick() { queue.sync { flush() } }

@@ -1,0 +1,194 @@
+#if !DIAGNOSTICS40_RECORDER_TEST
+#error("fixture only")
+#endif
+import Darwin
+import Foundation
+
+@main enum Recovery {
+    typealias D = Diagnostics40
+    typealias R = Diagnostics40Recorder
+    static let date = "2026-12-19T00:00:00.000Z"
+    static let context = R.Context(client: .gui, os: "15.0.0", arch: .arm64,
+                                   clock: .init(nanoseconds: { 1 }, utc: { date }))
+
+    static func check(_ ok: Bool, _ message: String = "", line: Int = #line) {
+        if !ok { print("failure at \(line) \(message)"); exit(1) }
+    }
+    static func mode(_ path: String) -> mode_t {
+        var s = stat()
+        return lstat(path, &s) == 0 ? s.st_mode & 0o7777 : 0
+    }
+    static func read(_ path: String) -> Data { try! Data(contentsOf: URL(fileURLWithPath: path)) }
+    static func put(_ path: String, _ data: Data) {
+        let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        check(fd >= 0 && data.withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) } == data.count)
+        close(fd)
+    }
+    static func head(_ src: D.Source, _ n: Int, _ run: UInt64) -> Data {
+        D.Header(src: src, segment: UInt64(n + 1), run: run, firstSeq: 1).encoded()!
+    }
+    static func event(_ run: UInt64) -> Data {
+        D.Event(os: "15.0.0", arch: .arm64, src: .guard, client: .gui, segment: 1,
+                run: run, op: 1, seq: 1, utc: date, monoMs: 0, kind: .runOpen,
+                phase: .begin, result: .ok).encoded()!
+    }
+    static let bad = Data("PRIVATE_SENTINEL\n".utf8)
+
+    struct Home: Sendable {
+        let path: String
+        var root: String { path + "/Library/Application Support/ClaudeGuard/Diagnostics40" }
+        func dir(_ src: D.Source = .guard, saved: Bool = false) -> String {
+            root + "/" + (saved ? "Preserved49-" : "") + src.rawValue
+        }
+        func slot(_ src: D.Source = .guard, _ n: Int = 0, saved: Bool = false) -> String {
+            dir(src, saved: saved) + "/segment-\(n).jsonl"
+        }
+        init() {
+            let tmp = String(cString: getenv("TMPDIR")!)
+            check(tmp.hasPrefix("/private/tmp/recovery49.") && !tmp.dropFirst(13).contains("/"))
+            var bytes = Array((tmp + "/ut49.XXXXXX").utf8CString)
+            path = String(cString: mkdtemp(&bytes)!)
+            for p in ["Library", "Library/Application Support", "Library/Application Support/ClaudeGuard",
+                      "Library/Application Support/ClaudeGuard/Diagnostics40"] {
+                check(mkdir(path + "/" + p, 0o700) == 0)
+            }
+            for src in D.Source.allCases { check(mkdir(dir(src), 0o700) == 0) }
+        }
+        func clean() {
+            for src in D.Source.allCases where mode(dir(src, saved: true)) == 0o500 {
+                check(chmod(dir(src, saved: true), 0o700) == 0)
+            }
+            try! FileManager.default.removeItem(atPath: path)
+        }
+        func start(_ run: UInt64, slot n: Int = 0, gap: Bool = true) {
+            let recorder = R.fixture(context, home: path)
+            let reading = recorder.reading(snapshotRun: run, maxSeq: 1)
+            check(reading.gaps == (gap ? [.rotated] : []), recorder.fixtureState())
+            let rows = D.Snapshot([.init(source: .guard, slot: n, bytes: read(slot(.guard, n)))]).events
+            check(rows.first?.run == run && rows.first?.kind == .runOpen && rows.first?.build == D.Release.current?.build)
+            check(recorder.begin() != nil)
+            recorder.tick()
+            check(!read(slot(.guard, n)).contains(bad))
+        }
+        func refuse(_ reason: D.Gap) {
+            let recorder = R.fixture(context, home: path)
+            check(recorder.begin() == nil && recorder.reading(snapshotRun: nil, maxSeq: nil).gaps.contains(reason),
+                  recorder.fixtureState())
+        }
+    }
+
+    static func rotation() {
+        let h = Home()
+        defer { h.clean() }
+        var first = event(1)
+        if D.Release.current?.build == 49 {
+            first = Data(String(decoding: first, as: UTF8.self)
+                .replacingOccurrences(of: #""build":49"#, with: #""build":47"#).utf8)
+            check(D.Event.decode(first)?.build == 47)
+        }
+        let original = head(.guard, 0, 1) + first
+        put(h.slot(), original)
+        for n in 1...3 { h.start(UInt64(n + 1), slot: n, gap: false) }
+        check(read(h.slot()) == original)
+        h.start(5, gap: false)
+        check(mode(h.dir(saved: true)) == 0 && read(h.slot()) != original)
+    }
+
+    static func recovery() {
+        let h = Home()
+        defer { h.clean() }
+        let mixed = head(.guard, 0, 9) + event(9) + bad
+        let good = head(.helper, 0, 4) + D.Event(os: "15.0.0", arch: .arm64, src: .helper,
+            client: .gui, segment: 1, run: 4, op: 2, seq: 1, utc: date, monoMs: 0,
+            kind: .start, phase: .begin, result: .ok).encoded()!
+        put(h.slot(), mixed)
+        put(h.slot(.helper), good)
+        h.start(10)
+        check(read(h.slot(saved: true)) == mixed && read(h.slot(.helper)) == good)
+        h.start(11, slot: 1)
+        let again = head(.guard, 2, 12) + bad
+        put(h.slot(.guard, 2), again)
+        h.refuse(.invalid)
+        check(read(h.slot(saved: true)) == mixed && read(h.slot(.guard, 2)) == again)
+    }
+
+    static func interrupted(_ phase: Int) {
+        let h = Home()
+        defer { h.clean() }
+        let bytes = bad + event(40)
+        put(h.slot(), bytes)
+        put(h.slot(.guard, 1), head(.guard, 1, 41) + bad)
+        let result = R.recoveryFixture(home: h.path) {
+            switch phase {
+            case 0: return getxattr(h.dir(), "com.claudeguard.recovery49", nil, 0, 0, 0) < 0
+            case 1: return mode(h.dir(saved: true)) == 0
+            case 2: return mode(h.slot(saved: true)) != 0o400
+            default: return mode(h.dir(saved: true)) != 0o500
+            }
+        }
+        check(result == .timeout, "\(phase) \(String(describing: result))")
+        h.start(42)
+        check(read(h.slot(saved: true)) == bytes && mode(h.dir(saved: true)) == 0o500)
+        h.start(43, slot: 1)
+    }
+
+    static func full() {
+        let h = Home()
+        defer { h.clean() }
+        func fill(_ src: D.Source, _ n: Int) -> Data {
+            let data = head(src, n, UInt64(100 + n))
+            return data + Data(repeating: 65, count: 262143 - data.count) + Data([10])
+        }
+        for src in D.Source.allCases {
+            for n in 0..<4 { put(h.slot(src, n), fill(src, n)) }
+        }
+        h.start(104)
+        for src in D.Source.allCases {
+            check(mode(h.dir(src, saved: true)) == 0o500)
+            for n in 0..<4 {
+                let file = h.slot(src, n, saved: true)
+                check(mode(file) == 0o400 && read(file) == fill(src, n))
+            }
+        }
+        h.start(105, slot: 1)
+        check(chmod(h.slot(.helper, saved: true), 0o600) == 0)
+        h.refuse(.noAccess)
+    }
+
+    static func refuse(_ n: Int) {
+        let h = Home()
+        defer { h.clean() }
+        let original = head(.guard, 0, 9) + bad
+        put(h.slot(), original)
+        let other = h.slot(.helper)
+        var fd: Int32 = -1
+        defer { if fd >= 0 { close(fd) } }
+        var reason = D.Gap.noAccess
+        switch n {
+        case 0, 1:
+            fd = open(n == 0 ? h.root : h.slot(), O_RDONLY)
+            check(fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) == 0)
+            reason = .busy
+        case 2: check(chmod(h.slot(), 0o644) == 0)
+        case 3: check(link(h.slot(), other) == 0)
+        case 4: check(symlink(h.slot(), other) == 0)
+        case 5: put(other, Data(repeating: 1, count: 262145))
+        case 6: check(symlink(h.dir(), h.dir(saved: true)) == 0)
+        case 7: put(other, bad); reason = .invalid
+        case 8: put(other, head(.helper, 0, .max)); reason = .invalid
+        case 9: put(h.slot(.guard, 4), bad); reason = .invalid
+        default: check(chmod(h.dir(), 0o755) == 0)
+        }
+        h.refuse(reason)
+        check(read(h.slot()) == original && (n == 6 || mode(h.dir(saved: true)) == 0))
+    }
+
+    static func main() {
+        rotation()
+        recovery()
+        for phase in 0...3 { interrupted(phase) }
+        full()
+        for n in 0...10 { refuse(n) }
+        print("Recovery49 build \(D.Release.current!.build) passed rotation, mixed source, repeat, four interruptions, 3 MiB, 11 refusals")
+    }
+}
