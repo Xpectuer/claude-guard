@@ -1,0 +1,50 @@
+Offline synthetic fragments only. Fence before execution. No real ACL, chown, launchd, product or installer.
+python3 -B mvp/tests/build50/Runtime50.py -v
+test_cleanup (__main__.Regression.test_cleanup) ... ok
+test_derived (__main__.Regression.test_derived) ... ok
+test_services (__main__.Regression.test_services) ... ok
+test_base_replacement_only (__main__.Runtime.test_base_replacement_only) ... ok
+test_busy (__main__.Runtime.test_busy) ... ok
+test_helper (__main__.Runtime.test_helper) ... ok
+test_links_in_full_install (__main__.Runtime.test_links_in_full_install) ... ok
+test_modes (__main__.Runtime.test_modes) ... ok
+test_payloads (__main__.Runtime.test_payloads) ... ok
+test_shell_inheritance (__main__.Runtime.test_shell_inheritance) ... ok
+test_subdirs (__main__.Runtime.test_subdirs) ... ok
+test_swap (__main__.Runtime.test_swap) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 2.132s
+
+OK
+start-body ba66132747c698f9ca15638b055a04b90105522814c5dbba4bc0a723690a6815
+start-helper 0ed1f0d2e5cd75053959d873193e9996c287956912a9f91d77ba53900c7fa531
+stop-body a977ee3b5db09ee503a255c948b7253d2dbef05bdec60cb0ad26d1e048f154de
+stop-helper f6b72fc78f284d73b0f136329455580cfd4aa8bcda28f3bd247831763a2adab7
+python3 -OB mvp/tests/build50/Runtime50.py -v
+test_cleanup (__main__.Regression.test_cleanup) ... ok
+test_derived (__main__.Regression.test_derived) ... ok
+test_services (__main__.Regression.test_services) ... ok
+test_base_replacement_only (__main__.Runtime.test_base_replacement_only) ... ok
+test_busy (__main__.Runtime.test_busy) ... ok
+test_helper (__main__.Runtime.test_helper) ... ok
+test_links_in_full_install (__main__.Runtime.test_links_in_full_install) ... ok
+test_modes (__main__.Runtime.test_modes) ... ok
+test_payloads (__main__.Runtime.test_payloads) ... ok
+test_shell_inheritance (__main__.Runtime.test_shell_inheritance) ... ok
+test_subdirs (__main__.Runtime.test_subdirs) ... ok
+test_swap (__main__.Runtime.test_swap) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 2.150s
+
+OK
+start-body ba66132747c698f9ca15638b055a04b90105522814c5dbba4bc0a723690a6815
+start-helper 0ed1f0d2e5cd75053959d873193e9996c287956912a9f91d77ba53900c7fa531
+stop-body a977ee3b5db09ee503a255c948b7253d2dbef05bdec60cb0ad26d1e048f154de
+stop-helper f6b72fc78f284d73b0f136329455580cfd4aa8bcda28f3bd247831763a2adab7
+Syntax OK. SHA-256:
+349bfd7b319c07bf6bc5ba7420a8c6806cc3cf53e942b2e908d313050f93c51a  mvp/app/Resources/start-mihomo.sh
+6fa2fd618282f8417d0fd4309f35d0b0e489b4af0b6541bfdca898bdf3407269  mvp/app/Resources/stop-mihomo.sh
+b46afaf9ac61e2ba28eaa920da14eb86c53147c2004fe73e5e1593e8cb3183d3  mvp/cli/session.sh
+3ebfed9aa4ea016a3d4788fe474cb339d169ab46d2b18c72380a52474bef4df8  mvp/tests/build50/Runtime50.py

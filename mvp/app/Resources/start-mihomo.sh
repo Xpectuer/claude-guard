@@ -698,7 +698,7 @@ prepare48() {
   /usr/bin/pgrep -f 'claude-guard-service' >/dev/null 2>&1
   [ "$?" = 1 ] || return 1
   query48 "$LABEL48" && [ -z "$info48" ] && quiet48 || return 1
-  for p in "$META48/"*.plist "$MARK48" "$CFG" "$RUN48/identity" "$PIDF" "$ROUTES_OWNED" "$DNS_SESSION" "$TUN_NAME_FILE"; do absent48 "$p" || return 1; done
+  for p in "$META48/"*.plist "$MARK48" "$CFG" "$ENGINE" "$RUN48/identity" "$PIDF" "$ROUTES_OWNED" "$DNS_SESSION" "$TUN_NAME_FILE"; do absent48 "$p" || return 1; done
   for p in "$CONSOLE_HOME" "$CONSOLE_HOME/Library" "$CONSOLE_HOME/Library/Application Support" "$RUNTIME_DIR"; do
     [ -d "$p" ] && [ ! -L "$p" ] || return 1
   done
