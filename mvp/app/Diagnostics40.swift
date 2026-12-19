@@ -142,7 +142,7 @@ enum Diagnostics40 {
             return Release(["CFBundleIdentifier": "com.claudeguard.mvp", "CFBundleExecutable": "ClaudeGuardMVP",
                             "CFBundleShortVersionString": "0.3.6", "CFBundleVersion": "43"])
             #else
-            guard let release = embedded(), release.app == "0.3.6", release.build == 49 else { return nil }
+            guard let release = embedded(), release.app == "0.3.6", release.build == 50 else { return nil }
             #if AGENT_CLI
             // A standalone CLI has only the embedded copy. In the distribution
             // also check the enclosing app, independently of the working directory.
@@ -162,7 +162,7 @@ enum Diagnostics40 {
         }()
 
         static func supportsStop46(_ build: Int?) -> Bool {
-            build == 46 || build == 47 || build == 48 || build == 49
+            build == 46 || build == 47 || build == 48 || build == 49 || build == 50
         }
 
         static func supportsEvidence44(_ build: Int) -> Bool {
@@ -176,7 +176,7 @@ enum Diagnostics40 {
             if build == 40 || build == 43 { return true }
             // Build 47 used the 46 wire format. No probe-specific keys are
             // added to the canonical encoder, including for historical reads.
-            return current?.build == 49 && supportsEvidence44(build)
+            return current?.build == 50 && supportsEvidence44(build)
         }
     }
 
@@ -813,7 +813,7 @@ extension Diagnostics40 {
             }
             // Historical rows, even a clean runEnd, cannot attest to a live
             // recorder. Only the leased run's matching cut can do that.
-            if Release.current?.build == 49, watermark == nil || rows.last?.build != 49 {
+            if Release.current?.build == 50, watermark == nil || rows.last?.build != 50 {
                 self.gaps.insert(.incomplete)
             }
             if versions.count > 1 { self.gaps.insert(.unknown) }
@@ -945,7 +945,7 @@ extension Diagnostics40 {
                     body.append(lines[i])
                 }
             }
-            let uncertain = exporter.build == 49 && !gaps.isEmpty
+            let uncertain = exporter.build == 50 && !gaps.isEmpty
             let cause = uncertain && evidence.cause == "noIncident" ? "unknown" : evidence.cause
             let note = uncertain ? "本次记录不完整，无法判断是否发生故障" :
                 evidence.cause == "noIncident" ? "可读取时段内未见断线或失败记录" : "仅列可证记录"

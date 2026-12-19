@@ -1014,7 +1014,8 @@ extension Diagnostics40Recorder {
             let latest = slots[src]?.values.max { $0.header.segment < $1.header.segment }
             let generation = latest?.header.segment ?? 0
             row.segment = max(1, generation)
-            guard let estimate = row.encoded(), row.run == run else { throw Failure(.invalid) }
+            guard row.build == D.Release.current?.build, let estimate = row.encoded(),
+                  row.run == run else { throw Failure(.invalid) }
             let rotate = latest?.header.run != run || latest?.fragment == true ||
                 (latest?.size ?? 0) + estimate.count > Self.limit
             if rotate {
