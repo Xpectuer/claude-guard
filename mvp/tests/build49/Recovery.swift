@@ -112,6 +112,7 @@ import Foundation
         check(read(h.slot(saved: true)) == mixed && read(h.slot(.guard, 2)) == again)
     }
 
+    #if !BASELINE48
     static func interrupted(_ phase: Int) {
         let h = Home()
         defer { h.clean() }
@@ -132,6 +133,7 @@ import Foundation
         h.start(43, slot: 1)
     }
 
+    #endif
     static func full() {
         let h = Home()
         defer { h.clean() }
@@ -183,10 +185,57 @@ import Foundation
         check(read(h.slot()) == original && (n == 6 || mode(h.dir(saved: true)) == 0))
     }
 
+    static func upgrade(_ slots: Int) {
+        let h = Home()
+        defer { h.clean() }
+        for i in 0..<slots {
+            let run = UInt64(i + 1)
+            var row = D.Event.decode(event(run))!
+            row.segment = run
+            let old = String(decoding: row.encoded()!, as: UTF8.self)
+                .replacingOccurrences(of: "\"build\":\(row.build),", with: "\"build\":47,")
+            put(h.slot(.guard, i), head(.guard, i, run) + Data(old.utf8))
+        }
+        let original = read(h.slot())
+        if D.Release.current?.build == 48 {
+            h.refuse(.invalid)
+            check(read(h.slot()) == original)
+            return
+        }
+        let run = UInt64(slots + 1)
+        do {
+            let recorder = R.fixture(context, home: h.path)
+            guard let action = recorder.begin() else { fatalError("missing new action") }
+            recorder.observe(action, .init(kind: .config, phase: .decision, result: .fail, reason: .config))
+            recorder.finish(action, result: .fail, coverage: .allBranchesObserved)
+            recorder.tick()
+            let bytes = read(h.slot(.guard, slots % 4))
+            let snapshot = D.Snapshot([.init(source: .guard, slot: slots % 4, bytes: bytes)])
+            check(snapshot.events.first?.run == run && snapshot.events.first?.kind == .runOpen)
+            check(snapshot.events.count == 4 && snapshot.events.allSatisfy { $0.build == 49 })
+            let cut = recorder.reading(snapshotRun: run, maxSeq: 4)
+            let evidence = D.Evidence(events: snapshot.events, gaps: cut.gaps, watermark: cut.watermark)
+            let report = D.Report(evidence, context: .init(generatedUTC: date, os: "15.0.0", arch: .arm64))!
+            check(String(decoding: report.bytes, as: UTF8.self).contains("cause=config"))
+            check(mode(h.dir(saved: true)) == 0)
+        }
+        h.start(run + 1, slot: (slots + 1) % 4, gap: false)
+    }
+
     static func main() {
+        check(D.Release.current?.build == Int(CommandLine.arguments[1]))
+        upgrade(1)
+        upgrade(4)
+        if D.Release.current?.build == 48 {
+            print("48 reproduced invalid on one and four slots of 47")
+            return
+        }
+        print("49 accepted 47, recorded first failure, reported and reopened")
         rotation()
         recovery()
+        #if !BASELINE48
         for phase in 0...3 { interrupted(phase) }
+        #endif
         full()
         for n in 0...10 { refuse(n) }
         print("Recovery49 build \(D.Release.current!.build) passed rotation, mixed source, repeat, four interruptions, 3 MiB, 11 refusals")

@@ -576,6 +576,12 @@ extension Diagnostics40 {
                 priorRun = run
                 let opened = first.kind == .runOpen
                 if !opened { self.gaps.insert(.incomplete) }
+                // An available run envelope must agree with the operation.
+                // Do not let a different operation poison a valid sibling.
+                let envelope = group.filter { $0.kind == .runOpen || $0.kind == .runEnd }
+                let uniformEnvelope = envelope.count <= 2 &&
+                    envelope.filter { $0.kind == .runOpen }.count <= 1 &&
+                    envelope.filter { $0.kind == .runEnd }.count <= 1
                 var previous: Event?
                 var duplicates = Set<UInt64>()
                 // Global sequence numbers interleave operations and sources.
@@ -667,7 +673,9 @@ extension Diagnostics40 {
                         self.gaps.insert(.clock)
                     }
                     let generations = Set(action.compactMap(\.generation))
-                    if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
+                    if !uniformEnvelope ||
+                        !envelope.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
+                        !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
                         generations.count > 1 {
                         self.gaps.insert(.invalid)
                         excluded46.insert(key)

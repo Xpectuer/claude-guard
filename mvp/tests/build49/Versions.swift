@@ -109,7 +109,7 @@ import Foundation
                     precondition(!text.contains(forbidden), forbidden)
                 }
             }
-            for i in 1...7 {
+            for i in rows.indices {
                 var bad = rows
                 bad[i].build = version == 49 ? 47 : 49
                 reject(bad)
