@@ -3552,9 +3552,11 @@ final class AppModel: ObservableObject {
             source = try Handoff48.create(Data(yaml.utf8), at: Env.runtimeYAML.path)
             observation?.result(.config, true)
         } catch {
-            earlyFailure(.config, .config)
+            let preflight = preparation == .preflight
+            if preflight { earlyFailure(.preflight, .preflight) }
+            else { earlyFailure(.config, .config) }
             lastDiagnosticFailure = DiagnosticFailureSummary(
-                stage: "生成配置",
+                stage: preflight ? "连接前预检" : "生成配置",
                 reason: Redactor.sanitizeDiagnostic((error as? LocalizedError)?.errorDescription ?? "\(error)")
             )
             phase = .connectFailed(preparation)
@@ -3584,7 +3586,9 @@ final class AppModel: ObservableObject {
 
         observation?.result(.validate, true)
         guard let token = reservation, (try? token.publish(source)) != nil else {
-            earlyFailure(.config, .config)
+            // Validation passed. This is a guard-side start decision, before helper dispatch.
+            earlyFailure(.attempt, .start)
+            lastDiagnosticFailure = DiagnosticFailureSummary(stage: "隧道交接", reason: "无法发布启动交接信息")
             phase = .connectFailed(.handoff)
             attemptFailure = .init(.handoff)
             refreshEnvironment(loadKey: false)
@@ -3839,7 +3843,10 @@ final class AppModel: ObservableObject {
             logTail = ""
             refreshEnvironment(loadKey: false)
             token.emit(lastResidual44)
-            if lastResidual44 == [.noResidual] { connection44 = Recovery44(generation: 0) }
+            if lastResidual44 == [.noResidual] {
+                if rollbackReason != nil { attemptFailure = .init(rollbackStage, cleanup: .confirmed) }
+                connection44 = Recovery44(generation: 0)
+            }
             return
         }
 
@@ -3858,6 +3865,12 @@ final class AppModel: ObservableObject {
         token.emit(stop)
         guard epoch == sessionGeneration else { resultCode = .unknown; return }
 
+        // Keep the original branch predicate. Only structured evidence confirms cancellation.
+        func showAuthorizationResult() {
+            let clean = lastResidual44 == [.noResidual] && !phase.isRecovery && !phase.isConnected
+            attemptFailure = .init(cancelled ? .cancelled : .authorization,
+                                   cleanup: clean ? .none : .unconfirmed, duringDisconnect: true)
+        }
         if result.status != 0 && Self.isAuthorizationCancelled(result.output) {
             if cancelled { observation?.decision(kind, .authorization, cancelled: true) }
             resultCode = cancelled ? .cancelled : .unknown
@@ -3873,6 +3886,7 @@ final class AppModel: ObservableObject {
             }
             refreshEnvironment(loadKey: false)
             token.emit(lastResidual44)
+            showAuthorizationResult()
             return
         }
 
@@ -3890,6 +3904,9 @@ final class AppModel: ObservableObject {
             refreshEnvironment(loadKey: false)
             if lastResidual44 != [.noResidual] { token.emit(lastResidual44) }
             if phase == .idle { phase = .disconnectFailed }
+            if cancelled || stop.contains(.authDenied) || stop.contains(.authTimeout) {
+                showAuthorizationResult()
+            }
             return
         }
 

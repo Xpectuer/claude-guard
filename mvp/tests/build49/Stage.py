@@ -30,20 +30,26 @@ body = body.replace('private func connectObserved', 'func connectObserved')
 body = body.replace("Shell.", "FakeShell.").replace("FakeShell.run(", "FakeShell.validate(")
 body = body.replace('FileManager.default.createDirectory', 'Fake.createDirectory').replace('close(', 'Fake.close(')
 body = body.replace('Date()', 'Fake.clock()').replace('try? await Task.sleep(nanoseconds: 2_000_000_000)', 'Fake.tick += 61')
-# Exclude instrumentation and post-success identity collection, preserving all decisions.
+# Preserve the early decision call and record its typed arguments in the fixture.
+body = body.replace('observation?.decision(kind, reason)', 'Fake.record(kind, reason)')
+# Exclude other instrumentation and post-success identity collection.
 body = body[:body.index('                    let snapshot = Self.collectEnvironment()')] + body[body.index('                    return\n                }\n                leakReason'):]
 body = '\n'.join(line for line in body.splitlines() if not any(word in line for word in
     ('observation', 'Diagnostics40Trace', 'outcome =', 'coverage =', 'connection44.emit')))
 body = body.replace('        // Save evidence before rollback.', '        _ = failedCheck')
 installed = method('installed(required:').replace('FileManager.default.contentsEqual', 'Fake.contentsEqual')
 code = (here / 'Stage.swift').read_text().replace('// GATE', installed + '\n' + gate).replace('// CONNECT', body)
+disconnect = section('    private func disconnectObserved(', '\n    }') + '\n    }'
+disconnect = disconnect.replace('private func disconnectObserved', 'func disconnectObserved')
+disconnect = disconnect.replace('Shell.stopAsAdmin', 'FakeShell.stopAsAdmin')
+disconnect = disconnect.replace('FileManager.default.fileExists', 'Fake.fileExists')
+disconnect = disconnect.replace('URL(fileURLWithPath: Probe44.guiMarker)', 'Env.runtimeDir')
+code = code.replace('// DISCONNECT', disconnect)
 code = code.replace('// EVENTS', method('stopEvents(')).replace('// CANCEL', method('isAuthorizationCancelled('))
 code = code.replace('// VERIFIER', section('enum ConnectVerifier {', '\nenum Prober'))
 code = code.replace('// RESULT', section('struct CommandResult {', '\nenum Shell'))
 assert 'Text(message)' in src and 'if let message = model.presentation.recentFailure' in src
 assert '.onChange(of: p.announcementText)' in src and 'liveProxy: liveProxy, failure: attemptFailure' in src
-assert 'monitor ? .protection : .exitMismatch' in src
-assert 'if rollbackReason != nil && lastResidual44 == [.noResidual]' in src
 Fence.selftest()
 fixtures = [core, code, (here.parent / 'Menu036CoreUT.swift').read_text()]
 for fragment in fixtures:

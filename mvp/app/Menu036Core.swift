@@ -126,7 +126,16 @@ struct MainWindowPresentation: Equatable {
                         hasConflictingTun: hasConflictingTun, hasLegacyServiceWarning: hasLegacyServiceWarning,
                         hasTailscaleDNSWarning: hasTailscaleDNSWarning, transientNotice: transientNotice,
                         liveProxy: liveProxy)
-        guard !phase.isBusy, !phase.isConnected else { return view }
+        guard !phase.isBusy else { return view }
+        if phase.isConnected {
+            // A cancelled manual stop can leave the verified session active.
+            if let failure, failure.duringDisconnect {
+                let notice = failure.message(disconnected: false)
+                view.hint = (liveProxy ?? .unknown).notice.map { $0 + notice } ?? notice
+                view.recentFailure = view.hint
+            }
+            return view
+        }
         let current: MenuInputs.AttemptFailure
         if let failure { current = failure }
         else if case .connectFailed(let kind) = phase { current = .init(kind) }
@@ -469,10 +478,12 @@ struct MenuInputs: Equatable {
         enum Cleanup { case none, unconfirmed, confirmed }
         let kind: ConnectFailureKind
         let cleanup: Cleanup
+        let duringDisconnect: Bool
 
-        init(_ kind: ConnectFailureKind, cleanup: Cleanup = .none) {
+        init(_ kind: ConnectFailureKind, cleanup: Cleanup = .none, duringDisconnect: Bool = false) {
             self.kind = kind
             self.cleanup = cleanup
+            self.duringDisconnect = duringDisconnect
         }
 
         func message(disconnected: Bool) -> String {
@@ -481,8 +492,8 @@ struct MenuInputs: Equatable {
             case .preflight: return "启动前检查未通过，尚未核验出口。"
             case .configuration: return "配置生成失败，尚未核验出口。"
             case .validation: return "配置校验失败，尚未核验出口。"
-            case .cancelled: return "已取消授权，尚未核验出口。"
-            case .authorization: return "授权结果未确认，尚未核验出口。"
+            case .cancelled: return duringDisconnect ? "已取消授权。" : "已取消授权，尚未核验出口。"
+            case .authorization: return duringDisconnect ? "授权结果未确认。" : "授权结果未确认，尚未核验出口。"
             case .startFailed: return "隧道启动失败，授权结果未确认，尚未核验出口。"
             case .handoff: return "隧道交接失败，尚未核验出口。"
             case .timeout: stage = "出口核验超时"

@@ -4,6 +4,12 @@ import Foundation
 // VERIFIER
 enum Fake {
     static var scenario = ""
+    static var didStop: (() -> Void)?
+    static var decisions = [Decision]()
+    static func record(_ kind: Diagnostics40.Kind, _ reason: Diagnostics40.Reason) {
+        decisions.append(Decision(kind: kind, reason: reason))
+    }
+    static func fileExists(atPath: String) -> Bool { scenario == "files" }
     static var tick = 0
     static var calls = ""
     static func clock() -> Date { Date(timeIntervalSince1970: Double(tick)) }
@@ -17,7 +23,7 @@ enum Fake {
 }
 enum Env {
     static let runtimeDir = URL(string: "fixture:local")!
-    static let resources = runtimeDir
+    static let resources = runtimeDir, pidFile = runtimeDir
     static let runtimeYAML = runtimeDir, mihomoPath = runtimeDir, validateDir = runtimeDir, startScript = runtimeDir
 }
 enum Probe44 {
@@ -43,11 +49,16 @@ enum Handoff48 {
         !(name == "com.claudeguard.service" && Fake.scenario == "oldService")
     }
     // GATE
-    static func acquire() -> Int32? { 1 }
+    static func stopTicket() -> String? { nil }
+    static func acquire() -> Int32? { Fake.scenario == "lock" ? nil : 1 }
     static func removePrivate(_ path: String, expected: stat? = nil) -> Bool { true }
-    static func create(_ data: Data, at: String) throws -> stat { Fake.calls += "W"; return stat() }
+    static func create(_ data: Data, at: String) throws -> stat {
+        Fake.calls += "W"
+        if Fake.scenario == "write" { throw Failure.unsafe }
+        return stat()
+    }
     struct Reservation {
-        let current = true
+        var current: Bool { Fake.scenario != "secondCheck" }
         init() throws {}
         func withdraw() {}
         func publish(_ source: stat) throws {
@@ -71,6 +82,13 @@ enum FakeShell {
     }
     static func stopAsAdmin(_ ticket: String?) -> CommandResult {
         Fake.calls += "S"
+        Fake.didStop?()
+        if Fake.scenario.hasPrefix("cancel") || Fake.scenario.hasPrefix("manualCancel") {
+            return .init(status: 1, output: "0:42: cancelled (-128)")
+        }
+        if Fake.scenario.hasPrefix("ambiguous") { return .init(status: 1, output: "canceled sentinel") }
+        if Fake.scenario == "denyStop" { return .init(status: 1, output: "0:42: denied (-60005)") }
+        if Fake.scenario == "otherCancel" { return .init(status: 1, output: "0:42: error (-60006)") }
         return .init(status: Fake.scenario == "stop" ? 1 : 0, output: "")
     }
 }
@@ -80,7 +98,9 @@ enum TunProbe {
     static func foreignPrefixMessage(_ value: String) -> String { value }
     static func conflictingTun() -> String? { nil }
     static func defaultInterface() -> String { "fixture" }
-    static func ourProcessRunning() -> Bool { false }
+    static func residualSample() -> Bool { Fake.calls += "L"; return true }
+    static func coreSample() -> Recovery44.Core { Fake.calls += "C"; return .init() }
+    static func ourProcessRunning() -> Bool { ["manualCancelLive", "cancelDirty"].contains(Fake.scenario) }
     static func residualTun() -> String? { nil }
     static func failureSnapshot(report: String = "") -> String { "" }
     static func diagnosticReport() -> String { "" }
@@ -119,11 +139,47 @@ enum ConfigBuilder {
     }
 }
 enum Diagnostics40 {
-    enum Kind { case preflight, config, validate }
-    enum Reason { case preflight, config, validate, routeUnconfirmed, tunUnconfirmed, probeUnconfirmed }
+    enum Kind { case preflight, config, validate, attempt, rollback, disconnect, residual }
+    enum Outcome { case ok, fail, cancelled, unknown }
+    enum Reason { case preflight, config, validate, start, authorization, stop, residual, routeUnconfirmed, tunUnconfirmed, probeUnconfirmed }
+}
+struct Decision: Equatable {
+    let kind: Diagnostics40.Kind
+    let reason: Diagnostics40.Reason
+}
+struct Diagnostics40Trace {
+    static let current: Diagnostics40Trace? = .init()
+    enum Stop { case monitor, manual, rollback }
+    func begin(_ kind: Diagnostics40.Kind) {}
+    func result(_ kind: Diagnostics40.Kind, outcome: Diagnostics40.Outcome) {}
+    func result(_ kind: Diagnostics40.Kind, _ success: Bool) {}
+    func finish(_ result: Diagnostics40.Outcome) {}
+    func decision(_ kind: Diagnostics40.Kind, _ reason: Diagnostics40.Reason, cancelled: Bool = false) {
+        Fake.record(kind, reason)
+    }
+    func stopping(_ kind: Stop, generation: Int, baseline: Int?, pid: Int?, name: String?) -> Int { 1 }
+    func stopped(_ call: Int?, status: Int32, events: [Recovery44.Event]) {}
 }
 struct Recovery44 {
-    enum Event { case stopOK, stopFailed, authUnknown, authCancelled, authDenied, authTimeout, noResidual }
+    enum Marker {
+        case absent
+        static func read(_ url: URL) -> Self { .absent }
+    }
+    struct Core { let pids = [Int]() }
+    struct Check {
+        let core: Core
+        let residual: Bool
+        var eligible: Bool { Fake.scenario != "ineligible" }
+        let cliActive = false
+        let observedInterface: String? = nil
+        var events: [Event] {
+            ["empty", "emptyUnknown", "files"].contains(Fake.scenario) ? [.noResidual] : [.pendingCore]
+        }
+    }
+    let baseline46: Int? = nil
+    func emit(_ events: [Event]) {}
+    func coreEvent(_ core: Core) -> Event { .coreMissing }
+    enum Event { case stopMonitor, stopManual, stopOther, coreMissing, cleanupUnknown, pendingCore, stopOK, stopFailed, authUnknown, authCancelled, authDenied, authTimeout, noResidual }
     let generation: Int
     var issuedTicket: String?
     // EVENTS
@@ -150,7 +206,19 @@ final class Fixture {
     var lastResidual44: [Recovery44.Event] = [.noResidual]
     func loadTeamKey() { fatalError() }
     func refreshEnvironment(loadKey: Bool) {
-        if Fake.scenario == "refresh" { lastResidual44 = [.authUnknown]; phase = .needsDisconnect }
+        if Fake.calls.hasPrefix("L") { Fake.calls += "F" }
+        switch Fake.scenario {
+        case "refresh", "emptyUnknown", "ambiguousUnknown", "cancelUnknown": lastResidual44 = [.cleanupUnknown]
+        case "dirty", "cancelDirty", "manualCancelLive": lastResidual44 = [.pendingCore]
+        default: lastResidual44 = [.noResidual]
+        }
+        switch phase {
+        case .idle, .connectFailed:
+            if lastResidual44 != [.noResidual] { phase = .needsDisconnect }
+        case .disconnectFailed, .needsDisconnect:
+            if lastResidual44 == [.noResidual] { phase = .idle }
+        default: break
+        }
     }
     func readback44() -> Bool { Fake.calls += "R"; return Fake.scenario != "dirty" }
     func saveDiagnostics(_ message: String) {}
@@ -158,10 +226,12 @@ final class Fixture {
     static func regionDisplayName(from: String?) -> String? { nil }
     // CANCEL
     // CONNECT
+    // DISCONNECT
 
     static func main() async {
         let model = Fixture()
         for (scenario, stage, calls) in [
+            ("lock","启动前检查",""), ("secondCheck","启动前检查",""), ("write","配置生成","W"),
             ("oldService","启动前检查",""), ("oldHelper","启动前检查",""), ("proxy","启动前检查",""),
             ("config","配置生成",""), ("validation","配置校验","WV"), ("publish","交接失败","WV"),
             ("cancel","已取消授权","WVA"), ("unknown","授权结果未确认","WVA"),
@@ -174,10 +244,22 @@ final class Fixture {
         ] {
             Fake.scenario = scenario
             Fake.calls = ""
+            Fake.decisions = []
             model.phase = .idle
             model.lastResidual44 = [.noResidual]
             await model.connectObserved()
             precondition(Fake.calls == calls, scenario)
+            func expect(_ kind: Diagnostics40.Kind, _ reason: Diagnostics40.Reason, _ summary: String) {
+                precondition(Fake.decisions == [.init(kind: kind, reason: reason)], scenario)
+                precondition(model.lastDiagnosticFailure?.stage == summary, scenario)
+            }
+            switch scenario {
+            case "lock", "secondCheck", "oldService", "oldHelper", "proxy": expect(.preflight, .preflight, "连接前预检")
+            case "config", "write": expect(.config, .config, "生成配置")
+            case "validation": expect(.validate, .validate, "配置校验")
+            case "publish": expect(.attempt, .start, "隧道交接")
+            default: precondition(Fake.decisions.isEmpty)
+            }
             let p = MainWindowPresentation.resolve(phase: model.phase, teamKeyStatus: model.teamKeyStatus,
                 proxyState: model.proxyState, cliSessionActive: false, hasForeignHalfRoute: false,
                 hasConflictingTun: false, hasLegacyServiceWarning: scenario == "plistOnly",
@@ -194,6 +276,78 @@ final class Fixture {
             if model.phase.isRecovery { precondition(p.ctaAction == .disconnect && !hint.hasPrefix(stage)) }
             if scenario == "unknown" { precondition(!hint.contains("已取消")) }
         }
-        print("Stage49 passed 21 synthetic cases")
+        print("Stage49 passed 24 connection cases including typed decision and summary checks")
+        await disconnectCases()
+    }
+}
+
+extension Fixture {
+    static func disconnectCases() async {
+        typealias Failure = MenuInputs.AttemptFailure
+        let live = MenuInputs.Phase.connected(ip: "fixture", region: nil)
+        let cases: [(String, String, MenuInputs.Phase, ConnectFailureKind?, Failure.Cleanup)] = [
+            ("ineligible", "LC", .disconnectFailed, .protection, .unconfirmed),
+            ("empty", "LCF", .idle, .protection, .confirmed),
+            ("emptyUnknown", "LCF", .needsDisconnect, .protection, .unconfirmed),
+            ("files", "LCSRF", .connectFailed(.protection), .protection, .confirmed),
+            ("normal", "LCSRF", .connectFailed(.exitMismatch), .exitMismatch, .confirmed),
+            ("dirty", "LCSRF", .disconnectFailed, .protection, .unconfirmed),
+            ("refresh", "LCSRF", .needsDisconnect, .protection, .unconfirmed),
+            ("stop", "LCSRF", .disconnectFailed, .protection, .unconfirmed),
+            ("cancelClean", "LCSF", .idle, .cancelled, .none),
+            ("cancelDirty", "LCSF", .disconnectFailed, .cancelled, .unconfirmed),
+            ("cancelUnknown", "LCSF", .needsDisconnect, .cancelled, .unconfirmed),
+            ("ambiguousClean", "LCSF", .idle, .authorization, .none),
+            ("ambiguousUnknown", "LCSF", .needsDisconnect, .authorization, .unconfirmed),
+            ("denyStop", "LCSRF", .disconnectFailed, .authorization, .unconfirmed),
+            ("otherCancel", "LCSRF", .disconnectFailed, .cancelled, .unconfirmed),
+            ("manualCancelIdle", "LCSF", .idle, .cancelled, .none),
+            ("manualCancelLive", "LCSF", live, .cancelled, .unconfirmed),
+            ("manual", "LCSRF", .idle, nil, .none)
+        ]
+        for (name, calls, phase, kind, cleanup) in cases {
+            Fake.scenario = name
+            Fake.calls = ""
+            Fake.decisions = []
+            let model = Fixture()
+            model.phase = live
+            model.lastResidual44 = [.cleanupUnknown]
+            let manual = name.hasPrefix("manual")
+            await model.disconnectObserved(rollbackReason: manual ? nil : "sentinel", monitor: !manual && name != "normal")
+            precondition(Fake.calls == calls && model.phase == phase, name)
+            let p = MainWindowPresentation.resolve(phase: model.phase, teamKeyStatus: model.teamKeyStatus,
+                proxyState: model.proxyState, cliSessionActive: false, hasForeignHalfRoute: false,
+                hasConflictingTun: false, hasLegacyServiceWarning: false, hasTailscaleDNSWarning: false,
+                transientNotice: model.transientNotice, liveProxy: .off, failure: model.attemptFailure)
+            guard let kind else {
+                precondition(model.attemptFailure == nil && p.recentFailure == nil && p.hint == nil)
+                continue
+            }
+            let auth = kind == .cancelled || kind == .authorization
+            precondition(model.attemptFailure == Failure(kind, cleanup: cleanup, duringDisconnect: auth), name)
+            let hint = p.hint!
+            precondition(p.recentFailure == hint && p.announcementText.contains(hint), name)
+            precondition(!hint.contains("尚未核验出口") && !hint.contains("sentinel"), name)
+            precondition(hint.contains("已断开") == (cleanup == .confirmed), name)
+            precondition(hint.contains("已取消授权") == (kind == .cancelled), name)
+            precondition(hint.contains("授权结果未确认") == (kind == .authorization), name)
+            precondition(hint.contains("保护检查") == (kind == .protection), name)
+            precondition(hint.contains("出口与预期不符") == (kind == .exitMismatch), name)
+            if phase.isRecovery { precondition(p.ctaAction == .disconnect && hint.hasPrefix("上次连接"), name) }
+            if cleanup == .none { precondition(!hint.contains("清理"), name) }
+        }
+        // A superseding session must win over the late stop completion.
+        let newer = Fixture()
+        Fake.scenario = "cancelStale"
+        Fake.calls = ""
+        Fake.didStop = {
+            newer.sessionGeneration += 1
+            newer.phase = live
+            newer.attemptFailure = nil
+        }
+        await newer.disconnectObserved(rollbackReason: "sentinel")
+        Fake.didStop = nil
+        precondition(Fake.calls == "LCS" && newer.phase == live && newer.attemptFailure == nil)
+        print("Stage49 passed \(cases.count + 1) disconnectObserved cases")
     }
 }
