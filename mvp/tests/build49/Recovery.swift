@@ -46,11 +46,11 @@ import Foundation
         init() {
             let tmp = String(cString: getenv("TMPDIR")!)
             check(tmp.hasPrefix("/private/tmp/recovery49.") && !tmp.dropFirst(13).contains("/"))
-            var bytes = Array((tmp + "/ut49.XXXXXX").utf8CString)
-            path = String(cString: mkdtemp(&bytes)!)
+            path = tmp + "/ut49." + UUID().uuidString
+            check(mkdir(path, 0o700) == 0, "fixture root errno \(errno)")
             for p in ["Library", "Library/Application Support", "Library/Application Support/ClaudeGuard",
                       "Library/Application Support/ClaudeGuard/Diagnostics40"] {
-                check(mkdir(path + "/" + p, 0o700) == 0)
+                check(mkdir(path + "/" + p, 0o700) == 0, "fixture child errno \(errno)")
             }
             for src in D.Source.allCases { check(mkdir(dir(src), 0o700) == 0) }
         }
