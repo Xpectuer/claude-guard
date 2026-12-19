@@ -29,7 +29,8 @@ my @files = qw(start-helper stop-helper session.sh verify-runtime start-body sto
 my @parents = ('/', '/Library', $support, '/private', '/private/etc');
 my ($user, $home, $input, $policy, $cli, $step);
 my (%pins, %sources, %created, %published, %initial);
-my ($own_lock, $own_helper, $own_sudo, $fixed, $committed);
+my %made;
+my ($own_lock, $fixed, $committed);
 my $interrupted;
 # Darwin O_DIRECTORY (not exported by every system Perl).
 use constant DIRECTORY => 0x100000;
@@ -152,15 +153,50 @@ sub listing {
 }
 sub make_dir {
     my ($path, $mode) = @_;
+    # Intent is not ownership. Record mkdir success and pin the new inode
+    # before any ACL check, chown or chmod can fail.
+    die if $interrupted || exists $made{$path} || $pins{$path};
+    my $entry = $made{$path} = {};
     mkdir($path, 0700) or die;
-    my $fh = open_dir($path);
+    $entry->{created} = 1;
+    my @born = attributes($path);
+    my $fh = $entry->{fd} = open_dir($path);
     my @s = identity($path, $fh);
-    !$s[4] && ($s[2] & 07777) == 0700 or die;
+    "@born" eq "@s" && !$s[4] && ($s[2] & 07777) == 0700 or die;
+    $entry->{mode} = 0700;
+    $entry->{gid} = $s[5];
+    die if $interrupted;
     acl($path);
     group($fh, 0);
+    $entry->{gid} = 0;
     chmod($mode, $fh) == 1 or die;
-    $pins{$path} = $fh;
+    $entry->{mode} = $mode;
     !inspect($path, $fh, $mode, 0) or die;
+    die if $interrupted;
+    $pins{$path} = $fh;
+}
+sub remove_made {
+    my ($path) = @_;
+    my $entry = $made{$path};
+    return unless $entry && $entry->{created};
+    my $fh = $entry->{fd};
+    $fh && defined $entry->{mode} or die;
+    directory($_) for @parents;
+    if ($path ne $base) {
+        directory($base, 0755);
+        inspect($outer, $pins{$outer}, 0600, 1);
+        directory($inner, 0700) unless $path eq $inner;
+    }
+    flock($fh, LOCK_EX | LOCK_NB) or die;
+    my @s = identity($path, $fh);
+    !$s[4] && S_ISDIR($s[2]) && ($s[2] & 07777) == $entry->{mode} &&
+        $s[5] == $entry->{gid} or die;
+    acl($path);
+    my @names = entries($path);
+    !@names or die;
+    my @last = identity($path, $fh);
+    "@last" eq "@s" or die;
+    rmdir($path) or die;
 }
 sub regular {
     my ($path, $flags) = @_;
@@ -251,6 +287,7 @@ sub check {
     chain();
 }
 sub locks {
+    die if $interrupted;
     my $new = absent($outer);
     die if $new && $pins{$outer};
     my $fh = $pins{$outer} //= regular($outer, O_RDWR | ($new ? O_CREAT | O_EXCL : 0));
@@ -361,7 +398,7 @@ sub install {
     locks();
     $step = 44;
     check();
-    unless ($pins{$sudo}) { make_dir($sudo, 0755); $own_sudo = 1 }
+    make_dir($sudo, 0755) unless $pins{$sudo};
     $step = 45;
     stage("$inner/$_", $_, 0755) for @files;
     stage("$inner/account", 'account', 0600);
@@ -371,7 +408,7 @@ sub install {
     checked('/usr/sbin/visudo', '-cf', $tmp);
     check();
     $step = 48;
-    unless ($pins{$helper}) { make_dir($helper, 0755); $own_helper = 1 }
+    make_dir($helper, 0755) unless $pins{$helper};
     publish("$inner/$_", "$helper/$_") for @files, 'account';
     $step = 49;
     verify();
@@ -417,8 +454,8 @@ sub rollback {
         $s[3] == $links or die;
         unlink($p) or die;
     }
-    if ($own_helper) { identity($helper, $pins{$helper}); rmdir($helper) or die }
-    if ($own_sudo) { identity($sudo, $pins{$sudo}); rmdir($sudo) or die }
+    remove_made($helper);
+    remove_made($sudo);
     if ($fixed) {
         group($pins{$base}, 80);
         inspect($base, $pins{$base}, 0755, 0) == 80 or die;
@@ -431,15 +468,25 @@ eval { install() };
 $SIG{$_} = 'IGNORE' for qw(INT HUP TERM);
 $interrupted = 0;
 my $result = $committed ? 0 : ($step || 40);
-if ($own_lock) {
-    eval {
-        rollback() unless $committed;
-        identity($base, $pins{$base});
-        identity($outer, $pins{$outer});
-        identity($inner, $pins{$inner});
-        rmdir($inner) or die;
-        1;
-    } or $result = 54;
+my $retain_inner = 0;
+if ($own_lock && !$committed && $made{$sudo} && !$pins{$sudo}) {
+    # No staging can start until sudoers.d has its normal pin. Even when
+    # its ownership is unclear we can independently release our empty lock.
+    eval { remove_made($sudo); 1 } or $result = 54;
+} elsif ($own_lock && !$committed) {
+    unless (eval { rollback(); 1 }) {
+        $result = 54;
+        $retain_inner = 1;
+    }
+}
+# A failed mkdir never grants removal rights. An interrupted initialization
+# can own an empty inner directory before the normal lock flag is set.
+unless ($retain_inner) {
+    eval { remove_made($inner); 1 } or $result = 54;
+}
+if (!$committed && $made{$base} && $made{$base}{created} && !$pins{$outer}) {
+    # An outer lock that appeared concurrently also prevents empty rmdir.
+    eval { remove_made($base); 1 } or $result = 54;
 }
 # root.lock is permanent. Its descriptor stays locked until process exit.
 exit $result;

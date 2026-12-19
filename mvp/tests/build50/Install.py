@@ -10,7 +10,7 @@ import time
 import unittest
 
 SCRIPT = (Path(__file__).resolve().parents[2] / 'cli/install.sh').read_text()
-PIN = '897f1c1ae3462537921ae2880bf5ec69554a46cffb93b01060b818a5702a53c5'
+PIN = '758b4986573e77059bddbedbb048fba95b2569fe007bd373e69d51f42d3d1081'
 NAMES = 'start-helper stop-helper session.sh verify-runtime start-body stop-body mihomo admin.pub'.split()
 BASE = 'Library/Application Support/ClaudeGuardMVP'
 SUDO = 'private/etc/sudoers.d'
@@ -20,6 +20,7 @@ MOCK = r'''
 my $case = $ENV{CASE};
 my %gid;
 my %owner;
+my ($held, $acl_fault);
 for ('home', 'home/Library', 'home/Library/Application Support',
      'home/Library/Application Support/ClaudeGuardMVP') {
     $owner{(lstat($_))[1]} = 501;
@@ -42,6 +43,10 @@ sub group {
 sub capture {
     my ($cmd, @args) = @_;
     if ($cmd eq 'list') {
+        if (defined $acl_fault && $args[1] eq $acl_fault) {
+            undef $acl_fault unless $case =~ /:unknown$/;
+            return (1, '');
+        }
         my $acl = '';
         if ($args[1] eq $base || ($args[1] eq $helper && $case eq 'helperACL')) {
             $acl = "\n 0: group:everyone deny delete" if $case eq 'deny';
@@ -108,6 +113,66 @@ def fragment(script):
                    'return (@s[0,1,2,3], $owner{$s[1]} // 0, $gid{$s[1]} // 0);')
     code = replace(code, 'opendir(my $dir, $path) or die;',
                    'die if $case eq "unreadable" && $path eq $helper;\n    opendir(my $dir, $path) or die;')
+    code = replace(code, '    mkdir($path, 0700) or die;', r'''
+    my $kind = $path eq $base ? "base" : $path eq $sudo ? "policy" :
+               $path eq $inner ? "inner" : "helper";
+    if ($case eq "$kind:lost") {
+        mkdir($path, 0700) or die;
+        print "foreign ", (lstat($path))[1], "\n";
+    }
+    die if $case eq "$kind:mkdir";
+    mkdir($path, 0700) or die;
+    $SIG{TERM}->() if $case eq "$kind:signal";
+''')
+    code = replace(code, '    $entry->{gid} = $s[5];', r'''
+    $entry->{gid} = $s[5];
+    $acl_fault = $path if $case eq "$kind:acl" || $case eq "$kind:unknown";
+    if ($case eq "$kind:swap") {
+        rename($path, 'saved') or die;
+        mkdir($path, 0700) or die;
+        print "foreign ", (lstat($path))[1], "\n";
+        die;
+    }
+    if ($case eq "$kind:content") {
+        regular("$path/.other", O_CREAT|O_EXCL|O_RDWR);
+        print "foreign ", (lstat("$path/.other"))[1], "\n";
+        die;
+    }
+    if ($case eq "$kind:busy") {
+        $held = open_dir($path);
+        flock($held, LOCK_EX|LOCK_NB) or die;
+        print "foreign ", (lstat($path))[1], "\n";
+        die;
+    }
+''')
+    code = replace(code, '    group($fh, 0);\n    $entry->{gid} = 0;', r'''
+    die if $case eq "$kind:ownerFail";
+    group($fh, 0);
+    $entry->{gid} = 0;
+    die if $case eq "$kind:modeFail";
+''')
+    code = replace(code, '    $entry->{mode} = $mode;', r'''
+    $entry->{mode} = $mode;
+    $acl_fault = $path if $case eq "$kind:readback";
+    $SIG{HUP}->() if $case eq "$kind:lateSignal";
+''')
+    code = replace(code, '    locks();', r'''
+    die if $case eq 'beforeOuter';
+    $SIG{INT}->() if $case eq 'signalBeforeOuter';
+    if ($case eq 'contendedOuter') {
+        $held = regular($outer, O_CREAT|O_EXCL|O_RDWR);
+        flock($held, LOCK_EX|LOCK_NB) or die;
+        print "permanent ", (stat($held))[1], "\n";
+    }
+    locks();
+''')
+    code = replace(code, '    if ($new) { group($fh, 0) }', r'''
+    if ($new) { group($fh, 0) }
+    if ($case eq 'afterOuter') {
+        print "permanent ", (stat($fh))[1], "\n";
+        die;
+    }
+''')
     code = replace(code, '    $own_lock = 1;', r'''
     $own_lock = 1;
     if ($case eq 'leader') {
@@ -403,6 +468,80 @@ class Install(unittest.TestCase):
         self.assertEqual(r.returncode, 50, r)
         self.assertFalse(self.helper.exists())
         self.assertFalse(self.rule.exists())
+
+    def directory_case(self, kind):
+        self.fixture(base=kind != 'base', helper=kind != 'helper')
+        if kind != 'base':
+            self.lock.touch(mode=0o600)
+        if kind == 'policy':
+            self.sudo.rmdir()
+        return {'base': self.base, 'inner': self.base / 'lock',
+                'policy': self.sudo, 'helper': self.helper}[kind]
+
+    def test_mkdir_rollback(self):
+        for kind, stage in [('base', 43), ('inner', 43), ('policy', 44), ('helper', 48)]:
+            for fault in ('mkdir', 'signal', 'acl', 'ownerFail', 'modeFail', 'readback', 'lateSignal'):
+                with self.subTest(kind=kind, fault=fault):
+                    target = self.directory_case(kind)
+                    before = snapshot(self.root)
+                    r = self.run_case(kind + ':' + fault)
+                    self.assertEqual(r.returncode, stage, r)
+                    self.assertFalse(target.exists())
+                    self.assertEqual(r.stdout, '')
+                    self.assertEqual(before, snapshot(self.root))
+
+    def test_before_outer(self):
+        for cold in (False, True):
+            for case in ('beforeOuter', 'signalBeforeOuter'):
+                self.fixture(base=not cold)
+                before = snapshot(self.root)
+                r = self.run_case(case)
+                self.assertEqual(r.returncode, 43, r)
+                self.assertEqual(before, snapshot(self.root))
+        for case in ('afterOuter', 'contendedOuter', 'inner:modeFail'):
+            self.fixture(base=False)
+            r = self.run_case(case)
+            self.assertEqual(r.returncode, 43, r)
+            inode = self.lock.stat().st_ino
+            if case != 'inner:modeFail':
+                self.assertEqual(r.stdout, f'permanent {inode}\n')
+            before = snapshot(self.root)
+            self.assertEqual(list(self.base.iterdir()), [self.lock])
+            self.assertEqual(self.run_case('inner:mkdir', 0).returncode, 43)
+            self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(self.run_case(group=0).returncode, 0)
+            self.assertEqual(self.lock.stat().st_ino, inode)
+
+    def test_mkdir_conflict(self):
+        for kind in ('base', 'inner', 'policy'):
+            for fault in ('lost', 'swap', 'content', 'busy', 'unknown'):
+                with self.subTest(kind=kind, fault=fault):
+                    target = self.directory_case(kind)
+                    before = snapshot(self.root)
+                    r = self.run_case(kind + ':' + fault)
+                    if fault == 'lost':
+                        self.assertEqual(r.returncode, 44 if kind == 'policy' else 43, r)
+                    else:
+                        self.assertEqual(r.returncode, 54, r)
+                    self.assertTrue(target.is_dir())
+                    self.assertEqual(target.stat().st_mode & 0o7777, 0o700)
+                    self.assertEqual(list(target.iterdir()), [target / '.other'] if fault == 'content' else [])
+                    if fault != 'unknown':
+                        foreign = target / '.other' if fault == 'content' else target
+                        self.assertEqual(r.stdout, f'foreign {foreign.stat().st_ino}\n')
+                    after = snapshot(self.root)
+                    for path, value in before.items():
+                        # The injected foreign directory adds one child to its parent.
+                        if self.root / path == target.parent:
+                            inode, mode, links, data = value
+                            value = (inode, mode, links + 1, data)
+                        self.assertEqual(after[path], value, path)
+                    allowed = {str(target.relative_to(self.root))}
+                    if fault == 'swap':
+                        allowed.add('saved')
+                    if fault == 'content':
+                        allowed.add(str((target / '.other').relative_to(self.root)))
+                    self.assertEqual(after.keys() - before.keys(), allowed)
 
     def test_mid_publish(self):
         for case in ('swapOuter', 'swapInner', 'lateMode', 'lateACL', 'lateExtra', 'afterRule'):
