@@ -1016,31 +1016,177 @@ enum Handoff48 {
             info.st_uid == getuid()
     }
 
-    static func trusted(_ path: String, directory: Bool = true) -> Bool {
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_uid == 0, info.st_mode & 0o022 == 0,
-              !path.hasPrefix(base) || info.st_gid == 0,
-              directory ? info.st_mode & S_IFMT == S_IFDIR :
-                regular(path, owner: 0, mode: 0o755) != nil else { return false }
-        let acl = Shell.run("/bin/ls", ["-lde", path])
-        let lines = acl.output.split(separator: "\n")
-        return acl.status == 0 && !lines.isEmpty && lines.dropFirst().allSatisfy { $0.contains(" deny ") }
+    enum EntryFailure: String, LocalizedError {
+        case directory = "目录不可信或无法核实"
+        case installation = "安装不完整或与当前版本不匹配"
+        var errorDescription: String? { rawValue }
+
+        static func message(_ text: String, reason: String?) -> String {
+            guard let reason, let failure = Self(rawValue: reason) else { return text }
+            return text.replacingOccurrences(of: "启动前检查未通过，尚未核验出口。",
+                                             with: "启动前检查未通过：\(failure.rawValue)，尚未核验出口。")
+        }
     }
 
-    static func parents() -> Bool {
-        trusted("/") && trusted("/Library") && trusted("/Library/Application Support") &&
-            (absent(base) || trusted(base))
-    }
+    // The account and private runtime directories are metadata-only here.
+    // Their contents are checked by the privileged side of the handoff.
+    final class EntrySnapshot {
+        static let payload = ["start-helper", "stop-helper", "session.sh", "verify-runtime",
+                              "start-body", "stop-body", "mihomo", "admin.pub"]
+        static let expected = Set(payload + ["account"])
+        private struct Binding {
+            let parent: Int32
+            let name: String
+            let fd: Int32
+            let initial: stat
+            let failure: EntryFailure
 
-    static func installed(required: Bool) -> Bool {
-        let helper = base + "/helper"
-        if absent(helper) { return !required }
-        guard trusted(helper) else { return false }
-        return ["session.sh", "start-helper", "stop-helper", "start-body", "stop-body", "verify-runtime"].allSatisfy {
-            let path = helper + "/" + $0
-            let bundled = Env.resources.appendingPathComponent("cli/" + $0)
-            return trusted(path, directory: false) &&
-                FileManager.default.contentsEqual(atPath: path, andPath: bundled.path)
+            func current() -> Bool {
+                var named = stat()
+                let rc = fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW)
+                if fd < 0 { return rc == -1 && errno == ENOENT }
+                var opened = stat()
+                guard rc == 0, fstat(fd, &opened) == 0, EntrySnapshot.safeACL(fd) else { return false }
+                return [opened, named].allSatisfy {
+                    $0.st_dev == initial.st_dev && $0.st_ino == initial.st_ino &&
+                    $0.st_uid == initial.st_uid && $0.st_gid == initial.st_gid &&
+                    $0.st_mode == initial.st_mode &&
+                    (initial.st_mode & S_IFMT != S_IFREG || ($0.st_nlink == 1 && $0.st_size == initial.st_size)) &&
+                    ((initial.st_mode & S_IFMT == S_IFDIR && name != "helper") ||
+                        ($0.st_ctimespec.tv_sec == initial.st_ctimespec.tv_sec &&
+                         $0.st_ctimespec.tv_nsec == initial.st_ctimespec.tv_nsec))
+                }
+            }
+        }
+        private var bindings = [Binding]()
+        private var inventory: (fd: Int32, names: Set<String>)?
+        deinit { for item in bindings.reversed() where item.fd >= 0 { close(item.fd) } }
+
+        private static func safeACL(_ fd: Int32) -> Bool {
+            guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+            defer { acl_free(UnsafeMutableRawPointer(acl)) }
+            var entry: acl_entry_t?
+            var selector = ACL_FIRST_ENTRY
+            while true {
+                errno = 0
+                let rc = acl_get_entry(acl, selector.rawValue, &entry)
+                if rc == -1 && (errno == EINVAL || errno == ENOENT || errno == 0) { return true }
+                var tag = ACL_UNDEFINED_TAG
+                guard rc == 0, let entry, acl_get_tag_type(entry, &tag) == 0,
+                      tag == ACL_EXTENDED_DENY else { return false }
+                selector = ACL_NEXT_ENTRY
+            }
+        }
+
+        private func bind(_ parent: Int32, _ name: String, mode: mode_t? = nil,
+                          optional: Bool = false, file: Bool = false) throws -> Int32? {
+            let failure: EntryFailure = file ? .installation : .directory
+            var info = stat()
+            if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                guard optional, errno == ENOENT else { throw failure }
+                bindings.append(Binding(parent: parent, name: name, fd: -1, initial: info, failure: failure))
+                return nil
+            }
+            guard info.st_uid == 0, info.st_mode & S_IFMT == (file ? S_IFREG : S_IFDIR),
+                  !file || (info.st_nlink == 1 && info.st_size > 0), info.st_mode & 0o022 == 0 else { throw failure }
+            if let mode {
+                guard info.st_mode & 0o7777 == mode,
+                      info.st_gid == 0 || (name == "ClaudeGuardMVP" && info.st_gid == 80)
+                else { throw failure }
+            }
+            let access = mode == 0o600 || mode == 0o700 || mode == 0o711 ? O_EVTONLY : O_RDONLY
+            let fd = openat(parent, name, access | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (file ? 0 : O_DIRECTORY))
+            guard fd >= 0 else { throw failure }
+            let item = Binding(parent: parent, name: name, fd: fd, initial: info, failure: failure)
+            bindings.append(item)
+            guard item.current() else { throw failure }
+            return fd
+        }
+
+        private func parentChain() throws -> Int32? {
+            var parent = AT_FDCWD
+            for name in ["/", "Library", "Application Support"] {
+                guard let next = try bind(parent, name) else { throw EntryFailure.directory }
+                parent = next
+            }
+            return try bind(parent, "ClaudeGuardMVP", mode: 0o755, optional: true)
+        }
+
+        func verify() throws {
+            if let inventory, try entries(inventory.fd) != inventory.names { throw EntryFailure.installation }
+            for item in bindings.reversed() where !item.current() { throw item.failure }
+        }
+
+        func trustedDirectory(_ name: String) -> Bool {
+            do {
+                guard let base = try parentChain(), name == "session" || name == "gui-meta",
+                      try bind(base, name, mode: name == "session" ? 0o711 : 0o755) != nil else { return false }
+                try verify()
+                return true
+            } catch { return false }
+        }
+
+        private func entries(_ fd: Int32) throws -> Set<String> {
+            let copy = openat(fd, ".", O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+            guard copy >= 0 else { throw EntryFailure.directory }
+            guard let stream = fdopendir(copy) else { close(copy); throw EntryFailure.directory }
+            defer { closedir(stream) }
+            var names = Set<String>()
+            while true {
+                errno = 0
+                guard let item = readdir(stream) else {
+                    guard errno == 0 else { throw EntryFailure.directory }
+                    return names
+                }
+                let bytes = withUnsafeBytes(of: item.pointee.d_name) { Array($0.prefix(Int(item.pointee.d_namlen))) }
+                guard let name = String(bytes: bytes, encoding: .ascii) else { throw EntryFailure.installation }
+                if name == "." || name == ".." { continue }
+                guard Self.expected.contains(name), names.insert(name).inserted else { throw EntryFailure.installation }
+            }
+        }
+
+        private func matchesBundle(_ fd: Int32, _ name: String) -> Bool {
+            let relative = name == "admin.pub" || name == "mihomo" ? name : "cli/" + name
+            let path = Env.resources.appendingPathComponent(relative).path
+            let source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard source >= 0 else { return false }
+            defer { close(source) }
+            var info = stat()
+            guard fstat(source, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return false }
+            var left = [UInt8](repeating: 0, count: 65536)
+            var right = left
+            var total: off_t = 0
+            while true {
+                let n = read(source, &left, 65536)
+                guard n >= 0, read(fd, &right, 65536) == n else { return false }
+                if n == 0 { return total == info.st_size }
+                guard memcmp(left, right, n) == 0 else { return false }
+                total += off_t(n)
+            }
+        }
+
+        func inspect(cli: Bool) throws {
+            guard let base = try parentChain() else {
+                if cli { throw EntryFailure.installation }
+                return try verify()
+            }
+            _ = try bind(base, "gui-meta", mode: 0o755, optional: true)
+            _ = try bind(base, "gui-run", mode: 0o700, optional: true)
+            _ = try bind(base, "session", mode: 0o711, optional: true)
+            guard let helper = try bind(base, "helper", mode: 0o755, optional: true) else {
+                if cli { throw EntryFailure.installation }
+                return try verify()
+            }
+            let names = try entries(helper)
+            inventory = (helper, names)
+            if names.isEmpty && !cli { return try verify() }
+            guard names == Self.expected else { throw EntryFailure.installation }
+            _ = try bind(helper, "account", mode: 0o600, file: true)
+            for name in Self.payload {
+                guard let fd = try bind(helper, name, mode: 0o755, file: true),
+                      matchesBundle(fd, name) else { throw EntryFailure.installation }
+            }
+            try verify()
         }
     }
 
@@ -1065,7 +1211,7 @@ enum Handoff48 {
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         guard let info = regular(marker, owner: 0, mode: 0o644, fd: fd), info.st_size == 37,
-              parents(), trusted(dir), console() else { return nil }
+              EntrySnapshot().trustedDirectory(cli ? "session" : "gui-meta"), console() else { return nil }
         let acl = Shell.run("/bin/ls", ["-lde", marker])
         guard acl.status == 0, acl.output.split(separator: "\n").count == 1 else { return nil }
         var bytes = [UInt8](repeating: 0, count: 38)
@@ -1078,29 +1224,42 @@ enum Handoff48 {
 
     static func sessionEmpty() -> Bool {
         let dir = base + "/session"
-        return absent(dir) || (trusted(dir) && residues.allSatisfy { absent(dir + "/" + $0) })
+        return absent(dir) || residues.allSatisfy { absent(dir + "/" + $0) }
     }
 
     static func check(cli: Bool, stopping: Bool = false, reservation: Reservation? = nil) -> Bool {
+        guard !cli || reservation == nil else { return false }
+        let snapshot = reservation?.snapshot ?? EntrySnapshot()
+        if reservation == nil {
+            guard (try? snapshot.inspect(cli: cli)) != nil else { return false }
+        }
+        return (try? requireFree(snapshot, cli: cli, stopping: stopping, reservation: reservation)) != nil
+    }
+
+    static func requireFree(_ snapshot: EntrySnapshot, cli: Bool = false, stopping: Bool = false,
+                            reservation: Reservation? = nil) throws {
+        try snapshot.verify()
         func free() -> Bool {
             console() && (reservation?.current ?? absent(pending)) && absent(base + "/lock") && absent(marker)
         }
-        guard parents(), free(), installed(required: cli),
-              absent(base + "/gui-meta") || trusted(base + "/gui-meta"),
+        guard free(),
               missingJob(label), missingJob("com.claudeguard.service"),
               localResidues.allSatisfy({ absent(Env.runtimeDir.path + "/" + $0) }),
-              absent(base + "/session/runtime.tmp"), stopping || sessionEmpty() else { return false }
+              absent(base + "/session/runtime.tmp"), stopping || sessionEmpty() else { throw Failure.unsafe }
         let ps = Shell.run("/bin/ps", ["-axww", "-o", "pid=,command="])
-        return !ps.output.contains("claude-guard-service") &&
-            [gui, Env.runtimeYAML.path].allSatisfy { Probe44.core(ps, path: $0).state == .missing } &&
-            (stopping || Probe44.core(ps, path: Probe44.cliPath).state == .missing) && free()
+        guard !ps.output.contains("claude-guard-service") &&
+            [gui, Env.runtimeYAML.path].allSatisfy({ Probe44.core(ps, path: $0).state == .missing }) &&
+            (stopping || Probe44.core(ps, path: Probe44.cliPath).state == .missing) && free() else { throw Failure.unsafe }
+        try snapshot.verify()
     }
 
     final class Reservation {
+        let snapshot: EntrySnapshot
         private let fd: Int32
         var current: Bool { regular(pending, owner: getuid(), mode: 0o600, fd: fd) != nil }
 
-        init() throws {
+        init(_ snapshot: EntrySnapshot) throws {
+            self.snapshot = snapshot
             fd = open(pending, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0, current, fsync(fd) == 0 else { throw Failure.unsafe }
         }
@@ -1144,7 +1303,7 @@ enum Handoff48 {
 
     static func logReader(_ url: URL) -> FileHandle? {
         if url != Env.logFile { return try? FileHandle(forReadingFrom: url) }
-        guard parents(), trusted(base + "/gui-meta") else { return nil }
+        guard EntrySnapshot().trustedDirectory("gui-meta") else { return nil }
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         let acl = Shell.run("/bin/ls", ["-lde", url.path])
@@ -3573,13 +3732,16 @@ final class AppModel: ObservableObject {
             try FileManager.default.createDirectory(at: Env.runtimeDir, withIntermediateDirectories: true)
             let yaml = try ConfigBuilder.tunConfig(tk, physInterface: phys)
             preparation = .preflight
+            let snapshot = Handoff48.EntrySnapshot()
+            try snapshot.inspect(cli: false)
             lock = Handoff48.acquire()
-            guard lock != nil, Handoff48.check(cli: false) else { throw Handoff48.Failure.unsafe }
-            let token = try Handoff48.Reservation()
+            guard lock != nil else { throw Handoff48.Failure.unsafe }
+            try Handoff48.requireFree(snapshot)
+            let token = try Handoff48.Reservation(snapshot)
             reservation = token
             // A direct helper may have passed its own gate just before O_EXCL.
-            guard Handoff48.check(cli: false, reservation: token),
-                  Handoff48.removePrivate(Env.runtimeYAML.path) else { throw Handoff48.Failure.unsafe }
+            try Handoff48.requireFree(snapshot, reservation: token)
+            guard Handoff48.removePrivate(Env.runtimeYAML.path) else { throw Handoff48.Failure.unsafe }
             preparation = .configuration
             source = try Handoff48.create(Data(yaml.utf8), at: Env.runtimeYAML.path)
             observation?.result(.config, true)
@@ -4424,7 +4586,7 @@ struct ContentView: View {
                     .accessibilityAddTraits(.isHeader)
 
                 if let hint = p.hint {
-                    Text(hint)
+                    Text(Handoff48.EntryFailure.message(hint, reason: model.lastDiagnosticFailure?.reason))
                         .font(.system(size: 13, weight: .regular))
                         .lineSpacing(3)
                         .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
@@ -4517,7 +4679,7 @@ struct ContentView: View {
                 Task { await model.refreshEnvironmentAsync() }
             }
         }
-        .onChange(of: p.announcementText) { text in
+        .onChange(of: Handoff48.EntryFailure.message(p.announcementText, reason: model.lastDiagnosticFailure?.reason)) { text in
             guard text != lastAnnounced else { return }
             lastAnnounced = text
             if let window = NSApp.keyWindow {
@@ -4578,7 +4740,7 @@ struct DiagnosticsPanelView: View {
                             .foregroundStyle(WindowTheme.subText(highContrast: highContrast))
                     } else {
                         if let message = model.presentation.recentFailure {
-                            Text(message)
+                            Text(Handoff48.EntryFailure.message(message, reason: model.lastDiagnosticFailure?.reason))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(WindowTheme.warn)
                                 .fixedSize(horizontal: false, vertical: true)
