@@ -142,7 +142,7 @@ enum Diagnostics40 {
             return Release(["CFBundleIdentifier": "com.claudeguard.mvp", "CFBundleExecutable": "ClaudeGuardMVP",
                             "CFBundleShortVersionString": "0.3.6", "CFBundleVersion": "43"])
             #else
-            guard let release = embedded() else { return nil }
+            guard let release = embedded(), release.app == "0.3.6", release.build == 49 else { return nil }
             #if AGENT_CLI
             // A standalone CLI has only the embedded copy. In the distribution
             // also check the enclosing app, independently of the working directory.
@@ -162,7 +162,7 @@ enum Diagnostics40 {
         }()
 
         static func supportsStop46(_ build: Int?) -> Bool {
-            build == 46 || build == 48
+            build == 46 || build == 47 || build == 48 || build == 49
         }
 
         static func supportsEvidence44(_ build: Int) -> Bool {
@@ -172,9 +172,11 @@ enum Diagnostics40 {
         // A historical 40 label can also come from build 42. Preserve the
         // recorded pair without inferring which executable produced it.
         static func accepts(app: String, build: Int) -> Bool {
-            if app == "0.3.6" && (build == 40 || build == 43 || (build == 44 && current?.build == 45) || ([44,45].contains(build) && current?.build == 46) || ([44,45,46].contains(build) && current?.build == 48)) { return true }
-            guard let current else { return false }
-            return app == current.app && build == current.build
+            guard app == "0.3.6" else { return false }
+            if build == 40 || build == 43 { return true }
+            // Build 47 used the 46 wire format. No probe-specific keys are
+            // added to the canonical encoder, including for historical reads.
+            return current?.build == 49 && supportsEvidence44(build)
         }
     }
 
@@ -554,6 +556,11 @@ extension Diagnostics40 {
                     excluded46.insert(Action(row))
                 } else { low[row.src] = key }
             }
+            // A physical inversion has already been localized. Other read
+            // failures cannot safely be attributed to a particular operation.
+            let opaqueGap = !gaps.isDisjoint(with: [.sourceMissing, .noAccess, .busy, .dropped,
+                .writeFailed, .incomplete, .rotated, .timeout, .trimmed]) ||
+                (gaps.contains(.invalid) && excluded46.isEmpty)
             rows = events.sorted { ($0.run, $0.seq) < ($1.run, $1.seq) }
             var versions = Set<String>()
             var helperUnknown = false, helperUsed = false
@@ -571,10 +578,17 @@ extension Diagnostics40 {
                 if !opened { self.gaps.insert(.incomplete) }
                 var previous: Event?
                 var duplicates = Set<UInt64>()
+                // Global sequence numbers interleave operations and sources.
+                // Only a hole inside an operation breaks its chain of evidence.
+                var firstSeq = [UInt64: UInt64]()
+                var boundary: UInt64 = 0
                 for row in group {
                     if let p = previous {
                         if row.seq == p.seq { duplicates.insert(row.seq) }
-                        if row.seq == 0 || row.seq - 1 != p.seq { self.gaps.insert(.incomplete) }
+                        if row.seq == 0 || row.seq - 1 != p.seq {
+                            self.gaps.insert(.incomplete)
+                            if row.seq != p.seq { boundary = row.seq }
+                        }
                         // monoMs is shared across sources within a run. A wall
                         // clock adjustment alone does not reverse dispatch order.
                         if row.monoMs < p.monoMs {
@@ -594,7 +608,15 @@ extension Diagnostics40 {
                         row.role == .unknown || (row.family == .v6 && row.target == nil) {
                         self.gaps.insert(.unknown)
                     }
-                    if row.gap != .none { self.gaps.insert(row.gap) }
+                    if row.gap != .none {
+                        self.gaps.insert(row.gap)
+                        boundary = row.seq
+                        excluded46.insert(Action(row))
+                    }
+                    if row.op >= 2 {
+                        if firstSeq[row.op] == nil { firstSeq[row.op] = row.seq }
+                        if let seq = firstSeq[row.op], seq < boundary { excluded46.insert(Action(row)) }
+                    }
                     if row.kind == .runEnd && (row.seq != last.seq || row.result != .ok) {
                         self.gaps.insert(.incomplete)
                     }
@@ -619,7 +641,10 @@ extension Diagnostics40 {
                 var seen = Set<UInt64>()
                 var priorOp: UInt64 = 1
                 for start in starts {
-                    if start.op <= priorOp || (priorOp == 1 && start.op != 2) { self.gaps.insert(.invalid) }
+                    if start.op <= priorOp || (priorOp == 1 && start.op != 2) {
+                        self.gaps.insert(.invalid)
+                        excluded46.insert(Action(start))
+                    }
                     priorOp = start.op
                     guard seen.insert(start.op).inserted, let action = actions[start.op],
                           action.first?.seq == start.seq,
@@ -641,7 +666,20 @@ extension Diagnostics40 {
                         excluded46.insert(key)
                         self.gaps.insert(.clock)
                     }
-                    let atCut = rows.last?.run == run && action.contains { row in
+                    let generations = Set(action.compactMap(\.generation))
+                    if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
+                        generations.count > 1 {
+                        self.gaps.insert(.invalid)
+                        excluded46.insert(key)
+                    }
+                    if generations.contains(0) {
+                        self.gaps.insert(.unknown)
+                        excluded46.insert(key)
+                    }
+                    if opaqueGap && end != nil && !generations.isEmpty {
+                        excluded46.insert(key)
+                    }
+                    let atCut = start.build == Release.current?.build && rows.last?.run == run && action.contains { row in
                         row.request46 == row.seq && row.phase == .begin &&
                             gaps.contains(.pending(run: run, op: row.op, request: row.seq, cut: last.seq))
                     }
@@ -667,16 +705,6 @@ extension Diagnostics40 {
                         if action.contains(where: { $0.reason == .monitorUnconfirmed }) {
                             monitor44 = (key, "unknown")
                         }
-                        cause = "unknown"
-                    } else if !action.allSatisfy({ $0.build == start.build && $0.client == start.client }) ||
-                        Set(action.compactMap(\.generation)).count > 1 {
-                        self.gaps.insert(.invalid)
-                        if action.contains(where: { Release.supportsStop46($0.build) }) {
-                            excluded46.insert(key)
-                            if action.contains(where: { $0.reason == .monitorUnconfirmed }) {
-                                monitor44 = (key, "unknown")
-                            }
-                        } else { monitor44 = nil }
                         cause = "unknown"
                     } else if Release.supportsEvidence44(start.build), start.client == .gui {
                         let request = action.first { $0.evidence44?.column == .request }
@@ -709,8 +737,13 @@ extension Diagnostics40 {
                     usedHelper = usedHelper || h == .used || !helper.isEmpty
                     usedCore = usedCore || c == .used || !core.isEmpty
                     hasLocal = hasLocal || (h == .unused && c == .unused && helper.isEmpty && core.isEmpty)
+                    // A helper version is itself a dispatch/return inference.
+                    // Never recover it by kind alone from a rejected operation.
+                    let rejectHelper = opaqueGap || excluded46.contains(key) || end == nil ||
+                        (stops46[key] != nil && stops46[key] != "paired")
+                    if !helper.isEmpty && rejectHelper { helperUnknown = true }
                     var pending = Set<Kind>()
-                    for call in helper {
+                    for call in helper where !rejectHelper {
                         if call.phase == .begin {
                             if !pending.insert(call.kind).inserted { self.gaps.insert(.incomplete); helperUnknown = true }
                         } else if pending.remove(call.kind) != nil, let version = call.helperVersion,
@@ -768,6 +801,11 @@ extension Diagnostics40 {
                 cause = monitor44.cause
             }
             if let watermark, rows.last?.run != watermark.run || rows.last?.seq != watermark.allocatedSeq {
+                self.gaps.insert(.incomplete)
+            }
+            // Historical rows, even a clean runEnd, cannot attest to a live
+            // recorder. Only the leased run's matching cut can do that.
+            if Release.current?.build == 49, watermark == nil || rows.last?.build != 49 {
                 self.gaps.insert(.incomplete)
             }
             if versions.count > 1 { self.gaps.insert(.unknown) }
@@ -899,14 +937,17 @@ extension Diagnostics40 {
                     body.append(lines[i])
                 }
             }
-            let note = evidence.cause == "noIncident" ? "可读取时段内未见断线或失败记录" : "仅列可证记录"
+            let uncertain = exporter.build == 49 && !gaps.isEmpty
+            let cause = uncertain && evidence.cause == "noIncident" ? "unknown" : evidence.cause
+            let note = uncertain ? "本次记录不完整，无法判断是否发生故障" :
+                evidence.cause == "noIncident" ? "可读取时段内未见断线或失败记录" : "仅列可证记录"
             let codes = Gap.allCases.filter(gaps.contains).map(\.rawValue).joined(separator: ",")
             let counts = Source.allCases.map { String(trimmed[$0] ?? 0) }.joined(separator: ",")
             var header = [
                 "ClaudeGuard Diagnostics 1", "status=" + (gaps.isEmpty ? "complete" : "partial"),
                 "generatedUTC=" + context.generatedUTC, "app=" + exporter.app, "build=" + String(exporter.build),
                 "os=" + (context.os ?? "null"), "arch=" + context.arch.rawValue,
-                "helperVersion=" + evidence.helperVersion, "cause=" + evidence.cause,
+                "helperVersion=" + evidence.helperVersion, "cause=" + cause,
                 "coverageNote=" + note, "lastStage=" + last.kind.rawValue
             ]
             if Release.supportsStop46(exporter.build) {
@@ -937,8 +978,9 @@ extension Diagnostics40 {
                               let result = end.returned46 else { continue }
                         header.append("\(label).call46=\(site.rawValue)@\(begin.seq)/\(gen)->\(result.rawValue)@\(end.seq)")
                     }
-                    guard operation.allSatisfy({ $0.build == first.build && $0.client == .gui }),
-                          !Release.supportsStop46(first.build) || !operation.contains(where: { $0.generation == 0 }),
+                    guard operation.last?.kind == .attempt, operation.last?.phase == .result,
+                          operation.allSatisfy({ $0.build == first.build && $0.client == .gui }),
+                          !operation.contains(where: { $0.generation == 0 }),
                           Set(operation.compactMap(\.generation)).count <= 1,
                           samples.contains(where: { $0.evidence44 != nil }) else { continue }
                     header.append("\(label)=\(first.run)/\(first.op)")
