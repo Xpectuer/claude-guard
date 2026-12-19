@@ -31,6 +31,10 @@ typealias Snapshot = Handoff48.EntrySnapshot
 typealias Issue = Handoff48.EntryFailure
 
 enum Fake {
+    static let restricted: Set<String> = ["session", "gui-run", "account"]
+    static let ticketACL = (status: 0, output: "synthetic")
+    static let nonce = "12345678-1234-4234-8234-123456789ABC"
+    static var swapDuringRead = false, forbiddenOpens = 0
     static var sample = Sample(), running = "", job = "", present = Set<String>()
     static var tree: [String: stat] = [:]
     static var handles = [Int32: String]()
@@ -41,7 +45,8 @@ enum Fake {
     static var next: Int32 = 1
     static let item = UnsafeMutablePointer<dirent>.allocate(capacity: 1)
     static func reset() {
-        precondition(handles.isEmpty)
+        precondition(handles.isEmpty && forbiddenOpens == 0)
+        swapDuringRead = false
         tree = [:]; errorAt = -1; cursor = 0; items = []; unreadable = ""; allow = ""; denied = ""
         mismatch = ""; replace = ""; failACL = ""; changed = ""; present = []; job = ""; running = ""; sample = Sample()
         for name in ["/", "Library", "Application Support", "ClaudeGuardMVP", "gui-meta", "gui-run", "session", "helper"] {
@@ -61,6 +66,9 @@ enum Fake {
     }
     static func fstatat(_ parent: Int32, _ name: String, _ out: inout stat, _ flags: Int32) -> Int32 {
         precondition(flags == AT_SYMLINK_NOFOLLOW)
+        if restricted.contains(name) {
+            precondition(handles[parent] == (name == "account" ? "helper" : "ClaudeGuardMVP"))
+        }
         if name == unreadable { errno = EACCES; return -1 }
         guard let s = tree[name] else { errno = ENOENT; return -1 }
         out = s
@@ -79,11 +87,24 @@ enum Fake {
     static func openat(_ parent: Int32, _ name: String, _ flags: Int32) -> Int32 {
         precondition(flags & O_NOFOLLOW != 0)
         if name == "." || tree[name]!.st_mode & S_IFMT == S_IFDIR { precondition(flags & O_DIRECTORY != 0) }
-        if ["session", "gui-run", "account"].contains(name) { precondition(flags & O_EVTONLY != 0) }
+        if restricted.contains(name) {
+            forbiddenOpens += 1
+            errno = EACCES
+            return -1
+        }
         if name == denied { return -1 }
         return handle(name)
     }
+    static func lstat(_ path: String, _ result: inout stat) -> Int32 {
+        precondition(path == "base/session/stop.ticket")
+        result = tree["stop.ticket"]!
+        return 0
+    }
     static func open(_ path: String, _ flags: Int32) -> Int32 {
+        if path == "base/session/stop.ticket" {
+            precondition(flags & O_NOFOLLOW != 0)
+            return handle("stop.ticket")
+        }
         let name = String(path.split(separator: "/").last!)
         precondition(path == "/bundle/" + (["mihomo", "admin.pub"].contains(name) ? "" : "cli/") + name)
         return handle("bundle/" + name)
@@ -92,6 +113,11 @@ enum Fake {
     static func read(_ fd: Int32, _ bytes: inout [UInt8], _ count: Int) -> Int {
         let name = handles[fd]!
         precondition(!name.contains("account"))
+        if name == "stop.ticket" {
+            bytes = Array((nonce + "\n").utf8)
+            if swapDuringRead { tree["session"]!.st_ino += 1 }
+            return bytes.count
+        }
         if offset[fd] != 0 { return 0 }
         bytes[0] = name == mismatch ? 9 : 1
         offset[fd] = 3
@@ -99,6 +125,7 @@ enum Fake {
     }
     static func acl_get_fd_np(_ fd: Int32, _ kind: acl_type_t) -> OpaquePointer? {
         currentACL = handles[fd]!
+        precondition(!restricted.contains(currentACL))
         if currentACL == failACL { errno = EACCES; return nil }
         if currentACL == allow || currentACL == "Library" { return OpaquePointer(bitPattern: 1) }
         errno = ENOENT
@@ -156,12 +183,13 @@ for name in ["/", "Library", "Application Support", "ClaudeGuardMVP", "gui-meta"
     Fake.reset(); Fake.tree[name]!.st_uid = 501; both(.directory)
     Fake.reset(); Fake.tree[name]!.st_mode |= 0o020; both(.directory)
     Fake.reset(); Fake.tree[name]!.st_mode = S_IFLNK | 0o755; both(.directory)
+    Fake.reset(); Fake.unreadable = name; both(.directory)
+    if Fake.restricted.contains(name) { continue }
     Fake.reset(); Fake.allow = name; both(.directory)
     Fake.reset(); Fake.failACL = name; both(.directory)
     Fake.reset(); Fake.replace = name; both(.directory)
     Fake.reset(); Fake.changed = name; both(.directory)
     Fake.reset(); Fake.denied = name; both(.directory)
-    Fake.reset(); Fake.unreadable = name; both(.directory)
 }
 for name in ["ClaudeGuardMVP", "gui-meta", "gui-run", "session", "helper"] {
     Fake.reset(); Fake.tree[name]!.st_mode |= 0o4000; both(.directory)
@@ -186,10 +214,13 @@ for name in Snapshot.expected {
     Fake.reset(); Fake.full(); Fake.tree[name]!.st_nlink = 2; both(.installation)
     Fake.reset(); Fake.full(); Fake.tree[name]!.st_mode = S_IFLNK | 0o755; both(.installation)
     Fake.reset(); Fake.full(); Fake.tree[name]!.st_mode |= 0o002; both(.installation)
+    Fake.reset(); Fake.full(); Fake.tree[name]!.st_uid = 501; both(.installation)
+    Fake.reset(); Fake.full(); Fake.unreadable = name; both(.installation)
+    if name == "account" { continue }
     Fake.reset(); Fake.full(); Fake.allow = name; both(.installation)
     Fake.reset(); Fake.full(); Fake.replace = name; both(.installation)
     Fake.reset(); Fake.full(); Fake.denied = name; both(.installation)
-    if name != "account" { Fake.reset(); Fake.full(); Fake.mismatch = name; both(.installation) }
+    Fake.reset(); Fake.full(); Fake.mismatch = name; both(.installation)
 }
 func replaced(_ change: () -> Void, line: UInt = #line) throws {
     let snapshot = Snapshot()
@@ -202,7 +233,14 @@ func replaced(_ change: () -> Void, line: UInt = #line) throws {
 for name in ["Library", "ClaudeGuardMVP", "session", "gui-run", "helper", "account", "session.sh"] {
     Fake.reset(); Fake.full(); try replaced { Fake.tree[name]!.st_dev += 1 }
     Fake.reset(); Fake.full(); try replaced { Fake.tree[name]!.st_ino += 1 }
-    Fake.reset(); Fake.full(); try replaced { Fake.allow = name }
+    if Fake.restricted.contains(name) {
+        Fake.reset(); Fake.full(); try replaced { Fake.tree[name]!.st_mode ^= 0o100 }
+        Fake.reset(); Fake.full(); try replaced { Fake.tree[name]!.st_uid = 501 }
+        Fake.reset(); Fake.full(); try replaced { Fake.tree[name]!.st_gid = 80 }
+        Fake.reset(); Fake.full(); try replaced { Fake.unreadable = name }
+    } else {
+        Fake.reset(); Fake.full(); try replaced { Fake.allow = name }
+    }
 }
 Fake.reset(); try replaced { Fake.items = [".hidden"] }
 Fake.reset(); try replaced { Fake.errorAt = 2 }
@@ -231,5 +269,38 @@ for issue in [Issue.directory, .installation] {
 }
 expect(Issue.message(stage, reason: "/private/sentinel") == stage)
 expect(Issue.message("出口核验超时", reason: Issue.directory.rawValue) == "出口核验超时")
-expect(Fake.handles.isEmpty)
+Fake.reset(); Fake.full(); try replaced { Fake.tree["account"]!.st_nlink = 2 }
+Fake.reset(); Fake.full(); try replaced { Fake.tree["account"]!.st_size += 1 }
+// Exact uid/gid/modes are synthetic. openat on any of these three always returns EACCES.
+for existing in [false, true] {
+    Fake.reset(); Fake.full()
+    if !existing { Fake.tree["gui-run"] = nil; Fake.tree["session"] = nil }
+    expect(Handoff48.check(cli: false) && Handoff48.check(cli: true))
+    expect(Handoff48.check(cli: true, stopping: true))
+    Fake.tree["helper"] = nil
+    expect(Handoff48.check(cli: false) && !Handoff48.check(cli: true))
+}
+Fake.reset(); Fake.full()
+Fake.add("stop.ticket", 0o644, file: true)
+Fake.tree["stop.ticket"]!.st_size = 37
+expect(Handoff48.stopTicket(cli: true) == Fake.nonce + "." + String(Fake.tree["stop.ticket"]!.st_ino))
+Fake.swapDuringRead = true
+expect(Handoff48.stopTicket(cli: true) == nil)
+Fake.swapDuringRead = false
+let original = Fake.tree["session"]!
+for field in ["uid", "gid", "mode", "link", "unknown", "absent"] {
+    Fake.tree["session"] = original
+    Fake.unreadable = ""
+    switch field {
+    case "uid": Fake.tree["session"]!.st_uid = 501
+    case "gid": Fake.tree["session"]!.st_gid = 80
+    case "mode": Fake.tree["session"]!.st_mode = S_IFDIR | 0o755
+    case "link": Fake.tree["session"]!.st_mode = S_IFLNK | 0o711
+    case "unknown": Fake.unreadable = "session"
+    default: Fake.tree["session"] = nil
+    }
+    expect(Handoff48.stopTicket(cli: true) == nil, field)
+}
+expect(Fake.handles.isEmpty && Fake.forbiddenOpens == 0)
+print("Synthetic root identities: GUI, CLI, stopTicket passed, zero restricted opens")
 print("Front50 passed", checks, "synthetic checks")

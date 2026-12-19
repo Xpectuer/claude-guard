@@ -1029,7 +1029,7 @@ enum Handoff48 {
     }
 
     // The account and private runtime directories are metadata-only here.
-    // Their contents are checked by the privileged side of the handoff.
+    // Only the privileged gate checks their ACLs and restricted contents.
     final class EntrySnapshot {
         static let payload = ["start-helper", "stop-helper", "session.sh", "verify-runtime",
                               "start-body", "stop-body", "mihomo", "admin.pub"]
@@ -1037,17 +1037,22 @@ enum Handoff48 {
         private struct Binding {
             let parent: Int32
             let name: String
-            let fd: Int32
-            let initial: stat
+            let fd: Int32?
+            let initial: stat?
             let failure: EntryFailure
 
             func current() -> Bool {
                 var named = stat()
                 let rc = fstatat(parent, name, &named, AT_SYMLINK_NOFOLLOW)
-                if fd < 0 { return rc == -1 && errno == ENOENT }
-                var opened = stat()
-                guard rc == 0, fstat(fd, &opened) == 0, EntrySnapshot.safeACL(fd) else { return false }
-                return [opened, named].allSatisfy {
+                guard let initial else { return rc == -1 && errno == ENOENT }
+                guard rc == 0 else { return false }
+                var samples = [named]
+                if let fd {
+                    var opened = stat()
+                    guard fstat(fd, &opened) == 0, EntrySnapshot.safeACL(fd) else { return false }
+                    samples.append(opened)
+                }
+                return samples.allSatisfy {
                     $0.st_dev == initial.st_dev && $0.st_ino == initial.st_ino &&
                     $0.st_uid == initial.st_uid && $0.st_gid == initial.st_gid &&
                     $0.st_mode == initial.st_mode &&
@@ -1060,7 +1065,7 @@ enum Handoff48 {
         }
         private var bindings = [Binding]()
         private var inventory: (fd: Int32, names: Set<String>)?
-        deinit { for item in bindings.reversed() where item.fd >= 0 { close(item.fd) } }
+        deinit { for fd in bindings.reversed().compactMap(\.fd) { close(fd) } }
 
         private static func safeACL(_ fd: Int32) -> Bool {
             guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
@@ -1084,7 +1089,7 @@ enum Handoff48 {
             var info = stat()
             if fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
                 guard optional, errno == ENOENT else { throw failure }
-                bindings.append(Binding(parent: parent, name: name, fd: -1, initial: info, failure: failure))
+                bindings.append(Binding(parent: parent, name: name, fd: nil, initial: nil, failure: failure))
                 return nil
             }
             guard info.st_uid == 0, info.st_mode & S_IFMT == (file ? S_IFREG : S_IFDIR),
@@ -1094,9 +1099,17 @@ enum Handoff48 {
                       info.st_gid == 0 || (name == "ClaudeGuardMVP" && info.st_gid == 80)
                 else { throw failure }
             }
-            let access = mode == 0o600 || mode == 0o700 || mode == 0o711 ? O_EVTONLY : O_RDONLY
-            let fd = openat(parent, name, access | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (file ? 0 : O_DIRECTORY))
-            guard fd >= 0 else { throw failure }
+            // Keep the trusted parent open. A non-root caller cannot open these
+            // children for reading, even when only their identity is needed.
+            let fd: Int32?
+            if name == "account" || name == "gui-run" || name == "session" {
+                fd = nil
+            } else {
+                let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (file ? 0 : O_DIRECTORY)
+                let opened = openat(parent, name, flags)
+                guard opened >= 0 else { throw failure }
+                fd = opened
+            }
             let item = Binding(parent: parent, name: name, fd: fd, initial: info, failure: failure)
             bindings.append(item)
             guard item.current() else { throw failure }
@@ -1119,8 +1132,8 @@ enum Handoff48 {
 
         func trustedDirectory(_ name: String) -> Bool {
             do {
-                guard let base = try parentChain(), name == "session" || name == "gui-meta",
-                      try bind(base, name, mode: name == "session" ? 0o711 : 0o755) != nil else { return false }
+                guard let base = try parentChain(), name == "session" || name == "gui-meta" else { return false }
+                _ = try bind(base, name, mode: name == "session" ? 0o711 : 0o755)
                 try verify()
                 return true
             } catch { return false }
@@ -1207,16 +1220,19 @@ enum Handoff48 {
     static func stopTicket(cli: Bool = false) -> String? {
         let dir = base + (cli ? "/session" : "/gui-meta")
         let marker = cli ? dir + "/stop.ticket" : self.marker
+        let snapshot = EntrySnapshot()
+        guard snapshot.trustedDirectory(cli ? "session" : "gui-meta") else { return nil }
         let fd = open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         guard let info = regular(marker, owner: 0, mode: 0o644, fd: fd), info.st_size == 37,
-              EntrySnapshot().trustedDirectory(cli ? "session" : "gui-meta"), console() else { return nil }
+              console() else { return nil }
         let acl = Shell.run("/bin/ls", ["-lde", marker])
         guard acl.status == 0, acl.output.split(separator: "\n").count == 1 else { return nil }
         var bytes = [UInt8](repeating: 0, count: 38)
         guard read(fd, &bytes, 38) == 37, bytes[36] == 10,
               regular(marker, owner: 0, mode: 0o644, fd: fd) != nil,
+              (try? snapshot.verify()) != nil,
               let nonce = String(bytes: bytes.prefix(36), encoding: .ascii) else { return nil }
         let ticket = "\(nonce).\(info.st_ino)"
         return validTicket(ticket) ? ticket : nil
