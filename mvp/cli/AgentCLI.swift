@@ -11,9 +11,11 @@ enum AgentCLI {
     static let input = Env.runtimeDir.appendingPathComponent("cli-input.teamkey")
     static let diagnosticsFile = Env.runtimeDir.appendingPathComponent("cli-last-diagnostics.txt")
     static let auth = "需要先 install-helper 或授权"
+    static let helperNotice = """
+    本版 CLI 不支持提权安装或卸载 helper。仅当 helper 目录不存在或经核验为可信纯空目录时，管理员才可从已独立核符且稳定的安装件显式调用 install.sh 全新安装。已有非空目录须另批维护窗，由管理员人工备份清理。
+    """
     static let help = """
     claude-guard-mvp 0.3.6  <command> [--json]
-      install-helper | uninstall-helper   管理员授权
       start [--teamkey PATH] | stop | status
       check [--teamkey PATH] | selftest [--teamkey PATH]
       dns-check | claude-trace [EXPECTED_IP]
@@ -21,6 +23,8 @@ enum AgentCLI {
       env | preflight | logs [--tail N]
       import-teamkey PATH                 验签并保存路径
     \(Diagnostics40CLI.help)
+
+    \(helperNotice)
     """
     // Lazy so the export-only path never starts a writer or competes for its lease.
     private static let recorder = Diagnostics40Runtime.start(.cli)
@@ -486,7 +490,7 @@ enum AgentCLI {
             finishCommand(true)
             exit(0)
         case "install-helper", "uninstall-helper":
-            administer(cmd)
+            done(false, ["error": helperNotice], code: 2)
         case "env", "status", "preflight": done(true, status())
         case "dns-check":
             dnsCheckCommand()

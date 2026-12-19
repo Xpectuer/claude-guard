@@ -1,15 +1,15 @@
 # Claude Guard MVP（macOS，MVP 分支 `mvp-0.3.6`）
 
-> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与 DNS 会话修复均已迁移并在 3.x 持续维护，现随 3.x 桌面界面改版统一发布 `0.3.6`（本次构建号 42）。
+> **维护线声明**：**2.x 线（`mvp/mac-tun`，最终版本 `mvp-0.2.13`）已冻结，不再发布修复包；后续仅维护 3.x 线（`mvp/cli`）。** 2.x 的全部路由、嗅探、IPv6 拒绝与 DNS 会话修复均已迁移并在 3.x 持续维护，现随 3.x 桌面界面改版统一发布 `0.3.6`（本次构建号 50）。
 
 一句话：一个最小可用的 macOS 客户端，用 mihomo TUN 把 Claude 相关域名经 `VLESS + Reality`
 转到已有的 DMIT 香港中转，再经新加坡固定出口落地；不开系统代理、不注入任何代理环境变量。
 
-## 0.3.6 构建 42 更新说明
+## 0.3.6 构建 50 升级说明
 
-本次只调整系统代理处理。升级前请先用旧版正常断开并退出，再核对系统设置。新版忽略旧代理备份，不读取、删除或恢复。断开、失败、取消和退出时都不会自动开启代理。依赖原自动关闭或恢复行为的终端脚本需要调整。公司网络若要求代理，请先联系管理员。
+构建 50 调整了运行目录校验和 CLI 安装方式。已有 helper 的用户请先阅读下文「管理员全新安装 helper」。升级前请先用旧版正常断开并退出，再核对系统设置。新版忽略旧代理备份，不读取、删除或恢复。断开、失败、取消和退出时都不会自动开启代理。依赖原自动关闭或恢复行为的终端脚本需要调整。公司网络若要求代理，请先联系管理员。
 
-下文的 TEST-NET 地址仅为示例。核验出口时使用本次导入的团队配置，不能用示例地址判定实际出口。原有会话保护和诊断导出沿用构建 40。
+下文的 TEST-NET 地址仅为示例。核验出口时使用本次导入的团队配置，不能用示例地址判定实际出口。
 
 ## build42 系统代理
 
@@ -54,17 +54,29 @@ mvp/
 
 自构建号 20 起，桌面端升级为 380×360 pt 原生 SwiftUI/AppKit 浅深自适应单窗：仅展示状态图形与标题、两行核心信息（出口、团队密钥含行内「更换…」）及底部单一主操作，支持故障原位恢复；手动复核工具（最近结果、检查出口、快速自检、打开 iplocation.net ↗ 共四项）收进默认关闭的「帮助 → 诊断…」面板（Esc 关闭），原始日志与底层网络探针全部下沉至 CLI。入口脚本和复核进程均运行独立的 `Contents/Resources/cli/guard-cli`，不会调用 GUI 主程序。CLI 只把运行中的本轮 mihomo、tun.name、活动接口和 routes-owned 同时确认的前缀视为自有路由。启动前遇到外来短前缀仍拒绝连接。
 
-保留 0.2.13 的 IPv6 防护。安装和卸载通过 macOS 系统授权框请求管理员权限，无需终端 TTY。请在已解锁的登录桌面运行，等待授权完成，密码只在系统授权框输入。若系统已有有效授权，可能直接继续。取消或失败时，CLI 返回非零状态，JSON 中的 `stage` 和 `code` 标明失败阶段与错误码。请勿在 CLI 参数或日志中提供密码。
-
 连接时在本轮 utun 上安装 `::/1` 和 `8000::/1` 两条 IPv6 拒绝路由。IPv6-only 站点可能不可用。CLI 在当前用户的图形登录会话中注册临时 launchd 任务，避免随调用终端或 agent 命令结束而退出。启动时立即检查并在 5 秒后复查，收到两次通过记录后才返回成功。此后每 5 秒复查三个 IPv6 探针的接口和 REJECT 标志。失效时会尝试调用固定的 stop-helper，不写系统代理。手动 stop 时卸载任务，不在 LaunchAgents 目录安装登录项。若进程被强制终止，复核不会自动重启，请执行 status 检查 `ipv6Monitor`、`monitorPid`、`monitorChecks` 和 `ipv6Reject`，异常时执行 stop。
 
 CLI、GUI 和独立验签程序使用同一份配置生成逻辑。VLESS 启用 UDP，让嗅探出 claude.ai 的 QUIC 流量命中 DomainSuffix 并走 PROXY。保留两条限制范围的 IP 兜底规则，详见下方 0.2.12 记录。
 
 CLI 的 `start-helper` 通过 `session.sh` 使用随包生成的 `start-body`，与 GUI 共用 DNS 和代理主机路由判断。普通查询选中物理接口上的 `IFSCOPE` 路由时，无论直连或经网关，都不再误报 scoped only。普通查询与绑定接口查询必须同时通过。
 
-**Air 由机主操作管理员授权。** 验收安装时无需启动 TUN。更新 app 不会替换已安装的 helper，旧版会话应先断开，再从 0.3.6 重新安装。
+### 管理员全新安装 helper
 
-解压后，使用说明和验收清单分别位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md` 和同目录的 `VERIFY.md`。以下命令假设已将 app 放到 /Applications。以登录桌面的用户在终端执行，首次安装和卸载需要该用户的管理员密码。Air 使用已有的本机密钥，导入时只保存验签通过的路径，和 GUI 共用偏好设置。
+**本版 CLI 不支持提权安装或卸载 helper。** 两个旧管理命令都会非零退出，不会请求管理员授权。更新 app 不会替换已安装的 helper。CLI 起停要求完整且匹配的安装。只使用 GUI 时，helper 目录不存在或经核验为可信纯空目录即可按未安装处理。
+
+- 仅在 `/Library/Application Support/ClaudeGuardMVP/helper` 不存在或可信纯空时允许全新安装。可信纯空要求目录为 root:wheel、权限恰为 0755、无符号链接、无 allow ACL，且完整枚举含隐藏项在内的所有条目后确认为空。对应 sudoers 规则必须不存在。若有旧服务冲突、在途授权、会话、作业或遗锁，请停止安装。
+- 已有非空目录即使与当前版本相同，也不支持覆盖、重装或卸载。须另批维护窗，由管理员人工备份清理后再评估全新安装。若遇到旧版安装提示，也请按此流程处理。
+- 仅限管理员在 root 权限下，从已独立核符且稳定的安装件显式调用 `Contents/Resources/cli/install.sh`。管理员须确保从核验到执行结束，安装件及其路径均不可被替换。绝对路径和 `--fresh-only` 参数都不能证明来源或防止替换。
+
+调用格式如下。第一项须为脚本的绝对路径，不能是符号链接。将占位符换成实际值，UID 须为当前图形控制台登录用户的非零十进制数字，不带前导零。不要传密码。
+
+```text
+"<已核符安装件的绝对路径>/Contents/Resources/cli/install.sh" install-helper <控制台用户UID> --fresh-only
+```
+
+### 普通用户运行 CLI
+
+包内说明位于 `ClaudeGuardMVP.app/Contents/Resources/docs/README.md`。以下示例假设 app 位于 /Applications。请以当前登录用户运行，导入时只保存验签通过的密钥路径，与 GUI 共用偏好设置。
 
 ```sh
 CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
@@ -77,22 +89,19 @@ CLI="/Applications/ClaudeGuardMVP.app/Contents/Resources/cli/claude-guard-mvp"
 "$CLI" check --json
 "$CLI" claude-trace --json
 "$CLI" sniffer-ip-test 117.131.35.214 --json
-# 机主授权安装，确认通过后再单独验收起停
-"$CLI" install-helper --json
+# 以下起停命令要求管理员已完成安装
 "$CLI" start --json
 "$CLI" status --json
 "$CLI" logs --tail 30 --json
 "$CLI" stop --json
-# 不再使用时
-"$CLI" uninstall-helper --json
 ```
 
 - 本地构建后也可用 `mvp/cli/claude-guard-mvp`。自定义位置用 `MVP_APP` 指向构建出的 .app。单次指定文件用 `start|selftest|check|sniffer-ip-test --teamkey PATH`。
 - `--json` 的 stdout 为一行 JSON。失败返回非零，`ok` 表示命令是否成功。status、env、preflight 均输出只读快照，包含 `mihomo`、`tun`、`routes`（动态涵盖本轮 `routes-owned` 目标与网关）、`systemProxy`（开启为 true，全关为 false，未知为 null）、`dnsSession`、`routesOwned`、`tailscaleDnsOverride` 和 `warnings`（含残留 `dns-session`/`routes-owned` 提示）。`dns-check`、`claude-trace`、`sniffer-ip-test` 可在不触及 GUI 主程序的前提下独立执行。check 只起本地 mixed 端口，验证出口与 Claude trace。logs 保留事件关键词、配置与 `diagnosticsSaved` 状态，省略日志原文与配置内容。
 - 失败证据保留：`start` 失败（含 helper 退出码 `10..20` 分阶段报错、路由/物理出口/IPv6 漂移或超时）及 `monitor` 触发自动停机前，均将脱敏快照（省略 `proxies:` 凭据段、脱敏 UUID、权限 `0600`）落盘至 `~/Library/Application Support/ClaudeGuardMVP/cli-last-diagnostics.txt`，避免停机清理后现场证据丢失。`start` 在监控就绪窗口完成后、返回成功前，会复查 `1.1.1.1`/`64.1.1.1`/`128.1.1.1`、物理路由与外来路由，任一漂移均拒绝绿灯并自动断开。
 - 先断开 GUI 再使用 CLI，CLI 会话也用 CLI 断开。命令意外中断后先执行 status 和 stop。stop 分列核心清理与 `proxyState`，仅原清理条件全部满足且代理读回 `off` 才可报整体 clean。兼容字段 `proxyRestored` 如有返回，恒为 false。
-- 安装器只在管理员交互授权时执行。升级需先 stop，再用新版重新 install-helper。固定目录为 `/Library/Application Support/ClaudeGuardMVP/helper`。sudoers 仅授予安装时控制台用户两个绝对路径、无参数的 start-helper 和 stop-helper。运行时用 `sudo -n`，不会弹窗，也不会停止旧服务、修改 Tailscale 或代删外来路由。
-- 用户写入权限 600 的 runtime.yaml 和临时加密文件。helper 校验控制台、属主及目录，以该用户身份读取输入，使用已安装的公钥重新验签并生成配置，与用户配置逐字节比较。root mihomo 只读 root 的 session 副本。CLI 的 PID、TUN、DNS、路由记录与 GUI 分开，日志和路由记录只给控制台用户读权限。卸载移除规则与 helper，保留诊断目录。
+- sudoers 仅授予安装时控制台用户两个绝对路径、无参数的 start-helper 和 stop-helper。运行时用 `sudo -n`，不会弹窗，也不会停止旧服务、修改 Tailscale 或代删外来路由。
+- 用户写入权限 600 的 runtime.yaml 和临时加密文件。helper 校验控制台、属主及目录，以该用户身份读取输入，使用已安装的公钥重新验签并生成配置，与用户配置逐字节比较。root mihomo 只读 root 的 session 副本。CLI 的 PID、TUN、DNS、路由记录与 GUI 分开，日志和路由记录只给控制台用户读权限。
 
 ## 范围（MVP）
 

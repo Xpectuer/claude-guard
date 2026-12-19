@@ -1,0 +1,15 @@
+python3 -B mvp/tests/build50/CLIEntry.py
+Fence passed. Only help and legacy dispatch differ from 12547fca. No product bridge.
+Synthetic package comparison only
+README identical bytes=79960 sourceSHA256=ccbe2bd9fcaeae5fcf6ad000268c30eb150a38f23f4015aa1320c906eb638f13 packagedSHA256=ccbe2bd9fcaeae5fcf6ad000268c30eb150a38f23f4015aa1320c906eb638f13
+One-byte README change rejected
+-Onone install-helper plain/json/leading-json exit=2 osascript=0 install.sh=0
+-Onone uninstall-helper plain/json/leading-json exit=2 osascript=0 install.sh=0
+-Onone help aliases, JSON, status/env/preflight and unknown passed
+-O install-helper plain/json/leading-json exit=2 osascript=0 install.sh=0
+-O uninstall-helper plain/json/leading-json exit=2 osascript=0 install.sh=0
+-O help aliases, JSON, status/env/preflight and unknown passed
+Source SHA-256
+4c9cfd2b4c71889111e4c79a037162bd38258a2a1d51cdf9f4a95a914adad531  mvp/cli/AgentCLI.swift
+ccbe2bd9fcaeae5fcf6ad000268c30eb150a38f23f4015aa1320c906eb638f13  mvp/README.md
+5f23c0adaddc0cb83e9b04c1ad36574da1823327635ea7b89d37920a5900f37d  mvp/tests/build50/CLIEntry.py
